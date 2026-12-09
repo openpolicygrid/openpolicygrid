@@ -133,7 +133,7 @@ Git blob bytes at the pin; this current receipt binds the working
 tree after intentional pinned-file changes. It is not a release, a
 merge, or authorization to push, publish, or deploy.
 
-- Source commit: `d8818fa` (integration candidate: T11 human UI
+- Source commit: `7d9a830` (integration candidate: T11 human UI
   `e41c707` + T11 fix `695f084` + T11 fix2 replay anchors
   `4814908` + T11 fix3 clean playback/ended states `9d0e22b` +
   T11 fix4 fresh-room latch `7003b76` +
@@ -143,8 +143,9 @@ merge, or authorization to push, publish, or deploy.
   T11 fix8 order-independent stop adjudication `f9e1d16` +
   T11 fix9 set-based chain adjudication `9778b88` +
   T11 fix10 body-enrichment recovery `05c6ad0` +
-  T11 fix11 per-room confirmation `d8818fa`; receipt
-  renewed after fix11 per the renewal rule below; receipt commit is the
+  T11 fix11 per-room confirmation `d8818fa` +
+  T11 fix12 monotonic confirmation `7d9a830`; receipt
+  renewed after fix12 per the renewal rule below; receipt commit is the
   commit carrying this renewal). The receipt commit
   itself changes only `tests/test_release_inventory.py` and release
   docs, none of which are in the inventory selector or the archive,
@@ -154,13 +155,13 @@ merge, or authorization to push, publish, or deploy.
   `tests/browser_controls_harness.cjs`. All other 345 pinned paths
   are byte-identical to the pin.
 - Current source inventory: 347 files, SHA-256
-  `b080e9196a51a84dfffa295fd46b2ea97fbea45cbbde76bcdad05aaf4e4a9f89`.
+  `4f1ec44cc8ba4db1999aed62a7e7b239c640606533e4885813ab932ebf04c5a8`.
 - Historical inventory (pin blobs): SHA-256
   `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4`.
 - Current archive: SHA-256
-  `77494170be3d3013a0d35ce9afca1b873a00d3d232d00cf6f4b9759b596e40a4`,
-  444602 bytes, 54 members, member-inventory SHA-256
-  `7f1d4fe7cd7970b68e23a03a5612c7e1f535a54b84c41cf4893516cba524ce7e`.
+  `636b536fb2750d42e2753ae5bf1215df421f589e84ae20f5f3d7751939a3db3c`,
+  447408 bytes, 54 members, member-inventory SHA-256
+  `dc7393039e0284d9e78006dba27d029f13f073debdff8c6bc47dfda91341fd9e`.
   Two clean builds byte-identical (`cmp` clean).
 - Historical archive (rebuilt from a `git archive` export of the
   pin with the pinned builder): SHA-256
