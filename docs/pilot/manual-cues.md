@@ -134,7 +134,16 @@ said or did before receiving help.
   That room's own tickless 503 confirms it at its implied tick —
   the reference stays at tick 4 rather than dropping to the
   candidate's tick — so the fresh tick-3 snapshot recovers in
-  every delivery order. Likewise, while a recovered room's own
+  every delivery order. Binding is predecessor-first: a
+  tickless 503 requested after an implied room's stop but
+  before a later room's stop confirms the implied room, never
+  the later room, so the later room stays Ended until its own
+  confirmation whichever response is delivered first. A
+  connection loss likewise confirms only the room whose poll
+  failed: when later implied rooms' stops intervene, a
+  snapshot below their final tick stays Ended until the last
+  implied room's stop is confirmed by its own evidence.
+  Likewise, while a recovered room's own
   poll is still outstanding, an older room's delayed 503 does
   not enable the role buttons; the held snapshot is judged
   again when that poll settles.
