@@ -108,7 +108,17 @@ let lastLiveTick=null, endedLastTick=null;
 // confirming 503, carried through the chain), so an earlier room's
 // confirmation never authorizes recovery past a later room's stop, and
 // a delayed 503 from an older room neither confirms nor authorizes
-// recovery for the current room. Without a 503 confirmation for that
+// recovery for the current room. Confirmation is monotonic per room:
+// the earliest qualifying receipt governs, so a repeat 503 reporting
+// the same final tick never revokes a confirmation already granted.
+// A tickless receipt binds only to the room it was issued for and is
+// retired once recovery advances past that room's stop. An implied
+// room's ticked stop evidence qualifies by its tick, so a candidate
+// issued after that stop was requested recovers without waiting for
+// its header receipt. While a request issued for the latched room
+// before the candidate is outstanding, loss-based recovery past that
+// room is deferred, so a pre-confirmation snapshot never enables
+// roles even transiently. Without a 503 confirmation for that
 // room, a connection failure contradicted by a snapshot body that
 // completes after the failure was received confirms instead (body
 // completion counts at completion time, not header time; a timeout
@@ -128,6 +138,7 @@ let requestSeq=0, latchSeq=-1, confirmSeq=-1, lastSnapshotSeq=-1;
 let stopConfirmed=false, lossSinceLatch=false;
 let recovery=null, episode=null, roomGeneration=0, latchedGeneration=0;
 let responseCounter=0, bodyCounter=0;
+const inFlight=new Map(); // seq -> generation at issue, for outstanding-poll deferral
 function latchEnded(reference,confirmation){
  roomEnded=true;latchSeq=requestSeq;latchedGeneration=roomGeneration;
  session=null;trialGeneration++;
@@ -172,8 +183,9 @@ function upsertStop(seq,tick,msg,extra={}){
  if(!stop){stop={seq,tick:null,msg:''};episode.stops.push(stop);}
  if(tick!==null&&tick!==undefined)stop.tick=tick;
  if(msg)stop.msg=msg;
- const {receiptSeq,...rest}=extra;
+ const {receiptSeq,retired,...rest}=extra;
  Object.assign(stop,rest);
+ if(retired)stop.retired=true; // sticky: a retired tickless receipt stays retired
  // A 503 confirms at header receipt: the first receipt sequence is
  // kept when the body later enriches the same stop.
  if(receiptSeq!==undefined&&stop.receiptSeq===undefined)stop.receiptSeq=receiptSeq;
@@ -211,19 +223,29 @@ function adjudicate(ep){
   ||ep.stops.some(s=>s.seq<stop.seq&&s.is503);
  const qualifies=(s,startTick,startR,startSeq)=>s.tick!==null
   ?s.tick>=startTick
-  :s.seq>startSeq&&ticklessEndsRooms(s);
+  :s.seq>startSeq&&!s.retired&&ticklessEndsRooms(s);
  // The 503 receipt confirming a room's stop: the ending stop's own
  // receipt when it is a 503, else a 503 issued for that room (at or
  // after its first snapshot) reporting the same final tick, else a
  // tickless 503 issued for that room whose body has not arrived yet.
  const confirmFor=(s,roomStartSeq)=>{
-  if(s.is503)return s.receiptSeq??Infinity;
-  if(s.tick!==null){
-   const match=stops.find(t=>t.is503&&t.seq>=roomStartSeq&&t.tick===s.tick)
-    ||stops.find(t=>t.is503&&t.seq>=roomStartSeq&&t.tick===null);
-   if(match)return match.receiptSeq??Infinity;
+  // Confirmation is monotonic per room: the earliest qualifying 503
+  // receipt governs, so a repeat 503 for the same room never revokes
+  // a confirmation an earlier receipt already granted. A tickless
+  // receipt binds only to the room it was issued for: once recovery
+  // has advanced past that room the receipt is retired and confirms
+  // no later room.
+  let best=Infinity;
+  for(const t of stops){
+   if(!t.is503||t.seq<roomStartSeq)continue;
+   if(t.tick===null&&t.retired)continue;
+   if(t===s||t.tick===s.tick||t.tick===null){
+    best=Math.min(best,t.receiptSeq??Infinity);
+    used.add(t.seq); // consumed as this room's confirmation report
+   }
   }
-  return Infinity;
+  if(s.is503)best=Math.min(best,s.receiptSeq??Infinity);
+  return best;
  };
  const endRoom=(s,reference,roomStartSeq=-1)=>{used.add(s.seq);R=reference;
   RConfirmSeq=confirmFor(s,roomStartSeq);live=null;if(s.msg)endMsg=s.msg;};
@@ -256,7 +278,7 @@ function adjudicate(ep){
      // A 503 that does not end the live room (the first tickless
      // 503, or a stop below its start tick) confirms the predecessor
      // room's stop for a candidate buffered before it arrived.
-     if(live.confirmSeq===Infinity&&s.is503)live.confirmSeq=s.receiptSeq??Infinity;
+     if(live.confirmSeq===Infinity&&s.is503&&!s.retired)live.confirmSeq=s.receiptSeq??Infinity;
      if(s.tick!==null&&s.tick<c.tick)used.add(s.seq);
     }
     continue;
@@ -265,11 +287,20 @@ function adjudicate(ep){
     // A tickless 503 issued before the candidate cannot end the
     // candidate's room; it confirms the predecessor room's stop, so
     // its receipt gates recovery when nothing confirmed it earlier.
-    if(RConfirmSeq===Infinity&&s.is503)RConfirmSeq=s.receiptSeq??Infinity;
+    if(RConfirmSeq===Infinity&&s.is503&&!s.retired)RConfirmSeq=s.receiptSeq??Infinity;
     continue;
    }
    if(s.tick>c.tick){
-    if(s.tick<=R){used.add(s.seq);R=s.tick;RConfirmSeq=s.is503?(s.receiptSeq??Infinity):Infinity;if(s.msg)endMsg=s.msg;}
+    if(s.tick<=R){used.add(s.seq);
+     // An implied room's stop evidence qualifies by its tick, so a
+     // candidate issued after the stop was requested is eligible
+     // without waiting for its header receipt; a stop reporting the
+     // current reference tick is a repeat report of that room (or a
+     // successive room ending at the same tick), so confirmation
+     // keeps the earliest qualifying threshold and never revokes.
+     const threshold=s.is503?s.seq:Infinity;
+     RConfirmSeq=s.tick===R?Math.min(RConfirmSeq,threshold):threshold;
+     R=s.tick;if(s.msg)endMsg=s.msg;}
     else if(s.tick>ep.baseRef){
      // Above the base reference, a stop requested before c belongs
      // to the ended room: raise the reference to its corrected
@@ -282,7 +313,7 @@ function adjudicate(ep){
     }
    }else if(s.tick<c.tick){
     used.add(s.seq);
-    if(s.tick<ep.baseRef){R=s.tick;RConfirmSeq=s.is503?(s.receiptSeq??Infinity):Infinity;}
+    if(s.tick<ep.baseRef){R=s.tick;RConfirmSeq=s.is503?s.seq:Infinity;}
    }
   }
  };
@@ -290,7 +321,12 @@ function adjudicate(ep){
   advanceBefore(c);
   if(live){
    if(c.tick>=live.latestTick){live.latestSeq=c.seq;live.latestTick=c.tick;continue;}
-   R=live.latestTick;RConfirmSeq=live.confirmSeq;live=null; // tick regression: a new room
+   // Tick regression: a new room. The regressed room's stop has no
+   // qualifying stop evidence of its own here (any would have ended
+   // it above), so its confirmation is unestablished — the
+   // predecessor confirmation that admitted this room never carries
+   // over as its own.
+   R=live.latestTick;RConfirmSeq=Infinity;live=null;
   }
   for(;;){
    if(c.tick===0||c.tick<R){
@@ -318,7 +354,7 @@ function adjudicate(ep){
     &&s.tick<ep.baseRef&&s.seq<c.seq);
    if(!implied)break;
    used.add(implied.seq);R=implied.tick;
-   RConfirmSeq=implied.is503?(implied.receiptSeq??Infinity):Infinity;
+   RConfirmSeq=implied.is503?implied.seq:Infinity;
    if(implied.msg)endMsg=implied.msg;
   }
  }
@@ -327,10 +363,10 @@ function adjudicate(ep){
   if(live&&qualifies(s,live.startTick,liveStartR,live.startSeq))
    endRoom(s,s.tick??live.latestTick,live.startSeq);
   else if(live){
-   if(live.confirmSeq===Infinity&&s.is503)live.confirmSeq=s.receiptSeq??Infinity;
+   if(live.confirmSeq===Infinity&&s.is503&&!s.retired)live.confirmSeq=s.receiptSeq??Infinity;
   }
   else if(s.tick!==null&&s.tick<ep.baseRef){R=s.tick;
-   RConfirmSeq=s.is503?(s.receiptSeq??Infinity):Infinity;if(s.msg)endMsg=s.msg;}
+   RConfirmSeq=s.is503?s.seq:Infinity;if(s.msg)endMsg=s.msg;}
   used.add(s.seq);
  }
  return {R,live,liveStartR,endMsg};
@@ -354,10 +390,17 @@ function applyChain(fromSnapshot,arrivingSeq=-1){
  // cannot starve recovery, and the snapshot whose body contradicts
  // the loss (or a later one) is eligible. A room-scoped 503
  // confirmation is unconditional and distinct from the loss gate.
+ // While a request issued for the latched room before the candidate
+ // is still outstanding, its reply may yet supply that room's 503
+ // confirmation, so a loss-based recovery past that room is deferred
+ // until it settles: a snapshot requested before the room's
+ // confirmation never enables roles, even transiently.
+ const pollOutstanding=out.live&&[...inFlight].some(([seq,gen])=>
+  gen===latchedGeneration&&seq<out.live.latestSeq);
  const confirmed=out.live&&(out.live.confirmSeq!==Infinity
   ?out.live.latestSeq>out.live.confirmSeq
   :ep.lossConfirmed&&bodyCounter>ep.lossBodyCounter
-   &&out.live.latestSeq>=ep.lossContradictedSeq);
+   &&out.live.latestSeq>=ep.lossContradictedSeq&&!pollOutstanding);
  if(out.live&&confirmed){
   if(roomEnded){
    // Any evidence receipt re-adjudicates the set and applies the
@@ -556,7 +599,12 @@ function recordStopHeader(seq,gen){
    }
    applyChain(false);return; // delayed stop for the ended room
   }
-  upsertStop(seq,null,'',{is503:true,gen,receiptSeq:requestSeq});
+  // A tickless 503 issued for an older room whose recovery has
+  // already been applied is retired at receipt: adjudication has
+  // advanced past that room's stop, so the receipt can neither end
+  // nor confirm the current room.
+  upsertStop(seq,null,'',{is503:true,gen,receiptSeq:requestSeq,
+   retired:gen<roomGeneration});
   applyChain(false);
   return;
  }
@@ -642,6 +690,7 @@ async function request(path,method='GET',body,token,invite){
  if(invite&&(path!=='/join'||method!=='POST'||token||location.protocol!=='http:'||location.hostname!=='127.0.0.1'))
   throw new Error('Seat invites can only be used to join a local room at 127.0.0.1.');
  const seq=++requestSeq, gen=roomGeneration;
+ inFlight.set(seq,gen);
  const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),REQUEST_TIMEOUT_MS);
  let responseReceived=false;
  try{
@@ -699,7 +748,7 @@ async function request(path,method='GET',body,token,invite){
   if(e.name==='AbortError')throw Object.assign(new Error('Room request timed out.'),{disconnected:true,timedOut:true});
   throw e;
  }
- finally{clearTimeout(timeout);}
+ finally{clearTimeout(timeout);inFlight.delete(seq);}
 }
 async function pollSlots(){
  if(slotsBusy||document.hidden)return;
