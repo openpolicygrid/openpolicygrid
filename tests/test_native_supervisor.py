@@ -4878,6 +4878,82 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.commit_record_path))
         self.assertEqual(supervisor.status()["state"], "quarantined")
 
+    def test_later_nonlanding_cannot_mask_interrupted_marker(self):
+        # Symmetric masking window: the fallback's marker
+        # rename lands but an interrupt preempts its
+        # landing record, and the commit unlink then
+        # provably does not land (EIO, record present).
+        # The unlink's proven non-landing must not dismiss
+        # the marker write's interruption: classification
+        # fails closed with denial durable (the marker is
+        # the visible state the confirming fsync
+        # persisted), never a recorded commit.
+        import errno
+        import inspect
+        import sys
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._grant_proven_by_landings_outcome(
+            supervisor)
+        source_lines, start = inspect.getsourcelines(
+            NativeSupervisor._write_json_atomic)
+        candidates = [
+            start + index for index, line in enumerate(source_lines)
+            if '_record_mutation_classification(' in line
+            or 'durability_box["landed"] = True' in line]
+        self.assertTrue(candidates)
+        target_line = candidates[-1]
+        real_unlink = os.unlink
+        fired = []
+
+        def commit_unlink_rejected(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(
+                    errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        def tracer(frame, event, arg):
+            if event == "line" \
+                    and frame.f_lineno == target_line \
+                    and frame.f_code.co_name == "_write_json_atomic" \
+                    and not fired:
+                fired.append(True)
+                raise KeyboardInterrupt(
+                    "interrupt at write landed mark (injected)")
+            return tracer
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    os, "unlink", commit_unlink_rejected), \
+                    mock.patch.object(
+                        supervisor, "_load_state",
+                        side_effect=OSError(
+                            "read EIO (injected)")):
+                sys.settrace(tracer)
+                try:
+                    result = supervisor \
+                        ._fail_closed_after_unproven_commit(
+                            1, attempt, "idle", "", outcome,
+                            denial_unknown=False)
+                finally:
+                    sys.settrace(None)
+        finally:
+            sink_local.box = None
+        self.assertTrue(fired)
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
+        self.assertTrue(outcome["denial_durable"])
+        self.assertFalse(outcome["grant_overwrite_landed"])
+        self.assertTrue(outcome["denial_landed"])
+        # The marker really landed and the commit record
+        # really survived: replay quarantines on the
+        # marker, agreeing with the raised reset.
+        self.assertTrue(os.path.exists(self.quarantine_marker_path))
+        self.assertTrue(os.path.exists(self.commit_record_path))
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+
     def test_mutation_classification_is_per_mutation(self):
         # Landing classification is tracked per mutation
         # (operation, target record, attempt): one
