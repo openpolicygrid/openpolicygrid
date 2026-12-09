@@ -64,14 +64,22 @@ said or did before receiving help.
   supplies that evidence to the page with scripted responses. After the
   room ends, start a fresh room at the same address and check that the
   page returns to Waiting or Live and the role buttons work again
-  without reloading once the new room's tick restarts below the ended
-  room's last tick. Snapshots carry no room identity, so a fresh room
-  already at or beyond the ended tick cannot be told apart from the
-  ended room; the page stays Ended and needs a reload in that case.
-  Record which case occurred. A snapshot response that was already in
-  flight when the room stopped must never revive the page: if the
-  status returns to Live or the role buttons re-enable after an Ended
-  status without a tick restart, record it as a failure.
+  without reloading. Recovery without a reload happens only when all
+  of these hold: a snapshot requested after the Ended status appeared
+  shows tick 0 or a tick below the ended room's last tick (so a fresh
+  staging room at tick 0 recovers even after a staging end at tick 0),
+  and the stop was confirmed by a 503 response or by a connection loss
+  on a request made after the Ended status appeared. Snapshots carry
+  no room identity, so a fresh room already above tick 0 and at or
+  beyond the ended tick cannot be told apart from the ended room; the
+  page stays Ended and needs a reload in that case. Record which case
+  occurred. A snapshot that was already in flight when the Ended
+  status appeared must never revive the page, and a delayed stop
+  response from before a recovery must never end the recovered room:
+  if the status returns to Live or the role buttons re-enable after
+  an Ended status without the recovery conditions above, or the page
+  returns to Ended after recovering without the new room stopping,
+  record it as a failure.
 
 The default paired browser test uses a non-strict room. For the scripted strict
 exit check, start a fresh server with `--paired-start --strict-paired-continuity`

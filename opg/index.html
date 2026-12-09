@@ -74,11 +74,15 @@ let session=null, busy=false, changing=false, notice="", spectatorAt=0;
 let trialGeneration=0, roomEnded=false, terminationMessage='';
 let lastLiveTick=null, endedLastTick=null;
 // Request sequence discipline: every request() call takes the next sequence
-// number at issue time. When the ended latch is set, latchSeq records the
-// sequence of the request that set it; snapshot responses from requests
-// issued at or before latchSeq are pre-end responses and can never clear the
-// latch or re-enable roles, however late they arrive.
-let requestSeq=0, latchSeq=-1, lastSnapshotSeq=-1;
+// number at issue time. latchSeq records the sequence high-water mark at
+// the moment the ended latch was set, so every request already in flight
+// then (seq<=latchSeq) is a pre-end request whose snapshot can never clear
+// the latch or re-enable roles, however late it arrives — including one
+// issued after the stopping request but before its response landed.
+// clearedSeq is the symmetric mark at the moment a recovery snapshot
+// cleared the latch: stop responses from requests issued at or before it
+// belong to the ended room and can never re-latch the replacement room.
+let requestSeq=0, latchSeq=-1, clearedSeq=-1, lastSnapshotSeq=-1;
 let stopConfirmed=false, lossSinceLatch=false;
 function showText(element, text){
  if(element.textContent!==text)element.textContent=text;
@@ -178,12 +182,15 @@ function syncButtons(){
 function noteLiveSnapshot(path,httpStatus,data,seq){
  // Snapshots carry no room identity, so recovery from the ended latch is
  // narrowed to what the browser can establish: the snapshot must come from a
- // request issued after the latch was set (seq>latchSeq, so a delayed
- // pre-end response can never revive the stopped room), the stop must be
- // confirmed (an HTTP 503, or a listener loss after the latch), and the tick
- // must restart (tick 0 or below the ended room's last tick). An equal or
- // continuing tick cannot distinguish a fresh room from the ended one, so
- // the latch holds and a fresh room at such a tick requires a reload.
+ // request issued after the latch was set (seq>latchSeq, where latchSeq is
+ // the high-water mark when the latch was set, so a snapshot already in
+ // flight then can never revive the stopped room), the stop must be
+ // confirmed (an HTTP 503, or a listener loss on a request issued after the
+ // latch), and the tick must restart (tick 0 or below the ended room's last
+ // tick). A tick above 0 at or beyond the ended tick cannot distinguish a
+ // fresh room from the ended one, so the latch holds and a fresh room at
+ // such a tick requires a reload. Clearing records clearedSeq so delayed
+ // stop responses from the ended room cannot end the replacement room.
  if(httpStatus!==200||(path!=='/world'&&path!=='/observation'))return;
  if(!data||typeof data!=='object'||!Number.isSafeInteger(data.tick)||data.tick<0)return;
  if(seq<=lastSnapshotSeq)return; // out-of-order response; a newer snapshot already applied
@@ -193,7 +200,7 @@ function noteLiveSnapshot(path,httpStatus,data,seq){
   const restarted=data.tick===0||data.tick<reference;
   if(!restarted||(!stopConfirmed&&!lossSinceLatch))return;
   roomEnded=false;terminationMessage='';endedLastTick=null;
-  stopConfirmed=false;lossSinceLatch=false;latchSeq=-1;
+  stopConfirmed=false;lossSinceLatch=false;latchSeq=-1;clearedSeq=requestSeq;
   notice='';spectatorAt=0;trialGeneration++;
   clearInput();trialUI(null);invalidateCapture();syncButtons();
  }
@@ -207,6 +214,11 @@ function recordRoomEnd(httpStatus,data,seq){
  // clean or interrupted text appears only when a reason-bearing response
  // exists; without one the outcome stays unconfirmed. Delivering termination
  // evidence to the browser is a T15/runtime wiring item.
+ // Stop responses are sequence-governed like snapshots: one from a request
+ // issued at or before clearedSeq belongs to the room that already ended
+ // and recovered from, so it must not re-latch or re-confirm against the
+ // replacement room. A genuine new stop is re-established by the next poll.
+ if(seq<=clearedSeq)return;
  const end=data?.termination??data;
  const validTermination=end?.termination_schema===1&&end.kind==='opg_paired_trial_termination'
     &&Number.isSafeInteger(end.last_tick)&&end.last_tick>=0
@@ -221,7 +233,7 @@ function recordRoomEnd(httpStatus,data,seq){
  if(httpStatus!==503&&!terminationMessage)return;
  if(httpStatus===503)stopConfirmed=true;
  if(!roomEnded){
-  roomEnded=true;latchSeq=seq;session=null;trialGeneration++;
+  roomEnded=true;latchSeq=requestSeq;session=null;trialGeneration++;
   endedLastTick=validTermination?end.last_tick:lastLiveTick;
   clearInput();trialUI(null);syncButtons();clearMap();invalidateCapture('room stopped.');
  }else if(validTermination){
@@ -248,8 +260,10 @@ async function request(path,method='GET',body,token,invite){
   if(e instanceof TypeError&&!e.status)e.disconnected=true;
   // A listener loss after the latch is not stop confirmation by itself; it
   // only permits recovery when a later post-latch snapshot shows a tick
-  // restart (see noteLiveSnapshot).
-  if(roomEnded&&(e.disconnected||e.name==='AbortError'))lossSinceLatch=true;
+  // restart (see noteLiveSnapshot). Only failures of requests issued after
+  // the latch was set count (seq>latchSeq); a pre-end request failing late
+  // proves nothing about the listener after the latch.
+  if(roomEnded&&seq>latchSeq&&(e.disconnected||e.name==='AbortError'))lossSinceLatch=true;
   if(e.name==='AbortError')throw Object.assign(new Error('Room request timed out.'),{disconnected:true});
   throw e;
  }
