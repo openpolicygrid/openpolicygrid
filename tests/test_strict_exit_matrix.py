@@ -24,20 +24,29 @@ from opg.trial_end import TrialEndError, write_termination
 ACTIONS = {"car": {"steer": 0., "throttle": .65, "brake": 0.},
            "walker": {"dx": 0., "dy": 1., "speed": 1.4}}
 
-# (row id, terminal state, machine reason, publishable)
+# (row id, terminal state, runtime evidence, operator classification, publishable)
 MATRIX = [
-    ("missing_ready", "waiting", "awaiting_both_ready", False),
-    ("seat_change_before_start", "waiting", "ready_cleared_seat_change", False),
-    ("both_active_deadline", "clean_ended", "graceful_stop", True),
-    ("operator_stop_staging", "never_started", "graceful_stop", False),
-    ("process_death", "broken", "cleanup_failed_no_termination", False),
-    ("lease_expiry_after_start", "interrupted", "lease_expired", False),
-    ("actor_left_after_start", "interrupted", "actor_left", False),
-    ("missing_receipt", "broken", "evidence_unavailable", False),
-    ("mismatched_receipt", "broken", "receipt_trace_mismatch", False),
-    ("output_already_existing", "broken", "destination_exists", False),
-    ("clean_ended_no_capture", "clean_ended", "no_qualifying_capture", False),
-    ("clean_ended_eligible", "clean_ended", "graceful_stop", True),
+    ("missing_ready", "waiting", "/trial-status.ready", "awaiting_both_ready", False),
+    ("seat_change_before_start", "waiting", "resets to false for both roles",
+     "ready_cleared_seat_change", False),
+    ("both_active_operator_stop", "clean_ended", "stage=started`, `reason=graceful_stop",
+     "both_active_operator_stop", True),
+    ("operator_stop_staging", "never_started", "stage=staging`, `reason=graceful_stop",
+     "operator_stop_staging", False),
+    ("process_death", "broken", "no termination sidecar is published",
+     "cleanup_failed_no_termination", False),
+    ("lease_expiry_after_start", "interrupted", "reason=lease_expired",
+     "lease_expiry_after_start", False),
+    ("actor_left_after_start", "interrupted", "reason=actor_left",
+     "actor_left_after_start", False),
+    ("missing_receipt", "broken", "status=unavailable", "evidence_unavailable", False),
+    ("mismatched_receipt", "broken", "status=invalid", "receipt_trace_mismatch", False),
+    ("output_already_existing", "broken", "Termination destination already exists.",
+     "destination_exists", False),
+    ("clean_ended_no_capture", "clean_ended", "case building rejects the capture ticket",
+     "no_qualifying_capture", False),
+    ("clean_ended_eligible", "clean_ended", "verified capture ticket",
+     "clean_ended_eligible", True),
 ]
 
 
@@ -153,7 +162,7 @@ class StrictExitMatrixTest(unittest.TestCase):
             self.build_case(sources)
         self.assertFalse(self.case.exists())
 
-    def test_both_active_deadline_clean_end_is_publishable(self):
+    def test_both_active_operator_stop_clean_end_is_publishable(self):
         sources, _, _ = recording(self.directory / "clean")
         result = verify_termination(sources[0], sources[2], sources[3])
         self.assertEqual((result["stage"], result["reason"]), ("started", "graceful_stop"))
@@ -232,11 +241,15 @@ class StrictExitMatrixTest(unittest.TestCase):
     def test_matrix_document_covers_every_row(self):
         doc = (Path(__file__).resolve().parent.parent
                / "docs/contracts/exit-matrix.md").read_text(encoding="utf-8")
-        for row_id, state, reason, publishable in MATRIX:
+        for row_id, state, evidence, classification, publishable in MATRIX:
             with self.subTest(row=row_id):
                 self.assertIn(row_id, doc)
-                self.assertIn(reason, doc)
+                self.assertIn(evidence, doc)
+                self.assertIn(classification, doc)
                 self.assertIn(state, doc)
+        self.assertIn("classifications are not runtime reason values", doc)
+        self.assertIn("no paired-room deadline transition", doc)
+        self.assertIn("does not kill\na live operating-system process", doc)
         self.assertIn("never becomes a comparison input", doc)
 
 

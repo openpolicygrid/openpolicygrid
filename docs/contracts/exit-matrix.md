@@ -19,8 +19,10 @@ any state ──process death / evidence failure──▶ broken
 - **waiting**: staging at tick 0, at least one seat not ready.
 - **armed**: staging at tick 0, both seats have staged ready actions.
 - **running**: tick 1 applied; both original controllers hold live leases.
-- **clean_ended**: started trial stopped with `graceful_stop` (operator
-  stop or room deadline reached while both seats were active).
+- **clean_ended**: started trial stopped with `graceful_stop`. In the
+  strict server this is an operator stop while both seats are active; the
+  server has no paired-room deadline transition, and an external operator
+  deadline is not encoded in the termination evidence.
 - **interrupted**: started trial stopped by `actor_left` or
   `lease_expired`. There is no transition from interrupted to publishable:
   joins are refused, capture returns 503, ticks stay frozen, and the
@@ -42,22 +44,27 @@ filled with a silent scripted replacement.
 
 ## Decision table
 
-Each row gives the machine reason and exactly one next operator action.
+Runtime evidence is what the pinned code actually emits or exposes.
+Operator classification is the matrix label used to choose the next
+action; classifications are not runtime reason values unless the runtime
+evidence column says so. The only termination `reason` values emitted by
+the strict runtime are `graceful_stop`, `actor_left`, and
+`lease_expired`.
 
-| Row | Ending | Terminal state | Machine reason | Publishable | Next operator action |
-| --- | --- | --- | --- | --- | --- |
-| missing_ready | One seat never readies | waiting | `awaiting_both_ready` | no | Wait for the second seat's ready action, or stop the staging room |
-| seat_change_before_start | Seat leaves or lease lapses at tick 0 | waiting | `ready_cleared_seat_change` | no | Re-admit under normal rules and collect fresh ready actions from both seats |
-| both_active_deadline | Room deadline reached, both leases live | clean_ended | `graceful_stop` | yes, with qualifying capture | Verify receipt + sidecar, then build the case |
-| operator_stop_staging | Operator stops before tick 1 | never_started | `graceful_stop` | no | Discard as a trial; rerun staging when both controllers are present |
-| process_death | Engine/process dies or cleanup fails | broken | `cleanup_failed_no_termination` | no | Keep any diagnostic trace privately; rerun the trial from staging |
-| lease_expiry_after_start | A 5 s lease expires after tick 1 | interrupted | `lease_expired` | no | Keep the verified recording for inspection; rerun the trial |
-| actor_left_after_start | Authenticated leave after tick 1 | interrupted | `actor_left` | no | Keep the verified recording for inspection; rerun the trial |
-| missing_receipt | Receipt or sidecar file absent | broken | `evidence_unavailable` | no | Restore the missing evidence file or rerun; do not hand-write a receipt |
-| mismatched_receipt | Receipt/sidecar disagree with trace bytes or ticks | broken | `receipt_trace_mismatch` | no | Treat the bundle as untrusted; rerun the trial |
-| output_already_existing | Termination or case destination exists | broken | `destination_exists` | no | Choose a new output path; never overwrite the existing artifact |
-| clean_ended_no_capture | Clean end, no eligible frame captured | clean_ended | `no_qualifying_capture` | no | Keep the recording; rerun if a capture is required |
-| clean_ended_eligible | Clean end with qualifying capture | clean_ended | `graceful_stop` | yes | Build the case and verify it before any comparison |
+| Row | Ending | Terminal state | Runtime evidence | Operator classification | Publishable | Next operator action |
+| --- | --- | --- | --- | --- | --- | --- |
+| missing_ready | One seat never readies | waiting | `/trial-status.ready` is not true for both roles | `awaiting_both_ready` | no | Wait for the second seat's ready action, or stop the staging room |
+| seat_change_before_start | Seat leaves or lease lapses at tick 0 | waiting | `/trial-status.ready` resets to false for both roles | `ready_cleared_seat_change` | no | Re-admit under normal rules and collect fresh ready actions from both seats |
+| both_active_operator_stop | Operator stops after tick 1 while both leases are live | clean_ended | termination `stage=started`, `reason=graceful_stop` | `both_active_operator_stop` | yes, with qualifying capture | Verify receipt + sidecar, then build the case |
+| operator_stop_staging | Operator stops before tick 1 | never_started | termination `stage=staging`, `reason=graceful_stop`, `last_tick=0` | `operator_stop_staging` | no | Discard as a trial; rerun staging when both controllers are present |
+| process_death | Engine/process dies or cleanup fails | broken | no termination sidecar is published | `cleanup_failed_no_termination` | no | Keep any diagnostic trace privately; rerun the trial from staging |
+| lease_expiry_after_start | A 5 s lease expires after tick 1 | interrupted | termination `stage=started`, `reason=lease_expired` | `lease_expiry_after_start` | no | Keep the verified recording for inspection; rerun the trial |
+| actor_left_after_start | Authenticated leave after tick 1 | interrupted | termination `stage=started`, `reason=actor_left` | `actor_left_after_start` | no | Keep the verified recording for inspection; rerun the trial |
+| missing_receipt | Receipt or sidecar file absent | broken | verifier API raises `OSError`; CLI reports `status=unavailable` | `evidence_unavailable` | no | Restore the missing evidence file or rerun; do not hand-write a receipt |
+| mismatched_receipt | Receipt/sidecar disagree with trace bytes or ticks | broken | verifier raises `TerminationVerificationError`; CLI reports `status=invalid` | `receipt_trace_mismatch` | no | Treat the bundle as untrusted; rerun the trial |
+| output_already_existing | Termination or case destination exists | broken | `TrialEndError: Termination destination already exists.` or case-builder refusal | `destination_exists` | no | Choose a new output path; never overwrite the existing artifact |
+| clean_ended_no_capture | Clean end, no eligible frame captured | clean_ended | termination verifies, but case building rejects the capture ticket | `no_qualifying_capture` | no | Keep the recording; rerun if a capture is required |
+| clean_ended_eligible | Clean end with qualifying capture | clean_ended | termination `stage=started`, `reason=graceful_stop`, verified capture ticket | `clean_ended_eligible` | yes | Build the case and verify it before any comparison |
 
 ## Failure-shell hygiene
 
@@ -71,4 +78,6 @@ into failure reports; the matrix tests assert their absence.
 Termination files are unsigned. A verified match establishes internal
 agreement between trace, receipt, and sidecar — not that strict mode was
 enabled, why a controller stopped, or that the trial was valid or safe
-(see STRICT_TRIAL.md). Reasons are reported metadata.
+(see STRICT_TRIAL.md). Reasons are reported metadata. The process-death
+test injects an engine-close failure inside `serve()`; it does not kill
+a live operating-system process.
