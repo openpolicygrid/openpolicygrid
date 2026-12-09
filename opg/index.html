@@ -3,14 +3,12 @@
 #role,#status{font-weight:600;color:inherit}#trial-feedback:empty{margin:0}
 #room-readout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 16px;margin-top:12px}
 #room-readout p{margin:0}button:focus-visible,input:focus-visible{outline:2px solid #ebfff4;outline-offset:3px}
-</style></head><body><header><small>LOCAL DEVELOPMENT ROOM</small><h1>OpenPolicyGrid</h1><p>One crosswalk. Drive, walk, or watch an external Python policy.</p></header>
+</style></head><body><header><h1>OpenPolicyGrid</h1></header>
+<button id="car">Drive a car</button><button id="walker">Walk</button>
 <label for="seat-invite">Seat invite (only if required)</label>
 <input id="seat-invite" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="64">
-<button id="car">Drive a car</button><button id="walker">Walk</button>
 <p id="seat-release-help">Once tick 1 has run in a strict trial, leaving your seat or switching roles interrupts the trial. An interrupted trial is ineligible for comparison.</p>
 <p id="role" aria-live="polite">Role: Spectator</p>
-<output id="status" aria-live="polite">Waiting · Connecting to the room…</output>
-<p id="goals">Car goal: drive along the road past the crossing. Pedestrian goal: use the marked crossing to reach the opposite side of the road.</p>
 <p id="key-map">Car: Up accelerates, Down brakes, Left and Right steer. Pedestrian: the arrow keys move in the corresponding map directions.</p>
 <p id="paired-help">In paired start, hold the desired arrows and activate Ready with Enter or Space. With no arrows held, Ready stages brake or stop. The room advances when both roles are ready.</p>
 <button id="ready" aria-describedby="goals key-map paired-help" hidden disabled>Ready with current controls</button>
@@ -23,10 +21,12 @@
 <p id="acknowledged-target">Last live queue acknowledgment: none</p>
 </div>
 <p>A staging acknowledgment means the room is holding your first action for tick 1. A live queue acknowledgment means the room queued a live command. The room trace records the applied action.</p>
+<output id="status" aria-live="polite"></output>
+<p id="goals">Car goal: drive along the road past the crossing. Pedestrian goal: use the marked crossing to reach the opposite side of the road.</p>
 <canvas id="map" width="800" height="400" role="img" aria-label="Top-down view of the crosswalk" aria-describedby="map-legend"></canvas>
-<p id="map-legend">+x points right along the road. +y points down across it. Heading is measured in radians from +x toward +y. The car is a rectangle, the pedestrian is a circle, and a line marks each actor’s forward direction. An outline marks your actor.</p>
-<p>Spectator view is for human viewing. Policy controllers use their role-scoped observation feed.</p>
+<p id="map-legend">+x points right along the road. +y points down across it. Heading is measured in radians from +x toward +y. The car is a rectangle, the pedestrian is a circle, and a line marks each actor’s forward direction.</p>
 <div id="keys"><button data-key="ArrowLeft">← Left</button><button data-key="ArrowUp">↑ Forward</button><button data-key="ArrowDown">↓ Brake / down</button><button data-key="ArrowRight">→ Right</button></div>
+<p>An outline marks your actor. Spectator view is for human viewing. Policy controllers use their role-scoped observation feed.</p>
 <aside aria-labelledby="operator-tools"><h2 id="operator-tools">Room tools</h2>
 <p id="slots">Role slots: checking…</p>
 <p id="capture-status">Capture readiness: checking…</p>
@@ -65,13 +65,13 @@ function clearCapture(message){
  confirmedTick=null;captureDeadline=0;clearTimeout(captureTimer);markConfirmed.disabled=true;
  captureStatus.textContent='Capture readiness: '+message;
 }
-function invalidateCapture(){
- captureGeneration++;clearCapture('checking…');
+function invalidateCapture(message='checking…'){
+ captureGeneration++;clearCapture(message);
  if(ticketBusy)ticketFeedback.textContent='Capture ticket request canceled.';
 }
 function expireCapture(){clearCapture('confirmation expired; checking again…');}
 let session=null, busy=false, changing=false, notice="", spectatorAt=0;
-let trialGeneration=0;
+let trialGeneration=0, roomEnded=false, terminationMessage='';
 function showText(element, text){
  if(element.textContent!==text)element.textContent=text;
 }
@@ -160,12 +160,31 @@ function showTargets(){
 }
 function syncButtons(){
  for(const [role,b] of Object.entries(roleButtons)){
-  b.disabled=changing;b.setAttribute('aria-pressed',String(session?.role===role));
+  b.disabled=changing||roomEnded;b.setAttribute('aria-pressed',String(session?.role===role));
  }
  leaveButton.disabled=changing||!session;
  for(const b of inputButtons)b.disabled=changing||!session;
  showText(roleLabel,'Role: '+(session?roleNames[session.role]:'Spectator'));
  showInput();showTargets();
+}
+function recordRoomEnd(httpStatus,data){
+ // An HTTP stop confirms that the room ended. A reason requires a termination record.
+ const end=data?.termination??data;
+ if(!terminationMessage&&end?.termination_schema===1&&end.kind==='opg_paired_trial_termination'
+    &&Number.isSafeInteger(end.last_tick)&&end.last_tick>=0
+    &&end.stage===(end.last_tick===0?'staging':'started')
+    &&typeof end.trace_sha256==='string'&&end.trace_sha256.length===64&&/^[0-9a-f]{64}$/.test(end.trace_sha256)){
+  if(end.reason==='graceful_stop')
+   terminationMessage=end.last_tick===0?'Room stopped cleanly before the trial started.':'Room stopped cleanly.';
+  if(end.last_tick>0&&end.reason==='actor_left')terminationMessage='Trial interrupted because a participant left.';
+  if(end.last_tick>0&&end.reason==='lease_expired')terminationMessage='Trial interrupted because a seat timed out.';
+ }
+ if(httpStatus!==503&&!terminationMessage)return;
+ if(!roomEnded){
+  roomEnded=true;session=null;trialGeneration++;
+  clearInput();trialUI(null);syncButtons();clearMap();invalidateCapture('room stopped.');
+ }
+ showText(status,'Ended · '+(terminationMessage||'Room stopped. Trial outcome unconfirmed.'));
 }
 async function request(path,method='GET',body,token,invite){
  if(invite&&(path!=='/join'||method!=='POST'||token||location.protocol!=='http:'||location.hostname!=='127.0.0.1'))
@@ -173,8 +192,11 @@ async function request(path,method='GET',body,token,invite){
  const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),REQUEST_TIMEOUT_MS);
  try{
   const r=await fetch(path,{method,signal:abort.signal,...(invite?{redirect:'error',cache:'no-store'}:{}),...(['/capture-status','/capture-ticket'].includes(path)?{cache:'no-store'}:{}),headers:{...(invite?{'X-OPG-Seat-Invite':invite}:{}),...(token?{Authorization:'Bearer '+token}:{}),...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});
-  const data=await r.json();
-  if(!r.ok)throw Object.assign(new Error(invite?'Seat invite not accepted. Check the role and use an unused invite.':data.error||'Room request failed'),{status:r.status});
+  let data;
+  try{data=await r.json();}
+  catch(e){if(r.status!==503)throw e;}
+  recordRoomEnd(r.status,data);
+  if(!r.ok||roomEnded)throw Object.assign(new Error(invite?'Seat invite not accepted. Check the role and use an unused invite.':data?.error||'Room request failed'),{status:r.status});
   return data;
  }catch(e){
   if(invite&&!e.status)throw new Error('Could not complete the local invite request. Check the room before trying again.');
@@ -198,7 +220,7 @@ async function pollSlots(){
   };
   const state=snapshot.state==='starting'?'Starting':'Room';
   slots.textContent=state+' · Car: '+label('car')+' · Pedestrian: '+label('walker');
- }catch(e){slots.textContent=e.status===503?'Room stopped.':'Role slots unavailable.';}
+ }catch(e){slots.textContent=roomEnded?'Room stopped.':'Role slots unavailable.';}
  finally{slotsBusy=false;}
 }
 async function pollCapture(){
@@ -291,7 +313,7 @@ copyMarks.onclick=async()=>{
 };
 marks.onfocus=seatInvite.onfocus=clearInput;
 async function change(role){
- if(changing||role===session?.role)return;
+ if(changing||roomEnded||role===session?.role)return;
  let invite=role?seatInvite.value:'';
  seatInvite.value='';
  if(invite&&!(invite.length===64&&/^[0-9a-f]+$/.test(invite))){
@@ -322,8 +344,11 @@ async function change(role){
    showText(status,notice);
   }
  }catch(e){
-  notice=releaseNotice?releaseNotice+' '+e.message:(previous?'':'Waiting · ')+e.message;
-  showText(status,notice);
+  if(!roomEnded){
+   notice=e.disconnected?'Connection lost — outcome unconfirmed':
+    releaseNotice?releaseNotice+' '+e.message:(previous?'':'Waiting · ')+e.message;
+   showText(status,notice);
+  }
  }finally{
   invite=null;changing=false;spectatorAt=0;syncButtons();
   if(returnFocus)roleButtons[previous.role].focus();
@@ -354,6 +379,7 @@ for(const b of inputButtons){
  b.onpointerup=b.onpointercancel=b.onlostpointercapture=e=>{pointers.delete(e.pointerId);showInput();};
 }
 syncButtons();
+showText(status,'Waiting · Connecting to the room…');
 function clearMap(){
  ctx.clearRect(0,0,canvas.width,canvas.height);
  observeTick(null);
@@ -415,18 +441,17 @@ async function tick(){
    }
   }
  }catch(e){
-  if(session!==s||changing)return;
-  if(e.status===503||(s&&e.status===401)){
+  if(roomEnded||session!==s||changing)return;
+  if(s&&e.status===401){
    session=null;spectatorAt=0;clearInput();trialUI(null);syncButtons();
-   if(e.status===401)notice='Interrupted · Controller disconnected. Join again to take control.';
+   notice='Controller disconnected. Trial outcome unconfirmed. Join again to take control.';
   }else if(s&&e.disconnected){
    s.disconnected=true;s.trial=null;s.trialAt=0;trialGeneration++;
    clearInput();trialUI(null);
   }
   clearMap();invalidateCapture();
-  showText(status,e.status===503?'Room stopped. '+(notice||'Trial outcome unconfirmed.'):
-   notice||(s||e.disconnected?'Interrupted · ':'Waiting · ')+
-   (e.disconnected?'Room connection lost. Retrying…':e.message));
+  showText(status,e.disconnected?'Connection lost — outcome unconfirmed':
+   notice||(s?'Controls unavailable · ':'Waiting · ')+e.message);
  }finally{busy=false;}
 }
 setInterval(tick,POLL_MS);tick();
