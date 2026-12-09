@@ -713,16 +713,25 @@ function adjudicate(ep){
     // own merits below — ending the live room when it
     // qualifies, else confirming the predecessor
     // monotonically like any other non-ending receipt.
-    let bound=false;
+    let bound=false, spentSeq=s.seq;
     if(bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq)){
      const spent=earliestTicklessReceipt(live.predBoundary);
      live.confirmSeq=spent.receiptSeq??Infinity;used.add(spent.seq);
-     bound=spent===s;
+     bound=spent===s;spentSeq=spent.seq;
     }
     if(bound){}
     else if(qualifies(s,live.startTick,liveStartR,live.startSeq)
      &&!(s.loss&&s.roomStart!==live.startSeq))
-     endRoom(s,s.tick??ticklessReference(live.startSeq,live.startTick,s.seq),live.startSeq,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq);
+     // The tickless reference spans same-room snapshots issued
+     // before either tickless report that ends this room — the
+     // ending stop and the receipt spent on the predecessor:
+     // when the spent receipt was requested after a same-room
+     // continuation snapshot, that snapshot proves the room
+     // reached its tick, so bounding the reference at the
+     // ending stop's earlier request would lower the final
+     // tick purely because the receipts arrived out of request
+     // order.
+     endRoom(s,s.tick??ticklessReference(live.startSeq,live.startTick,Math.max(s.seq,spentSeq)),live.startSeq,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq);
     else{
      // A 503 that does not end the live room (the first tickless
      // 503, or a stop below its start tick) confirms the predecessor
@@ -850,7 +859,7 @@ function adjudicate(ep){
   }
   for(;;){
    if(c.tick===0||c.tick<R){
-    let end=null;
+    let end=null, spentSeq=0;
     for(const s of stops){
      if(used.has(s.seq)||!qualifies(s,c.tick,R,c.seq))continue;
      // A loss stop is bound at receipt to the room whose poll
@@ -875,6 +884,7 @@ function adjudicate(ep){
      if(bindsPredecessor(s,RConfirmSeq,RBoundary,roomKey(),RStopSet,c.seq)){
       const spent=earliestTicklessReceipt(RBoundary);
       RConfirmSeq=spent.receiptSeq??Infinity;used.add(spent.seq);
+      spentSeq=spent.seq;
       if(spent===s)continue;
       end=s;break;}
      end=s;break;
@@ -882,11 +892,17 @@ function adjudicate(ep){
     if(end){
      // A tickless stop's final tick is unknown; the reference is the
      // room's last known tick, including same-room snapshots issued
-     // before the stop, so delivery order cannot change it.
+     // before the stop, so delivery order cannot change it. When
+     // the predecessor spend consumed a receipt requested after
+     // this stop, snapshots issued before that receipt count too:
+     // both tickless reports evidence this room's end, and bounding
+     // the reference at the earlier request alone would drop a
+     // same-room continuation snapshot between the two requests
+     // purely because the later request's receipt arrived first.
      let reference=end.tick??c.tick;
      if(end.tick===null)for(const c2 of [...ep.candidates].sort((a,b)=>a.seq-b.seq)){
       if(c2.seq<=c.seq)continue;
-      if(c2.seq>=end.seq||c2.tick<reference)break;
+      if(c2.seq>=Math.max(end.seq,spentSeq)||c2.tick<reference)break;
       reference=c2.tick;
      }
      endRoom(end,reference,c.seq,RConfirmSeq,RBoundary,roomKey(),RStopSet,c.seq);break;

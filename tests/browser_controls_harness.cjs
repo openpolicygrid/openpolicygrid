@@ -4766,6 +4766,55 @@ async function assertLatchRaces(script) {
     assert.ok(rolesEnabled(r.roomElements));
   }
 
+  // Sol r28 defect, continuation snapshot between the
+  // tickless requests: C continues to tick 5 after the
+  // first tickless poll is issued, the second poll's
+  // receipt arrives first, and a tick-4 snapshot starts
+  // the next room. The earliest receipt confirms X and
+  // C confirms at the later receipt, so the tick-4 room
+  // stays Ended until a snapshot past C's confirmation —
+  // and C's final tick stays 5 in either delivery order:
+  // bounding C's reference at the first poll's request
+  // would drop the tick-5 continuation and strand the
+  // tick-4 room as a continuation of C instead of a new
+  // room past it. Pre-fix the tick-4 room recovered Live
+  // on the early receipt.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(6)); // X implied room, unconfirmed
+    await r.world().answer(3); // C snapshot held Ended behind X
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    const a = r.issue('C-503-a');
+    await r.world().answer(5); // C continuation past the first poll
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    const b = r.issue('C-503-b');
+    await b.answer(s503()); // later request's receipt arrives first
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(4); // next room below C's final tick 5
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await a.answer(s503()); // earlier request's receipt arrives last
+    const tickless = JSON.parse(vm.runInContext(
+      'JSON.stringify(episode.stops.filter(s => s.is503 && s.tick === null)' +
+      '.sort((x, y) => x.seq - y.seq).map(s => [s.seq, s.receiptSeq]))',
+      r.ctx));
+    assert.equal(tickless.length, 2);
+    assert.ok(tickless[1][1] < tickless[0][1], 'reverse delivery order');
+    // C confirms at the later receipt sequence; the
+    // tick-4 snapshot does not pass it, so it stays Ended.
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(4); // continuation past C's confirmation
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      tickless[0][1]);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
   // Sol r24 helper-level gap (loss-only rival overlap): an
   // orphan loss record captured against the unsplit room
   // carries {term:6, loss:11}; the predecessor room holds
