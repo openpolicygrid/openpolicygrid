@@ -2882,6 +2882,127 @@ class NativeSupervisorTest(unittest.TestCase):
             self._durable_snapshot(record_paths), record_paths))
         self.clean_run(fresh)
 
+    def test_finally_line_interrupt_reports_verified_reset(self):
+        # Interrupt delivered at operator_reset's finally
+        # lines themselves (the finally's try line, which
+        # its own handler does not cover) after the commit
+        # is verified: the outermost guard still reports
+        # the recorded committed success instead of raising
+        # over grantable records.
+        import inspect
+        import linecache
+        import sys
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        source_lines, first_line = inspect.getsourcelines(
+            NativeSupervisor._operator_reset_body)
+        finally_try_line = None
+        for offset, text in enumerate(source_lines):
+            if "_reset_finally_guard(" in text:
+                finally_try_line = first_line + offset - 1
+                break
+        self.assertIsNotNone(finally_try_line)
+        self.assertEqual(
+            linecache.getline(
+                inspect.getsourcefile(
+                    NativeSupervisor._operator_reset_body),
+                finally_try_line).strip(), "try:")
+        fired = []
+
+        def interrupt_at_finally(frame, event, arg):
+            if frame.f_code is NativeSupervisor \
+                    ._operator_reset_body.__code__:
+                if event == "line" \
+                        and frame.f_lineno == finally_try_line:
+                    fired.append(
+                        frame.f_locals["outcome_box"]["committed"])
+                    sys.settrace(None)
+                    raise KeyboardInterrupt
+                return interrupt_at_finally
+            return None
+
+        sys.settrace(interrupt_at_finally)
+        try:
+            status = restarted.operator_reset(
+                "init marker corrupt; reinspected")
+        finally:
+            sys.settrace(None)
+        self.assertEqual(fired, [True])
+        self.assertEqual(status["state"], "idle")
+        self.assertFalse(status["lock_held"])
+        fresh = self.supervisor()
+        self.assertTrue(self._replay_grants(
+            self._durable_snapshot(record_paths), record_paths))
+        self.clean_run(fresh)
+
+    def test_post_fsync_eio_replay_denial_fails_closed(self):
+        # The first rollback directory fsync completes (so
+        # denial is the durable state) but an interrupt
+        # lands before its completion is recorded, and
+        # every later directory fsync fails EIO. The
+        # re-asserted trio is visible but its confirming
+        # fsync never completes, so the commit is not
+        # replay-durable: reset must fail closed — raise,
+        # live claims deny, and reboot replay of the last
+        # durable snapshot denies too — never report idle
+        # over a replay that quarantines.
+        from pathlib import Path
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        real_fsync = os.fsync
+        real_read_text = Path.read_text
+        durable = {"snapshot": self._durable_snapshot(record_paths)}
+        syncs = {"count": 0}
+
+        def injected_fsync(fd):
+            import stat
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                return real_fsync(fd)
+            syncs["count"] += 1
+            if syncs["count"] == 8:
+                # Rollback fsync completes, then the
+                # interrupt lands before recording; the
+                # confirming retries fail EIO, leaving
+                # completion ambiguous.
+                real_fsync(fd)
+                durable["snapshot"] = self._durable_snapshot(
+                    record_paths)
+                raise KeyboardInterrupt
+            if syncs["count"] > 8:
+                raise OSError("directory fsync EIO (injected)")
+            result = real_fsync(fd)
+            durable["snapshot"] = self._durable_snapshot(record_paths)
+            return result
+
+        def interrupt_verification_read(path, *args, **kwargs):
+            if syncs["count"] >= 7 \
+                    and str(path) == self.state_path \
+                    and not interrupt_verification_read.fired:
+                interrupt_verification_read.fired = True
+                raise KeyboardInterrupt
+            return real_read_text(path, *args, **kwargs)
+        interrupt_verification_read.fired = False
+
+        with mock.patch("os.fsync", injected_fsync), \
+                mock.patch.object(Path, "read_text",
+                                  interrupt_verification_read):
+            with self.assertRaises(KeyboardInterrupt):
+                restarted.operator_reset(
+                    "init marker corrupt; reinspected")
+        self.assertTrue(interrupt_verification_read.fired)
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        self.assertFalse(self._replay_grants(
+            durable["snapshot"], record_paths))
+        fresh.operator_reset("interrupt investigated; reinspected")
+        self.clean_run(fresh)
+
     def test_reset_refusal_not_masked_without_sys_exception(self):
         # Python 3.10 has no sys.exception(); the reset
         # finalizer must fall back to exc_info so a refusal

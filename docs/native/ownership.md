@@ -433,7 +433,22 @@ Transitions to quarantine:
   replay denies. With fsyncs deferred, a successful fsync
   can only persist the verified sealed trio, a failed one
   leaves the fsynced seal in place, and no fsync runs at all
-  while reads fail. Post-commit reporting is likewise best-effort: an
+  while reads fail. A reported success requires the
+  re-assertion fsync to actually complete whenever
+  durability is ambiguous — an interrupt-ambiguous rollback
+  or confirming fsync (an interrupt whose confirming retries
+  also fail) may have completed and made denial the durable
+  state, so an unproven confirming fsync fails the reset
+  closed: denial is re-asserted visibly and reset raises,
+  keeping live claims and reboot replay in agreement. A
+  cleanly reported fsync failure instead proves
+  non-completion, so the fsynced seal governs replay and
+  the commit stands. The reset outcome guard also runs in a
+  wrapper frame around the reset body, so an interrupt
+  delivered at the body's finally lines themselves — which
+  no handler in that frame covers — still reports a
+  verified committed reset instead of raising over it.
+  Post-commit reporting is likewise best-effort: an
   interrupt in the status re-read after unlock reports the
   committed outcome instead of raising over the sealed
   record. Reset therefore raises exactly when claims deny —
