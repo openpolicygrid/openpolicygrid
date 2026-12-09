@@ -133,7 +133,7 @@ Git blob bytes at the pin; this current receipt binds the working
 tree after intentional pinned-file changes. It is not a release, a
 merge, or authorization to push, publish, or deploy.
 
-- Source commit: `b9bf700` (integration candidate: T11 human UI
+- Source commit: `de596a8` (integration candidate: T11 human UI
   `e41c707` + T11 fix `695f084` + T11 fix2 replay anchors
   `4814908` + T11 fix3 clean playback/ended states `9d0e22b` +
   T11 fix4 fresh-room latch `7003b76` +
@@ -181,9 +181,11 @@ merge, or authorization to push, publish, or deploy.
   sequence, start revision keeps room generation, last live
   tick follows adjudicated room `e891cc5` +
   T11 fix36 corrected-final generation follows the room it
-  corrects, derived from its span `b9bf700`
+  corrects, derived from its span `b9bf700` +
+  T11 fix37 generation-bearing follows snapshot delivery
+  order, not requests issued while live `de596a8`
   T11 fix23 harness room-identity invariant `bddf2c1`;
-  receipt renewed after T11 fix36; receipt commit is the
+  receipt renewed after T11 fix37; receipt commit is the
   commit carrying this renewal). The receipt commit
   itself changes only `tests/test_release_inventory.py` and release
   docs, none of which are in the inventory selector or the archive,
@@ -193,12 +195,12 @@ merge, or authorization to push, publish, or deploy.
   `tests/browser_controls_harness.cjs`. All other 345 pinned paths
   are byte-identical to the pin.
 - Current source inventory: 347 files, SHA-256
-  `5e146bb46acafe7b1f752909888791a45a66bb287792012c4353df2ea269df8a`.
+  `480fa583734b21134272c0932cb1ea3999bd877b477b2dc9fe36020f646f682c`.
 - Historical inventory (pin blobs): SHA-256
   `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4`.
 - Current archive: SHA-256
-  `81daec791de094262c7cdfb406df617fcc949b2c3940ec2c73d3469926cdd4de`,
-  526192 bytes, 54 members, member-inventory SHA-256
+  `0d1e53e3b45f49f4bc5e1ab5efc7eaec7afefdbb4dd4182859da3ddb367b660b`,
+  527987 bytes, 54 members, member-inventory SHA-256
   `94f084ffd997440baf36254c6906278c4e1b4e81b49a6875c8a891b763a14927`.
   Two clean builds byte-identical (`cmp` clean).
 - Historical archive (rebuilt from a `git archive` export of the
