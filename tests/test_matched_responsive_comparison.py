@@ -28,6 +28,7 @@ import io
 import json
 import math
 import random
+import re
 import types
 import unittest
 from dataclasses import asdict
@@ -154,15 +155,28 @@ def identity(label, code_descriptor, config=None):
             "config_digest": _digest(config)}
 
 
+def _is_digest(value):
+    """A digest is a SHA-256 hex string; anything else (absent,
+    None, empty, non-string, malformed) is not a digest and
+    must never compare equal to one."""
+    return isinstance(value, str) \
+        and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
 def _identity_digest(ident):
-    # Safe on forged identities: a non-finite or missing digest
-    # field yields None, which never equals a genuine digest, so
-    # the gate refuses instead of raising.
-    try:
-        return _digest({"code_digest": ident["code_digest"],
-                        "config_digest": ident["config_digest"]})
-    except (ValueError, TypeError, KeyError, AttributeError):
+    # Safe on forged identities: a missing, empty, non-string,
+    # or malformed digest field yields None. None is never an
+    # identity: the gate refuses absent digests by name instead
+    # of ever letting None == None (or "" == "") pass as a
+    # digest match.
+    if not isinstance(ident, dict):
         return None
+    code_digest = ident.get("code_digest")
+    config_digest = ident.get("config_digest")
+    if not _is_digest(code_digest) or not _is_digest(config_digest):
+        return None
+    return _digest({"code_digest": code_digest,
+                    "config_digest": config_digest})
 
 
 def sdk_walker_identity(radius=22.0, wait_band=8.0, label="sdk-walker"):
@@ -307,15 +321,29 @@ def _code_digest(code, depth=0):
     })
 
 
+def _code_names(code):
+    """Global/attribute names referenced by a code object and
+    every nested code object in its constants, recursively."""
+    names = set(code.co_names)
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names |= _code_names(const)
+    return names
+
+
 def _function_digest(fn, depth=0):
     """Digest of a function: code, closure values, and globals.
 
     Closure cells bind by value (adapter configuration such as
-    radius/wait_band), and globals named by the code bind by
-    recursive digest, so the SDK walker's call into
-    ``illustrative_action`` binds the SDK code it actually
-    runs. Recursion is depth-capped; beyond the cap a function
-    binds by qualified name only.
+    radius/wait_band), and globals named by the code **or any
+    nested code object** bind by recursive digest, so the SDK
+    walker's call into ``illustrative_action`` — referenced
+    from the nested ``act`` closure, not the factory's own
+    ``co_names`` — binds the SDK code it actually runs. A
+    factory rebuilt with a swapped ``illustrative_action``
+    global therefore carries a different digest even though
+    its bytecode is unchanged. Recursion is depth-capped;
+    beyond the cap a function binds by qualified name only.
     """
     if depth >= 3:
         return _digest({"function_name":
@@ -328,7 +356,7 @@ def _function_digest(fn, depth=0):
         except ValueError:  # empty cell
             closure[var] = {"empty_cell": True}
     globals_digest = {}
-    for name in fn.__code__.co_names:
+    for name in sorted(_code_names(fn.__code__)):
         if name in fn.__globals__:
             globals_digest[name] = _canonical_value(fn.__globals__[name],
                                                     depth + 1)
@@ -346,7 +374,8 @@ def _probe_observations():
     stops, and passes while the walker waits, steps off, and
     crosses. Deterministic; no scenario seed is consumed."""
     probes = []
-    for tick, car_x, car_speed in ((0, -20.0, 2.0), (0, -12.0, 2.0),
+    for tick, car_x, car_speed in ((0, -20.0, 2.0), (0, -14.0, 2.0),
+                                   (0, -12.0, 2.0),
                                    (1, -8.0, 4.0), (2, -4.0, 0.0),
                                    (3, -2.0, 1.0), (4, 0.0, 2.0),
                                    (5, 3.0, 3.0), (6, 8.0, 3.0)):
@@ -567,10 +596,38 @@ def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
         # Builtin counterpart: evaluate.run invokes it once per tick.
         invocations["count"] = len(frames)
     capture = _capture_from_frames(scenario, frames)
+    # Timing evidence from the actual run: the evaluator's
+    # per-frame timing record (observation tick seen, action
+    # generated, generated tick applied) when a TimingDelay
+    # was in force, and an explicit synchronous marker when
+    # none was. The gate requires this actual timing class to
+    # match the pair key's declared latency mode, so a
+    # genuinely delayed arm can never pass under a
+    # synchronous key (or vice versa).
+    if frames and "timing" in frames[0]:
+        timing_delay = result["timing_delay"]
+        timing = {
+            "delay": {"role": timing_delay["role"],
+                      "observation_ticks":
+                          timing_delay["observation_ticks"],
+                      "actuation_ticks":
+                          timing_delay["actuation_ticks"]},
+            "log": [{"tick": frame["tick"],
+                     "observation_tick":
+                         frame["timing"]["observation_tick"],
+                     "generated_action":
+                         dict(frame["timing"]["generated_action"]),
+                     "applied_generated_tick":
+                         frame["timing"]["applied_generated_tick"]}
+                    for frame in frames],
+        }
+    else:
+        timing = {"delay": None, "log": []}
     execution = {
         "kind": source_kind,
         "fresh_per_arm": source_kind == "fresh_policy",
         "counterpart_role": counterpart_role,
+        "timing": timing,
         # The digest of the counterpart identity actually executed,
         # derived from the policy object; the gate requires it to
         # equal the pair key's declared counterpart digest.
@@ -651,9 +708,157 @@ _FIELD_REASONS = {"counterpart": "counterpart_identity_mismatch",
 
 def _counterpart_key_equal(left, right):
     """Counterpart identity equality is digest equality; the label
-    is a human declaration and never part of identity."""
-    fields = ("code_digest", "config_digest", "mode")
-    return all(left.get(f) == right.get(f) for f in fields)
+    is a human declaration and never part of identity. Absent,
+    empty, or malformed digests are never equal — not even to
+    each other."""
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    for field in ("code_digest", "config_digest"):
+        if not _is_digest(left.get(field)) \
+                or not _is_digest(right.get(field)) \
+                or left[field] != right[field]:
+            return False
+    mode = left.get("mode")
+    return isinstance(mode, str) and bool(mode) \
+        and mode == right.get("mode")
+
+
+def _digest_presence_refusal(name, record):
+    """Every digest the gate compares must be present and
+    well-formed on this arm before any comparison runs.
+
+    Absent, None, empty, or malformed digests refuse by name;
+    no comparison in the gate ever sees two absent values and
+    calls them equal. The build digest is additionally bound
+    to the actual evaluating code, so two arms declaring the
+    same invented build digest still refuse.
+    """
+    if _identity_digest(record.get("identity")) is None:
+        return f"missing_controller_identity:{name}"
+    key = record.get("pair_key")
+    if not isinstance(key, dict):
+        return f"missing_pair_key:{name}"
+    counterpart = key.get("counterpart")
+    if not isinstance(counterpart, dict) \
+            or not _is_digest(counterpart.get("code_digest")) \
+            or not _is_digest(counterpart.get("config_digest")):
+        return f"missing_counterpart_identity:{name}"
+    if not _is_digest(key.get("scenario_sha256")):
+        return f"missing_scenario_digest:{name}"
+    backend_build = key.get("backend_build")
+    if not isinstance(backend_build, dict) \
+            or not _is_digest(backend_build.get("build_digest")):
+        return f"missing_build_digest:{name}"
+    if backend_build["build_digest"] != _file_digest("opg/evaluate.py"):
+        return f"backend_build_mismatch:{name}"
+    return None
+
+
+_WARMUP = "neutral_fallback_until_history_fills"
+
+
+def _declared_latency(key):
+    """Normalize the pair key's declared latency mode.
+
+    Returns None for synchronous, a delay dict for a declared
+    simulated delay, or "invalid" for anything else."""
+    latency = key.get("latency_mode") if isinstance(key, dict) else None
+    if latency == {"mode": "synchronous"}:
+        return None
+    if isinstance(latency, dict) \
+            and latency.get("mode") == "simulated_delay" \
+            and set(latency) <= {"mode", "role", "observation_ticks",
+                                 "actuation_ticks", "warmup"} \
+            and latency.get("role") in ("car", "walker") \
+            and type(latency.get("observation_ticks")) is int \
+            and type(latency.get("actuation_ticks")) is int \
+            and 0 <= latency["observation_ticks"] <= 20 \
+            and 0 <= latency["actuation_ticks"] <= 20 \
+            and latency.get("warmup") in (None, _WARMUP):
+        return {"role": latency["role"],
+                "observation_ticks": latency["observation_ticks"],
+                "actuation_ticks": latency["actuation_ticks"]}
+    return "invalid"
+
+
+def _timing_refusal(name, record, execution):
+    """The arm's actual timing class (from its execution
+    timing evidence) must match the pair key's declared
+    latency mode."""
+    timing = execution.get("timing")
+    if not isinstance(timing, dict) or set(timing) != {"delay", "log"}:
+        return f"missing_timing_evidence:{name}"
+    actual = timing["delay"]
+    if actual is not None:
+        if not isinstance(actual, dict) \
+                or set(actual) != {"role", "observation_ticks",
+                                   "actuation_ticks"} \
+                or actual.get("role") not in ("car", "walker") \
+                or type(actual.get("observation_ticks")) is not int \
+                or type(actual.get("actuation_ticks")) is not int \
+                or not 0 <= actual["observation_ticks"] <= 20 \
+                or not 0 <= actual["actuation_ticks"] <= 20 \
+                or not (actual["observation_ticks"]
+                        or actual["actuation_ticks"]):
+            return f"missing_timing_evidence:{name}"
+    declared = _declared_latency(record["pair_key"])
+    if declared == "invalid":
+        return f"invalid_latency_mode:{name}"
+    if actual != declared:
+        return f"latency_execution_mismatch:{name}"
+    return None
+
+
+def _timing_log_refusal(name, record, execution, actions_by_tick):
+    """The timing log must be structurally consistent with
+    the captured applied actions: observation ticks follow
+    the declared observation lag, warm-up ticks apply the
+    neutral fallback, and later ticks apply the action
+    generated ``actuation_ticks`` earlier."""
+    timing = execution["timing"]
+    delay = timing["delay"]
+    log = timing["log"]
+    horizon = record["pair_key"]["horizon_ticks"]
+    if delay is None:
+        return None if log == [] else f"timing_log_mismatch:{name}"
+    if not isinstance(log, list) or len(log) != horizon:
+        return f"timing_log_mismatch:{name}"
+    role = delay["role"]
+    obs_lag = delay["observation_ticks"]
+    act_lag = delay["actuation_ticks"]
+    generated = {}
+    for tick, entry in enumerate(log, start=1):
+        if not isinstance(entry, dict) or set(entry) != {
+                "tick", "observation_tick", "generated_action",
+                "applied_generated_tick"} \
+                or entry["tick"] != tick \
+                or entry["observation_tick"] != max(0, tick - 1 - obs_lag) \
+                or entry["applied_generated_tick"] != (
+                    tick - act_lag if tick > act_lag else None):
+            return f"timing_log_mismatch:{name}"
+        action = entry["generated_action"]
+        if not isinstance(action, dict) \
+                or set(action) != _ACTION_FIELDS[role] \
+                or not all(_is_finite_number(action[field])
+                           for field in _ACTION_FIELDS[role]):
+            return f"timing_log_mismatch:{name}"
+        try:
+            normalized = validate_action(role, dict(action))
+        except (ValueError, TypeError, OverflowError):
+            return f"timing_log_mismatch:{name}"
+        if any(abs(float(normalized[field]) - float(action[field])) > 1e-9
+               for field in _ACTION_FIELDS[role]):
+            return f"timing_log_mismatch:{name}"
+        generated[tick] = {field: float(action[field])
+                           for field in _ACTION_FIELDS[role]}
+    fallback = {field: float(FALLBACK[role][field])
+                for field in _ACTION_FIELDS[role]}
+    for tick in range(1, horizon + 1):
+        applied = actions_by_tick[tick][role]
+        expected = fallback if tick <= act_lag else generated[tick - act_lag]
+        if applied != expected:
+            return f"timing_log_mismatch:{name}"
+    return None
 
 
 _METRIC_FIELDS = {"progress", "dual_completion",
@@ -734,11 +939,18 @@ def _metric_bounds_refusal(name, record):
 
 
 def _receipt_refusal(name, record, *, stateful, receipt, fresh_digest,
-                     ident, missing_reason, mismatch_reason):
+                     ident, missing_reason, mismatch_reason,
+                     identity_missing_reason):
     if not stateful:
         return None
     if not isinstance(fresh_digest, str) or not fresh_digest:
         return f"undeclared_fresh_state_digest:{name}"
+    # A receipt can never bind an absent controller identity:
+    # with no genuine controller digest there is nothing for
+    # the receipt's controller_digest to match, and None ==
+    # None must not pass as a match.
+    if _identity_digest(ident) is None:
+        return f"{identity_missing_reason}:{name}"
     if receipt is None:
         return f"{missing_reason}:{name}"
     expected = reset_receipt(name, record["pair_key"], ident, fresh_digest)
@@ -843,6 +1055,8 @@ def _capture_refusal(name, record, execution):
         manifest_digest = scenario_digest(capture["scenario"])
     except (ValueError, TypeError, KeyError, AttributeError):
         return f"capture_scenario_mismatch:{name}"
+    if not _is_digest(key.get("scenario_sha256")):
+        return f"missing_scenario_digest:{name}"
     if manifest_digest != key["scenario_sha256"]:
         return f"capture_scenario_mismatch:{name}"
     if scenario.seed != key["seed"]:
@@ -904,9 +1118,10 @@ def _capture_refusal(name, record, execution):
                        for field in _POSE_FIELDS}})
 
     capture_digest = execution.get("capture_digest")
+    if not _is_digest(capture_digest):
+        return f"missing_capture_digest:{name}"
     try:
-        digest_ok = isinstance(capture_digest, str) \
-            and _digest(capture) == capture_digest
+        digest_ok = _digest(capture) == capture_digest
     except (ValueError, TypeError, KeyError, AttributeError):
         digest_ok = False
     if not digest_ok:
@@ -914,12 +1129,18 @@ def _capture_refusal(name, record, execution):
     counterpart_role = execution.get("counterpart_role")
     if counterpart_role not in ("car", "walker"):
         return f"metrics_capture_mismatch:{name}"
+    if not _is_digest(execution.get("action_stream_digest")):
+        return f"missing_action_stream_digest:{name}"
     captured_stream = {tick: actions_by_tick[tick][counterpart_role]
                        for tick in actions_by_tick}
     stream_digest = _actions_digest(captured_stream)
     if stream_digest is None \
             or stream_digest != execution.get("action_stream_digest"):
         return f"metrics_capture_mismatch:{name}"
+    timing_refusal = _timing_log_refusal(name, record, execution,
+                                         actions_by_tick)
+    if timing_refusal is not None:
+        return timing_refusal
 
     try:
         replayed = _replay_observations(scenario, actions_by_tick)
@@ -949,7 +1170,7 @@ def _execution_refusal(name, record):
     if not isinstance(execution, dict):
         return f"missing_counterpart_execution:{name}"
     derived = derived_counterpart_mode(execution)
-    declared = record["pair_key"]["counterpart"]["mode"]
+    declared = record["pair_key"]["counterpart"].get("mode")
     if derived != declared:
         return f"counterpart_mode_mismatch:{name}:{derived}"
     if derived != "fresh_responsive":
@@ -963,7 +1184,7 @@ def _execution_refusal(name, record):
     # malformed stream (digest None) paired with an omitted
     # execution digest refuses here, not by None == None.
     execution_digest = execution.get("action_stream_digest")
-    if not isinstance(execution_digest, str) or not execution_digest:
+    if not _is_digest(execution_digest):
         return f"missing_action_stream_digest:{name}"
     computed_digest = _actions_digest(actions)
     if computed_digest is None or computed_digest != execution_digest:
@@ -975,9 +1196,19 @@ def _execution_refusal(name, record):
     # the pair key declares. Invocation counts alone do not
     # establish identity: a constant-output callable invoked
     # every tick under another counterpart's key refuses here.
-    if (execution.get("counterpart_digest")
-            != _identity_digest(record["pair_key"]["counterpart"])):
+    # An absent digest on either side refuses by name: two
+    # absent digests are not a match.
+    executed_digest = execution.get("counterpart_digest")
+    if not _is_digest(executed_digest):
+        return f"missing_executed_counterpart_identity:{name}"
+    declared_digest = _identity_digest(record["pair_key"]["counterpart"])
+    if declared_digest is None:
+        return f"missing_counterpart_identity:{name}"
+    if executed_digest != declared_digest:
         return f"counterpart_identity_mismatch:{name}"
+    timing_refusal = _timing_refusal(name, record, execution)
+    if timing_refusal is not None:
+        return timing_refusal
     return _capture_refusal(name, record, execution)
 
 
@@ -985,8 +1216,14 @@ def _arm_invalid_reason(name, record):
     """First per-arm refusal for a present, complete arm, or None."""
     if record["arm"] != name:
         return f"arm_name_mismatch:{name}"
-    if record["steps"] != record["pair_key"]["horizon_ticks"]:
+    key = record.get("pair_key")
+    if not isinstance(key, dict) \
+            or type(key.get("horizon_ticks")) is not int \
+            or record["steps"] != key["horizon_ticks"]:
         return f"denominator_mismatch:{name}"
+    presence = _digest_presence_refusal(name, record)
+    if presence is not None:
+        return presence
     bounds = _metric_bounds_refusal(name, record)
     if bounds is not None:
         return bounds
@@ -1001,7 +1238,8 @@ def _arm_invalid_reason(name, record):
         fresh_digest=record["fresh_state_digest"],
         ident=record["identity"],
         missing_reason="missing_reset_receipt",
-        mismatch_reason="reset_receipt_mismatch")
+        mismatch_reason="reset_receipt_mismatch",
+        identity_missing_reason="missing_controller_identity")
     if refusal is not None:
         return refusal
     return _receipt_refusal(
@@ -1010,7 +1248,8 @@ def _arm_invalid_reason(name, record):
         fresh_digest=record["counterpart_fresh_state_digest"],
         ident=record["pair_key"]["counterpart"],
         missing_reason="missing_counterpart_reset_receipt",
-        mismatch_reason="counterpart_reset_receipt_mismatch")
+        mismatch_reason="counterpart_reset_receipt_mismatch",
+        identity_missing_reason="missing_counterpart_identity")
 
 
 def evaluate_pair(baseline, candidate):
@@ -1076,7 +1315,14 @@ def evaluate_pair(baseline, candidate):
             return refuse("non_evaluable",
                           _FIELD_REASONS.get(field, f"pair_key_mismatch:{field}"))
 
-    if _identity_digest(baseline["identity"]) == _identity_digest(candidate["identity"]):
+    baseline_digest = _identity_digest(baseline["identity"])
+    candidate_digest = _identity_digest(candidate["identity"])
+    if baseline_digest is None:
+        return refuse("non_evaluable", "missing_controller_identity:baseline")
+    if candidate_digest is None:
+        return refuse("non_evaluable",
+                      "missing_controller_identity:candidate")
+    if baseline_digest == candidate_digest:
         return refuse("non_evaluable", "non_distinct_identity")
 
     denominator["evaluable"] = 1
@@ -1403,6 +1649,95 @@ class PairKeyRefusalTest(unittest.TestCase):
         self.assertEqual(verdict["reason"], "latency_mode_mismatch")
         self.assertIsNone(verdict["contrast"])
 
+    def test_delayed_execution_under_synchronous_key_refuses(self):
+        # The pair key declares synchronous timing, but the
+        # candidate arm was actually executed with a modeled
+        # delay: the execution timing evidence binds the
+        # actual class, so the gate refuses instead of
+        # comparing a delayed arm as if it were synchronous.
+        delay = TimingDelay("walker", observation_ticks=3,
+                            actuation_ticks=2)
+        delayed = execute_arm(self.scenario, FAST_CAR,
+                              sdk_walker_policy(), key=self.key,
+                              delay=delay)
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       self.key, delayed)
+        verdict = evaluate_pair(self.baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "latency_execution_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+    def test_declared_delayed_pair_is_evaluable(self):
+        # Positive control: both arms actually delayed under a
+        # key declaring that exact delay class.
+        delay = TimingDelay("walker", observation_ticks=3,
+                            actuation_ticks=2)
+        delayed_key = pair_key(
+            scenario=self.scenario,
+            latency={"mode": "simulated_delay", "role": "walker",
+                     "observation_ticks": 3, "actuation_ticks": 2,
+                     "warmup": "neutral_fallback_until_history_fills"})
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, delayed_key,
+            execute_arm(self.scenario, STOP_CAR, sdk_walker_policy(),
+                        key=delayed_key, delay=delay))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, delayed_key,
+            execute_arm(self.scenario, FAST_CAR, sdk_walker_policy(),
+                        key=delayed_key, delay=delay))
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "evaluable")
+        self.assertIsNotNone(verdict["contrast"])
+
+    def test_timing_evidence_tamper_refuses(self):
+        delay = TimingDelay("walker", observation_ticks=3,
+                            actuation_ticks=2)
+        delayed_key = pair_key(
+            scenario=self.scenario,
+            latency={"mode": "simulated_delay", "role": "walker",
+                     "observation_ticks": 3, "actuation_ticks": 2,
+                     "warmup": "neutral_fallback_until_history_fills"})
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, delayed_key,
+            execute_arm(self.scenario, STOP_CAR, sdk_walker_policy(),
+                        key=delayed_key, delay=delay))
+        executed = execute_arm(self.scenario, FAST_CAR,
+                               sdk_walker_policy(), key=delayed_key,
+                               delay=delay)
+
+        def candidate_with(execution):
+            return arm_from_execution(
+                "candidate", FAST_IDENTITY, delayed_key,
+                {**executed, "execution": execution})
+
+        # Timing evidence deleted: refused as missing.
+        stripped = dict(executed["execution"])
+        del stripped["timing"]
+        verdict = evaluate_pair(baseline, candidate_with(stripped))
+        self.assertEqual(verdict["reason"],
+                         "missing_timing_evidence:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+        # Observation tick in the log rewritten: the log no
+        # longer follows the declared observation lag.
+        forged = copy.deepcopy(executed["execution"])
+        forged["timing"]["log"][4]["observation_tick"] = 4
+        verdict = evaluate_pair(baseline, candidate_with(forged))
+        self.assertEqual(verdict["reason"],
+                         "timing_log_mismatch:candidate")
+
+        # Generated action rewritten: the captured applied
+        # action no longer equals the action generated
+        # actuation_ticks earlier.
+        forged = copy.deepcopy(executed["execution"])
+        forged["timing"]["log"][0]["generated_action"] = {
+            "dx": 0.0, "dy": 0.0, "speed": 0.0}
+        verdict = evaluate_pair(baseline, candidate_with(forged))
+        self.assertEqual(verdict["reason"],
+                         "timing_log_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
     def test_observation_capability_change_refuses_and_changes_behavior(self):
         candidate = self._mutated_candidate(
             lambda k: k["observation_capabilities"].update(
@@ -1486,6 +1821,145 @@ class IdentityTest(unittest.TestCase):
         car_b = load_spec(io.BytesIO(
             (_REPO / "examples" / "crossing_reactive_car.json").read_bytes()))
         self.assertNotEqual(spec_digest(car_a), spec_digest(car_b))
+
+    def test_absent_identity_digests_refuse(self):
+        # An absent digest is never an identity: two absent
+        # digests do not match each other, and an absent digest
+        # on either side of any comparison refuses by name.
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       self.key, self.executed)
+        self.assertEqual(evaluate_pair(baseline, candidate)["status"],
+                         "evaluable")
+        self.assertIsNone(_identity_digest(None))
+        self.assertIsNone(_identity_digest({"code_digest": "",
+                                            "config_digest": ""}))
+        self.assertIsNone(_identity_digest({"code_digest": "abc",
+                                            "config_digest": "def"}))
+        self.assertFalse(_counterpart_key_equal(
+            {"mode": "fresh_responsive"}, {"mode": "fresh_responsive"}))
+        self.assertFalse(_counterpart_key_equal(
+            {"code_digest": "", "config_digest": "",
+             "mode": "fresh_responsive"},
+            {"code_digest": "", "config_digest": "",
+             "mode": "fresh_responsive"}))
+
+        # Both executed and declared counterpart digests absent
+        # (the exact Sol r5 probe): refused, never evaluable.
+        both_absent = [copy.deepcopy(baseline), copy.deepcopy(candidate)]
+        for arm in both_absent:
+            arm["pair_key"] = {**self.key,
+                               "counterpart": {"mode": "fresh_responsive"}}
+            del arm["counterpart_execution"]["counterpart_digest"]
+        verdict = evaluate_pair(*both_absent)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "missing_counterpart_identity:baseline")
+        self.assertEqual(
+            verdict["denominator"]["invalid"],
+            ["missing_counterpart_identity:baseline",
+             "missing_counterpart_identity:candidate"])
+        self.assertIsNone(verdict["contrast"])
+
+        # Declared digests absent, executed digest genuine.
+        declared_absent = [copy.deepcopy(baseline),
+                           copy.deepcopy(candidate)]
+        for arm in declared_absent:
+            arm["pair_key"] = {**self.key, "counterpart": {
+                "label": "sdk-walker", "mode": "fresh_responsive"}}
+        verdict = evaluate_pair(*declared_absent)
+        self.assertEqual(verdict["reason"],
+                         "missing_counterpart_identity:baseline")
+        self.assertIsNone(verdict["contrast"])
+
+        # Executed digest absent/None/empty/malformed, declared
+        # digest genuine: refused as missing executed identity.
+        for label, mutate in (
+                ("deleted", lambda e: e.pop("counterpart_digest")),
+                ("none", lambda e: e.update(counterpart_digest=None)),
+                ("empty", lambda e: e.update(counterpart_digest="")),
+                ("malformed", lambda e: e.update(counterpart_digest="abc"))):
+            with self.subTest(executed_digest=label):
+                forged = copy.deepcopy(candidate)
+                mutate(forged["counterpart_execution"])
+                verdict = evaluate_pair(baseline, forged)
+                self.assertEqual(verdict["status"], "non_evaluable")
+                self.assertEqual(
+                    verdict["reason"],
+                    "missing_executed_counterpart_identity:candidate")
+                self.assertIsNone(verdict["contrast"])
+
+        # Empty-string declared digests on both arms, executed
+        # digest also empty: refused, not "" == "".
+        empty = [copy.deepcopy(baseline), copy.deepcopy(candidate)]
+        for arm in empty:
+            arm["pair_key"] = {**self.key, "counterpart": {
+                "label": "sdk-walker", "code_digest": "",
+                "config_digest": "", "mode": "fresh_responsive"}}
+            arm["counterpart_execution"]["counterpart_digest"] = ""
+        verdict = evaluate_pair(*empty)
+        self.assertEqual(verdict["reason"],
+                         "missing_counterpart_identity:baseline")
+        self.assertIsNone(verdict["contrast"])
+
+        # Changed-role controller identity absent: one side,
+        # then both sides (both-absent must not pass as
+        # distinct, nor as a match).
+        forged = copy.deepcopy(candidate)
+        forged["identity"] = {"label": "fast-car-v1"}
+        verdict = evaluate_pair(baseline, forged)
+        self.assertEqual(verdict["reason"],
+                         "missing_controller_identity:candidate")
+        both = [copy.deepcopy(baseline), copy.deepcopy(candidate)]
+        for arm in both:
+            arm["identity"] = {"label": arm["identity"]["label"]}
+        verdict = evaluate_pair(*both)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "missing_controller_identity:baseline")
+        self.assertIsNone(verdict["contrast"])
+
+    def test_nested_globals_spoof_refuses(self):
+        # A factory rebuilt with the genuine factory's bytecode
+        # but a swapped ``illustrative_action`` global behaves
+        # differently at the scenario start. The executed
+        # identity binds globals referenced from nested code
+        # objects (the SDK call lives in the nested ``act``
+        # closure), so the spoof's fingerprint differs and the
+        # gate refuses it under the genuine key.
+        genuine = sdk_walker_policy()
+
+        def off_probe(role, request):
+            if request["ego"]["y"] == -6.0 and request["nearby"] \
+                    and request["nearby"][0]["x"] == -14.0:
+                return {"dx": 0, "dy": 0, "speed": 0}
+            return illustrative_action(role, request)
+
+        factory = genuine.factory
+        alt = types.FunctionType(
+            factory.__code__,
+            {**factory.__globals__, "illustrative_action": off_probe},
+            factory.__name__, factory.__defaults__, factory.__closure__)
+        self.assertNotEqual(_function_digest(factory),
+                            _function_digest(alt))
+        spoof = LocalPolicy(genuine.name, alt)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
+        spoofed = execute_arm(self.scenario, FAST_CAR, spoof,
+                              key=self.key)
+        genuine_run = execute_arm(self.scenario, FAST_CAR, genuine,
+                                  key=self.key)
+        self.assertNotEqual(
+            spoofed["counterpart_actions"][1],
+            genuine_run["counterpart_actions"][1])
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       self.key, spoofed)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "counterpart_identity_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
 
 
 class ResetAndSeedTest(unittest.TestCase):
@@ -2429,6 +2903,68 @@ class DenominatorTest(unittest.TestCase):
             baseline, candidate_with(actions=malformed_actions))
         self.assertEqual(verdict["reason"],
                          "counterpart_action_digest_mismatch:candidate")
+
+    def test_absent_build_scenario_capture_digests_refuse(self):
+        # Every digest the gate compares — scenario, build,
+        # capture, receipt controller — refuses by name when
+        # absent on either side; two absent values never
+        # compare equal, and a build digest both arms invent
+        # identically still refuses against the actual code.
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       self.key, self.executed)
+        self.assertEqual(evaluate_pair(baseline, candidate)["status"],
+                         "evaluable")
+
+        def both(mutator):
+            pair = [copy.deepcopy(baseline), copy.deepcopy(candidate)]
+            for arm in pair:
+                mutator(arm)
+            return evaluate_pair(*pair)
+
+        verdict = both(lambda arm: arm["pair_key"]["backend_build"].pop(
+            "build_digest"))
+        self.assertEqual(verdict["reason"], "missing_build_digest:baseline")
+        self.assertIsNone(verdict["contrast"])
+
+        verdict = both(lambda arm: arm["pair_key"]["backend_build"].update(
+            build_digest=None))
+        self.assertEqual(verdict["reason"], "missing_build_digest:baseline")
+
+        verdict = both(lambda arm: arm["pair_key"]["backend_build"].update(
+            build_digest=_digest("invented-build")))
+        self.assertEqual(verdict["reason"],
+                         "backend_build_mismatch:baseline")
+        self.assertIsNone(verdict["contrast"])
+
+        verdict = both(lambda arm: arm["pair_key"].update(
+            scenario_sha256=None))
+        self.assertEqual(verdict["reason"],
+                         "missing_scenario_digest:baseline")
+        self.assertIsNone(verdict["contrast"])
+
+        forged = copy.deepcopy(candidate)
+        del forged["counterpart_execution"]["capture_digest"]
+        verdict = evaluate_pair(baseline, forged)
+        self.assertEqual(verdict["reason"],
+                         "missing_capture_digest:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+        # A reset receipt whose controller_digest is None
+        # cannot match a genuine identity.
+        fresh_digest = _digest({"runs": 0})
+        receipt = reset_receipt("candidate", self.key, FAST_IDENTITY,
+                                fresh_digest)
+        receipt["controller_digest"] = None
+        stateful = arm_from_execution(
+            "candidate", FAST_IDENTITY, self.key, self.executed,
+            stateful=True, fresh_state_digest=fresh_digest,
+            reset_receipt=receipt)
+        verdict = evaluate_pair(baseline, stateful)
+        self.assertEqual(verdict["reason"],
+                         "reset_receipt_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
 
     def test_t19_handoff_row_preserves_missing_and_duplicate(self):
         # The T17 denominator is gate-side accounting; the
