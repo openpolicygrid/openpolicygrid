@@ -143,6 +143,13 @@ said or did before receiving help.
   failed: when later implied rooms' stops intervene, a
   snapshot below their final tick stays Ended until the last
   implied room's stop is confirmed by its own evidence.
+  Further stop reports of that same room do not displace its
+  loss confirmation: a room that recovers at tick 2, loses
+  its connection, and then also reports a corrected final
+  tick of 5 still recovers into a fresh tick-0 room on the
+  loss, and the same holds when the room's tick-2 termination
+  was requested before the failed poll but delivered after
+  it.
   Likewise, while a recovered room's own
   poll is still outstanding, an older room's delayed 503 does
   not enable the role buttons; the held snapshot is judged
@@ -229,7 +236,13 @@ said or did before receiving help.
   merely transient, the same room recovers as a continuation on its
   next snapshot at or after the last live tick, with its final tick
   unchanged, while a fresh room after a genuine stop recovers only
-  on a tick restart. The continuation snapshot is held to the same
+  on a tick restart. Continuation belongs to the room whose poll
+  failed: once a fresh room has recovered, the earlier room's
+  continuation is retired, so when the fresh room later ends on
+  termination evidence alone, a snapshot at or after the earlier
+  room's last live tick stays Ended with the role buttons disabled
+  until the fresh room's own stop is confirmed — the role buttons
+  never enable while the banner reads Ended. The continuation snapshot is held to the same
   outstanding-poll rule: while a poll for that room is still in
   flight it does not re-enable the role buttons, and it applies
   when the poll settles unless the poll delivered the room's stop
