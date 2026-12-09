@@ -37,8 +37,13 @@ from opg.engine import ROAD
 from opg.evaluate import (
     RUNNER_VERSION,
     LocalPolicy,
+    Observation,
     PolicyError,
     TimingDelay,
+    _at_goal,
+    _cooccupied,
+    _signed_clearance,
+    _snapshot,
     compare,
     run,
 )
@@ -184,11 +189,27 @@ def pair_key(*, scenario, role="car", counterpart=None,
 
 
 def _actions_digest(actions_by_tick):
-    """Digest of a captured counterpart action stream, by tick."""
-    canonical = [[tick, {name: float(value)
-                          for name, value in sorted(action.items())}]
-                 for tick, action in sorted(actions_by_tick.items())]
-    return _digest(canonical)
+    """Digest of a captured counterpart action stream, by tick.
+
+    Returns None for a malformed stream (non-finite, unconvertible,
+    or non-numeric action values) so the gate refuses cleanly
+    instead of raising on forged captures.
+    """
+    try:
+        canonical = []
+        for tick, action in sorted(actions_by_tick.items()):
+            if type(tick) is not int or not isinstance(action, dict):
+                return None
+            row = {}
+            for name, value in sorted(action.items()):
+                number = float(value)
+                if type(value) is bool or not math.isfinite(number):
+                    return None
+                row[name] = number
+            canonical.append([tick, row])
+        return _digest(canonical)
+    except (OverflowError, ValueError, TypeError, AttributeError):
+        return None
 
 
 def _policy_descriptor(spec):
@@ -203,6 +224,114 @@ def _policy_descriptor(spec):
 def builtin_counterpart_identity(role, name):
     """Executable identity for a builtin counterpart policy."""
     return identity(name, {"builtin": f"{role}:{name}"})
+
+
+def _executed_counterpart_identity(spec, role):
+    """Executable identity of the counterpart policy actually run.
+
+    Derived from the policy object itself, never from the pair
+    key: a builtin name binds its builtin identity; the fixture
+    SDK walker binds the SDK code digest plus the adapter
+    configuration recovered from its factory closure; any other
+    local policy binds its name and factory descriptor. A
+    constant-output callable presented under the SDK walker key
+    therefore carries a different identity digest and the gate
+    refuses it.
+    """
+    if not isinstance(spec, LocalPolicy):
+        return builtin_counterpart_identity(role, spec)
+    factory = spec.factory
+    if spec.name == "sdk-walker-fixture" \
+            and factory.__qualname__ == "sdk_walker_policy.<locals>.factory" \
+            and factory.__module__ == __name__:
+        captured = {}
+        closure = factory.__closure__ or ()
+        for var, cell in zip(factory.__code__.co_freevars, closure):
+            captured[var] = cell.cell_contents
+        return sdk_walker_identity(radius=captured["radius"],
+                                   wait_band=captured["wait_band"])
+    return identity(spec.name, {"local_policy": _policy_descriptor(spec)})
+
+
+def _capture_from_frames(scenario, frames):
+    """Serializable capture of one executed arm.
+
+    Replays the captured applied actions through a fresh engine
+    to recover the full observation sequence (tick 0 through the
+    horizon; ``run`` frames carry pre-step observations only).
+    The capture binds the scenario manifest, every observation,
+    and both roles' applied actions, which is exactly what the
+    evaluator's metrics are computed from.
+    """
+    engine = scenario.reset()
+    try:
+        observations = [_snapshot(engine, scenario, 0)]
+        for frame in frames:
+            engine.step(frame["actions"], STEP_SECONDS)
+            observations.append(_snapshot(engine, scenario, frame["tick"]))
+    finally:
+        engine.close()
+    return {
+        "scenario": scenario.manifest(),
+        "observations": [
+            {"tick": obs.tick, "car": asdict(obs.car),
+             "walker": asdict(obs.walker)} for obs in observations],
+        "actions": {str(frame["tick"]): {
+            role: dict(frame["actions"][role]) for role in ("car", "walker")}
+            for frame in frames},
+    }
+
+
+def _metrics_from_capture(capture):
+    """Recompute evaluator metrics from a capture's observations.
+
+    Mirrors ``opg.evaluate.run`` exactly (initial-overlap
+    inclusion, signed clearance, center co-occupancy, furthest
+    progress, first goal tick), using the runtime's own helpers
+    so the recomputation cannot drift from the scored metrics.
+    """
+    scenario = Scenario.from_manifest(capture["scenario"])
+    observations = [
+        Observation(row["tick"], Pose(**row["car"]), Pose(**row["walker"]),
+                    scenario.car_goal_x, scenario.walker_goal_y)
+        for row in capture["observations"]]
+    first = {role: None for role in ("car", "walker")}
+    obs = observations[0]
+    clearance = _signed_clearance(obs.car, obs.walker)
+    in_overlap = clearance <= 0.0
+    overlaps = int(in_overlap)
+    occupied_ticks = 0
+    furthest = {"car": obs.car.x, "walker": obs.walker.y}
+    goals = {"car": scenario.car_goal_x, "walker": scenario.walker_goal_y}
+    starts = {"car": obs.car.x, "walker": obs.walker.y}
+    for obs in observations[1:]:
+        signed = _signed_clearance(obs.car, obs.walker)
+        clearance = min(clearance, signed)
+        overlap_now = signed <= 0.0
+        overlaps += overlap_now and not in_overlap
+        in_overlap = overlap_now
+        occupied_ticks += _cooccupied(obs.car, obs.walker)
+        for role, value in (("car", obs.car.x), ("walker", obs.walker.y)):
+            furthest[role] = max(furthest[role], value)
+            if first[role] is None and _at_goal(role, obs):
+                first[role] = obs.tick
+    return {
+        "progress": {role: {
+            "goal_reached": first[role] is not None,
+            "completion_time_s": (None if first[role] is None
+                                  else round(first[role] * STEP_SECONDS, 9)),
+            "timed_out": first[role] is None,
+            "axis_progress_fraction": min(
+                1.0, (furthest[role] - starts[role])
+                / (goals[role] - starts[role])),
+        } for role in ("car", "walker")},
+        "dual_completion": all(first[role] is not None
+                               for role in ("car", "walker")),
+        "approximate_overlap_episodes": overlaps,
+        "minimum_signed_point_to_car_box_clearance_m": clearance,
+        "conflict_zone_center_cooccupancy_ticks": occupied_ticks,
+        "physics_contact": "unavailable",
+    }
 
 
 def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
@@ -264,18 +393,25 @@ def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
     if not isinstance(executed_spec, LocalPolicy):
         # Builtin counterpart: evaluate.run invokes it once per tick.
         invocations["count"] = len(frames)
+    capture = _capture_from_frames(scenario, frames)
     execution = {
         "kind": source_kind,
         "fresh_per_arm": source_kind == "fresh_policy",
-        "counterpart_digest": _identity_digest(key["counterpart"]),
+        "counterpart_role": counterpart_role,
+        # The digest of the counterpart identity actually executed,
+        # derived from the policy object; the gate requires it to
+        # equal the pair key's declared counterpart digest.
+        "counterpart_digest": _identity_digest(
+            _executed_counterpart_identity(executed_spec, counterpart_role)),
         "executed_policy": _policy_descriptor(executed_spec),
         "policy_invocations": invocations["count"],
         "action_stream_digest": _actions_digest(actions),
+        "capture_digest": _digest(capture),
     }
     if recorded_digest is not None:
         execution["recorded_actions_digest"] = recorded_digest
     return {"result": result, "frames": frames, "execution": execution,
-            "counterpart_actions": actions}
+            "counterpart_actions": actions, "capture": capture}
 
 
 def arm_from_execution(arm, ident, key, executed, **kwargs):
@@ -284,6 +420,7 @@ def arm_from_execution(arm, ident, key, executed, **kwargs):
                       metrics=executed["result"]["metrics"],
                       counterpart_execution=executed["execution"],
                       counterpart_actions=executed["counterpart_actions"],
+                      capture=executed.get("capture"),
                       **kwargs)
 
 
@@ -304,7 +441,7 @@ def derived_counterpart_mode(execution):
 def arm_record(arm, ident, key, *, status="complete", metrics=None,
                steps=None, stateful=False, reset_receipt=None,
                fresh_state_digest=None, counterpart_execution=None,
-               counterpart_actions=None,
+               counterpart_actions=None, capture=None,
                counterpart_stateful=False, counterpart_reset_receipt=None,
                counterpart_fresh_state_digest=None):
     # Execution evidence is required, never defaulted: a record
@@ -318,6 +455,7 @@ def arm_record(arm, ident, key, *, status="complete", metrics=None,
             "fresh_state_digest": fresh_state_digest,
             "counterpart_execution": counterpart_execution,
             "counterpart_actions": counterpart_actions,
+            "capture": capture,
             "counterpart_stateful": counterpart_stateful,
             "counterpart_reset_receipt": counterpart_reset_receipt,
             "counterpart_fresh_state_digest": counterpart_fresh_state_digest}
@@ -358,7 +496,13 @@ def _is_count(value, maximum):
 
 
 def _is_finite_number(value):
-    return (type(value) in (int, float) and math.isfinite(value))
+    # Mirrors opg.policy_compare._finite: a huge int (10**400)
+    # overflows float conversion inside math.isfinite; that is a
+    # refusal, never an exception escaping the gate.
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _metric_bounds_refusal(name, record):
@@ -429,6 +573,61 @@ def _receipt_refusal(name, record, *, stateful, receipt, fresh_digest,
     return None
 
 
+def _capture_refusal(name, record, execution):
+    """Scored metrics must be the metrics of the captured run.
+
+    The capture binds the scenario manifest, the full observation
+    sequence, and both roles' applied actions. The gate checks
+    the capture against the pair key (scenario digest, seed,
+    horizon), against the execution record (capture digest and
+    counterpart actions), and recomputes the evaluator metrics
+    from the captured observations, requiring exact equality
+    with the supplied metrics. Metrics lifted from a different
+    run therefore refuse even when every execution field is
+    genuine.
+    """
+    capture = record.get("capture")
+    key = record["pair_key"]
+    horizon = key["horizon_ticks"]
+    if not isinstance(capture, dict) \
+            or set(capture) != {"scenario", "observations", "actions"}:
+        return f"metrics_capture_mismatch:{name}"
+    try:
+        scenario = Scenario.from_manifest(capture["scenario"])
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return f"metrics_capture_mismatch:{name}"
+    if scenario_digest(capture["scenario"]) != key["scenario_sha256"]:
+        return f"capture_scenario_mismatch:{name}"
+    if scenario.seed != key["seed"]:
+        return f"capture_seed_mismatch:{name}"
+    if scenario.horizon_ticks != horizon:
+        return f"capture_horizon_mismatch:{name}"
+    observations = capture["observations"]
+    if not isinstance(observations, list) \
+            or [row.get("tick") if isinstance(row, dict) else None
+                for row in observations] != list(range(horizon + 1)):
+        return f"metrics_capture_mismatch:{name}"
+    try:
+        if _digest(capture) != execution.get("capture_digest"):
+            return f"metrics_capture_mismatch:{name}"
+        captured_actions = {
+            int(tick): dict(row[execution.get("counterpart_role")])
+            for tick, row in capture["actions"].items()}
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return f"metrics_capture_mismatch:{name}"
+    if _actions_digest(captured_actions) \
+            != execution.get("action_stream_digest"):
+        return f"metrics_capture_mismatch:{name}"
+    try:
+        recomputed = _metrics_from_capture(capture)
+        if _digest(recomputed) != _digest(record["metrics"]):
+            return f"metrics_capture_mismatch:{name}"
+    except (ValueError, TypeError, KeyError, AttributeError,
+            OverflowError, ZeroDivisionError):
+        return f"metrics_capture_mismatch:{name}"
+    return None
+
+
 def _execution_refusal(name, record):
     """Counterpart execution evidence must bind to the captured run."""
     execution = record.get("counterpart_execution")
@@ -440,9 +639,6 @@ def _execution_refusal(name, record):
         return f"counterpart_mode_mismatch:{name}:{derived}"
     if derived != "fresh_responsive":
         return "non_responsive_counterpart:" + derived
-    if (execution.get("counterpart_digest")
-            != _identity_digest(record["pair_key"]["counterpart"])):
-        return f"counterpart_execution_digest_mismatch:{name}"
     actions = record.get("counterpart_actions")
     horizon = record["pair_key"]["horizon_ticks"]
     if not isinstance(actions, dict) \
@@ -452,7 +648,15 @@ def _execution_refusal(name, record):
         return f"counterpart_action_digest_mismatch:{name}"
     if execution.get("policy_invocations") != horizon:
         return f"counterpart_invocation_mismatch:{name}"
-    return None
+    # The counterpart identity actually executed (derived from
+    # the policy object at capture time) must be the identity
+    # the pair key declares. Invocation counts alone do not
+    # establish identity: a constant-output callable invoked
+    # every tick under another counterpart's key refuses here.
+    if (execution.get("counterpart_digest")
+            != _identity_digest(record["pair_key"]["counterpart"])):
+        return f"counterpart_identity_mismatch:{name}"
+    return _capture_refusal(name, record, execution)
 
 
 def _arm_invalid_reason(name, record):
@@ -503,15 +707,27 @@ def evaluate_pair(baseline, candidate):
         return {"status": status, "reason": reason, "contrast": None,
                 "denominator": denominator}
 
-    present = [r for r in records.values() if r is not None]
-    if len(present) == 2 and present[0]["arm"] == present[1]["arm"]:
-        return refuse("non_evaluable",
-                      f"duplicate_arm:{present[0]['arm']}")
-
+    # Slot accounting comes first and never short-circuits: a
+    # record claiming the other slot's arm name (complete or
+    # errored) leaves its own slot missing and records the
+    # duplicate reason, so downstream denominator accounting
+    # always sees the failed slot.
     missing = []
     invalid = []
+    duplicate = None
     for name, record in records.items():
-        if record is None or record["status"] != "complete":
+        if record is None:
+            missing.append(name)
+            continue
+        if record["arm"] != name:
+            missing.append(name)
+            if record["arm"] in records:
+                duplicate = f"duplicate_arm:{name}"
+                invalid.append(duplicate)
+            else:
+                invalid.append(f"arm_name_mismatch:{name}")
+            continue
+        if record["status"] != "complete":
             missing.append(name)
             continue
         reason = _arm_invalid_reason(name, record)
@@ -519,6 +735,8 @@ def evaluate_pair(baseline, candidate):
             invalid.append(reason)
     denominator["missing"] = missing
     denominator["invalid"] = invalid
+    if duplicate is not None:
+        return refuse("non_evaluable", duplicate)
     if missing:
         first = missing[0]
         record = records[first]
@@ -1085,6 +1303,11 @@ class ResetAndSeedTest(unittest.TestCase):
         matched_actions = [f["actions"]["car"] for f in one["frames"]]
         extra_actions = [f["actions"]["car"] for f in extra["frames"]]
         self.assertNotEqual(matched_actions, extra_actions)
+        first_divergence = next(
+            frame["tick"] for frame, other in zip(one["frames"],
+                                                 extra["frames"])
+            if frame["actions"]["car"] != other["actions"]["car"])
+        self.assertEqual(first_divergence, 1)
         self.assertNotEqual(one["result"]["metrics"],
                             extra["result"]["metrics"])
         # Both arms share the identical pair key; only the changed
@@ -1215,6 +1438,74 @@ class ReplayControlTest(unittest.TestCase):
             "counterpart_action_digest_mismatch:candidate")
         self.assertIsNone(verdict["contrast"])
 
+    def test_metrics_bound_to_capture(self):
+        # Scored metrics must be the metrics of the captured run.
+        # Genuine fresh execution evidence and actions paired
+        # with another run's metrics refuse: the gate recomputes
+        # the evaluator metrics from the captured observations
+        # and requires exact equality.
+        baseline_capture = execute_arm(self.scenario, STOP_CAR,
+                                       sdk_walker_policy(), key=self.key)
+        recorded = baseline_capture["counterpart_actions"]
+        fresh_capture = execute_arm(self.scenario, FAST_CAR,
+                                    sdk_walker_policy(), key=self.key)
+        replay_capture = execute_arm(self.scenario, FAST_CAR,
+                                     sdk_walker_policy(), key=self.key,
+                                     replay_actions=recorded)
+        self.assertNotEqual(fresh_capture["result"]["metrics"],
+                            replay_capture["result"]["metrics"])
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, baseline_capture)
+
+        genuine = arm_from_execution("candidate", FAST_IDENTITY,
+                                     self.key, fresh_capture)
+        verdict = evaluate_pair(baseline, genuine)
+        self.assertEqual(verdict["status"], "evaluable")
+
+        swapped = arm_record(
+            "candidate", FAST_IDENTITY, self.key,
+            metrics=replay_capture["result"]["metrics"],
+            counterpart_execution=fresh_capture["execution"],
+            counterpart_actions=fresh_capture["counterpart_actions"],
+            capture=fresh_capture["capture"])
+        verdict = evaluate_pair(baseline, swapped)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "metrics_capture_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+    def test_executed_counterpart_identity_must_match_key(self):
+        # Invocation count does not establish identity: a
+        # constant-output callable invoked every tick under the
+        # SDK walker key carries its own executed identity and
+        # refuses. The genuine SDK walker is admitted.
+        def constant_factory(ctx):
+            return lambda obs: {"dx": 0, "dy": 1, "speed": 0.75}
+
+        constant = LocalPolicy("constant-walker", constant_factory)
+        baseline_capture = execute_arm(self.scenario, STOP_CAR,
+                                       sdk_walker_policy(), key=self.key)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, baseline_capture)
+        constant_capture = execute_arm(self.scenario, FAST_CAR,
+                                       constant, key=self.key)
+        self.assertEqual(
+            constant_capture["execution"]["policy_invocations"], 400)
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       self.key, constant_capture)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "counterpart_identity_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+        genuine_capture = execute_arm(self.scenario, FAST_CAR,
+                                      sdk_walker_policy(), key=self.key)
+        genuine = arm_from_execution("candidate", FAST_IDENTITY,
+                                     self.key, genuine_capture)
+        verdict = evaluate_pair(baseline, genuine)
+        self.assertEqual(verdict["status"], "evaluable")
+
     def test_external_crossing_counterpart_is_fixed_action(self):
         plan = make_external_crossing_plan(777, "car", "first", "second")
         validate_external_crossing_plan(plan)
@@ -1330,8 +1621,32 @@ class DenominatorTest(unittest.TestCase):
                                        self.key, self.executed)
         verdict = evaluate_pair(baseline, duplicate)
         self.assertEqual(verdict["status"], "non_evaluable")
-        self.assertEqual(verdict["reason"], "duplicate_arm:baseline")
+        self.assertEqual(verdict["reason"], "duplicate_arm:candidate")
         self.assertIsNone(verdict["contrast"])
+        # The failed slot is preserved for downstream accounting:
+        # candidate is missing and carries the duplicate reason.
+        self.assertEqual(verdict["denominator"],
+                         {"attempted": 1, "evaluable": 0,
+                          "missing": ["candidate"],
+                          "invalid": ["duplicate_arm:candidate"]})
+
+    def test_errored_duplicate_preserves_failed_slot(self):
+        # A complete baseline plus an errored candidate claiming
+        # the baseline name: the candidate slot stays visible as
+        # missing with the duplicate reason, never dropped.
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
+        errored_duplicate = arm_record("baseline", FAST_IDENTITY,
+                                       self.key, status="error")
+        verdict = evaluate_pair(baseline, errored_duplicate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"], "duplicate_arm:candidate")
+        self.assertIsNone(verdict["contrast"])
+        self.assertEqual(verdict["denominator"]["attempted"], 1)
+        self.assertEqual(verdict["denominator"]["evaluable"], 0)
+        self.assertEqual(verdict["denominator"]["missing"], ["candidate"])
+        self.assertEqual(verdict["denominator"]["invalid"],
+                         ["duplicate_arm:candidate"])
 
     def test_metric_bounds_validated_by_gate(self):
         baseline = arm_from_execution("baseline", STOP_IDENTITY,
@@ -1430,8 +1745,13 @@ class DenominatorTest(unittest.TestCase):
                     f"metric_out_of_bounds:candidate:{field}")
                 self.assertIsNone(verdict["contrast"])
 
-        # Valid boundary values are admitted: cooccupancy at the
-        # horizon, completion at one step and at full duration.
+        # Valid boundary values pass the bounds validator:
+        # cooccupancy at the horizon, completion at one step and
+        # at full duration. The gate still refuses this candidate
+        # because the hand-set boundary metrics are not the
+        # metrics of its capture (see
+        # test_metrics_bound_to_capture); bounds admission is
+        # asserted at the validator level.
         def boundary(metrics):
             metrics["conflict_zone_center_cooccupancy_ticks"] = 400
             metrics["progress"]["car"].update(
@@ -1442,8 +1762,87 @@ class DenominatorTest(unittest.TestCase):
                 completion_time_s=round(400 * STEP_SECONDS, 9))
             metrics["dual_completion"] = True
 
-        verdict = evaluate_pair(baseline, candidate_with(boundary))
-        self.assertEqual(verdict["status"], "evaluable")
+        boundary_candidate = candidate_with(boundary)
+        self.assertIsNone(
+            _metric_bounds_refusal("candidate", boundary_candidate))
+        verdict = evaluate_pair(baseline, boundary_candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "metrics_capture_mismatch:candidate")
+
+    def test_huge_numeric_values_refuse_without_raising(self):
+        # A huge int overflows float conversion inside
+        # math.isfinite; every numeric field must refuse cleanly
+        # (mirroring opg.policy_compare._finite), including when
+        # the other slot is absent.
+        scenario = _scenario()
+        key = pair_key(scenario=scenario)
+        executed = execute_arm(scenario, STOP_CAR, sdk_walker_policy(),
+                               key=key)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      key, executed)
+        good = executed["result"]["metrics"]
+        huge = 10 ** 400
+        cases = {
+            "huge clearance": (
+                lambda m: m.update(
+                    minimum_signed_point_to_car_box_clearance_m=huge),
+                "minimum_signed_point_to_car_box_clearance_m"),
+            "huge completion": (
+                lambda m: m["progress"]["car"].update(
+                    goal_reached=True, timed_out=False,
+                    completion_time_s=huge),
+                "progress.car.completion_time_s"),
+            "huge progress ratio": (
+                lambda m: m["progress"]["walker"].update(
+                    axis_progress_fraction=huge),
+                "progress.walker.axis_progress_fraction"),
+            "huge overlap": (
+                lambda m: m.update(approximate_overlap_episodes=huge),
+                "approximate_overlap_episodes"),
+            "huge cooccupancy": (
+                lambda m: m.update(
+                    conflict_zone_center_cooccupancy_ticks=huge),
+                "conflict_zone_center_cooccupancy_ticks"),
+            "boolean clearance": (
+                lambda m: m.update(
+                    minimum_signed_point_to_car_box_clearance_m=True),
+                "minimum_signed_point_to_car_box_clearance_m"),
+        }
+        for label, (mutate, field) in cases.items():
+            with self.subTest(case=label):
+                metrics = copy.deepcopy(good)
+                mutate(metrics)
+                candidate = arm_from_execution(
+                    "candidate", FAST_IDENTITY, key,
+                    {**executed,
+                     "result": {**executed["result"],
+                                "metrics": metrics}})
+                verdict = evaluate_pair(baseline, candidate)
+                self.assertEqual(verdict["status"], "non_evaluable")
+                self.assertEqual(
+                    verdict["reason"],
+                    f"metric_out_of_bounds:candidate:{field}")
+                self.assertIsNone(verdict["contrast"])
+
+        # Absent baseline + huge-metric candidate: the missing
+        # slot and the invalid reason are both recorded; nothing
+        # raises.
+        metrics = copy.deepcopy(good)
+        metrics["minimum_signed_point_to_car_box_clearance_m"] = huge
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            {**executed,
+             "result": {**executed["result"], "metrics": metrics}})
+        verdict = evaluate_pair(None, candidate)
+        self.assertEqual(verdict["status"], "missing_pair")
+        self.assertEqual(verdict["reason"], "arm_missing:baseline")
+        self.assertEqual(verdict["denominator"]["missing"], ["baseline"])
+        self.assertEqual(
+            verdict["denominator"]["invalid"],
+            ["metric_out_of_bounds:candidate:"
+             "minimum_signed_point_to_car_box_clearance_m"])
+        self.assertIsNone(verdict["contrast"])
 
     def test_errored_arm_is_missing_pair(self):
         def broken_factory(ctx):
