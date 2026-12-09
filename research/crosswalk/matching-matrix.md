@@ -122,13 +122,17 @@ and identity is executable, not nominal:
 - Structured inputs are **snapshotted before validation and
   hashing read them**. Both arm records are rebuilt as plain
   built-in structures through base-class access
-  (`dict.keys`/`dict.__getitem__`, `list.__getitem__`) at gate
-  entry, and receipts, identities, pair keys, and action
-  streams are snapshotted again at their checks, so a
-  `dict`/`list` subclass overriding `items()`/`get()`/
-  `__iter__` cannot make validation read stored values while
-  hashing reads presented ones (or vice versa): validation
-  and hashing always read the same stored values. Keys
+  (`dict.items` stored-pair iteration — never key lookup,
+  so a subclass `__missing__` cannot substitute a
+  presented value for a stored one when a key's hash
+  changed after insertion — and `list.__getitem__`) at
+  gate entry, and receipts, identities, pair keys, and
+  action streams are snapshotted again at their checks,
+  so a `dict`/`list` subclass overriding `items()`/
+  `get()`/`__iter__`/`__missing__` cannot make validation
+  read stored values while hashing reads presented ones
+  (or vice versa): validation and hashing always read the
+  same stored values, and no subclass callback runs. Keys
   canonicalize to plain scalars under a depth bound, and a
   snapshot **refuses as malformed** — never collapsing two
   stored entries into one — when two input keys canonicalize
@@ -266,11 +270,17 @@ for a builtin, its builtin identity. The code digest traversal
 is **iterative and not depth-capped**: the reachable executable
 graph binds in full (functions, containers element-wise,
 **every module member value** — a self-referential module
-binds its members at the first expansion and a back-edge
-binds a cycle token carrying its back-reference distance,
-so aliasing topologies that differ (a self-loop `y → y`
-versus a 2-cycle `a → b → a`, distinguished by a walker
-branching on `G[0][0] is G`) carry different identities —
+binds its members at the first expansion, a back-edge
+binds a cycle token carrying its back-reference distance
+and the target's first-encounter ordinal, and a repeat
+occurrence of a completed node binds a reference token
+carrying that ordinal instead of the node's token again,
+so sharing structure binds in full: aliasing topologies
+that differ (a self-loop `y → y` versus a 2-cycle
+`a → b → a`, distinguished by a walker branching on
+`G[0][0] is G`; `[shared, shared]` versus `[[], []]`,
+distinguished by a walker branching on
+`graph[0] is graph[1]`) carry different identities —
 **every class member**, including property getters by
 their `fget`/`fset`/`fdel` code, descriptors, and plain
 class attributes, and objects by type form plus raw
@@ -296,7 +306,16 @@ identity null). A Python `__repr__` is never called, and
 state that cannot be read without running a user
 descriptor (for example a `__dict__` property) refuses the
 identity outright instead of being derived by executing
-it. One trust boundary applies: dict/object values reached
+it. Mapping reads never dispatch to Python-level
+overrides: dicts and function globals are read through
+base-class items iteration (never key lookup, so a
+`__missing__` substitution cannot present a value the
+mapping does not store), and a `MappingProxyType`'s
+wrapped dict is reached at C level (`gc.get_referents`)
+and read the same way, because every public proxy read
+dispatches to the wrapped mapping (a dict subclass
+`items()` override wrapped in a proxy stays uncalled).
+One trust boundary applies: dict/object values reached
 from **genuine** stdlib globals — a function's globals dict
 that is its stdlib module's own dict (interpreter registries
 and caches such as `copyreg.dispatch_table`) — bind by type,
@@ -306,20 +325,32 @@ policy's identity. A **cloned** stdlib function whose
 globals are a policy-local copy (a separate lookup table,
 or code compiled under a forged `<frozen ...>` filename) is
 policy code: its tables bind in full, so two clones with
-different injected tables carry different identities. The executed identity is derived **after
-both factories have initialized**, immediately before the
-run steps — inside the last factory the runner invokes, the
-moment it returns its constructed callable — and
-**re-derived after the run**, with a post-run change
-recording the post-run digest: a changed-role factory that
-mutates the counterpart's module during its own
-initialization (after any pre-run hashing, before the
-counterpart starts), or a mutation during the run itself,
-therefore records a digest that refuses against the
-declared identity instead of passing under a stale one.
+different injected tables carry different identities. The executed identity binds the **live
+callable the factory actually returned** — never a
+re-instantiation, which a call-count-sensitive factory
+can make clean while the live walker runs a mutated
+closure — derived **after both factories have
+initialized**, immediately before the run steps, inside
+the last factory the runner invokes. An identity
+fingerprint of the live callable (code, referenced
+globals, closure contents, configuration state) is
+rechecked immediately before and after every counterpart
+invocation: a change across the counterpart's own
+invocation is its state evolution and re-baselines the
+fingerprint, while a change **between** invocations is
+external mutation. After the run the identity is
+**re-derived from a fresh instantiation** and must equal
+the post-init derivation with no fingerprint divergence;
+any divergence — a changed-role factory mutating the
+counterpart's module during initialization, a mutation
+consumed into the live walker's closure, a mutation
+during the run, or a mutation restored before the run
+ends — records a **poisoned digest** that matches no
+declared identity, never the restored post-run digest.
 The declared identity is derived the same way from the
-declared factory (initialize, then derive), so the
-derivations are symmetric. The probe set includes tick 0 at car speed
+declared factory (initialize once, canonicalize that
+callable, probe it), so the derivations are symmetric
+for any factory whose instantiations agree. The probe set includes tick 0 at car speed
 0 (the scenario start itself) as defense in depth; identity
 on unprobed inputs rests on the code digest. The capture also
 carries the **timing streams** of the run: per role, the
@@ -406,13 +437,19 @@ their member descriptors and allowlisted pure getsets and,
 where no other state is readable, a C-level repr, while a
 getset that may delegate to Python attributes — or any
 state readable only by executing policy code — refuses the
-identity unread; the executed identity is derived after
-initialization and re-derived after the run, so mutation
-of the reachable graph between hashing and execution or
-during the run refuses, while behavior driven by external
-mutable state outside the reachable graph (files, clocks)
-is not bound, and a mutation undone before the run ends
-leaves no post-run trace; a clone with identical code, closure values,
+identity unread; the executed identity binds the live
+callable after initialization, an identity fingerprint
+is rechecked between counterpart invocations, and the
+identity is re-derived after the run with any divergence
+recording a poisoned digest, so mutation of the
+reachable graph between hashing and execution, at
+initialization, during the run, or undone before the run
+ends refuses, while behavior driven by external mutable
+state outside the reachable graph (files, clocks) is not
+bound, and a mutation that begins and ends within a
+single counterpart invocation (indistinguishable from
+the counterpart's own state evolution) is bound only
+through the action stream it produces; a clone with identical code, closure values,
 globals, and probe behavior is indistinguishable because it
 is the same policy on every input the digest can see; and a
 record fabricated consistently across every field — capture
@@ -557,7 +594,7 @@ order (the order fixes the reported reason when several fail):
 | --- | --- | --- |
 | 1 | Missing slots collected first (absent or non-complete arms), then present arms validated; both arms distinctly named | `missing_pair` (`arm_missing:<arm>` / `arm_error:<arm>`), all missing slots in the denominator with present-arm invalidity in `invalid`; a record claiming the other slot's name leaves its slot missing and refuses `duplicate_arm:<slot>` (foreign names: `arm_name_mismatch:<slot>`) |
 | 2 | Each arm record matches the exact record schema (records are snapshotted to plain structures at gate entry, so subclass overrides cannot split validation from hashing); each arm's steps equal its pair-key horizon; every digest the gate compares is present and well-formed (plain-`str` SHA-256 hex; subclass digests refuse as missing) — controller identity, counterpart code+config, scenario, build (bound to the actual `opg/evaluate.py` bytes) — and metrics satisfy the evaluator schema bounds (real fields, mirroring `policy_compare._metrics`; safe numeric conversion — huge integers and deeply nested forgeries refuse, never raise) | `malformed_arm_record:<arm>` / `denominator_mismatch:<arm>` / `missing_controller_identity:<arm>` / `missing_counterpart_identity:<arm>` / `missing_scenario_digest:<arm>` / `missing_build_digest:<arm>` / `backend_build_mismatch:<arm>` / `metric_out_of_bounds:<arm>:<field>` |
-| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest present and recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (iterative full-graph factory code incl. nested-code and deep-helper globals, module member values, property getter code, cloned-stdlib lookup tables, and cycle tokens carrying back-reference distance so aliasing topologies differ + probe behavior incl. tick 0 at car speed 0, derived after both factories initialize and re-derived after the run — a post-run change records the post-run digest — without executing policy descriptors: member descriptors and allowlisted pure getsets read, any other getset refuses the identity unread) present and exactly equals the key's declared digest, executed timing class **uniquely reconstructed from the capture timing streams** (every compatible observation/actuation lag setting enumerated; exactly one class must be compatible — boundary streams admitting several settings refuse — and synchronous is reconstructed positively at lag 0) matches both the declared latency mode and the execution timing label, capture digest present and recomputes, the capture manifest matches the exact scenario schema and the key, action coverage is complete (both roles, every tick, applied form), both action streams replay from the keyed manifest to exactly the supplied observations, and the scored metrics recompute exactly from the replayed observations | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `missing_action_stream_digest:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `missing_executed_counterpart_identity:<arm>` / `counterpart_identity_mismatch:<arm>` / `missing_timing_evidence:<arm>` / `invalid_latency_mode:<arm>` / `latency_execution_mismatch:<arm>` / `latency_class_not_established:<arm>` / `timing_log_mismatch:<arm>` / `missing_capture_digest:<arm>` / `capture_replay_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
+| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest present and recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (iterative full-graph factory and live-callable code incl. nested-code and deep-helper globals, module member values, property getter code, cloned-stdlib lookup tables, cycle tokens carrying back-reference distance and first-encounter ordinals, and repeat-occurrence reference tokens so sharing structure binds + probe behavior incl. tick 0 at car speed 0, binding the live callable after both factories initialize, fingerprint-rechecked between counterpart invocations, and re-derived after the run — any divergence records a poisoned digest no later derivation overwrites — without executing policy descriptors or mapping overrides: member descriptors and allowlisted pure getsets read, any other getset refuses the identity unread, mapping reads through base-class items iteration and C-level proxy unwrapping) present and exactly equals the key's declared digest, executed timing class **uniquely reconstructed from the capture timing streams** (every compatible observation/actuation lag setting enumerated; exactly one class must be compatible — boundary streams admitting several settings refuse — and synchronous is reconstructed positively at lag 0) matches both the declared latency mode and the execution timing label, capture digest present and recomputes, the capture manifest matches the exact scenario schema and the key, action coverage is complete (both roles, every tick, applied form), both action streams replay from the keyed manifest to exactly the supplied observations, and the scored metrics recompute exactly from the replayed observations | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `missing_action_stream_digest:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `missing_executed_counterpart_identity:<arm>` / `counterpart_identity_mismatch:<arm>` / `missing_timing_evidence:<arm>` / `invalid_latency_mode:<arm>` / `latency_execution_mismatch:<arm>` / `latency_class_not_established:<arm>` / `timing_log_mismatch:<arm>` / `missing_capture_digest:<arm>` / `capture_replay_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
 | 4 | External stochasticity disclosed in both keys | `undisclosed_stochasticity:<arm>` |
 | 5 | Stateful controllers and stateful counterparts declare a well-formed fresh-state digest and present a matching reset/reseed receipt (exact receipt shape; digest fields plain digests; receipt snapshotted through base-class access so validation and hashing read the same stored values) | `undeclared_fresh_state_digest:<arm>` / `missing_reset_receipt:<arm>` / `reset_receipt_mismatch:<arm>` / `missing_counterpart_reset_receipt:<arm>` / `counterpart_reset_receipt_mismatch:<arm>` |
 | 6 | Pair keys identical, field by field (counterpart compared on code+config digests and mode, never label) | `counterpart_identity_mismatch`, `latency_mode_mismatch`, `observation_capability_mismatch`, or `pair_key_mismatch:<field>` — a changed counterpart version or timing class refuses the contrast outright |
@@ -725,6 +762,27 @@ bound by stored content); cycle topology bound by
 back-reference distance (graphs `a → b → a` and `x → y → y`
 carrying different identities, a walker branching on
 `G[0][0] is G` refused with step-14 speeds differing);
+shared-reference identity (graphs `[shared, shared]` and
+`[[], []]` carrying different identities, a walker
+branching on `graph[0] is graph[1]` refused with step-14
+speeds differing, the same aliased policy on both arms
+admitted); receipt lookup substitution (a receipt
+subclass whose stored key's hash changed after insertion
+with `__missing__` returning the expected digest refused
+as malformed with `__missing__` never invoked, stored
+pairs read through base-class items iteration);
+mapping-proxy traversal (a dict subclass `items()`
+override wrapped in `MappingProxyType` left uncalled by
+identity derivation, distinct stored values still
+distinguishing); live-callable identity (a factory
+consuming a mutated global into the live walker's
+closure on its live call and returning a clean walker
+later refused with step-14 speeds differing; an
+initialization mutation restored after step 14 and a
+mid-run mutate-and-restore both refused with the
+restored state in place; a genuinely stateful walker
+whose closure counter advances during its own
+invocations admitted);
 snapshot key discipline (a receipt storing a wrong digest
 under a plain key and the expected digest under a
 same-text subclass key with a different hash refused as

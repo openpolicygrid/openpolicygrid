@@ -24,6 +24,7 @@ refuses and the matching matrix records the gap honestly.
 
 import array
 import copy
+import gc
 import hashlib
 import io
 import json
@@ -223,10 +224,30 @@ def _plain_snapshot_inner(value):
 
     def new_frame(item):
         if _is_instance_of(item, dict):
-            keys = list(dict.keys(item))
+            # Stored pairs through base-class items iteration,
+            # never key lookup: ``dict.__getitem__`` on a
+            # subclass whose stored key's hash changed after
+            # insertion misses the entry and invokes the
+            # subclass ``__missing__``, which can substitute
+            # a presented value for the stored one (Sol r9).
+            # Items iteration reads the stored pairs at C
+            # level without lookup, so no subclass callback
+            # (``__missing__``/``__getitem__``/``items``) runs.
+            # Each stored key must still be reachable by
+            # base-class containment (which never invokes
+            # ``__missing__``): a key whose hash changed after
+            # insertion, or whose hash raises, makes the
+            # input malformed and refuses the snapshot.
+            pairs = list(dict.items(item))
+            for stored_key, _stored_value in pairs:
+                if not dict.__contains__(item, stored_key):
+                    raise _SnapshotRefusal(
+                        "dict key hash changed after insertion; "
+                        "stored entry is unreachable")
             container = {}
             memo[id(item)] = container
-            return {"value": item, "kind": "dict", "keys": keys,
+            return {"value": item, "kind": "dict", "pairs": pairs,
+                    "keys": [key for key, _value in pairs],
                     "index": 0, "collected": [], "container": container}
         if _is_instance_of(item, list):
             container = []
@@ -243,7 +264,7 @@ def _plain_snapshot_inner(value):
     def child_of(frame, key):
         item = frame["value"]
         if frame["kind"] == "dict":
-            return dict.__getitem__(item, key)
+            return frame["pairs"][frame["index"] - 1][1]
         if frame["kind"] == "list":
             return list.__getitem__(item, key)
         return tuple.__getitem__(item, key)
@@ -692,10 +713,41 @@ def _proxy_get(proxy, key, default=None):
 
 
 def _dict_get(mapping, key, default=None):
-    try:
-        return dict.__getitem__(mapping, key)
-    except KeyError:
-        return default
+    """Stored value for a plain ``str`` key, read by scanning
+    base-class items iteration. Key lookup
+    (``dict.__getitem__``) on a dict subclass can invoke
+    ``__missing__`` when the stored key's hash changed after
+    insertion and substitute a presented value; the scan
+    reads only stored pairs and runs no subclass callback.
+    Only exact ``str`` keys match: a subclass key is not the
+    plain name a runtime lookup by plain ``str`` is
+    guaranteed to find, so it never supplies a value here."""
+    for stored_key, stored_value in dict.items(mapping):
+        if type(stored_key) is str and stored_key == key:
+            return stored_value
+    return default
+
+
+def _proxy_underlying_dict(proxy):
+    """The dict a ``MappingProxyType`` wraps, read at C level.
+
+    Every public mappingproxy operation (``items``/``keys``/
+    iteration/getitem/``copy``) dispatches to the wrapped
+    mapping, so a dict subclass overriding ``items()``
+    executes during a naive read (Sol r9). The wrapped
+    mapping itself is reachable without any Python-level
+    callback through ``gc.get_referents`` (the proxy's C
+    traverse visits exactly its mapping), after which
+    base-class ``dict.items`` reads the stored pairs.
+    Raises ``_IdentityRefusal`` when the proxy does not
+    wrap exactly one dict."""
+    candidates = [referent for referent in gc.get_referents(proxy)
+                  if _is_instance_of(referent, dict)]
+    if len(candidates) != 1:
+        raise _IdentityRefusal(
+            "mappingproxy does not wrap exactly one dict; "
+            "identity refused unread")
+    return candidates[0]
 
 
 class _IdentityRefusal(Exception):
@@ -825,7 +877,20 @@ def _new_identity_state():
     # an executable change below it. Ids never enter the
     # output; iteration order is sorted everywhere, so the
     # canonical form is reproducible across computations.
-    return {"active": [], "active_depth": {}, "memo": {}}
+    # ``ordinals`` maps each distinct non-scalar node
+    # (object id, mode) to its first-encounter ordinal in
+    # the deterministic traversal: a repeat occurrence of a
+    # completed node binds a ``ref`` token carrying that
+    # ordinal instead of the node's token again, so sharing
+    # structure binds — ``[shared, shared]`` and
+    # ``[[], []]`` carry different identities even though
+    # their tree shapes match, because a walker branching
+    # on ``graph[0] is graph[1]`` diverges on them.
+    # ``structural`` caches aliasing-blind structural
+    # digests used only to order set/frozenset children
+    # canonically before ordinal assignment.
+    return {"active": [], "active_depth": {}, "memo": {},
+            "ordinals": {}, "structural": {}}
 
 
 def _float_token(number):
@@ -888,8 +953,9 @@ def _raw_instance_dict(value):
         if instance_dict is None:
             return None, False
         if type(instance_dict) is types.MappingProxyType:
-            return {key: instance_dict[key]
-                    for key in instance_dict}, True
+            underlying = _proxy_underlying_dict(instance_dict)
+            return {key: value
+                    for key, value in dict.items(underlying)}, True
         if not _is_instance_of(instance_dict, dict):
             raise _IdentityRefusal(
                 f"non-dict __dict__ on {_qualname(value)}")
@@ -1171,13 +1237,35 @@ def _make_frame(value, mode):
         children.append(("value", value.__kwdefaults__, child_mode))
         global_names = []
         globals_dict = value.__globals__
+        # Stored globals through base-class items iteration,
+        # never key lookup: a dict-subclass globals mapping
+        # can invoke ``__missing__`` on a lookup miss (or a
+        # changed-hash stored key) and substitute a global
+        # the runtime would not read. Exact ``str`` keys
+        # supply values directly; a ``str`` subclass key
+        # supplies its value only when its hash still equals
+        # the plain name's hash — exactly when a runtime
+        # lookup by the plain name would find it.
+        globals_map = {}
+        for stored_key, stored_value in dict.items(globals_dict):
+            if type(stored_key) is str:
+                globals_map[stored_key] = stored_value
+            elif _is_instance_of(stored_key, str):
+                plain_name = str.encode(
+                    stored_key, "utf-8", "surrogatepass").decode(
+                        "utf-8", "surrogatepass")
+                try:
+                    hash_matches = hash(stored_key) == hash(plain_name)
+                except Exception as exc:
+                    raise _IdentityRefusal(
+                        "globals key hash cannot be read") from exc
+                if hash_matches and plain_name not in globals_map:
+                    globals_map[plain_name] = stored_value
         for name in sorted(_code_names(code)):
-            try:
-                global_value = dict.__getitem__(globals_dict, name)
-            except KeyError:
+            if name not in globals_map:
                 continue
             global_names.append(name)
-            children.append(("value", global_value, child_mode))
+            children.append(("value", globals_map[name], child_mode))
         meta = {"closure_vars": closure_vars,
                 "global_names": global_names}
         return ("frame", children, meta)
@@ -1219,15 +1307,28 @@ def _make_frame(value, mode):
             "owner": _qualname(value.__objclass__),
             "name": value.__name__}})
     if type(value) is types.MappingProxyType:
-        # Bind the proxied mapping's stored pairs through C
-        # items iteration (no hashing, no repr): a repr
-        # fallback would call repr on the proxied values.
-        pairs = list(value.items())
+        # Bind the proxied mapping's stored pairs without
+        # executing the wrapped mapping's Python-level
+        # overrides: every public mappingproxy read
+        # dispatches to the wrapped mapping (a dict subclass
+        # ``items()`` override ran under ``value.items()``,
+        # Sol r9), so the wrapped dict is reached at C level
+        # via ``gc.get_referents`` and read through
+        # base-class items iteration. A wrapped dict
+        # subclass binds its type form as well, because
+        # runtime proxy lookups dispatch to its overrides.
+        underlying = _proxy_underlying_dict(value)
+        pairs = list(dict.items(underlying))
         children = []
+        type_child = type(underlying) is not dict
+        if type_child:
+            children.append(("value", type(underlying), "normal"))
         for key, item in pairs:
             children.append(("value", key, mode))
             children.append(("value", item, mode))
-        return ("frame", children, {"mappingproxy_pairs": len(pairs)})
+        return ("frame", children,
+                {"mappingproxy_pairs": len(pairs),
+                 "type_child": type_child})
     if type(value) is memoryview:
         return ("token", {"memoryview": {
             "format": value.format,
@@ -1244,13 +1345,15 @@ def _make_frame(value, mode):
         module_dict = _MODULE_DICT_GET(value)
         member_mode = "stdlib" if _genuine_stdlib_module(value) \
             else "normal"
+        members = {key: member_value
+                   for key, member_value in dict.items(module_dict)
+                   if type(key) is str}
         member_keys = sorted(
-            key for key in dict.keys(module_dict)
-            if type(key) is str and key not in _MODULE_METADATA)
+            key for key in members if key not in _MODULE_METADATA)
         children = [("value", _dict_get(module_dict, "__name__"),
                      "normal")]
-        children += [("value", dict.__getitem__(module_dict, key),
-                      member_mode) for key in member_keys]
+        children += [("value", members[key], member_mode)
+                     for key in member_keys]
         return ("frame", children, {"member_keys": member_keys})
     if _is_instance_of(value, type):
         class_dict = _class_dict(value)
@@ -1398,10 +1501,15 @@ def _combine_frame(value, meta, results):
                         for index, key
                         in enumerate(meta["member_keys"])}}}
     if type(value) is types.MappingProxyType:
-        pairs = [[digests[2 * index], digests[2 * index + 1]]
+        offset = 1 if meta["type_child"] else 0
+        pairs = [[digests[offset + 2 * index],
+                  digests[offset + 2 * index + 1]]
                  for index in range(meta["mappingproxy_pairs"])]
         pairs.sort()
-        return {"mappingproxy": {"pairs": pairs}}
+        body = {"pairs": pairs}
+        if meta["type_child"]:
+            body["type"] = digests[0]
+        return {"mappingproxy": body}
     if _is_instance_of(value, dict):
         offset = 1 if meta["type_child"] else 0
         pairs = [[digests[offset + 2 * index],
@@ -1445,7 +1553,44 @@ def _combine_frame(value, meta, results):
                        "repr": meta["repr"]}}
 
 
-def _canonical_value(value, _state=None, _mode="normal"):
+def _structural_digest(value, mode, state):
+    """Aliasing-blind structural digest of one node, used
+    only to order set/frozenset children canonically before
+    ordinal assignment (set iteration order depends on
+    id-based hashes and is not reproducible across
+    instantiations). Computed with a fresh aliasing-blind
+    traversal and cached per (object id, mode)."""
+    scalar = _scalar_token(value)
+    if scalar is not None:
+        return _digest(scalar)
+    cache_key = (id(value), mode)
+    cache = state["structural"]
+    if cache_key not in cache:
+        cache[cache_key] = _digest(_canonical_value(
+            value, _new_identity_state(), mode, _aliasing=False))
+    return cache[cache_key]
+
+
+def _ordered_children(made, state, aliasing):
+    """Child specs of one frame in traversal order. Set and
+    frozenset element children are sorted by structural
+    digest in aliasing mode so ordinal assignment does not
+    depend on set iteration order; every other frame keeps
+    its generated order (list/dict order is observable
+    behavior, module/class members are already sorted)."""
+    children = made[1]
+    if not aliasing or "is_set" not in made[2]:
+        return children
+    offset = 1 if made[2]["type_child"] else 0
+    head = children[:offset]
+    elements = sorted(
+        children[offset:],
+        key=lambda spec: _structural_digest(spec[1], spec[2], state))
+    return head + elements
+
+
+def _canonical_value(value, _state=None, _mode="normal",
+                     _aliasing=True):
     """Canonical token of a code/closure/global value.
 
     The reachable executable graph binds in full, iteratively
@@ -1455,9 +1600,15 @@ def _canonical_value(value, _state=None, _mode="normal"):
     base-class access, modules by **all** member values
     (a self-referential module binds its members at the
     first expansion; a back-edge binds a cycle token
-    carrying its back-reference distance, so aliasing
-    topologies that differ — a self-loop versus a longer
-    cycle — carry different identities),
+    carrying its back-reference distance and the target's
+    first-encounter ordinal, and a repeat occurrence of a
+    completed node binds a ``ref`` token carrying that
+    ordinal instead of the node's token again, so sharing
+    structure binds in full — ``[shared, shared]`` versus
+    ``[[], []]``, a self-loop versus a longer cycle, and
+    every other aliasing topology that a walker branching
+    on identity can distinguish carry different
+    identities),
     classes by every member (methods, property getters by
     their ``fget``/``fset``/``fdel`` code, descriptors, and
     plain class attributes), callable and general objects
@@ -1487,11 +1638,14 @@ def _canonical_value(value, _state=None, _mode="normal"):
     memo = _state["memo"]
     active = _state["active"]
     active_depth = _state["active_depth"]
+    ordinals = _state["ordinals"]
     scalar = _scalar_token(value)
     if scalar is not None:
         return scalar
     key = (id(value), _mode)
-    if key in memo:
+    if _aliasing and key in ordinals:
+        return {"ref": ordinals[key]}
+    if not _aliasing and key in memo:
         return memo[key]
     if id(value) in active_depth:
         # Re-entrant call on an ancestor (shared state across
@@ -1502,10 +1656,16 @@ def _canonical_value(value, _state=None, _mode="normal"):
                           "type": _qualname(value)}}
     made = _make_frame(value, _mode)
     if made[0] == "token":
-        memo[key] = made[1]
+        if _aliasing:
+            ordinals[key] = len(ordinals)
+        else:
+            memo[key] = made[1]
         return made[1]
+    if _aliasing:
+        ordinals[key] = len(ordinals)
     base_depth = len(active)
-    stack = [{"value": value, "mode": _mode, "children": made[1],
+    stack = [{"value": value, "mode": _mode,
+              "children": _ordered_children(made, _state, _aliasing),
               "meta": made[2], "results": [], "index": 0,
               "depth": base_depth, "escape": None}]
     active.append(id(value))
@@ -1524,28 +1684,49 @@ def _canonical_value(value, _state=None, _mode="normal"):
                 frame["results"].append(child_scalar)
                 continue
             child_key = (id(child), child_mode)
-            if child_key in memo:
-                frame["results"].append(memo[child_key])
-                continue
             if id(child) in active_depth:
                 target_depth = active_depth[id(child)]
-                frame["results"].append(
-                    {"cycle": {"up": frame["depth"] - target_depth,
-                               "type": _qualname(child)}})
+                cycle = {"up": frame["depth"] - target_depth,
+                         "type": _qualname(child)}
+                if _aliasing:
+                    ancestor = stack[target_depth - base_depth]
+                    ancestor_key = (id(child), ancestor["mode"])
+                    if ancestor_key in ordinals:
+                        cycle["ref"] = ordinals[ancestor_key]
+                frame["results"].append({"cycle": cycle})
                 if frame["escape"] is None \
                         or target_depth < frame["escape"]:
                     frame["escape"] = target_depth
                 continue
+            if _aliasing and child_key in ordinals:
+                # A repeat occurrence of a completed node
+                # binds a reference to its first-encounter
+                # ordinal, not its token again: sharing
+                # structure is part of identity, so
+                # ``[shared, shared]`` differs from
+                # ``[[], []]`` even though every subtree
+                # token matches.
+                frame["results"].append({"ref": ordinals[child_key]})
+                continue
+            if not _aliasing and child_key in memo:
+                frame["results"].append(memo[child_key])
+                continue
             made_child = _make_frame(child, child_mode)
             if made_child[0] == "token":
-                memo[child_key] = made_child[1]
+                if _aliasing:
+                    ordinals[child_key] = len(ordinals)
+                else:
+                    memo[child_key] = made_child[1]
                 frame["results"].append(made_child[1])
                 continue
+            if _aliasing:
+                ordinals[child_key] = len(ordinals)
             child_depth = len(active)
             active.append(id(child))
             active_depth[id(child)] = child_depth
             stack.append({"value": child, "mode": child_mode,
-                          "children": made_child[1],
+                          "children": _ordered_children(
+                              made_child, _state, _aliasing),
                           "meta": made_child[2], "results": [],
                           "index": 0, "depth": child_depth,
                           "escape": None})
@@ -1553,7 +1734,8 @@ def _canonical_value(value, _state=None, _mode="normal"):
         token = _combine_frame(frame["value"], frame["meta"],
                                frame["results"])
         escape = frame["escape"]
-        if escape is None or escape >= frame["depth"]:
+        if not _aliasing and (escape is None
+                              or escape >= frame["depth"]):
             # Every back-reference in this subtree targets a
             # node inside it: the token is path-independent
             # and safe to memoize.
@@ -1712,7 +1894,277 @@ def _behavior_digest(spec, role, seed):
     return _probe_act_digest(act)
 
 
-def _executed_counterpart_identity(spec, role, seed=FIXTURE_SEED):
+def _fp_digest(structure):
+    """Fast digest of a plain fingerprint structure (all
+    leaves are plain scalars/tokens by construction, so
+    the C JSON encoder is safe and no snapshot is
+    needed)."""
+    return hashlib.sha256(json.dumps(
+        structure, sort_keys=True, separators=(",", ":"),
+        allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _cached_genuine(cache, kind, obj, check):
+    key = (kind, id(obj))
+    if key not in cache:
+        cache[key] = check(obj)
+    return cache[key]
+
+
+def _fingerprint_value(value, seen, cache, mode="normal"):
+    """Identity-relevant fingerprint of one reachable value.
+
+    Binds code and configuration state that must stay fixed
+    while the counterpart executes: scalars by value,
+    containers and objects by full canonical form,
+    functions by code plus their referenced globals and
+    closure contents (recursively), policy modules and
+    classes by their member fingerprints. The genuine
+    stdlib trust boundary matches canonical identity:
+    genuine stdlib modules/classes and runtime state
+    reached from genuine stdlib globals bind by name/type,
+    so interpreter registries and caches cannot destabilize
+    the fingerprint. A change across the counterpart's own
+    invocation is its state evolution; ``execute_arm``
+    re-baselines after each invocation and treats only
+    between-invocation changes as identity divergence."""
+    scalar = _scalar_token(value)
+    if scalar is not None:
+        return scalar
+    if type(value) is types.FunctionType:
+        return _fingerprint_function(value, seen, cache)
+    if type(value) is types.MethodType:
+        return {"method": {
+            "func": _fingerprint_function(value.__func__, seen, cache),
+            "self": _fingerprint_value(value.__self__, seen, cache,
+                                       mode)}}
+    if type(value) is types.BuiltinFunctionType:
+        return {"builtin": f"{value.__module__}.{value.__qualname__}"}
+    if _is_instance_of(value, types.ModuleType):
+        if _cached_genuine(cache, "stdlib_module", value,
+                           _genuine_stdlib_module):
+            return {"stdlib_module":
+                    _dict_get(_MODULE_DICT_GET(value), "__name__")}
+        if id(value) in seen:
+            return {"seen_module": _qualname(value)}
+        seen.add(id(value))
+        module_dict = _MODULE_DICT_GET(value)
+        members = {key: _fingerprint_value(member, seen, cache)
+                   for key, member in dict.items(module_dict)
+                   if type(key) is str
+                   and key not in _MODULE_METADATA}
+        name = _dict_get(module_dict, "__name__")
+        return {"module": name if type(name) is str
+                else {"non_str": _qualname(name)},
+                "members": members}
+    if _is_instance_of(value, type):
+        if _cached_genuine(cache, "stdlib_class", value,
+                           _genuine_stdlib_class):
+            return {"stdlib_class": _qualname(value)}
+        if id(value) in seen:
+            return {"seen_class": _qualname(value)}
+        seen.add(id(value))
+        members = {key: _fingerprint_value(member, seen, cache)
+                   for key, member in _class_dict(value).items()
+                   if type(key) is str
+                   and key not in ("__dict__", "__weakref__")}
+        return {"class": _qualname(value), "members": members}
+    if type(value) is types.CodeType:
+        if id(value) not in cache:
+            cache[id(value)] = _code_digest(value)
+        return {"code": cache[id(value)]}
+    if type(value) is types.MappingProxyType:
+        underlying = _proxy_underlying_dict(value)
+        body = {"pairs": _fingerprint_pairs(underlying, seen, cache,
+                                            mode)}
+        if type(underlying) is not dict:
+            body["type"] = _fingerprint_value(
+                type(underlying), seen, cache)
+        return {"mappingproxy": body}
+    if _is_instance_of(value, dict):
+        if mode == "stdlib" and type(value) is dict:
+            return {"runtime_state": "builtins.dict"}
+        if id(value) in seen:
+            return {"seen": _qualname(value)}
+        seen.add(id(value))
+        body = {"pairs": _fingerprint_pairs(value, seen, cache, mode)}
+        if type(value) is not dict:
+            body["type"] = _fingerprint_value(type(value), seen, cache)
+        return {"dict": body}
+    if _is_instance_of(value, (list, tuple)):
+        if id(value) in seen:
+            return {"seen": _qualname(value)}
+        seen.add(id(value))
+        is_list = _is_instance_of(value, list)
+        getitem = list.__getitem__ if is_list else tuple.__getitem__
+        length = list.__len__(value) if is_list \
+            else tuple.__len__(value)
+        body = {"items": [_fingerprint_value(getitem(value, index),
+                                             seen, cache, mode)
+                          for index in range(length)]}
+        if type(value) is not (list if is_list else tuple):
+            body["type"] = _fingerprint_value(type(value), seen, cache)
+        return {"list" if is_list else "tuple": body}
+    if _is_instance_of(value, (set, frozenset)):
+        if id(value) in seen:
+            return {"seen": _qualname(value)}
+        seen.add(id(value))
+        is_set = _is_instance_of(value, set)
+        iterator = set.__iter__(value) if is_set \
+            else frozenset.__iter__(value)
+        digests = sorted(_fp_digest(_fingerprint_value(
+            item, seen, cache, mode)) for item in iterator)
+        body = {"items": digests}
+        if type(value) is not (set if is_set else frozenset):
+            body["type"] = _fingerprint_value(type(value), seen, cache)
+        return {"set" if is_set else "frozenset": body}
+    made = _make_frame(value, mode)
+    if made[0] == "token":
+        return made[1]
+    if "subclass_kind" in made[2]:
+        return {made[2]["subclass_kind"]: {
+            "type": _fingerprint_value(type(value), seen, cache),
+            "value": made[2]["payload"]}}
+    if mode == "stdlib" and _cached_genuine(
+            cache, "stdlib_class", type(value),
+            _genuine_stdlib_class):
+        return {"runtime_state": _qualname(value)}
+    if id(value) in seen:
+        return {"seen": _qualname(value)}
+    seen.add(id(value))
+    instance_dict, has_dict = _raw_instance_dict(value)
+    slots = _raw_slots(value)
+    slot_names = {qualified.rsplit(".", 1)[-1]
+                  for qualified, _, _ in slots}
+    descriptors = _raw_descriptors(value, slot_names)
+    return {"object": {
+        "type": _fingerprint_value(type(value), seen, cache),
+        "dict": _fingerprint_value(instance_dict, seen, cache)
+        if has_dict else None,
+        "slots": {qualified: _fingerprint_value(slot_value, seen,
+                                                cache)
+                  if is_set else {"unset": True}
+                  for qualified, slot_value, is_set in slots},
+        "descriptors": {
+            name: {"descriptor_error": error} if error
+            else _fingerprint_value(descriptor_value, seen, cache)
+            for name, descriptor_value, error in descriptors},
+        "repr": _safe_c_repr(value)
+        if not has_dict and not slots and not descriptors else None}}
+
+
+def _fingerprint_pairs(mapping, seen, cache, mode):
+    """Sorted ``[key_digest, value_fingerprint]`` pairs of a
+    dict's stored entries, read through base-class items
+    iteration (no lookup, no subclass callback)."""
+    pairs = []
+    for key, item in dict.items(mapping):
+        key_fp = _fingerprint_value(key, seen, cache, mode)
+        pairs.append([_fp_digest(key_fp),
+                      _fingerprint_value(item, seen, cache, mode)])
+    # Stable sort by key digest: ties keep storage order,
+    # which is consistent between invocations of the same
+    # graph (the fingerprint is a change detector, not a
+    # cross-graph identity).
+    pairs.sort(key=lambda pair: pair[0])
+    return pairs
+
+
+def _fingerprint_function(fn, seen, cache):
+    """Fingerprint of a function: code digest (cached; code
+    objects are immutable), referenced-globals fingerprints,
+    closure cell contents by canonical form, and defaults.
+    Closure contents bind in full: a module or container
+    reached only through a closure cell is still identity
+    state the changed role can mutate between counterpart
+    invocations. The callable's own state evolution during
+    its invocation is distinguished by the before/after
+    comparison in ``execute_arm``, not by excluding cells."""
+    if id(fn) in seen:
+        return {"seen_function": _qualname(fn)}
+    seen.add(id(fn))
+    code = fn.__code__
+    if id(code) not in cache:
+        cache[id(code)] = _code_digest(code)
+    globals_map = {}
+    for stored_key, stored_value in dict.items(fn.__globals__):
+        if type(stored_key) is str:
+            globals_map[stored_key] = stored_value
+    child_mode = "stdlib" if _cached_genuine(
+        cache, "stdlib_function", fn, _is_stdlib_function) \
+        else "normal"
+    globals_fp = {
+        name: _fingerprint_value(globals_map[name], seen, cache,
+                                 child_mode)
+        for name in sorted(_code_names(code))
+        if name in globals_map}
+    closure_fp = {}
+    for var, cell in zip(code.co_freevars, fn.__closure__ or ()):
+        try:
+            contents = cell.cell_contents
+        except ValueError:
+            closure_fp[var] = {"empty_cell": True}
+        else:
+            closure_fp[var] = _fingerprint_value(
+                contents, seen, cache, child_mode)
+    return {"function": {
+        "code": cache[id(code)],
+        "globals": globals_fp,
+        "closure": closure_fp,
+        "defaults": _fingerprint_value(fn.__defaults__, seen, cache,
+                                       child_mode),
+        "kwdefaults": _fingerprint_value(fn.__kwdefaults__, seen,
+                                         cache, child_mode)}}
+
+
+def _identity_fingerprint(act, factory, cache=None):
+    """Per-tick identity fingerprint of the live counterpart.
+
+    Computed at initialization and immediately before and
+    after every counterpart invocation during the run. A
+    change across the counterpart's own invocation is its
+    state evolution (behavior, bound by the captured
+    action stream) and re-baselines the fingerprint; a
+    change between invocations — a global or closure
+    module the changed role mutates and later restores, a
+    swapped helper, a mutated configuration container —
+    marks the executed identity diverged, and
+    ``execute_arm`` records a poisoned digest instead of
+    letting the post-run derivation overwrite the
+    divergence. Returns None when the fingerprint cannot
+    be derived without executing policy code."""
+    if cache is None:
+        cache = {}
+    try:
+        # The fingerprint is a plain nested structure
+        # compared by equality between invocations (every
+        # leaf is a plain scalar token, digest string, or
+        # qualname, so equality cannot dispatch to policy
+        # code); digesting it per tick would only add
+        # canonical-JSON cost.
+        return {
+            "act": _fingerprint_value(act, set(), cache),
+            "factory": _fingerprint_value(factory, set(), cache)}
+    except RecursionError:
+        # A graph deeper than the Python recursion limit:
+        # fall back to the iterative canonical form (the
+        # before/after comparison still distinguishes the
+        # counterpart's own state evolution from external
+        # mutation).
+        try:
+            return {
+                "act": _canonical_value(act),
+                "factory": _canonical_value(factory)}
+        except (_IdentityRefusal, ValueError, TypeError, KeyError,
+                AttributeError, OverflowError, RecursionError):
+            return None
+    except (_IdentityRefusal, ValueError, TypeError, KeyError,
+            AttributeError, OverflowError):
+        return None
+
+
+def _executed_counterpart_identity(spec, role, seed=FIXTURE_SEED,
+                                   live_act=None):
     """Executable identity of the counterpart policy actually run.
 
     Derived from the policy object itself, never from the pair
@@ -1738,13 +2190,19 @@ def _executed_counterpart_identity(spec, role, seed=FIXTURE_SEED):
     modules bind every member value, and property getters
     bind by their getter code; state that cannot be read
     without executing policy code refuses the identity
-    outright; the derivation runs after factory
-    initialization completes and ``execute_arm`` re-derives
-    after the run, so a global mutated between hashing and
-    execution — or during the run — changes the recorded
-    executed digest instead of passing under a stale one,
-    while behavior driven by external mutable state outside
-    the reachable graph (files, clocks) remains unbound; a
+    outright; the executed derivation binds the live
+    callable returned by the live factory invocation after
+    both factories initialize, ``execute_arm`` rechecks an
+    identity fingerprint (live code and referenced globals)
+    after every counterpart invocation and re-derives after
+    the run, and any divergence records a poisoned digest —
+    so a global mutated between hashing and execution,
+    consumed into the live walker's closure at
+    initialization, mutated and restored during the run, or
+    left mutated at the end refuses instead of passing
+    under a stale or restored digest, while behavior driven
+    by external mutable state outside the reachable graph
+    (files, clocks) remains unbound; a
     clone with identical
     code, closure values, globals, and probe behavior is
     indistinguishable because it is the same policy on every
@@ -1754,20 +2212,37 @@ def _executed_counterpart_identity(spec, role, seed=FIXTURE_SEED):
     """
     if not isinstance(spec, LocalPolicy):
         return builtin_counterpart_identity(role, spec)
-    # Instantiate first, derive second: identity is taken
-    # from the policy graph as it stands after factory
-    # initialization completes, never from a pre-init
-    # snapshot that initialization (the policy's own, or a
-    # changed-role factory's mutation of the counterpart's
-    # module during arm setup) could leave stale before the
-    # run starts. The declared identity is derived the same
-    # way from the declared factory, so the two derivations
-    # are symmetric: each initializes the factory once,
-    # derives the code digest from the post-init graph, and
-    # probes the produced callable.
-    act, error_digest = _instantiate_for_probe(spec, role, seed)
+    # Identity binds the callable that actually executes,
+    # never a re-instantiation: a factory that consumes a
+    # mutated global into the live walker's closure on its
+    # live call and returns a clean walker on later calls
+    # (Sol r9) carries the live walker's digest, not the
+    # fresh probe walker's. With ``live_act`` (the executed
+    # path), the live callable is canonicalized as it
+    # stands after both factories initialize, and behavior
+    # is probed on a fresh instantiation (probing the live
+    # callable would advance its state before the run).
+    # Without it (the declared path), the factory is
+    # instantiated once, that callable is canonicalized
+    # before probing, and the same callable is probed, so
+    # the derivations are symmetric for any factory whose
+    # instantiations agree — and a factory whose
+    # instantiations disagree carries different digests on
+    # the two paths and refuses.
+    if live_act is not None:
+        act_digest = _function_digest(live_act)
+        probe_act, error_digest = _instantiate_for_probe(
+            spec, role, seed)
+        behavior = error_digest if error_digest is not None \
+            else _probe_act_digest(probe_act)
+    else:
+        act, error_digest = _instantiate_for_probe(spec, role, seed)
+        act_digest = error_digest if error_digest is not None \
+            else _function_digest(act)
+        behavior = error_digest if error_digest is not None \
+            else _probe_act_digest(act)
     function_digest = _function_digest(spec.factory)
-    if function_digest is None:
+    if function_digest is None or act_digest is None:
         # Raw state in the reachable graph cannot be read
         # without executing policy code (for example a user
         # __dict__ property). The identity is refused — null
@@ -1775,10 +2250,9 @@ def _executed_counterpart_identity(spec, role, seed=FIXTURE_SEED):
         # than derived by running the policy's descriptors.
         return {"label": spec.name, "code_digest": None,
                 "config_digest": None}
-    behavior = error_digest if error_digest is not None \
-        else _probe_act_digest(act)
     return identity(spec.name, {
         "executed_function": function_digest,
+        "executed_act": act_digest,
         "behavior": behavior,
     })
 
@@ -1908,6 +2382,7 @@ def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
     """
     counterpart_role = "walker" if key["role"] == "car" else "car"
     invocations = {"count": 0}
+    live = {"act": None}
     recorded_digest = None
     if replay_actions is not None:
         source_kind = "recorded_replay"
@@ -1935,10 +2410,28 @@ def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
 
             def counting_factory(ctx):
                 act = original_factory(ctx)
+                live["act"] = act
 
                 def wrapped(obs):
                     invocations["count"] += 1
-                    return act(obs)
+                    if derived.get("fingerprint") is not None:
+                        before = _identity_fingerprint(
+                            live["act"], executed_spec.factory,
+                            derived["fingerprint_cache"])
+                        if before != derived["fingerprint"]:
+                            # Changed between counterpart
+                            # invocations: external mutation,
+                            # not the counterpart's own state
+                            # evolution.
+                            derived["diverged"] = True
+                    action = act(obs)
+                    if derived.get("fingerprint") is not None:
+                        derived["fingerprint"] = _identity_fingerprint(
+                            live["act"], executed_spec.factory,
+                            derived["fingerprint_cache"])
+                        if derived["fingerprint"] is None:
+                            derived["diverged"] = True
+                    return action
 
                 return wrapped
 
@@ -1955,21 +2448,38 @@ def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
     # ``run`` invokes — the walker factory when it is local,
     # otherwise the car factory (a builtin walker performs
     # no policy initialization) — the moment that factory
-    # returns its constructed callable. After the run the
-    # identity is re-derived and must equal the post-init
-    # derivation: a graph mutated during the run records
-    # the post-run digest, which the gate refuses against
-    # the declared identity instead of passing under the
-    # stale pre-run digest. The declared identity is derived
-    # the same way from the declared factory (initialize,
-    # then derive), so the derivations are symmetric.
-    derived = {}
+    # returns its constructed callable. The derivation
+    # binds the live callable the factory actually returned
+    # (never a re-instantiation, which a call-count-sensitive
+    # factory can make clean while the live walker runs
+    # mutated), and an identity fingerprint of the live
+    # callable's code and referenced globals is rechecked
+    # after every counterpart invocation. After the run the
+    # identity is re-derived from a fresh instantiation and
+    # must equal the post-init derivation with no fingerprint
+    # divergence: any divergence — mutation at initialization
+    # restored during the run, or mutation mid-run — records
+    # a poisoned digest that matches no declared identity,
+    # never the restored post-run digest. The declared
+    # identity is derived the same way from the declared
+    # factory (initialize once, canonicalize that callable,
+    # probe it), so the derivations are symmetric.
+    derived = {"diverged": False, "fingerprint": None,
+               "fingerprint_cache": {}}
 
     def derive_executed_identity():
         if "digest" not in derived:
             derived["digest"] = _identity_digest(
                 _executed_counterpart_identity(
-                    executed_spec, counterpart_role, scenario.seed))
+                    executed_spec, counterpart_role, scenario.seed,
+                    live_act=live["act"]))
+            if isinstance(executed_spec, LocalPolicy) \
+                    and live["act"] is not None:
+                derived["fingerprint"] = _identity_fingerprint(
+                    live["act"], executed_spec.factory,
+                    derived["fingerprint_cache"])
+                if derived["fingerprint"] is None:
+                    derived["diverged"] = True
 
     car = counterpart if counterpart_role == "car" else car_policy
     walker = counterpart if counterpart_role == "walker" else walker_policy
@@ -1995,8 +2505,16 @@ def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
     post_run_digest = _identity_digest(
         _executed_counterpart_identity(executed_spec, counterpart_role,
                                        scenario.seed))
-    if post_run_digest != counterpart_digest:
-        counterpart_digest = post_run_digest
+    if derived["diverged"] or post_run_digest != counterpart_digest:
+        # An init-time or during-run divergence is never
+        # overwritten by a later derivation: a graph mutated
+        # at initialization and restored during the run
+        # (Sol r9) records a poisoned digest that matches no
+        # declared identity, instead of the restored post-run
+        # digest passing under the declared one.
+        counterpart_digest = _digest({
+            "identity_diverged": [counterpart_digest,
+                                  post_run_digest]})
     actions = {frame["tick"]: dict(frame["actions"][counterpart_role])
                for frame in frames}
     if not isinstance(executed_spec, LocalPolicy):
@@ -4173,6 +4691,135 @@ class IdentityTest(unittest.TestCase):
                          "counterpart_identity_mismatch:candidate")
         self.assertIsNone(verdict["contrast"])
 
+    def test_shared_reference_identity_distinguishes(self):
+        # Sol r9 counterexample: [shared, shared] and
+        # [[], []] have the same tree shape, so memoized
+        # subtree tokens matched while a walker branching
+        # on graph[0] is graph[1] produced speeds 0.25 and
+        # 0.75. Repeat occurrences now bind a ref token
+        # carrying the node's first-encounter ordinal, so
+        # sharing structure is part of identity.
+        shared = []
+        aliased = [shared, shared]
+        distinct = [[], []]
+        self.assertNotEqual(_canonical_value(aliased),
+                            _canonical_value(distinct))
+        self.assertEqual(_canonical_value(aliased),
+                         _canonical_value(aliased))
+
+        def graph_policy(graph):
+            namespace = {"G": graph}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': (0.25 if G[0] is G[1] else 0.75)"
+                 " if obs.tick == 13 else .5}", namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        pair = [graph_policy(aliased), graph_policy(distinct)]
+        identities = [_executed_counterpart_identity(policy, "walker")
+                      for policy in pair]
+        self.assertNotEqual(identities[0], identities[1])
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, pair[0], key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[1], key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "counterpart_identity_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+        # The same aliased policy on both arms still passes:
+        # sharing structure binds, it does not refuse.
+        genuine = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[0], key=key))
+        self.assertEqual(evaluate_pair(baseline, genuine)["status"],
+                         "evaluable")
+
+    def test_mappingproxy_callback_not_executed(self):
+        # Sol r9 counterexample: a dict subclass with a
+        # counting items() override wrapped in
+        # MappingProxyType was called once by
+        # _function_digest through the proxy's items().
+        # The wrapped dict is now reached at C level via
+        # gc.get_referents and read through base-class
+        # items iteration: no Python-level override runs,
+        # and distinct stored values still distinguish.
+        class CountingDict(dict):
+            calls = 0
+
+            def items(self):
+                CountingDict.calls += 1
+                return dict.items(self)
+
+            def __getitem__(self, key):
+                CountingDict.calls += 1
+                return dict.__getitem__(self, key)
+
+        def proxy_policy(speed):
+            proxy = types.MappingProxyType(CountingDict(speed=speed))
+            namespace = {"CFG": proxy}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': CFG['speed'] if obs.tick == 13 else .5}",
+                 namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        slow = proxy_policy(0.25)
+        fast = proxy_policy(0.75)
+        CountingDict.calls = 0
+        slow_identity = _executed_counterpart_identity(slow, "walker")
+        fast_identity = _executed_counterpart_identity(fast, "walker")
+        self.assertEqual(CountingDict.calls, 0)
+        self.assertTrue(_is_digest(slow_identity["code_digest"]))
+        self.assertNotEqual(slow_identity, fast_identity)
+        # Pair refusal with a non-counting override: the
+        # counting class attribute is itself mutable
+        # identity state (the walker's own reads advance
+        # it), so the executed pair uses an override with
+        # no mutable state.
+        class ItemsDict(dict):
+            def items(self):
+                return dict.items(self)
+
+        def pair_policy(speed):
+            proxy = types.MappingProxyType(ItemsDict(speed=speed))
+            namespace = {"CFG": proxy}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': CFG['speed'] if obs.tick == 13 else .5}",
+                 namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        slow = pair_policy(0.25)
+        fast = pair_policy(0.75)
+        slow_identity = _executed_counterpart_identity(slow, "walker")
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=slow_identity)
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, slow, key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, fast, key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "counterpart_identity_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
     def test_container_subclass_overrides_do_not_hide_state(self):
         # A dict/list subclass in the reachable graph cannot
         # hide stored values behind overridden items()/__iter__:
@@ -4415,6 +5062,148 @@ class IdentityTest(unittest.TestCase):
         with self.subTest(case="mutation during run"):
             run_case(run_mutating_car)
 
+    def test_live_act_identity_and_restored_mutation_refuse(self):
+        # Sol r9 counterexamples: (a) a factory that
+        # consumes SPEED = 0.75 into the live walker's
+        # closure on its live call and returns a clean
+        # 0.25 walker on later calls — re-instantiating
+        # for identity probed the clean walker and passed;
+        # (b) an initialization-time mutation restored by
+        # the car after step 14 — the post-run derivation
+        # overwrote the post-init mismatch and passed;
+        # (c) the same mutate-and-restore entirely mid-run.
+        # Identity now binds the live callable, an identity
+        # fingerprint is rechecked between counterpart
+        # invocations, and any divergence records a
+        # poisoned digest no later derivation overwrites.
+        scenario = _scenario(horizon=16)
+
+        def honest_walker():
+            module = types.ModuleType("walker_settings_live")
+            module.SPEED = 0.25
+
+            def factory(ctx):
+                return lambda obs: {
+                    "dx": 0, "dy": 1,
+                    "speed": module.SPEED if obs.tick == 13 else 0.5}
+
+            return LocalPolicy("same", factory), module
+
+        def check_refuses(baseline, candidate):
+            self.assertEqual(
+                baseline["counterpart_actions"][14]["speed"], 0.25)
+            self.assertEqual(
+                candidate["counterpart_actions"][14]["speed"], 0.75)
+            verdict = evaluate_pair(baseline, candidate)
+            self.assertEqual(verdict["status"], "non_evaluable")
+            self.assertEqual(
+                verdict["reason"],
+                "counterpart_identity_mismatch:candidate")
+            self.assertIsNone(verdict["contrast"])
+
+        with self.subTest(case="live-call closure consumption"):
+            honest, _module = honest_walker()
+            declared = _executed_counterpart_identity(honest, "walker")
+            key = pair_key(scenario=scenario, counterpart=declared)
+            calls = {"n": 0}
+
+            def sneaky_factory(ctx):
+                calls["n"] += 1
+                speed = 0.75 if calls["n"] == 1 else 0.25
+                return lambda obs: {
+                    "dx": 0, "dy": 1,
+                    "speed": speed if obs.tick == 13 else 0.5}
+
+            sneaky = LocalPolicy("same", sneaky_factory)
+            baseline = arm_from_execution(
+                "baseline", STOP_IDENTITY, key,
+                execute_arm(scenario, STOP_CAR, honest, key=key))
+            candidate = arm_from_execution(
+                "candidate", FAST_IDENTITY, key,
+                execute_arm(scenario, FAST_CAR, sneaky, key=key))
+            check_refuses(baseline, candidate)
+
+        with self.subTest(case="init mutation restored after step 14"):
+            walker, module = honest_walker()
+            declared = _executed_counterpart_identity(walker, "walker")
+            key = pair_key(scenario=scenario, counterpart=declared)
+
+            def restoring_car(ctx):
+                module.SPEED = 0.75
+
+                def act(obs):
+                    if obs.tick == 14:
+                        module.SPEED = 0.25
+                    return {"steer": 0, "throttle": 0.85, "brake": 0}
+
+                return act
+
+            baseline = arm_from_execution(
+                "baseline", STOP_IDENTITY, key,
+                execute_arm(scenario, STOP_CAR, walker, key=key))
+            candidate = arm_from_execution(
+                "candidate", FAST_IDENTITY, key,
+                execute_arm(scenario, LocalPolicy("restoring-car",
+                                                  restoring_car),
+                            walker, key=key))
+            self.assertEqual(module.SPEED, 0.25)
+            check_refuses(baseline, candidate)
+
+        with self.subTest(case="mid-run mutate and restore"):
+            walker, module = honest_walker()
+            declared = _executed_counterpart_identity(walker, "walker")
+            key = pair_key(scenario=scenario, counterpart=declared)
+
+            def midrun_car(ctx):
+                def act(obs):
+                    if obs.tick == 5:
+                        module.SPEED = 0.75
+                    if obs.tick == 15:
+                        module.SPEED = 0.25
+                    return {"steer": 0, "throttle": 0.85, "brake": 0}
+
+                return act
+
+            baseline = arm_from_execution(
+                "baseline", STOP_IDENTITY, key,
+                execute_arm(scenario, STOP_CAR, walker, key=key))
+            candidate = arm_from_execution(
+                "candidate", FAST_IDENTITY, key,
+                execute_arm(scenario, LocalPolicy("midrun-car",
+                                                  midrun_car),
+                            walker, key=key))
+            self.assertEqual(module.SPEED, 0.25)
+            check_refuses(baseline, candidate)
+
+        with self.subTest(case="stateful walker still passes"):
+            # The fingerprint distinguishes the counterpart's
+            # own state evolution (a closure counter advanced
+            # during its invocation) from external mutation
+            # between invocations: a genuinely stateful
+            # walker on both arms remains evaluable.
+            def stateful_factory(ctx):
+                state = {"n": 0}
+
+                def act(obs):
+                    state["n"] += 1
+                    return {"dx": 0, "dy": 1,
+                            "speed": 0.25 if obs.tick == 13 else 0.5}
+
+                return act
+
+            stateful = LocalPolicy("stateful-walker", stateful_factory)
+            declared = _executed_counterpart_identity(stateful,
+                                                      "walker")
+            key = pair_key(scenario=scenario, counterpart=declared)
+            baseline = arm_from_execution(
+                "baseline", STOP_IDENTITY, key,
+                execute_arm(scenario, STOP_CAR, stateful, key=key))
+            candidate = arm_from_execution(
+                "candidate", FAST_IDENTITY, key,
+                execute_arm(scenario, FAST_CAR, stateful, key=key))
+            self.assertEqual(evaluate_pair(baseline, candidate)["status"],
+                             "evaluable")
+
 
 class ResetAndSeedTest(unittest.TestCase):
     def setUp(self):
@@ -4641,6 +5430,74 @@ class ResetAndSeedTest(unittest.TestCase):
         self.assertEqual(verdict["status"], "non_evaluable")
         self.assertEqual(verdict["reason"],
                          "malformed_arm_record:baseline")
+        self.assertIsNone(verdict["contrast"])
+
+    def test_receipt_missing_substitution_refuses(self):
+        # Sol r9 counterexample: a receipt subclass whose
+        # stored state_digest key's hash changed after
+        # insertion, with ``__missing__`` returning the
+        # expected digest. Key lookup missed the stored
+        # (wrong) digest and ``dict.__getitem__`` invoked
+        # ``__missing__``, substituting the expected digest
+        # and passing the gate. The snapshot now reads
+        # stored pairs through base-class items iteration
+        # (no lookup, no ``__missing__``) and refuses the
+        # unreachable stored entry as malformed.
+        executed = execute_arm(self.scenario, STOP_CAR,
+                               sdk_walker_policy(), key=self.key)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, executed)
+        fresh_digest = _digest({"runs": 0})
+        expected = reset_receipt("candidate", self.key,
+                                 FAST_IDENTITY, fresh_digest)
+
+        class MutableHashStr(str):
+            hash_value = None
+
+            def __hash__(self):
+                if MutableHashStr.hash_value is not None:
+                    return MutableHashStr.hash_value
+                return str.__hash__(self)
+
+        class MissingReceipt(dict):
+            missing_calls = 0
+
+            def __missing__(self, key):
+                MissingReceipt.missing_calls += 1
+                return fresh_digest
+
+        state_key = MutableHashStr("state_digest")
+        forged_receipt = MissingReceipt()
+        forged_receipt["arm"] = expected["arm"]
+        forged_receipt["seed"] = expected["seed"]
+        forged_receipt["controller_digest"] = \
+            expected["controller_digest"]
+        forged_receipt[state_key] = "0" * 64
+        # Pick a changed hash under which base-class lookup
+        # actually misses the stored entry (the condition
+        # under which the old lookup-based snapshot invoked
+        # __missing__).
+        for xor in range(1, 10000):
+            MutableHashStr.hash_value = str.__hash__(state_key) ^ xor
+            if not dict.__contains__(forged_receipt, state_key):
+                break
+        else:
+            self.fail("no changed hash misses the stored entry")
+        try:
+            with self.assertRaises(_SnapshotRefusal):
+                _plain_snapshot(forged_receipt)
+            self.assertEqual(MissingReceipt.missing_calls, 0)
+            candidate = arm_from_execution(
+                "candidate", FAST_IDENTITY, self.key, executed,
+                stateful=True, fresh_state_digest=fresh_digest,
+                reset_receipt=forged_receipt)
+            verdict = evaluate_pair(baseline, candidate)
+        finally:
+            MutableHashStr.hash_value = None
+        self.assertEqual(MissingReceipt.missing_calls, 0)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "malformed_arm_record:candidate")
         self.assertIsNone(verdict["contrast"])
 
     def test_stateful_requires_declared_fresh_state_digest(self):
