@@ -63,12 +63,14 @@ def _role_outcome(role, spec, horizon):
         if along < 0:
             drift = True
         max_progress = max(max_progress, along / length)
-        # Reach requires forward-progress evidence, not mere proximity: a
-        # stationary role whose target lies inside the reach radius of its
-        # start must not earn reach (stalling cannot earn joint success).
-        if first_reach is None and along > 0 \
-                and math.dist(pos, target) <= reach_radius \
-                and math.dist(pos, target) < length:
+        # Reach requires traversing the course, not mere proximity: the role
+        # must be within the reach radius of the target AND have covered at
+        # least half the start-to-target axis. The half-course floor binds
+        # only degenerate geometry (target inside the reach radius of the
+        # start), where stationarity or tiny jitter must not earn reach —
+        # stalling cannot earn joint success.
+        if first_reach is None and along >= length / 2 \
+                and math.dist(pos, target) <= reach_radius:
             first_reach = tick
     truncated = len(positions) < horizon + 1
     return {

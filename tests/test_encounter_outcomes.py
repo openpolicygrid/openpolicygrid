@@ -50,6 +50,10 @@ class GoldenTrials(unittest.TestCase):
         outcome = encounter_outcome(trial(moved, moved))
         self.assertTrue(outcome["joint_completion"])
         self.assertEqual(outcome["roles"]["car"]["first_reach_tick"], 1)
+        jitter = role([[0.0, 0.0]] + [[0.01, 0.0]] * 10, target=[0.4, 0.0])
+        outcome = encounter_outcome(trial(jitter, jitter))
+        self.assertFalse(outcome["joint_completion"])
+        self.assertFalse(outcome["roles"]["car"]["reached"])
 
     def test_one_finishes_is_not_joint(self):
         outcome = encounter_outcome(trial(role(walk(11)), role(walk(11, 0.0))))
