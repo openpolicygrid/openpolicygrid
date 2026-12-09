@@ -37,20 +37,32 @@ Before any outcome is viewed, two things are frozen and hashed
 - **Pairing manifest.** One pair per recording × changed role × counterpart,
   binding `baseline_id`, `candidate_id` (distinct identities), and
   `backend_class` (`kinematic` or `native`). Encounter rows that do not match
-  a frozen pair, or whose declared baseline/candidate identities differ from
-  the frozen pairing, are refused.
+  a frozen pair are refused, and a present arm outcome must carry its frozen
+  arm identity (`baseline_id` / `candidate_id`); a declared identity that
+  disagrees with the pairing is refused even when the arm itself is missing.
+- **Analysis settings.** The bootstrap seed and resample count and the
+  predeclared subgroup list are frozen in the manifest alongside the
+  partitions and pairing, so none of them can be chosen after seeing results;
+  analysis derives all three from the manifest and offers no override.
 
-Any outcome-shaped field (`outcome`, `joint_completion`, `result`, `metrics`,
-`difference`, …) in a freeze input is refused: the freeze precedes results by
-construction, not by promise. The manifest carries `manifest_sha256` over its
-canonical form; analysis recomputes the hash and rebuilds the manifest from
-its frozen inputs, so a partition or pairing changed after the freeze is
-detected and refused.
+Freeze inputs are **allowlisted**: any unrecognized field — including a
+nested outcome payload under an innocent key — refuses the freeze, so the
+freeze precedes results by construction, not by promise. The manifest
+carries `manifest_sha256` over its canonical form, and that digest must be
+**recorded independently before results exist** (outside the manifest
+itself). Analysis requires the operator to supply the recorded digest
+(`expected_manifest_sha256`; CLI `--manifest-sha256`) and refuses unless it
+matches the manifest, then recomputes the hash and rebuilds the manifest
+from its frozen inputs. A partition, pairing, seed, or subgroup list changed
+after the freeze and re-hashed therefore still fails: only the digest
+recorded before results establishes which design was frozen.
 
 ## One row per recording × changed role × counterpart
 
-Each stratum is one frozen pairing shape (changed role, counterpart,
-baseline, candidate, backend class). Within a stratum:
+Each stratum is one full frozen pairing shape — **partition × changed role ×
+counterpart × baseline × candidate × backend class** — so train, tune, and
+held-out recordings never jointly produce an estimate or an interval.
+Within a stratum:
 
 - Encounters are the observations; frames are not. An encounter row carries
   a `frame_count` for provenance, and frame counts never enter any weight.
@@ -76,26 +88,41 @@ sense (status `completed` or `timeout`). A removed arm is marked missing
 (`arm_missing:<arm>`), an abstained or interrupted arm is marked
 `arm_not_measurable:<arm>:<status>`, and a frozen pair with no encounter rows
 is missing with reason `no_encounters`. Missing pairs emit no contrast, are
-never scored as zero, and are never replaced. Every report carries the
-denominator block: encounters attempted/evaluable/missing, missing-arm counts
-per arm, and **abstained, interrupted, and unknown-contact trial counts** —
-losses and unknown contact stay visible next to every rate (T18 rule), and a
-missing pair never drags an estimate toward zero because it contributes no
+never scored as zero, and are never replaced. Every rate-bearing summary —
+primary strata, subgroup groups, control strata, and each per-recording
+rate — carries the denominator block for its own frozen population: pairs
+attempted/evaluable/missing including `pairs_no_encounters` (a frozen pair
+with no encounter rows stays visible instead of vanishing from subgroup and
+control summaries), encounters attempted/evaluable/missing, missing-arm
+counts per arm, and **abstained, interrupted, and unknown-contact trial
+counts**. Per-recording rows list every attempted recording, with null
+rates and full counts when none of its encounters is evaluable. Losses and
+unknown contact stay visible next to every rate (T18 rule), and a missing
+pair never drags an estimate toward zero because it contributes no
 difference at all.
 
 ## Intervals: resample clusters, or stay descriptive
 
 If an interval is estimated, it is a percentile cluster bootstrap that
-resamples independent recording/participant clusters with replacement —
-never individual ticks — under a disclosed fixed seed recorded in the report
-(`bootstrap_seed`, default 20261208; `bootstrap_resamples`, default 2000).
-Clusters are participants when `participant_id` is declared (recordings of
-one participant are averaged within the cluster first), otherwise recordings.
-A small pilot yields descriptive values instead of confident intervals:
-below 10 evaluable recordings (the protocol's ≥10 gate), the interval is
-`null` with status `descriptive_only_small_pilot`, and only raw pairs and
-recording means are reported. No power, significance, or equivalence claim
-is made in either regime.
+resamples whole independent recording/participant clusters with replacement —
+never individual ticks — under the seed and resample count frozen in the
+manifest (`bootstrap_seed`, default 20261208; `bootstrap_resamples`,
+default 2000). Each draw divides the sum of its sampled recording means by
+its sampled recording count (repeats included), so the bootstrap targets
+the same recording-weighted mean the report displays even when participant
+clusters differ in size: with nine `+1` recordings from one participant and
+one `0` from another, a draw containing both participants computes 0.9, not
+the 0.5 an unweighted mean of cluster means would give. Clusters are
+participants when `participant_id` is declared, otherwise recordings, under
+distinct namespaces (`participant:<id>` vs `recording:<id>`) so a
+participant named like a recording can never merge with its fallback
+cluster. A small pilot yields descriptive values instead of confident
+intervals: below 10 evaluable recordings in the stratum (the protocol's
+≥10 gate; exactly 10 enters the bootstrap when at least two clusters
+exist), the interval is `null` with status
+`descriptive_only_small_pilot`, and only raw pairs and recording means are
+reported. No power, significance, or equivalence claim is made in either
+regime.
 
 ## Strata, controls, and what is never computed
 
@@ -109,43 +136,66 @@ is made in either regime.
 - **Descriptive control baselines.** `stopped`, `simple_yielding`, and
   `scripted_non_yield` may be declared as control baselines in the frozen
   manifest. Their baseline-arm joint-completion rates are reported
-  descriptively, in manifest-declared order, with their own denominators.
-  Controls are context, not a ranking.
+  descriptively, in manifest-declared order, **per full frozen stratum** —
+  controls never combine roles, backends, or partitions into one rate — and
+  averaged within each recording first, then across recordings, so
+  encounters never weight a control rate directly. Each control stratum
+  carries its own denominators, built from frozen pairs so a control pair
+  with no encounters stays counted. Controls are context, not a ranking.
 - **No unpaired leaderboard.** No ranking across controllers, counterparts,
   or studies is computed; the report states this explicitly.
 - **No post-hoc subgroups as pre-registered.** Subgroup summaries are
-  produced only for fields predeclared in the frozen manifest
+  derived from the fields predeclared in the frozen manifest
   (`changed_role`, `counterpart_id`, `backend_class`, `partition`) and are
-  labelled `pre_registered_in_frozen_manifest`. Requesting any other
-  subgroup is refused; a pattern noticed outside the frozen design is
-  exploratory and needs a new pre-registration.
+  labelled `pre_registered_in_frozen_manifest`; analysis offers no
+  subgroup selection of its own. Each subgroup group is confined to one
+  full frozen stratum (partition included), so the same field value in two
+  strata yields two groups and a `partition` subgroup can never average a
+  car/kinematic contrast with a walker/native one into a pooled number
+  while `pooled_estimate` stays `null`. A pattern noticed outside the
+  frozen design is exploratory and needs a new pre-registration.
 
 ## Second-operator recomputation
 
 Every report embeds `manifest_sha256` and `encounters_sha256` over its exact
-inputs. `verify_report(manifest, encounters, report)` re-derives every
-denominator and contrast from those hashed inputs and requires an exact
-match with the displayed report, so a second operator can recompute every
-number from the hashed inputs alone. A tampered report, a changed partition,
-or altered encounter rows all fail verification.
+inputs. `verify_report(manifest, encounters, report,
+expected_manifest_sha256=...)` re-derives every denominator and contrast
+from those hashed inputs under the independently recorded manifest digest
+— bootstrap settings and subgroups come from the frozen manifest, never
+from the report under check — and requires a canonical-JSON,
+type-sensitive match with the displayed report (a report `true` replaced
+by `1` fails), so a second operator can recompute every number from the
+hashed inputs and the recorded digest alone. A tampered report, a changed
+or re-hashed partition or pairing, altered encounter rows, or a substituted
+seed all fail verification.
 
 ## Verification
 
 `python3 -m unittest discover -s tests -p test_crosswalk_cohort.py` covers:
 duplicate recording rejection (same id; same trace digest under a new id);
-outcome fields refused at freeze; tampered manifest refusal; held-out tuning
-refusal; within-recording averaging preventing domination by a
-many-encounter recording; frame-count variation leaving estimates unchanged;
-removed arm marked missing (never zero, estimate unaffected); pair with no
-encounters marked missing; abstained/interrupted/unknown-contact denominators
-preserved; unfrozen pairing and duplicate encounter refusal; reversed changed
-role producing separate unpooled strata; native/kinematic separation and
-same-class contact differences; descriptive controls in declared order with
-no ranking; post-hoc subgroup refusal vs predeclared subgroup reporting;
-small-pilot descriptive-only intervals; deterministic cluster-bootstrap
-intervals under a fixed seed, resampling participant clusters rather than
-recordings when participants are declared; second-operator recomputation
-including tamper detection; and the freeze/analyze CLI round-trip.
+freeze allowlist refusal (outcome fields and nested outcome payloads under
+unrecognized keys); tampered and re-hashed manifest refusal against the
+independently recorded digest; analysis refusing to run without that
+digest; held-out tuning refusal; frozen bootstrap seed/resamples and
+subgroup list (no analysis-time override); present outcomes requiring their
+frozen arm identities; within-recording averaging preventing domination by
+a many-encounter recording; frame-count variation leaving estimates
+unchanged; removed arm marked missing (never zero, estimate unaffected);
+pair with no encounters marked missing and still counted in subgroup and
+control denominators; per-recording rates carrying missing-arm,
+abstention, interruption, and unknown-contact counts; unfrozen pairing and
+duplicate encounter refusal; reversed changed role and mixed partitions
+producing separate unpooled strata (five train plus five held-out
+recordings never jointly produce an interval); native/kinematic separation
+and same-class contact differences; descriptive controls in declared order,
+per stratum and recording-weighted, with no ranking; partition subgroups
+never pooling across strata; small-pilot descriptive-only intervals at 9
+recordings vs a bootstrap interval at exactly 10; deterministic
+cluster-bootstrap intervals under the frozen seed targeting the
+recording-weighted mean under unequal participant clusters, with
+namespaced cluster ids preventing accidental merges; type-sensitive
+second-operator recomputation including `true`→`1` tamper detection; and
+the freeze/analyze CLI round-trip with `--manifest-sha256`.
 
 ## Known gaps and out of scope
 

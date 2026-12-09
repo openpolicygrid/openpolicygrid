@@ -62,14 +62,37 @@ def outcome(joint, status="completed", contact_class="kinematic_overlap",
 
 
 def encounter(rid, eid, baseline, candidate, role="car",
-              counterpart="walker-w", frames=100):
+              counterpart="walker-w", frames=100, baseline_id="stopped",
+              candidate_id="candidate-b"):
+    # Present outcomes must carry the frozen arm identities.
     return {"recording_id": rid, "encounter_id": eid, "changed_role": role,
             "counterpart_id": counterpart, "frame_count": frames,
-            "baseline": baseline, "candidate": candidate}
+            "baseline": baseline, "candidate": candidate,
+            "baseline_id": baseline_id, "candidate_id": candidate_id}
 
 
 def manifest_for(recordings, pairs, **kwargs):
     return cohort.freeze_manifest(recordings, pairs, **kwargs)
+
+
+def analyze(manifest, rows):
+    """Analysis anchored to the manifest's independently recorded digest
+    (in these fixtures, the digest returned at freeze time)."""
+    return cohort.analyze_cohort(
+        manifest, rows,
+        expected_manifest_sha256=manifest["manifest_sha256"])
+
+
+def verify(manifest, rows, report):
+    return cohort.verify_report(
+        manifest, rows, report,
+        expected_manifest_sha256=manifest["manifest_sha256"])
+
+
+def tuning(manifest, recording_ids):
+    return cohort.check_tuning_allowed(
+        manifest, recording_ids,
+        expected_manifest_sha256=manifest["manifest_sha256"])
 
 
 class FreezeRules(unittest.TestCase):
@@ -99,7 +122,7 @@ class FreezeRules(unittest.TestCase):
         tampered = copy.deepcopy(manifest)
         tampered["recordings"][0]["partition"] = "train"
         with self.assertRaises(ValueError):
-            cohort.analyze_cohort(tampered, [])
+            analyze(tampered, [])
 
     def test_partitions_frozen_and_held_out_not_tuning_eligible(self):
         manifest = manifest_for(
@@ -107,9 +130,9 @@ class FreezeRules(unittest.TestCase):
              recording("r3", "held_out")],
             [pair("r1"), pair("r2"), pair("r3")])
         self.assertEqual(manifest["partitions"]["held_out"], ["r3"])
-        self.assertTrue(cohort.check_tuning_allowed(manifest, ["r1", "r2"]))
+        self.assertTrue(tuning(manifest, ["r1", "r2"]))
         with self.assertRaises(ValueError):
-            cohort.check_tuning_allowed(manifest, ["r3"])
+            tuning(manifest, ["r3"])
 
     def test_duplicate_pair_and_unknown_recording_rejected(self):
         with self.assertRaises(ValueError):
@@ -135,7 +158,7 @@ class EncounterWeighting(unittest.TestCase):
         rows = [encounter("r1", f"e{i}", outcome(False), outcome(True))
                 for i in range(10)]
         rows.append(encounter("r2", "e0", outcome(True), outcome(False)))
-        report = cohort.analyze_cohort(self.manifest, rows)
+        report = analyze(self.manifest, rows)
         stratum = report["strata"][0]
         self.assertEqual(
             stratum["estimate"]["mean_difference_recording_weighted"], 0.0)
@@ -152,15 +175,15 @@ class EncounterWeighting(unittest.TestCase):
                             frames=100000),
                   encounter("r2", "e0", outcome(True), outcome(False),
                             frames=3)]
-        est_a = cohort.analyze_cohort(self.manifest, rows_a)["strata"][0]
-        est_b = cohort.analyze_cohort(self.manifest, rows_b)["strata"][0]
+        est_a = analyze(self.manifest, rows_a)["strata"][0]
+        est_b = analyze(self.manifest, rows_b)["strata"][0]
         self.assertEqual(est_a["estimate"], est_b["estimate"])
         self.assertEqual(est_a["recording_means"][0]["total_frames"], 10)
         self.assertEqual(est_b["recording_means"][0]["total_frames"], 100000)
 
     def test_raw_outcomes_and_differences_reported(self):
         rows = [encounter("r1", "e0", outcome(False), outcome(True))]
-        report = cohort.analyze_cohort(self.manifest, rows)
+        report = analyze(self.manifest, rows)
         raw = report["strata"][0]["raw_pairs"][0]
         self.assertFalse(raw["baseline_joint_completion"])
         self.assertTrue(raw["candidate_joint_completion"])
@@ -177,7 +200,7 @@ class MissingAndDenominators(unittest.TestCase):
     def test_removed_arm_marked_missing_never_zero(self):
         rows = [encounter("r1", "e0", outcome(True), None),
                 encounter("r2", "e0", outcome(False), outcome(True))]
-        report = cohort.analyze_cohort(self.manifest, rows)
+        report = analyze(self.manifest, rows)
         self.assertEqual(report["pairs_evaluable"], 1)
         self.assertEqual(report["pairs_missing"], 1)
         missing = report["missing_pairs"]
@@ -194,7 +217,7 @@ class MissingAndDenominators(unittest.TestCase):
 
     def test_pair_with_no_encounters_is_missing(self):
         rows = [encounter("r2", "e0", outcome(False), outcome(True))]
-        report = cohort.analyze_cohort(self.manifest, rows)
+        report = analyze(self.manifest, rows)
         self.assertEqual(report["pairs_missing"], 1)
         self.assertEqual(report["missing_pairs"][0]["reason"],
                          "no_encounters")
@@ -209,7 +232,7 @@ class MissingAndDenominators(unittest.TestCase):
                       outcome(True, contact_class="unknown"),
                       outcome(True, contact_class="unknown")),
         ]
-        report = cohort.analyze_cohort(self.manifest, rows)
+        report = analyze(self.manifest, rows)
         denoms = report["denominators"]
         self.assertEqual(denoms["encounters_attempted"], 3)
         self.assertEqual(denoms["encounters_evaluable"], 1)
@@ -221,20 +244,20 @@ class MissingAndDenominators(unittest.TestCase):
 
     def test_unfrozen_pairing_and_duplicate_encounter_rejected(self):
         with self.assertRaises(ValueError):
-            cohort.analyze_cohort(
+            analyze(
                 self.manifest,
                 [encounter("r1", "e0", outcome(True), outcome(True),
                            counterpart="other-w")])
         rows = [encounter("r1", "e0", outcome(True), outcome(True)),
                 encounter("r1", "e0", outcome(True), outcome(True))]
         with self.assertRaises(ValueError):
-            cohort.analyze_cohort(self.manifest, rows)
+            analyze(self.manifest, rows)
 
     def test_pairing_identity_mismatch_rejected(self):
         row = encounter("r1", "e0", outcome(True), outcome(True))
         row["candidate_id"] = "someone-else"
         with self.assertRaises(ValueError):
-            cohort.analyze_cohort(self.manifest, [row])
+            analyze(self.manifest, [row])
 
 
 class StrataAndScope(unittest.TestCase):
@@ -246,7 +269,7 @@ class StrataAndScope(unittest.TestCase):
         rows = [encounter("r1", "e0", outcome(False), outcome(True)),
                 encounter("r2", "e0", outcome(True), outcome(False),
                           role="walker", counterpart="car-c")]
-        report = cohort.analyze_cohort(manifest, rows)
+        report = analyze(manifest, rows)
         self.assertEqual(len(report["strata"]), 2)
         roles = {s["changed_role"] for s in report["strata"]}
         self.assertEqual(roles, {"car", "walker"})
@@ -267,7 +290,7 @@ class StrataAndScope(unittest.TestCase):
                       outcome(False, contact_class="native_sensor"),
                       outcome(True, contact_class="native_sensor")),
         ]
-        report = cohort.analyze_cohort(manifest, rows)
+        report = analyze(manifest, rows)
         backends = {s["backend_class"] for s in report["strata"]}
         self.assertEqual(backends, {"kinematic", "native"})
         self.assertIsNone(report["pooled_estimate"])
@@ -279,7 +302,7 @@ class StrataAndScope(unittest.TestCase):
                           outcome(True, contact_class="native_sensor",
                                   episodes=2),
                           outcome(True, episodes=0))]
-        report = cohort.analyze_cohort(manifest, rows)
+        report = analyze(manifest, rows)
         raw = report["strata"][0]["raw_pairs"][0]
         self.assertIsNone(raw["contact_episodes_difference"])
 
@@ -289,29 +312,37 @@ class StrataAndScope(unittest.TestCase):
             [pair("r1", baseline="scripted_non_yield"),
              pair("r2", baseline="stopped")],
             controls=["stopped", "scripted_non_yield"])
-        rows = [encounter("r1", "e0", outcome(True), outcome(True)),
+        rows = [encounter("r1", "e0", outcome(True), outcome(True),
+                          baseline_id="scripted_non_yield"),
                 encounter("r2", "e0", outcome(False), outcome(True))]
-        report = cohort.analyze_cohort(manifest, rows)
+        report = analyze(manifest, rows)
         # Declared order preserved even though scripted_non_yield's rate
         # is higher: no leaderboard ordering.
         self.assertEqual([c["control_id"] for c in report["controls"]],
                          ["stopped", "scripted_non_yield"])
-        self.assertEqual(report["controls"][0]["joint_completion_rate"], 0.0)
-        self.assertEqual(report["controls"][1]["joint_completion_rate"], 1.0)
+        stopped = report["controls"][0]["strata"][0]
+        scripted = report["controls"][1]["strata"][0]
+        self.assertEqual(
+            stopped["joint_completion_rate_recording_weighted"], 0.0)
+        self.assertEqual(
+            scripted["joint_completion_rate_recording_weighted"], 1.0)
         self.assertIn("not_computed", report["ranking"])
 
-    def test_posthoc_subgroup_refused_predeclared_allowed(self):
-        manifest = manifest_for([recording("r1")], [pair("r1")],
-                                subgroups=["partition"])
+    def test_subgroups_derived_from_frozen_manifest(self):
+        # The subgroup list is frozen at freeze time and derived at analysis:
+        # there is no analysis-time subgroup selection to abuse post-hoc.
         rows = [encounter("r1", "e0", outcome(False), outcome(True))]
-        with self.assertRaises(ValueError):
-            cohort.analyze_cohort(manifest, rows, subgroups=["changed_role"])
-        report = cohort.analyze_cohort(manifest, rows,
-                                       subgroups=["partition"])
+        declared = manifest_for([recording("r1")], [pair("r1")],
+                                subgroups=["partition"])
+        report = analyze(declared, rows)
+        self.assertEqual([s["field"] for s in report["subgroups"]],
+                         ["partition"])
         self.assertEqual(report["subgroups"][0]["registration"],
                          "pre_registered_in_frozen_manifest")
         self.assertEqual(
             report["subgroups"][0]["groups"][0]["value"], "held_out")
+        undeclared = manifest_for([recording("r1")], [pair("r1")])
+        self.assertEqual(analyze(undeclared, rows)["subgroups"], [])
 
 
 class Intervals(unittest.TestCase):
@@ -329,7 +360,7 @@ class Intervals(unittest.TestCase):
 
     def test_small_pilot_descriptive_no_interval(self):
         manifest, rows = self._cohort(3)
-        report = cohort.analyze_cohort(manifest, rows)
+        report = analyze(manifest, rows)
         estimate = report["strata"][0]["estimate"]
         self.assertIsNone(estimate["interval"])
         self.assertIn("descriptive_only_small_pilot",
@@ -337,9 +368,21 @@ class Intervals(unittest.TestCase):
         self.assertEqual(len(report["strata"][0]["raw_pairs"]), 3)
 
     def test_cluster_bootstrap_interval_deterministic_fixed_seed(self):
-        manifest, rows = self._cohort(12)
-        first = cohort.analyze_cohort(manifest, rows, bootstrap_seed=777)
-        second = cohort.analyze_cohort(manifest, rows, bootstrap_seed=777)
+        # Seed and resample count are frozen in the manifest, not chosen at
+        # analysis time.
+        recordings, pairs, rows = [], [], []
+        for i in range(12):
+            rid = f"r{i}"
+            recordings.append(recording(rid))
+            pairs.append(pair(rid))
+            rows.append(encounter(rid, "e0", outcome(False),
+                                  outcome(i % 2 == 0)))
+        manifest = manifest_for(recordings, pairs, bootstrap_seed=777,
+                                bootstrap_resamples=500)
+        first = analyze(manifest, rows)
+        second = analyze(manifest, rows)
+        self.assertEqual(first["bootstrap_seed"], 777)
+        self.assertEqual(first["bootstrap_resamples"], 500)
         interval = first["strata"][0]["estimate"]["interval"]
         self.assertEqual(interval,
                          second["strata"][0]["estimate"]["interval"])
@@ -353,7 +396,7 @@ class Intervals(unittest.TestCase):
         # 12 recordings but only 6 participants: clusters = 6.
         participants = [f"p{i // 2}" for i in range(12)]
         manifest, rows = self._cohort(12, participants)
-        report = cohort.analyze_cohort(manifest, rows)
+        report = analyze(manifest, rows)
         interval = report["strata"][0]["estimate"]["interval"]
         self.assertEqual(interval["n_clusters"], 6)
 
@@ -364,20 +407,20 @@ class RecomputeAndCli(unittest.TestCase):
                                 [pair("r1"), pair("r2")])
         rows = [encounter("r1", "e0", outcome(False), outcome(True)),
                 encounter("r2", "e0", outcome(True), None)]
-        report = cohort.analyze_cohort(manifest, rows)
-        self.assertTrue(cohort.verify_report(manifest, rows, report))
+        report = analyze(manifest, rows)
+        self.assertTrue(verify(manifest, rows, report))
         tampered = copy.deepcopy(report)
         tampered["pairs_evaluable"] = 2
         with self.assertRaises(ValueError):
-            cohort.verify_report(manifest, rows, tampered)
+            verify(manifest, rows, tampered)
         changed_rows = copy.deepcopy(rows)
         changed_rows[0]["frame_count"] = 999
         with self.assertRaises(ValueError):
-            cohort.verify_report(manifest, changed_rows, report)
+            verify(manifest, changed_rows, report)
 
     def test_report_is_json_serializable_and_scoped(self):
         manifest = manifest_for([recording("r1")], [pair("r1")])
-        report = cohort.analyze_cohort(
+        report = analyze(
             manifest, [encounter("r1", "e0", outcome(True), outcome(True))])
         json.dumps(report, allow_nan=False)
         self.assertIn("no T03 protocol outcome run", report["scope"])
@@ -399,15 +442,304 @@ class RecomputeAndCli(unittest.TestCase):
                 cohort.main(["freeze", str(tmp / "recordings.json"),
                              str(tmp / "pairs.json")])
             (tmp / "manifest.json").write_text(out.getvalue())
+            digest = json.loads(out.getvalue())["manifest_sha256"]
             out = io.StringIO()
             with redirect_stdout(out):
                 cohort.main(["analyze", str(tmp / "manifest.json"),
-                             str(tmp / "encounters.json")])
+                             str(tmp / "encounters.json"),
+                             "--manifest-sha256", digest])
             report = json.loads(out.getvalue())
             self.assertEqual(report["pairs_evaluable"], 1)
             self.assertEqual(
                 report["strata"][0]["estimate"]
                 ["mean_difference_recording_weighted"], 1.0)
+
+
+class FrozenDesignVerification(unittest.TestCase):
+    """Sol T19 blocker 4: verification must establish the frozen design."""
+
+    def test_rehashed_tamper_refused_by_independent_digest(self):
+        manifest = manifest_for([recording("r1")], [pair("r1")])
+        tampered = copy.deepcopy(manifest)
+        tampered["recordings"][0]["partition"] = "train"
+        tampered["pairs"][0]["partition"] = "train"
+        tampered["partitions"] = {"train": ["r1"], "tune": [],
+                                  "held_out": []}
+        tampered["recordings"][0]["tuning_eligible"] = True
+        body = {k: v for k, v in tampered.items()
+                if k != "manifest_sha256"}
+        tampered["manifest_sha256"] = cohort._digest(body)
+        # The tampered manifest is internally self-consistent, but it is
+        # not the design whose digest was recorded before results.
+        with self.assertRaises(ValueError):
+            cohort.analyze_cohort(
+                tampered, [],
+                expected_manifest_sha256=manifest["manifest_sha256"])
+
+    def test_analysis_requires_the_recorded_digest(self):
+        manifest = manifest_for([recording("r1")], [pair("r1")])
+        with self.assertRaises(TypeError):
+            cohort.analyze_cohort(manifest, [])
+        with self.assertRaises(ValueError):
+            cohort.analyze_cohort(manifest, [],
+                                  expected_manifest_sha256="0" * 64)
+
+    def test_freeze_allowlist_rejects_nested_outcome_payloads(self):
+        bad = recording("r1")
+        bad["notes"] = {"joint_completion": True}
+        with self.assertRaises(ValueError):
+            manifest_for([bad], [pair("r1")])
+        bad_pair = pair("r1")
+        bad_pair["extra"] = {"result": 1}
+        with self.assertRaises(ValueError):
+            manifest_for([recording("r1")], [bad_pair])
+        manifest = manifest_for([recording("r1")], [pair("r1")])
+        smuggled = copy.deepcopy(manifest)
+        smuggled["surprise"] = {"joint_completion": True}
+        body = {k: v for k, v in smuggled.items()
+                if k != "manifest_sha256"}
+        smuggled["manifest_sha256"] = cohort._digest(body)
+        with self.assertRaises(ValueError):
+            cohort.analyze_cohort(
+                smuggled, [],
+                expected_manifest_sha256=smuggled["manifest_sha256"])
+
+    def test_present_outcome_requires_frozen_arm_identity(self):
+        manifest = manifest_for([recording("r1")], [pair("r1")])
+        row = encounter("r1", "e0", outcome(True), outcome(True))
+        del row["baseline_id"]
+        with self.assertRaises(ValueError):
+            analyze(manifest, [row])
+        # A missing arm needs no identity; it stays missing, never zero.
+        row = encounter("r1", "e0", outcome(True), None)
+        del row["candidate_id"]
+        report = analyze(manifest, [row])
+        self.assertEqual(report["pairs_missing"], 1)
+
+    def test_bootstrap_settings_frozen_not_chosen_at_analysis(self):
+        with self.assertRaises(ValueError):
+            manifest_for([recording("r1")], [pair("r1")],
+                         bootstrap_resamples=50)
+        with self.assertRaises(ValueError):
+            manifest_for([recording("r1")], [pair("r1")],
+                         bootstrap_seed="777")
+        manifest = manifest_for([recording("r1")], [pair("r1")],
+                                bootstrap_seed=4242)
+        report = analyze(
+            manifest,
+            [encounter("r1", "e0", outcome(False), outcome(True))])
+        self.assertEqual(report["bootstrap_seed"], 4242)
+        tampered = copy.deepcopy(manifest)
+        tampered["bootstrap_seed"] = 1
+        body = {k: v for k, v in tampered.items()
+                if k != "manifest_sha256"}
+        tampered["manifest_sha256"] = cohort._digest(body)
+        with self.assertRaises(ValueError):
+            cohort.analyze_cohort(
+                tampered, [],
+                expected_manifest_sha256=manifest["manifest_sha256"])
+
+    def test_verify_report_is_type_sensitive(self):
+        manifest = manifest_for([recording("r1")], [pair("r1")])
+        rows = [encounter("r1", "e0", outcome(False), outcome(True))]
+        report = analyze(manifest, rows)
+        self.assertTrue(verify(manifest, rows, report))
+        # true -> 1 must fail: canonical-JSON comparison is type-sensitive.
+        tampered = copy.deepcopy(report)
+        tampered["strata"][0]["raw_pairs"][0][
+            "candidate_joint_completion"] = 1
+        with self.assertRaises(ValueError):
+            verify(manifest, rows, tampered)
+        tampered = copy.deepcopy(report)
+        tampered["bootstrap_seed"] = 999
+        with self.assertRaises(ValueError):
+            verify(manifest, rows, tampered)
+
+
+class StrataPoolingRegressions(unittest.TestCase):
+    """Sol T19 blocker 1: no rate-bearing summary pools strata."""
+
+    def test_partition_subgroup_never_pools_across_strata(self):
+        manifest = manifest_for(
+            [recording("r1"), recording("r2")],
+            [pair("r1", role="car", backend="kinematic"),
+             pair("r2", role="walker", counterpart="car-c",
+                  backend="native")],
+            subgroups=["partition"])
+        rows = [
+            encounter("r1", "e0", outcome(False), outcome(True)),
+            encounter("r2", "e0",
+                      outcome(True, contact_class="native_sensor"),
+                      outcome(False, contact_class="native_sensor"),
+                      role="walker", counterpart="car-c"),
+        ]
+        report = analyze(manifest, rows)
+        groups = report["subgroups"][0]["groups"]
+        # Same partition value, two full strata: +1 and -1 stay separate
+        # instead of averaging into a pooled 0.
+        self.assertEqual(len(groups), 2)
+        self.assertEqual({g["value"] for g in groups}, {"held_out"})
+        means = {g["mean_difference_recording_weighted"] for g in groups}
+        self.assertEqual(means, {1.0, -1.0})
+        roles = {g["stratum"]["changed_role"] for g in groups}
+        self.assertEqual(roles, {"car", "walker"})
+
+    def test_mixed_partitions_never_jointly_produce_interval(self):
+        recordings, pairs, rows = [], [], []
+        for i in range(5):
+            for partition in ("train", "held_out"):
+                rid = f"{partition}-{i}"
+                recordings.append(recording(rid, partition))
+                pairs.append(pair(rid))
+                rows.append(encounter(rid, "e0", outcome(False),
+                                      outcome(i % 2 == 0)))
+        manifest = manifest_for(recordings, pairs)
+        report = analyze(manifest, rows)
+        self.assertEqual(len(report["strata"]), 2)
+        for stratum in report["strata"]:
+            self.assertEqual(stratum["n_recordings_evaluable"], 5)
+            self.assertIsNone(stratum["estimate"]["interval"])
+            self.assertIn("descriptive_only_small_pilot",
+                          stratum["estimate"]["interval_status"])
+
+    def test_controls_separate_strata_recording_weighted(self):
+        manifest = manifest_for(
+            [recording("r1"), recording("r2"), recording("r3")],
+            [pair("r1"), pair("r2"),
+             pair("r3", role="walker", counterpart="car-c",
+                  backend="native")],
+            controls=["stopped"])
+        rows = [encounter("r1", f"e{i}", outcome(True), outcome(True))
+                for i in range(3)]
+        rows.append(encounter("r2", "e0", outcome(False), outcome(True)))
+        rows.append(encounter(
+            "r3", "e0", outcome(False, contact_class="native_sensor"),
+            outcome(True, contact_class="native_sensor"),
+            role="walker", counterpart="car-c"))
+        report = analyze(manifest, rows)
+        strata = report["controls"][0]["strata"]
+        self.assertEqual(len(strata), 2)
+        by_role = {s["stratum"]["changed_role"]: s for s in strata}
+        # r1's three encounters average within r1 first: (1 + 0) / 2 = 0.5,
+        # not the encounter-weighted 0.75.
+        self.assertEqual(
+            by_role["car"]["joint_completion_rate_recording_weighted"], 0.5)
+        self.assertEqual(
+            by_role["walker"]["joint_completion_rate_recording_weighted"],
+            0.0)
+
+
+class DenominatorCoverage(unittest.TestCase):
+    """Sol T19 blocker 2: rates keep their full frozen denominators."""
+
+    def test_no_encounters_pair_visible_in_subgroup_and_control(self):
+        manifest = manifest_for(
+            [recording("r1"), recording("r2")], [pair("r1"), pair("r2")],
+            controls=["stopped"], subgroups=["partition"])
+        rows = [encounter("r2", "e0", outcome(False), outcome(True))]
+        report = analyze(manifest, rows)
+        group = report["subgroups"][0]["groups"][0]
+        self.assertEqual(group["denominators"]["pairs_attempted"], 2)
+        self.assertEqual(group["denominators"]["pairs_no_encounters"], 1)
+        self.assertEqual(group["denominators"]["pairs_missing"], 1)
+        control = report["controls"][0]["strata"][0]
+        self.assertEqual(control["denominators"]["pairs_no_encounters"], 1)
+        rates = {r["recording_id"]: r for r in control["recording_rates"]}
+        self.assertEqual(rates["r1"]["n_encounters_attempted"], 0)
+        self.assertIsNone(rates["r1"]["joint_completion_rate"])
+
+    def test_per_recording_rates_carry_denominators(self):
+        manifest = manifest_for(
+            [recording("r1"), recording("r2")], [pair("r1"), pair("r2")])
+        rows = [
+            encounter("r1", "e0", outcome(True), None),
+            encounter("r1", "e1", outcome(True, status="abstained"),
+                      outcome(True)),
+            encounter("r2", "e0", outcome(False), outcome(True)),
+        ]
+        report = analyze(manifest, rows)
+        per_recording = {r["recording_id"]: r
+                         for r in report["strata"][0]["recording_means"]}
+        r1 = per_recording["r1"]
+        self.assertEqual(r1["n_encounters_attempted"], 2)
+        self.assertEqual(r1["n_evaluable_encounters"], 0)
+        self.assertEqual(r1["missing_arm_candidate"], 1)
+        self.assertEqual(r1["abstained_trials"], 1)
+        self.assertIsNone(r1["mean_difference"])
+        self.assertEqual(per_recording["r2"]["mean_difference"], 1.0)
+        denoms = report["strata"][0]["denominators"]
+        self.assertEqual(denoms["encounters_attempted"], 3)
+        self.assertEqual(denoms["pairs_no_encounters"], 0)
+
+
+class BootstrapRegressions(unittest.TestCase):
+    """Sol T19 blocker 3: bootstrap targets the recording-weighted mean."""
+
+    def _cohort(self, specs):
+        recordings, pairs, rows = [], [], []
+        for rid, participant, diff in specs:
+            recordings.append(recording(rid, participant=participant))
+            pairs.append(pair(rid))
+            rows.append(encounter(rid, "e0", outcome(False),
+                                  outcome(diff == 1)))
+        return manifest_for(recordings, pairs), rows
+
+    def test_nine_recordings_descriptive_ten_interval(self):
+        specs = [(f"r{i}", None, i % 2) for i in range(9)]
+        manifest, rows = self._cohort(specs)
+        estimate = analyze(manifest, rows)["strata"][0]["estimate"]
+        self.assertIsNone(estimate["interval"])
+        self.assertIn("descriptive_only_small_pilot",
+                      estimate["interval_status"])
+        specs.append(("r9", None, 1))
+        manifest, rows = self._cohort(specs)
+        interval = analyze(manifest, rows)["strata"][0]["estimate"][
+            "interval"]
+        self.assertIsNotNone(interval)
+        self.assertEqual(interval["n_recordings"], 10)
+        self.assertEqual(interval["n_clusters"], 10)
+
+    def test_unequal_clusters_target_recording_weighted_mean(self):
+        members = {"participant:a": [1.0] * 9, "participant:b": [0.0]}
+        # A draw containing both participants must compute 0.9 (the
+        # displayed recording-weighted estimate), not the 0.5 an
+        # unweighted mean of cluster means would give.
+        self.assertEqual(
+            cohort._resampled_recording_mean(
+                ["participant:a", "participant:b"], members), 0.9)
+        self.assertEqual(
+            cohort._resampled_recording_mean(
+                ["participant:a", "participant:a"], members), 1.0)
+        self.assertEqual(
+            cohort._resampled_recording_mean(
+                ["participant:b", "participant:b"], members), 0.0)
+
+    def test_unequal_cluster_interval_centers_on_estimate(self):
+        specs = [(f"a{i}", "pa", 1) for i in range(9)]
+        specs.append(("b0", "pb", 0))
+        manifest, rows = self._cohort(specs)
+        estimate = analyze(manifest, rows)["strata"][0]["estimate"]
+        self.assertEqual(
+            estimate["mean_difference_recording_weighted"], 0.9)
+        interval = estimate["interval"]
+        self.assertEqual(interval["n_clusters"], 2)
+        self.assertEqual(interval["n_recordings"], 10)
+        # Recording-weighted draws {0, 0.9, 1} average 0.7; the old
+        # cluster-mean weighting would average 0.5.
+        self.assertGreater(interval["bootstrap_mean"], 0.6)
+        self.assertLess(interval["bootstrap_mean"], 0.8)
+
+    def test_cluster_id_namespaces_prevent_collision(self):
+        specs = [("r1", "r2", 1), ("r2", None, 0)]
+        specs += [(f"r{i}", "p", i % 2) for i in range(3, 11)]
+        manifest, rows = self._cohort(specs)
+        clusters = {r["recording_id"]: r["cluster_id"]
+                    for r in manifest["recordings"]}
+        self.assertEqual(clusters["r1"], "participant:r2")
+        self.assertEqual(clusters["r2"], "recording:r2")
+        interval = analyze(manifest, rows)["strata"][0]["estimate"][
+            "interval"]
+        self.assertEqual(interval["n_clusters"], 3)
 
 
 if __name__ == "__main__":
