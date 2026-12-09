@@ -255,7 +255,15 @@ said or did before receiving help.
   the termination. A connection failure confirms only its own
   room's stop: when later stop reports imply further rooms, the
   failure grants no recovery past those rooms' unconfirmed
-  stops, however many snapshots arrive. A delayed connection
+  stops, however many snapshots arrive and whatever their
+  ticks — the failed poll's report stays bound to its own
+  room through every re-judging of the evidence, never
+  becoming a later room's stop or corrected final tick, so a
+  second or third tick-0 snapshot, or one at a higher tick,
+  stays Ended exactly like the first until the last implied
+  room's own 503 confirms it. A termination record delivered
+  by a poll requested before the room recovered still ends
+  that room and voids its continuation the same way. A delayed connection
   failure from an earlier room — requested before the current
   room recovered, delivered after — never ends the room now
   live: the page stays Live with the role buttons enabled. The continuation snapshot is held to the same

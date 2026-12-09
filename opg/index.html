@@ -286,6 +286,17 @@ function adjudicate(ep){
  // room replaces the set with its own reports and an earlier
  // room's loss confirms no later room.
  let RStopSet=new Set([null]);
+ // RRoomStart is the first snapshot sequence of the candidate
+ // room the current reference belongs to (null for the base
+ // room and for implied rooms, which have no snapshot). A loss
+ // stop records its room's start sequence at receipt
+ // (roomStart), so same-room loss evidence is recognized by
+ // start sequence in every replay, however the chain reached
+ // the room: a loss stop joins only its own room's stop set —
+ // as the ending stop, a repeat, or a corrected final tick —
+ // and is never consumed as another room's stop, implied room,
+ // or corrected final tick.
+ let RRoomStart=null;
  let live=null, liveStartR=R, endMsg='';
  const stops=[...ep.stops].sort((a,b)=>(a.tick??Infinity)-(b.tick??Infinity)||a.seq-b.seq);
  const used=new Set();
@@ -359,7 +370,19 @@ function adjudicate(ep){
  };
  const endRoom=(s,reference,roomStartSeq,predConfirmSeq,predBoundary,predStopSet,latestSeq)=>{used.add(s.seq);R=reference;RStopSet=new Set([s.seq]);
   RConfirmSeq=confirmFor(s,roomStartSeq,predConfirmSeq,predBoundary,predStopSet,latestSeq);
-  if(roomStartSeq>=0){RBoundary=roomStartSeq;RFromRoomEnd=true;}
+  if(roomStartSeq>=0){RBoundary=roomStartSeq;RFromRoomEnd=true;RRoomStart=roomStartSeq;}
+  // The ending room's own loss stop joins its stop set as a
+  // repeat report when another report ended the room first at
+  // or above the loss tick, so the room's loss confirmation
+  // survives the ending report in every replay and the loss
+  // stop is spent on its own room, never left to be consumed
+  // by a later room. A loss tick above the reference is the
+  // room's corrected-final evidence and is left for the
+  // corrected-final handling in advanceBefore.
+  for(const t of stops){
+   if(!used.has(t.seq)&&t.loss&&t.roomStart===roomStartSeq
+    &&t.tick!==null&&t.tick<=reference){used.add(t.seq);RStopSet.add(t.seq);}
+  }
   live=null;if(s.msg)endMsg=s.msg;};
  const ticklessReference=(startSeq,startTick,stopSeq)=>{
   let reference=startTick;
@@ -412,6 +435,23 @@ function adjudicate(ep){
     if(RConfirmSeq===Infinity&&s.is503&&s.seq>RBoundary)RConfirmSeq=s.receiptSeq??Infinity;
     continue;
    }
+   if(s.loss){
+    // A loss stop is its own room's evidence only. When the
+    // current reference belongs to that room, the stop joins
+    // the room's set — raising the reference to its tick when
+    // it records the room's corrected final tick above a
+    // provisional reference — without changing the room's
+    // identity. For any other room it is spent evidence of an
+    // earlier room: it never becomes an implied room, a
+    // corrected final tick, or a stop-set member of the room
+    // the chain currently ends at, so replay cannot move the
+    // loss report past an intervening room.
+    if(s.roomStart===RRoomStart){
+     used.add(s.seq);RStopSet.add(s.seq);
+     if(s.tick>R){R=s.tick;RBoundary=s.seq;if(s.msg)endMsg=s.msg;}
+    }
+    continue;
+   }
    if(s.tick>c.tick){
     if(s.tick<=R){used.add(s.seq);
      // An implied room's stop evidence qualifies by its tick, so a
@@ -428,7 +468,7 @@ function adjudicate(ep){
      // confirms an implied room's termination-only stop.
      const threshold=s.is503?s.seq:Infinity;
      if(s.tick===R){RConfirmSeq=Math.min(RConfirmSeq,threshold);RStopSet.add(s.seq);}
-     else{RConfirmSeq=threshold;RBoundary=s.seq;RStopSet=new Set([s.seq]);RFromRoomEnd=false;}
+     else{RConfirmSeq=threshold;RBoundary=s.seq;RStopSet=new Set([s.seq]);RFromRoomEnd=false;RRoomStart=null;}
      R=s.tick;if(s.msg)endMsg=s.msg;}
     else if(RFromRoomEnd&&s.seq>RBoundary){
      // Above a reference set by ending a candidate room, a stop
@@ -464,7 +504,7 @@ function adjudicate(ep){
      // reference starts a new implied room needing its own
      // confirmation, so a same-tick repeat never erases a
      // confirmation an earlier receipt already granted.
-     if(s.tick!==R){R=s.tick;RBoundary=s.seq;RStopSet=new Set([s.seq]);RFromRoomEnd=false;RConfirmSeq=s.is503?s.seq:Infinity;}
+     if(s.tick!==R){R=s.tick;RBoundary=s.seq;RStopSet=new Set([s.seq]);RFromRoomEnd=false;RRoomStart=null;RConfirmSeq=s.is503?s.seq:Infinity;}
      else{RConfirmSeq=Math.min(RConfirmSeq,s.is503?s.seq:Infinity);RStopSet.add(s.seq);}}
    }
   }
@@ -478,7 +518,15 @@ function adjudicate(ep){
    // it above), so its confirmation is unestablished — the
    // predecessor confirmation that admitted this room never carries
    // over as its own.
-   R=live.latestTick;RConfirmSeq=Infinity;RBoundary=live.startSeq;RStopSet=new Set([live.startSeq]);RFromRoomEnd=true;live=null;
+   R=live.latestTick;RConfirmSeq=Infinity;RBoundary=live.startSeq;RStopSet=new Set([live.startSeq]);RFromRoomEnd=true;RRoomStart=live.startSeq;
+   // The regressed room's own loss stop joins its set as its
+   // stop evidence, so its loss confirmation is judged for
+   // this room and the stop cannot be spent on a later room.
+   for(const t of stops){
+    if(!used.has(t.seq)&&t.loss&&t.roomStart===live.startSeq
+     &&t.tick!==null&&t.tick<=live.latestTick){used.add(t.seq);RStopSet.add(t.seq);}
+   }
+   live=null;
   }
   for(;;){
    if(c.tick===0||c.tick<R){
@@ -516,11 +564,15 @@ function adjudicate(ep){
     liveStartR=R;
     break;
    }
-   const implied=stops.find(s=>!used.has(s.seq)&&s.tick!==null
+   // A loss stop is never an implied room: it belongs to the
+   // candidate room whose poll failed and is spent only on
+   // that room, so an implied advance cannot reassign it to
+   // a later room's stop set.
+   const implied=stops.find(s=>!used.has(s.seq)&&!s.loss&&s.tick!==null
     &&s.tick<ep.baseRef&&s.seq<c.seq);
    if(!implied)break;
    used.add(implied.seq);
-   if(implied.tick!==R){R=implied.tick;RBoundary=implied.seq;RStopSet=new Set([implied.seq]);RFromRoomEnd=false;RConfirmSeq=implied.is503?implied.seq:Infinity;}
+   if(implied.tick!==R){R=implied.tick;RBoundary=implied.seq;RStopSet=new Set([implied.seq]);RFromRoomEnd=false;RRoomStart=null;RConfirmSeq=implied.is503?implied.seq:Infinity;}
    else{RConfirmSeq=Math.min(RConfirmSeq,implied.is503?implied.seq:Infinity);RStopSet.add(implied.seq);}
    if(implied.msg)endMsg=implied.msg;
   }
@@ -537,8 +589,19 @@ function adjudicate(ep){
    // issued for the live room's predecessor confirms its stop.
    if(live.confirmSeq===Infinity&&s.is503&&s.seq>live.predBoundary)live.confirmSeq=s.receiptSeq??Infinity;
   }
+  else if(s.loss){
+   // With no live room, a loss stop joins only its own
+   // room's set — raising the reference when it records that
+   // room's corrected final tick — and is otherwise spent
+   // evidence of an earlier room: the sweep never reassigns
+   // it to the room the chain currently ends at.
+   if(s.roomStart===RRoomStart){
+    RStopSet.add(s.seq);
+    if(s.tick!==null&&s.tick>R){R=s.tick;RBoundary=s.seq;if(s.msg)endMsg=s.msg;}
+   }
+  }
   else if(s.tick!==null&&s.tick<ep.baseRef){
-   if(s.tick!==R){R=s.tick;RBoundary=s.seq;RStopSet=new Set([s.seq]);RFromRoomEnd=false;RConfirmSeq=s.is503?s.seq:Infinity;}
+   if(s.tick!==R){R=s.tick;RBoundary=s.seq;RStopSet=new Set([s.seq]);RFromRoomEnd=false;RRoomStart=null;RConfirmSeq=s.is503?s.seq:Infinity;}
    else{RConfirmSeq=Math.min(RConfirmSeq,s.is503?s.seq:Infinity);RStopSet.add(s.seq);}
    if(s.msg)endMsg=s.msg;}
   used.add(s.seq);
@@ -567,8 +630,17 @@ function latchedPollOutstanding(exceptSeq){
 // ownStopReported when it belongs to the continuation room.
 function continuationVoided(ep){
  if(!recovery)return true;
+ // A stop report voids continuation when it belongs to the
+ // continued room: requested for its generation, or reporting
+ // a final tick below the base reference — a report the chain
+ // itself treats as ending a room after the base room, so the
+ // continued room is ended in the chain however the report
+ // was requested. A base-room repeat at the base reference
+ // tick belongs to the base room and voids nothing.
  return ep.ownStopReported
-  ||ep.stops.some(s=>!s.loss&&s.seq>recovery.seq&&s.gen===recovery.generation);
+  ||ep.stops.some(s=>!s.loss&&s.seq>recovery.seq
+   &&(s.gen===recovery.generation
+    ||(s.tick!==null&&s.tick<ep.baseRef)));
 }
 function applyChain(fromSnapshot,arrivingSeq=-1){
  if(!episode)return;
