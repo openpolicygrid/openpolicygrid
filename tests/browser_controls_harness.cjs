@@ -462,17 +462,18 @@ async function assertLatchRaces(script) {
       querySelector: selector => roomElements[selector.slice(1)],
       querySelectorAll: () => Object.values(touch).map(button => makeButton(button.dataset.key)),
     };
-    let tickRoom, slotRoom, clock = 0;
+    let tickRoom, slotRoom, captureRoom, clock = 0;
     const ctx = vm.createContext({
       ...context, document: roomDocument, performance: {now: () => clock}, TypeError,
       addEventListener() {},
-      setInterval(fn, ms) {if (ms === 50) tickRoom = fn; else if (ms === 1000) slotRoom = fn;},
+      setInterval(fn, ms) {if (ms === 50) tickRoom = fn; else if (ms === 1000) slotRoom = fn; else if (ms === 1200) captureRoom = fn;},
       fetch: fetchImpl,
     });
     vm.runInContext(script, ctx);
     return {ctx, roomElements,
       tick: () => {clock += 100; return tickRoom();},
-      slots: () => slotRoom()};
+      slots: () => slotRoom(),
+      capture: () => captureRoom()};
   };
 
   // Delayed /world: the tick-5 snapshot resolves after /status reported 503.
@@ -538,6 +539,122 @@ async function assertLatchRaces(script) {
     assert.ok(rolesDisabled(roomElements));
     worldTick = 1;
     await tick(); // tick restart after confirmed stop: fresh room
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // Status issued first: /status is in flight before the snapshot request
+  // exists, the snapshot is held, then /status returns 503. The tick-0
+  // snapshot was issued after the stopping request but before the latch was
+  // set, so it is still a pre-end response and must not revive the room.
+  {
+    let statusCalls = 0, worldCalls = 0, resolveStatus, resolveWorld;
+    const {roomElements, tick, slots} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        return new Promise(resolve => {
+          resolveStatus = () => resolve({ok: false, status: 503, json: async () => ({state: 'stopped'})});
+        });
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      if (worldCalls === 1) return {ok: true, status: 200, json: async () => worldAt(5)};
+      if (worldCalls === 2) return new Promise(resolve => {
+        resolveWorld = () => resolve({ok: true, status: 200, json: async () => worldAt(0)});
+      });
+      return {ok: true, status: 200, json: async () => worldAt(0)};
+    });
+    await sleep(0);
+    assert.match(roomElements.status.textContent, /^Live/);
+    const pendingSlots = slots(); // /status issued first, response held
+    const pendingTick = tick(); // /world issued second, response held
+    resolveStatus(); // 503 sets the latch while /world is in flight
+    await pendingSlots;
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    resolveWorld(); // pre-end tick-0 snapshot arrives late
+    await pendingTick;
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    await tick(); // snapshot requested after Ended: fresh staging room recovers
+    assert.equal(roomElements.status.textContent, 'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // Status issued first, delayed /observation with ego null: the held
+  // observation must not enable roles while the banner says Ended.
+  {
+    let statusCalls = 0, worldTick = 5, resolveStatus, resolveObservation;
+    const {ctx, roomElements, tick, slots} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        return new Promise(resolve => {
+          resolveStatus = () => resolve({ok: false, status: 503, json: async () => ({state: 'stopped'})});
+        });
+      }
+      if (path === '/observation') return new Promise(resolve => {
+        resolveObservation = () => resolve({ok: true, status: 200,
+          json: async () => ({tick: 0, ego: null, nearby: []})});
+      });
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      return {ok: true, status: 200, json: async () => worldAt(worldTick)};
+    });
+    await sleep(0);
+    assert.match(roomElements.status.textContent, /^Live/);
+    vm.runInContext("session={role:'car',token:'old',trialAt:0};syncButtons()", ctx);
+    const pendingSlots = slots(); // /status issued first, response held
+    const pendingTick = tick(); // /observation issued second, response held
+    resolveStatus(); // 503 sets the latch; session is dropped
+    await pendingSlots;
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    resolveObservation(); // pre-end ego-null observation arrives late
+    await pendingTick;
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    worldTick = 1;
+    await tick(); // tick restart after confirmed stop: fresh room
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // Delayed 503 after recovery: an old /capture-status 503 held across the
+  // latch and the fresh-room recovery must not end the replacement room.
+  {
+    let worldCalls = 0, captureCalls = 0, resolveCapture, stopped503 = false;
+    const {roomElements, tick, slots, capture} = makeRoom(async path => {
+      if (path === '/status') return stopped503
+        ? {ok: false, status: 503, json: async () => ({state: 'stopped'})}
+        : {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+      if (path === '/capture-status') {
+        captureCalls++;
+        if (captureCalls === 1) return {ok: true, status: 200,
+          json: async () => ({schema: 1, snapshot_tick: 5, eligible_tick: null, reason: 'awaiting_pair'})};
+        return new Promise(resolve => {
+          resolveCapture = () => resolve({ok: false, status: 503, json: async () => ({state: 'stopped'})});
+        });
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      return {ok: true, status: 200, json: async () => worldAt(worldCalls === 1 ? 5 : worldCalls === 2 ? 2 : 3)};
+    });
+    await sleep(0);
+    assert.match(roomElements.status.textContent, /^Live/);
+    const pendingCapture = capture(); // old /capture-status in flight, 503 held
+    stopped503 = true;
+    await slots(); // /status 503 latches Ended at tick 5
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    await tick(); // fresh /world at tick 2 recovers
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+    resolveCapture(); // pre-recovery 503 arrives late
+    await pendingCapture;
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+    await tick(); // replacement room continues at tick 3
     assert.match(roomElements.status.textContent, /^Live/);
     assert.ok(rolesEnabled(roomElements));
   }
