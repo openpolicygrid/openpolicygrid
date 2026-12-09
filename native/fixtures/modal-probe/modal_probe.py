@@ -90,6 +90,54 @@ def _run(cmd, timeout=600, cwd=None):
         }
 
 
+
+# --- Fail-closed launch gates (T21 fix round 4, Sol r4) ---
+#
+# Defect 1 (r4): the non-root setup shell joined mkdir/chown/chmod
+# with semicolons, so the shell returned the status of the final
+# `id carla` and a failed permission change still passed the Python
+# exit gate before Popen. The setup is now a single && chain: any
+# failing step (useradd, mkdir, chown, chmod, final id) makes the
+# whole command exit nonzero and the runner's gate refuses launch.
+def _nonroot_setup_cmd(local_dir):
+    return (
+        "(id carla 2>/dev/null || useradd -m -s /bin/bash carla) && "
+        f"mkdir -p {local_dir}/CarlaUE4/Saved "
+        f"{local_dir}/Engine/DerivedDataCache /tmp/xdg && "
+        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla && "
+        "chmod 700 /tmp/xdg && id carla"
+    )
+
+
+# Defect 2 (r4): stage0 extracts onto the mounted Volume, and Modal
+# commits Volume writes in the background and at container shutdown,
+# so skipping the explicit commit does not stop a partial extraction
+# from persisting. CarlaUE4.sh alone is therefore not proof of a
+# complete tree. Completeness is proven only by this marker, written
+# (via tmp+rename) after extraction AND inventory succeed, carrying
+# the pinned tarball SHA-256. A tree without a matching marker is
+# incomplete: stage0 deletes it and re-extracts from the verified
+# tarball instead of trusting it.
+EXTRACTION_MARKER = f"{CARLA_DIR}/.opg-extraction-complete"
+
+
+def _extraction_complete(marker_path=EXTRACTION_MARKER,
+                         launcher_path=f"{CARLA_DIR}/CarlaUE4.sh",
+                         expected_sha256=EXPECTED_TARBALL_SHA256):
+    """True only if the completion marker exists, records the pinned
+    tarball hash, and the launcher is present. Any other state
+    (markerless partial tree, stale/mismatched marker, missing
+    launcher) is incomplete."""
+    import os
+
+    if not os.path.isfile(launcher_path):
+        return False
+    try:
+        with open(marker_path) as f:
+            return f.read().strip() == expected_sha256
+    except OSError:
+        return False
+
 @app.function(image=image, volumes={VOL: volume}, timeout=300, cpu=1.0, memory=2048)
 def vol_ls():
     # RETIRED (T21 fix round 3, Sol r3): read-only volume inventory
@@ -138,25 +186,49 @@ def stage0():
         print(json.dumps(R, indent=2))
         return R
     volume.commit()
-    if not os.path.exists(f"{CARLA_DIR}/CarlaUE4.sh"):
-        R["steps"]["extract"] = _run(
-            f"mkdir -p {CARLA_DIR} && tar -xzf {TARBALL} -C {CARLA_DIR} && ls {CARLA_DIR}",
-            timeout=1100)
+    if _extraction_complete():
+        R["steps"]["extract"] = {
+            "skipped": "extraction marker present with pinned tarball sha256"}
     else:
-        R["steps"]["extract"] = {"skipped": "already extracted"}
+        # Incomplete or unproven tree (fix round 4, Sol r4): a
+        # markerless tree may be a partial extraction persisted by
+        # Modal's background Volume commits, so delete it outright
+        # (this also removes any stale marker) and re-extract from
+        # the hash-verified tarball.
+        R["steps"]["extract"] = _run(
+            f"rm -rf {CARLA_DIR} && mkdir -p {CARLA_DIR} && "
+            f"tar -xzf {TARBALL} -C {CARLA_DIR} && ls {CARLA_DIR}",
+            timeout=1100)
     if R["steps"]["extract"].get("exit", 0) != 0:
-        # Extraction failure is fatal (T21 fix round 3, Sol r3): do
-        # not inventory or commit a partial tree, which the
-        # already-extracted check above would otherwise trust.
+        # Extraction failure is fatal (fix round 3, Sol r3): no
+        # inventory, no marker. A partial tree may still reach the
+        # Volume via background commits, but without the marker the
+        # next run treats it as incomplete and re-extracts (r4).
         R["fatal"] = "tarball extraction failed; refusing to use a partial tree"
         print(json.dumps(R, indent=2))
         return R
-    R["steps"]["wheels"] = _run(
-        f"ls -l {CARLA_DIR}/PythonAPI/carla/dist/ 2>/dev/null; "
-        f"sha256sum {CARLA_DIR}/PythonAPI/carla/dist/*.whl 2>/dev/null | head")
-    R["steps"]["maps"] = _run(
-        f"ls {CARLA_DIR}/CarlaUE4/Content/Carla/Maps/ 2>/dev/null | head -30; "
-        f"du -sh {CARLA_DIR}")
+    # Inventory is part of the completeness proof (fix round 4): a
+    # single && chain, and the pinned wheel hash must appear. Only
+    # after extraction and inventory both succeed is the marker
+    # written (tmp + rename, so a torn write cannot fake it).
+    R["steps"]["inventory"] = _run(
+        f"ls -l {CARLA_DIR}/PythonAPI/carla/dist/{WHEEL_NAME} && "
+        f"sha256sum {CARLA_DIR}/PythonAPI/carla/dist/{WHEEL_NAME} && "
+        f"ls {CARLA_DIR}/CarlaUE4/Content/Carla/Maps/ && du -sh {CARLA_DIR}",
+        timeout=600)
+    if (R["steps"]["inventory"].get("exit", 0) != 0
+            or EXPECTED_WHEEL_SHA256 not in R["steps"]["inventory"]["stdout"]):
+        R["fatal"] = "extraction inventory failed; no completion marker written"
+        print(json.dumps(R, indent=2))
+        return R
+    R["steps"]["marker"] = _run(
+        f"printf '%s\n' {EXPECTED_TARBALL_SHA256} > {EXTRACTION_MARKER}.tmp && "
+        f"mv {EXTRACTION_MARKER}.tmp {EXTRACTION_MARKER} && cat {EXTRACTION_MARKER}",
+        timeout=60)
+    if R["steps"]["marker"].get("exit", 0) != 0 or not _extraction_complete():
+        R["fatal"] = "completion marker write failed; tree remains unproven"
+        print(json.dumps(R, indent=2))
+        return R
     volume.commit()
     print(json.dumps(R, indent=2))
     return R
@@ -244,10 +316,7 @@ def stage1():
         f"ls {local_dir} && du -sh {local_dir}",
         timeout=1000)
     R["steps"]["nonroot_setup"] = _run(
-        "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
-        f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
-        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
-        "chmod 700 /tmp/xdg; id carla; "
+        _nonroot_setup_cmd(local_dir) + " && "
         f"runuser -u carla -- test -x {local_dir}/CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping "
         "&& echo carla_can_exec_binary",
         timeout=900)
@@ -960,12 +1029,11 @@ def fix_round():
         R["fatal"] = "client install failed; refusing to launch"
         print(json.dumps(R, indent=2))
         return R
-    R["steps"]["nonroot_setup"] = _run(
-        "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
-        f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
-        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
-        "chmod 700 /tmp/xdg; id carla",
-        timeout=900)
+    # Fail-closed && chain (fix round 4, Sol r4): any mkdir/chown/
+    # chmod/useradd failure exits nonzero and the gate below refuses
+    # launch; the old semicolon form returned the final `id` status.
+    R["steps"]["nonroot_setup"] = _run(_nonroot_setup_cmd(local_dir),
+                                       timeout=900)
     if R["steps"]["nonroot_setup"]["exit"] != 0:
         R["fatal"] = "non-root server setup failed; refusing to launch"
         print(json.dumps(R, indent=2))
@@ -1348,12 +1416,11 @@ def survey2():
         R["fatal"] = "client install failed; refusing to launch"
         print(json.dumps(R, indent=2))
         return R
-    R["steps"]["nonroot_setup"] = _run(
-        "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
-        f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
-        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
-        "chmod 700 /tmp/xdg; id carla",
-        timeout=900)
+    # Fail-closed && chain (fix round 4, Sol r4): any mkdir/chown/
+    # chmod/useradd failure exits nonzero and the gate below refuses
+    # launch; the old semicolon form returned the final `id` status.
+    R["steps"]["nonroot_setup"] = _run(_nonroot_setup_cmd(local_dir),
+                                       timeout=900)
     if R["steps"]["nonroot_setup"]["exit"] != 0:
         R["fatal"] = "non-root server setup failed; refusing to launch"
         print(json.dumps(R, indent=2))
@@ -1880,12 +1947,11 @@ def survey3():
         R["fatal"] = "client install failed; refusing to launch"
         print(json.dumps(R, indent=2))
         return R
-    R["steps"]["nonroot_setup"] = _run(
-        "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
-        f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
-        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
-        "chmod 700 /tmp/xdg; id carla",
-        timeout=900)
+    # Fail-closed && chain (fix round 4, Sol r4): any mkdir/chown/
+    # chmod/useradd failure exits nonzero and the gate below refuses
+    # launch; the old semicolon form returned the final `id` status.
+    R["steps"]["nonroot_setup"] = _run(_nonroot_setup_cmd(local_dir),
+                                       timeout=900)
     if R["steps"]["nonroot_setup"]["exit"] != 0:
         R["fatal"] = "non-root server setup failed; refusing to launch"
         print(json.dumps(R, indent=2))
@@ -2447,12 +2513,11 @@ def survey4():
         R["fatal"] = "client install failed; refusing to launch"
         print(json.dumps(R, indent=2))
         return R
-    R["steps"]["nonroot_setup"] = _run(
-        "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
-        f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
-        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
-        "chmod 700 /tmp/xdg; id carla",
-        timeout=900)
+    # Fail-closed && chain (fix round 4, Sol r4): any mkdir/chown/
+    # chmod/useradd failure exits nonzero and the gate below refuses
+    # launch; the old semicolon form returned the final `id` status.
+    R["steps"]["nonroot_setup"] = _run(_nonroot_setup_cmd(local_dir),
+                                       timeout=900)
     if R["steps"]["nonroot_setup"]["exit"] != 0:
         R["fatal"] = "non-root server setup failed; refusing to launch"
         print(json.dumps(R, indent=2))
@@ -3052,12 +3117,11 @@ def survey5():
         R["fatal"] = "client install failed; refusing to launch"
         print(json.dumps(R, indent=2))
         return R
-    R["steps"]["nonroot_setup"] = _run(
-        "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
-        f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
-        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
-        "chmod 700 /tmp/xdg; id carla",
-        timeout=900)
+    # Fail-closed && chain (fix round 4, Sol r4): any mkdir/chown/
+    # chmod/useradd failure exits nonzero and the gate below refuses
+    # launch; the old semicolon form returned the final `id` status.
+    R["steps"]["nonroot_setup"] = _run(_nonroot_setup_cmd(local_dir),
+                                       timeout=900)
     if R["steps"]["nonroot_setup"]["exit"] != 0:
         R["fatal"] = "non-root server setup failed; refusing to launch"
         print(json.dumps(R, indent=2))
@@ -3628,3 +3692,118 @@ def _survey5_client(R):
 @app.local_entrypoint()
 def survey5_main():
     print(json.dumps(survey5.remote(), indent=2, default=str))
+
+
+# --- Offline mock checks (T21 fix round 4, Sol r4) ---
+#
+# Run locally, no Modal calls, no network:
+#   python3 modal_probe.py --offline-check
+# Proves both r4 fixes without spending: (1) the non-root setup
+# command exits nonzero when any of mkdir/chown/chmod/useradd fails
+# (PATH-shimmed stubs), so the runners' exit gate blocks Popen;
+# (2) _extraction_complete trusts only a marker carrying the pinned
+# tarball hash plus the launcher -- a markerless partial tree (the
+# background-commit case), a mismatched marker, and a marker without
+# the launcher are all incomplete. Also scans this file's source so
+# the semicolon setup form and the CarlaUE4.sh-only trust cannot
+# creep back into a runner.
+def _offline_checks():
+    import os
+    import subprocess
+    import tempfile
+
+    checks = []
+
+    def check(name, ok):
+        checks.append((name, bool(ok)))
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+
+    def sh(cmd, env=None):
+        return subprocess.run(cmd, shell=True, capture_output=True,
+                              text=True, env=env).returncode
+
+    with tempfile.TemporaryDirectory() as td:
+        shim = os.path.join(td, "shim")
+        os.mkdir(shim)
+        local = os.path.join(td, "carla-local")
+        os.makedirs(os.path.join(local, "CarlaUE4"))
+        os.makedirs(os.path.join(local, "Engine"))
+
+        def stub(name, code):
+            path = os.path.join(shim, name)
+            with open(path, "w") as f:
+                f.write(f"#!/bin/sh\nexit {code}\n")
+            os.chmod(path, 0o755)
+
+        env = dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"])
+        cmd = _nonroot_setup_cmd(local)
+
+        # All steps succeed -> exit 0 (mkdir is real; chown/chmod/id
+        # stubbed because the sandbox user cannot chown to carla).
+        stub("id", 0); stub("useradd", 0); stub("chown", 0); stub("chmod", 0)
+        check("nonroot setup: all steps ok -> exit 0", sh(cmd, env) == 0)
+        # Each failing step -> nonzero (the r4 mock: chown+chmod fail
+        # while final id succeeds must NOT yield 0).
+        stub("chown", 1)
+        check("nonroot setup: chown fails -> nonzero", sh(cmd, env) != 0)
+        stub("chown", 0); stub("chmod", 1)
+        check("nonroot setup: chmod fails -> nonzero", sh(cmd, env) != 0)
+        stub("chmod", 0); stub("id", 1); stub("useradd", 1)
+        check("nonroot setup: useradd fails -> nonzero", sh(cmd, env) != 0)
+        stub("id", 0)
+        blocker = os.path.join(local, "CarlaUE4", "Saved")
+        os.rmdir(blocker)  # created by the successful run above
+        with open(blocker, "w") as f:
+            f.write("not a directory")
+        check("nonroot setup: mkdir blocked -> nonzero", sh(cmd, env) != 0)
+
+        # Marker logic against a fake Volume tree.
+        tree = os.path.join(td, "tree")
+        os.mkdir(tree)
+        marker = os.path.join(tree, ".opg-extraction-complete")
+        launcher = os.path.join(tree, "CarlaUE4.sh")
+        check("marker: empty tree incomplete",
+              not _extraction_complete(marker, launcher))
+        with open(launcher, "w") as f:
+            f.write("#!/bin/sh\n")
+        check("marker: launcher alone (partial tree) incomplete",
+              not _extraction_complete(marker, launcher))
+        with open(marker, "w") as f:
+            f.write("0" * 64 + "\n")
+        check("marker: mismatched hash incomplete",
+              not _extraction_complete(marker, launcher))
+        with open(marker, "w") as f:
+            f.write(EXPECTED_TARBALL_SHA256 + "\n")
+        check("marker: pinned hash + launcher complete",
+              _extraction_complete(marker, launcher))
+        os.remove(launcher)
+        check("marker: pinned hash without launcher incomplete",
+              not _extraction_complete(marker, launcher))
+
+    # Source scan: every runner uses the fail-closed builder, the
+    # semicolon form is gone, stage0 gates on the marker.
+    src = open(__file__).read()
+    check("source: >=6 runners use _nonroot_setup_cmd",
+          src.count("_nonroot_setup_cmd(local_dir)") >= 6)
+    check("source: no semicolon nonroot setup remains",
+          ("chmod 700 /tmp/xdg" + "; id carla") not in src)
+    check("source: stage0 gates extraction on _extraction_complete",
+          "if _extraction_complete():" in src)
+    check("source: stage0 no longer trusts CarlaUE4.sh alone",
+          ("os.path.exists(f\"{CARLA_DIR}" + '/CarlaUE4.sh\")') not in src)
+    check("source: marker written via tmp+rename after inventory",
+          "EXTRACTION_MARKER}.tmp" in src
+          and src.index('"inventory"') < src.index('"marker"'))
+
+    failed = [n for n, ok in checks if not ok]
+    print(f"offline checks: {len(checks) - len(failed)}/{len(checks)} pass")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    import sys
+
+    if "--offline-check" in sys.argv:
+        raise SystemExit(_offline_checks())
+    print("modal_probe.py is a Modal fixture; run with --offline-check "
+          "for the local mock checks, or via `modal run` for live stages.")
