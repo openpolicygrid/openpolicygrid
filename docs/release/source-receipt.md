@@ -133,13 +133,14 @@ Git blob bytes at the pin; this current receipt binds the working
 tree after intentional pinned-file changes. It is not a release, a
 merge, or authorization to push, publish, or deploy.
 
-- Source commit: `93bdb7d` (integration candidate: T11 human UI
+- Source commit: `ea87891` (integration candidate: T11 human UI
   `e41c707` + T11 fix `695f084` + T11 fix2 replay anchors
   `4814908` + T11 fix3 clean playback/ended states `9d0e22b` +
   T11 fix4 fresh-room latch `7003b76` +
-  T11 fix5 latch races `93bdb7d`; receipt renewed after fix5
-  per the renewal rule below; receipt commit is the commit
-  carrying this renewal). The receipt commit
+  T11 fix5 latch races `93bdb7d` +
+  T11 fix6 high-water latch sequences `ea87891`; receipt renewed
+  after fix6 per the renewal rule below; receipt commit is the
+  commit carrying this renewal). The receipt commit
   itself changes only `tests/test_release_inventory.py` and release
   docs, none of which are in the inventory selector or the archive,
   so these digests are stable across it.
@@ -148,18 +149,18 @@ merge, or authorization to push, publish, or deploy.
   `tests/browser_controls_harness.cjs`. All other 345 pinned paths
   are byte-identical to the pin.
 - Current source inventory: 347 files, SHA-256
-  `22898d5064c764ba75b9123c472b8634108100a6048c7b4cee2668ce54c955ea`.
+  `8a562de8df85b303b9cabb5c9bded91236e38c749c14aa108f50ce97240e8e41`.
 - Historical inventory (pin blobs): SHA-256
   `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4`.
 - Current archive: SHA-256
-  `416c05935510b7af659a33f765a232984235dd717615207da80ba2203729d3c3`,
-  421101 bytes, 54 members, member-inventory SHA-256
-  `34c92055138143a526b2beb920d10abc452dc52d448f3f999445c61d7366cf76`.
+  `3dfa3bb6cb849789e612c52f16524f7eea60c9f4f61a880974aee7b6046c9ede`,
+  422186 bytes, 54 members, member-inventory SHA-256
+  `85370f6ba5ef867e147bab8b3feefe7f64c37c3d56c09be0e658a5e175795f59`.
   Two clean builds byte-identical (`cmp` clean).
 - Historical archive (rebuilt from a `git archive` export of the
   pin with the pinned builder): SHA-256
   `d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b`.
-- Environment: Linux x86_64, Python 3.12.3, 2026-12-09T07:30Z.
+- Environment: Linux x86_64, Python 3.12.3, 2026-12-09T12:05Z.
 - Verification: `tests/test_release_inventory.py` asserts both
   receipts (historical blob inventory + historical archive rebuild;
   current inventory + current archive/member digests + changed-path
