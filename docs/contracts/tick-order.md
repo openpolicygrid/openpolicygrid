@@ -18,17 +18,17 @@ Manual and policy modes use the same arbitration. The room sends the selected ac
 
 | Quantity | Meaning |
 | --- | --- |
-| Network arrival | A transport event. The trace measures from the room's enqueue clock sample, taken during acceptance. |
+| Network arrival | A transport event. Network arrival is unmeasured; the trace timing starts at the room's enqueue clock sample, taken during acceptance. |
 | Observed tick | The controller's reported observation tick, or the issued tick from a valid decision receipt. The trace records it as `source_observation_tick` when available. |
 | Acceptance tick | The current room tick when the command enters the queue, recorded as `accepted_after_tick`. |
 | Target tick | The requested tick in `/action` and echoed as `accepted_tick` in the acknowledgment. |
 | Applied tick | The tick on the trace frame where the engine received the selected action. A queued command that reaches dispatch applies at its target tick. |
 
-`enqueue_to_apply_ms` measures elapsed room-clock time from enqueueing to dispatch. In the matrix test, the walker uses an observation from tick 1, queues a command at fake time 149 ms after tick 2, and applies it at tick 3 at 150 ms. A later tick-3 request at the same 150 ms clock reading is stale because the room has already advanced.
+`enqueue_to_apply_ms` measures elapsed room-clock time from Room enqueue to dispatch, not from network arrival. In the matrix test, tick 2 advances at fake time 100 ms, the walker command is enqueued at 149 ms on that same fake clock, and tick 3 dispatches at 150 ms. A later tick-3 request at the same 150 ms clock reading is stale because the room has already advanced.
 
 ## Strict paired start
 
-While staging, `/ready` stores each seat's initial action at tick 0 and lets that seat replace it. `/action` is refused during staging. Advance attempts with fewer than two ready seats leave poses and tick 0 in place. Once both are ready, the next advance applies both staged actions together at tick 1. Each action is recorded as `command` with `accepted_after_tick: 0`. The trial auditor checks the structural first-tick evidence in the trace.
+While staging, `/ready` stores each seat's initial action at tick 0 and lets that seat replace it. `/action` is refused during staging. Advance attempts with fewer than two ready seats leave poses and tick 0 in place. Once both are ready, the next advance applies both staged actions together at tick 1. Each action is recorded as `command` with `accepted_after_tick: 0`. The trial auditor's `paired_start_recorded` result is first-tick evidence only; verified termination and capture eligibility are governed by T10's exit matrix.
 
 ## Golden schedule
 
