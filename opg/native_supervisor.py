@@ -425,19 +425,26 @@ class _HostLock:
         # KeyboardInterrupt at the holder-record fsync must release
         # the flock and close the descriptor, never strand a lock
         # the supervisor reports as not held.
-        self._fd = fd
-        self._token = object()
-        self._file_preexisted = preexisted
-        # Informational only: who holds the lock. This record is never used
-        # as ownership proof and grants no clock authority. If recording
-        # it fails, the flock must not leak: closing the descriptor
-        # releases the flock, so close it before reporting failure.
-        # The record is written before truncating to its length, so
-        # the file never passes through a size-zero state that a
-        # concurrent constructor could mistake for no prior use
-        # (existence is the evidence in any case; see file_preexisted).
-        record = json.dumps({"pid": os.getpid(), "schema": SCHEMA}).encode("ascii")
         try:
+            self._fd = fd
+            self._token = object()
+            self._file_preexisted = preexisted
+            # Informational only: who holds the lock. This record is
+            # never used as ownership proof and grants no clock
+            # authority. If recording it fails, the flock must not
+            # leak: closing the descriptor releases the flock, so
+            # close it before reporting failure. The serialization
+            # itself (os.getpid, JSON encoding) runs inside this
+            # guard: an interrupt delivered there must release the
+            # flock exactly like one at the fsync, never strand a
+            # held flock behind a supervisor reporting it free.
+            # The record is written before truncating to its length,
+            # so the file never passes through a size-zero state
+            # that a concurrent constructor could mistake for no
+            # prior use (existence is the evidence in any case; see
+            # file_preexisted).
+            record = json.dumps(
+                {"pid": os.getpid(), "schema": SCHEMA}).encode("ascii")
             os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, record)
             os.ftruncate(fd, len(record))
@@ -567,6 +574,13 @@ class NativeSupervisor:
         self._max_generation = 0
         self._attempt = None
         self._records_unreadable = False
+        # Which records the last load could not read ("init",
+        # "quarantine", "commit", "state"). Claim-path
+        # persistence must never rewrite an unreadable record:
+        # its hidden generation is invisible to the scan, and
+        # overwriting it at the scanned generation would erase
+        # that generation and let a later reset reuse it.
+        self._unreadable_records = frozenset()
         self._state, self._detail = self._initialize_or_load()
         if self._state in _INTERRUPTED_STATES:
             # Distinguish a live rival mid-lease from a holder that died or
@@ -831,7 +845,11 @@ class NativeSupervisor:
             self._read_state_record()
         statuses = (init_status, quarantine_status, commit_status,
                     state_status)
-        self._records_unreadable = "unreadable" in statuses
+        self._unreadable_records = frozenset(
+            name for name, status in zip(
+                ("init", "quarantine", "commit", "state"), statuses)
+            if status == "unreadable")
+        self._records_unreadable = bool(self._unreadable_records)
         generations = [generation for generation in
                        (init_generation, marker_generation, commit_generation,
                         state_generation)
@@ -933,6 +951,21 @@ class NativeSupervisor:
             raise SupervisorError(
                 f"directory fsync failed for {parent}: {exc}") from exc
 
+    # While the current thread's depth is nonzero,
+    # _write_json_atomic lands renames without the directory
+    # fsync. Seal re-assertion defers directory fsyncs this
+    # way: a directory fsync persists every pending directory
+    # change, so fsyncing after the first re-asserted record
+    # would make a still-visible partial rollback durable
+    # before the remaining re-assertion mutations land. The
+    # depth is thread-local because _write_json_atomic is a
+    # classmethod and re-assertion's writes run synchronously
+    # on the caller's thread under the supervisor mutex; a
+    # concurrent supervisor on another thread keeps its own
+    # per-write fsyncs. Re-assertion restores the depth in a
+    # finally block.
+    _dir_fsync_deferred = threading.local()
+
     @classmethod
     def _write_json_atomic(cls, path, payload_dict):
         payload = json.dumps(payload_dict, sort_keys=True).encode("ascii")
@@ -950,7 +983,8 @@ class NativeSupervisor:
                 os.unlink(tmp)
             except OSError:
                 pass
-        cls._fsync_dir(path.parent)
+        if not getattr(cls._dir_fsync_deferred, "depth", 0):
+            cls._fsync_dir(path.parent)
 
     def _persist_state(self, *, clear_quarantine=False, repair_init=False,
                        initialize=False):
@@ -1230,7 +1264,7 @@ class NativeSupervisor:
                 return "not_landed"
         return "unknown"
 
-    def _seal_commit_record(self, generation, attempt):
+    def _seal_commit_record(self, generation, attempt, seal_box=None):
         """Seal the commit record; classify the outcome.
 
         Returns ``(seal_state, durable, error)``. ``seal_state``
@@ -1243,14 +1277,33 @@ class NativeSupervisor:
         A landed seal is the reset's commit point: from there
         the outcome is decided by durable state, not by fallible
         verification reads.
+
+        ``seal_box``, when supplied, is updated in place the
+        moment the classification is known — before this
+        function returns — so an interrupt delivered as this
+        call returns (before the caller can unpack the result)
+        cannot leave the caller's handler believing the seal
+        was never attempted while the durable record already
+        grants. The box enters "unknown" at seal attempt, so
+        every interrupt from the attempt onward is decided by
+        the post-seal rule, never by a stale "pre_seal".
         """
+        if seal_box is not None:
+            seal_box["state"] = "unknown"
+            seal_box["durable"] = False
         try:
             self._write_commit_record(generation, attempt=attempt,
                                       sealed=True)
+            if seal_box is not None:
+                seal_box["state"] = "landed"
+                seal_box["durable"] = True
             return "landed", True, None
         except BaseException as exc:
             confirmed = self._confirm_seal(generation, attempt)
             if confirmed == "landed":
+                if seal_box is not None:
+                    seal_box["state"] = "landed"
+                    seal_box["durable"] = False
                 # The seal rename is visible while its directory
                 # fsync failed (or an interrupt was delivered
                 # from the rename). Attempt one confirming
@@ -1260,9 +1313,14 @@ class NativeSupervisor:
                 # them.
                 try:
                     self._fsync_dir(self._state_path.parent)
+                    if seal_box is not None:
+                        seal_box["durable"] = True
                     return "landed", True, None
                 except BaseException:
                     return "landed", False, None
+            if seal_box is not None:
+                seal_box["state"] = confirmed
+                seal_box["durable"] = False
             return confirmed, False, exc
 
     def _reassert_sealed_commit(self, generation, attempt,
@@ -1288,59 +1346,90 @@ class NativeSupervisor:
         visible denial — in which case the caller raises
         instead, keeping reset outcome and grant outcome in
         agreement.
+
+        Every re-assertion mutation lands with its directory
+        fsync deferred, and no directory fsync is attempted
+        until a re-read verifies the sealed trio visible: a
+        directory fsync persists every pending directory
+        change, so fsyncing after an early re-assertion write
+        (for example the init rewrite) would make a
+        still-visible partial rollback durable, and the
+        remaining mutations landing visibly afterwards would
+        mask that durable denial behind a reported success
+        whose reboot replay denies. With fsyncs deferred, a
+        successful fsync can only persist the verified sealed
+        trio, and a failed one leaves the pre-re-assertion
+        durable state — the fsynced seal — untouched. When
+        reads fail, no fsync is attempted at all: fsyncing an
+        unverified directory state could persist the partial
+        rollback the reads cannot see.
         """
-        for write in (
-                lambda: self._write_init_marker(
-                    generation, attempt=attempt),
-                lambda: self._write_state_record(
-                    target_state, target_detail,
-                    generation=generation, attempt=attempt),
-                lambda: self._write_commit_record(
-                    generation, attempt=attempt, sealed=True)):
+        deferred = type(self)._dir_fsync_deferred
+        for _round in range(3):
+            deferred.depth = getattr(deferred, "depth", 0) + 1
             try:
-                write()
-            except BaseException:
-                pass
-        for _ in range(2):
+                for write in (
+                        lambda: self._write_init_marker(
+                            generation, attempt=attempt),
+                        lambda: self._write_state_record(
+                            target_state, target_detail,
+                            generation=generation, attempt=attempt),
+                        lambda: self._write_commit_record(
+                            generation, attempt=attempt, sealed=True)):
+                    try:
+                        write()
+                    except BaseException:
+                        pass
+                for _ in range(2):
+                    try:
+                        os.unlink(self._quarantine_marker_path)
+                        break
+                    except FileNotFoundError:
+                        break
+                    except BaseException:
+                        pass
+            finally:
+                deferred.depth -= 1
             try:
-                os.unlink(self._quarantine_marker_path)
-                break
-            except FileNotFoundError:
-                break
+                visible_state, _ = self._load_state()
             except BaseException:
-                pass
-        fsync_ok = False
-        try:
-            self._fsync_dir(self._state_path.parent)
-            fsync_ok = True
-        except BaseException:
-            pass
-        self._generation = generation
-        self._attempt = attempt
-        self._max_generation = max(self._max_generation, generation)
-        self._state = target_state
-        self._detail = target_detail
-        try:
-            visible_state, _ = self._load_state()
-        except BaseException:
-            return True
-        if visible_state == target_state \
-                and self._generation == generation \
-                and self._attempt == attempt \
-                and not self._records_unreadable:
-            self._state = target_state
-            self._detail = target_detail
-            return True
-        if visible_state == "quarantined" \
-                and not self._records_unreadable:
-            if not fsync_ok:
+                visible_state = None
+            if visible_state == target_state \
+                    and self._generation == generation \
+                    and self._attempt == attempt \
+                    and not self._records_unreadable:
+                # The sealed trio is verified visible; only now
+                # may a directory fsync run, so its success
+                # persists the grant and its failure leaves the
+                # earlier durable seal in place.
+                for _ in range(2):
+                    try:
+                        self._fsync_dir(self._state_path.parent)
+                        break
+                    except BaseException:
+                        pass
+                self._generation = generation
+                self._attempt = attempt
+                self._max_generation = max(
+                    self._max_generation, generation)
+                self._state = target_state
+                self._detail = target_detail
+                return True
+            if visible_state == "quarantined" \
+                    and not self._records_unreadable:
+                # Denial is readable. A successful fsync now
+                # proves it durable and the caller raises;
+                # a failed one retries the mutations, whose
+                # landing was evidently incomplete.
                 try:
                     self._fsync_dir(self._state_path.parent)
-                    fsync_ok = True
+                    return False
                 except BaseException:
-                    pass
-            if fsync_ok:
-                return False
+                    continue
+            # Reads fail (or the re-read was interrupted):
+            # visibility is unproven either way. Retry the
+            # mutations and reads; no fsync runs against an
+            # unverified directory state.
         self._generation = generation
         self._attempt = attempt
         self._max_generation = max(self._max_generation, generation)
@@ -1463,6 +1552,13 @@ class NativeSupervisor:
             # _seal_commit_record classification ("landed",
             # "not_landed", "unknown") decides whether a failure
             # is a pre-commit rollback or a post-commit outcome.
+            # The classification lives in a box the seal updates
+            # in place before returning: an interrupt delivered
+            # as the seal call returns — before the result can
+            # be unpacked into a local — must not leave the
+            # handler reading a stale "pre_seal" over a durable
+            # seal that already grants.
+            seal_box = {"state": "pre_seal", "durable": False}
             seal_state = "pre_seal"
             try:
                 self._write_quarantine_marker(
@@ -1530,9 +1626,14 @@ class NativeSupervisor:
                         "under the host lock")
                 # Seal: the commit point. Only now — after the
                 # marker unlink is fsynced and the trio verified —
-                # may the commit record become claimable.
+                # may the commit record become claimable. The box
+                # enters "unknown" before the attempt so every
+                # interrupt from here on is decided by the
+                # post-seal rule.
+                seal_box["state"] = "unknown"
                 seal_state, _seal_durable, seal_error = \
-                    self._seal_commit_record(new_generation, attempt)
+                    self._seal_commit_record(new_generation, attempt,
+                                             seal_box)
                 if seal_state == "not_landed":
                     # The seal definitively did not take effect:
                     # the unsealed record denies durably, so the
@@ -1562,6 +1663,11 @@ class NativeSupervisor:
                         "operator reset commit could not be verified "
                         "under the host lock")
             except BaseException:
+                # The box, not the unpacked local, is the seal
+                # classification: it was updated inside the seal
+                # call, so it survives an interrupt delivered at
+                # the call's return boundary.
+                seal_state = seal_box["state"]
                 self._generation = committed_generation
                 self._attempt = committed_attempt
                 self._max_generation = max(self._max_generation,
@@ -1646,15 +1752,37 @@ class NativeSupervisor:
         # the scan maximum equals the committed generation, so
         # leased/running/idle transitions are unaffected.
         generation = max(self._generation, self._max_generation)
-        if repair_init or not self._init_marker_path.exists():
+        # An unreadable record's generation is hidden from the
+        # scan (a transient EIO on a generation-9 state record
+        # scans as generation 0), so rewriting that record here
+        # would erase the hidden generation and let the next
+        # reset reuse it. Never rewrite a record the last load
+        # could not read: denial is asserted through the
+        # records that are readable (the quarantine marker,
+        # when it can be read), and the unreadable record
+        # itself keeps failing closed until reads recover,
+        # when its preserved generation re-enters the scan.
+        unreadable = getattr(self, "_unreadable_records", None)
+        if unreadable is None:
+            # No load has classified the records yet; if the
+            # coarse flag says unreadable, preserve every
+            # record rather than guess which one hides a
+            # generation.
+            unreadable = frozenset(
+                ("init", "quarantine", "commit", "state")) \
+                if getattr(self, "_records_unreadable", False) \
+                else frozenset()
+        if "init" not in unreadable and (
+                repair_init or not self._init_marker_path.exists()):
             # repair_init is operator-reset only: a corrupt init marker
             # otherwise reports quarantined forever with no repair path.
             self._write_init_marker(generation)
-        if self._state == "quarantined":
+        if self._state == "quarantined" and "quarantine" not in unreadable:
             self._write_quarantine_marker(self._detail,
                                           generation=generation)
-        self._write_state_record(self._state, self._detail,
-                                 generation=generation)
+        if "state" not in unreadable:
+            self._write_state_record(self._state, self._detail,
+                                     generation=generation)
 
     def _transition(self, state, detail, *, clear_quarantine=False,
                     repair_init=False):

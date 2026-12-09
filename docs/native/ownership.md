@@ -140,7 +140,10 @@ must be quoted narrowly:
   interrupt at the holder-record fsync releases the flock and
   closes the descriptor instead of stranding a lock the
   supervisor reports as not held; `held` always reflects the
-  true flock state.
+  true flock state. The holder-record serialization itself
+  (`os.getpid`, JSON encoding) runs inside the same guard, so
+  an interrupt delivered before any record byte is written
+  releases the flock exactly like one at the fsync.
 - **Release is ownership-checked.** Each acquisition returns an opaque
   token and only the lease holding the current token can release the
   flock. Closing a refused or superseded lease after a newer lease was
@@ -340,7 +343,12 @@ Transitions to quarantine:
   not by fallible verification reads. An interrupt delivered
   from the seal rename itself is classified by a confirmation
   re-read (sealed for this attempt: landed; unsealed or stale:
-  not landed; reads failing: unconfirmable). A post-seal
+  not landed; reads failing: unconfirmable), and the
+  classification is recorded in place before the seal call
+  returns, so an interrupt delivered at the call's return
+  boundary — after the seal is durable, before the caller can
+  unpack the result — is still decided by the post-seal rule
+  rather than raising over the grantable record. A post-seal
   failure — a verification read returning EIO through the
   final in-lock re-read, an interrupt in that re-read, or a
   seal whose effect is unconfirmable — rolls back only when
@@ -354,7 +362,18 @@ Transitions to quarantine:
   fails — the sealed commit is the durable outcome: the
   commit stands, its sealed visibility is re-asserted over
   any visible-but-undurable rollback, and reset reports
-  success. Post-commit reporting is likewise best-effort: an
+  success. Re-assertion lands every mutation with its
+  directory fsync deferred and fsyncs only after a re-read
+  verifies the sealed trio visible, because a directory
+  fsync persists every pending directory change: fsyncing
+  after an early re-assertion write would make a
+  still-visible partial rollback durable, and the remaining
+  mutations landing visibly afterwards would mask that
+  durable denial behind a reported success whose reboot
+  replay denies. With fsyncs deferred, a successful fsync
+  can only persist the verified sealed trio, a failed one
+  leaves the fsynced seal in place, and no fsync runs at all
+  while reads fail. Post-commit reporting is likewise best-effort: an
   interrupt in the status re-read after unlock reports the
   committed outcome instead of raising over the sealed
   record. Reset therefore raises exactly when claims deny —
@@ -364,7 +383,14 @@ Transitions to quarantine:
   carries the scanned generation into its rewrites, so it can
   never erase a malformed record's generation and let a later
   reset reuse it: a malformed generation-9 state refused at
-  claim time still forces the next reset to generation 10. A
+  claim time still forces the next reset to generation 10.
+  The same preservation holds when the generation is hidden
+  by a transient read error instead of malformed content:
+  claim-path persistence never rewrites a record the last
+  load could not read, asserting denial through the readable
+  records only, so an EIO-hidden generation-9 state also
+  survives the denial and forces the next reset to
+  generation 10 once reads recover. A
   failed reset
   never reopens claims — in particular, repairing a corrupt
   initialization marker cannot combine with a stale idle state
@@ -502,18 +528,26 @@ an interrupt delivered from the seal rename itself, and an
 interrupt in the post-unlock status read — across an adversarial
 matrix of post-seal interrupt points and restore storage modes
 asserting reset outcome matches grant outcome live and after
-reboot replay (never a raise over a grantable record), restore
+reboot replay (never a raise over a grantable record) —
+including an interrupt delivered at the seal call's return
+with restore frozen and verification reads returning EIO,
+and the sequence where rollback directory fsyncs all fail
+but a re-assertion directory fsync succeeds, which must
+persist the verified sealed trio rather than the partial
+rollback — restore
 never unlinks the last evidence record, a size-zero or
 partial lock file (including one raced into existence between
 the evidence check and lock acquisition) refuses fresh
 initialization, a `KeyboardInterrupt` at the holder-record
-fsync releases the flock for a rival kernel flock, a lying or
+fsync or during holder-record serialization releases the
+flock for a rival kernel flock, a lying or
 raising `Fraction` subclass timeout is refused outright and
 cannot strand the lease while an exact `Fraction` mutated
 inside the runner cannot move its validated deadline, and a
 malformed record carrying generation 9 forces the next reset
 past 9 even when a denied claim's quarantine persistence
-rewrites it first;
+rewrites it first, and the same holds when that generation
+is hidden behind transient EIO during the denied claim;
 startup recovery re-reads under the lock and adopts a rival's
 completed cleanup instead of overwriting it, while a still-interrupted
 lease quarantines; quarantine persists across supervisor instances;
