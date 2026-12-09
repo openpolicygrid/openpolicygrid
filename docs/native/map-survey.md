@@ -22,7 +22,7 @@ for T25–T28 native claims.
   `ap-nNAHZHn7UOLFAuC2F7n0oJ` (Town03 load wedge),
   `ap-gsmvdnsKbXlCMWsxbx38m1` (probe bug, no server fault),
   `ap-5BIygpPv2lKL2P0JRaSuWd` (final: survey + preflight + plan + prepare).
-- Billing (hard guard): metered **27.93 → 28.63** (probe spend **$0.70**,
+- Billing (hard guard): metered **27.93 → 28.59** (probe spend **$0.66**,
   cap $1.50), billed **$0.00** before and after every run. Cheapest GPU
   first: Tesla T4 throughout; no A10G escalation was needed.
 
@@ -240,4 +240,4 @@ survey (or re-surveying) there. Nothing here unlocks native outcome runs.
 
 ## 8. Handoff
 
-`T21 | base eef1df4 | branch work/T21-card | changed docs/native/map-survey.md, native/fixtures/anchor-schema.json, native/fixtures/modal-probe/modal_probe.py | test_carla_plan.py: 3 pass / 0 fail / 0 skip; live chain: preflight offline_valid, live needs_review (2 dispositions recorded), carla-plan exit 0, carla-prepare --inspect-local needs_review | artifact: Town01 junction-54 crossing survey + Modal test-host evidence, spend $0.70 metered / $0.00 billed | not tested: Q10 acceptance trials, Q11 guarded execute path, carla.command batch path, contact completeness, dedicated-host properties | decision requested: none for testing; dedicated-host designation still required for T24 qualification.`
+`T21 | base eef1df4 | branch work/T21-card | changed docs/native/map-survey.md, native/fixtures/anchor-schema.json, native/fixtures/modal-probe/modal_probe.py | test_carla_plan.py: 3 pass / 0 fail / 0 skip; live chain: preflight offline_valid, live needs_review (2 dispositions recorded), carla-plan exit 0, carla-prepare --inspect-local needs_review | artifact: Town01 junction-54 crossing survey + Modal test-host evidence, spend $0.66 metered / $0.00 billed | not tested: Q10 acceptance trials, Q11 guarded execute path, carla.command batch path, contact completeness, dedicated-host properties | decision requested: none for testing; dedicated-host designation still required for T24 qualification.`
