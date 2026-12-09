@@ -4129,6 +4129,129 @@ async function assertLatchRaces(script) {
     assert.match(r.roomElements.status.textContent, /^Live/);
     assert.ok(rolesEnabled(r.roomElements));
   }
+
+  // Sol r24 defect: consecutive rooms each keep their own
+  // tickless 503. B ends on a tick-6 termination and its
+  // tickless 503 confirms it, so C recovers. C then ends on
+  // its own termination and tickless 503. Pre-fix, confirming
+  // B scanned every later tickless receipt and consumed C's
+  // as B's too, so C's confirmation skipped its own receipt
+  // and D stayed Ended. Post-fix a receipt confirms only the
+  // room whose interval contains it — requested after that
+  // room's first snapshot and before the next room starts —
+  // so D recovers on C's receipt.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(3); // B recovers
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    await r.issue('B-term').answer(term(6)); // B ends at tick 6
+    await r.issue('B-503').answer(s503()); // B's tickless 503
+    const bReceipt = vm.runInContext(
+      'episode.stops.find(s => s.is503 && s.tick === null).receiptSeq',
+      r.ctx);
+    await r.world().answer(2); // C recovers past B
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      bReceipt);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.issue('C-term').answer(term(2)); // C ends at tick 2
+    await r.issue('C-503').answer(s503()); // C's tickless 503
+    const cReceipt = vm.runInContext(
+      'episode.stops.filter(s => s.is503 && s.tick === null)' +
+      '.map(s => s.receiptSeq).find(seq => seq !== ' + bReceipt + ')',
+      r.ctx);
+    await r.world().answer(1); // D recovers past C on C's receipt
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      cReceipt);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r24 three-room variant: the interval binding holds
+  // across successive rooms — each room's tickless 503
+  // confirms that room alone, and each successor recovers
+  // on its predecessor's receipt, never on an earlier one.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const receipts = [];
+    const roomCycle = async (startTick, endTick, nextTick) => {
+      await r.world().answer(startTick);
+      assert.match(r.roomElements.status.textContent, /^Live/);
+      await r.issue('term-' + endTick).answer(term(endTick));
+      await r.issue('tickless-' + endTick).answer(s503());
+      const receipt = vm.runInContext(
+        'episode.stops.filter(s => s.is503 && s.tick === null)' +
+        '.map(s => s.receiptSeq).filter(seq => !' +
+        JSON.stringify(receipts) + '.includes(seq))[0]',
+        r.ctx);
+      receipts.push(receipt);
+      await r.world().answer(nextTick);
+      assert.equal(
+        vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+        receipt);
+      assert.match(r.roomElements.status.textContent, /^Live/);
+      assert.ok(rolesEnabled(r.roomElements));
+    };
+    await roomCycle(3, 6, 2); // B ends at 6, C recovers
+    await roomCycle(2, 4, 1); // C ends at 4, D recovers
+    await roomCycle(1, 3, 2); // D ends at 3, E recovers
+    assert.equal(new Set(receipts).size, 3);
+  }
+
+  // Sol r24 helper-level gap (loss-only rival overlap): an
+  // orphan loss record captured against the unsplit room
+  // carries {term:6, loss:11}; the predecessor room holds
+  // {term:6} and the ending room finishes with
+  // {term:9, loss:11} — its own loss stop joins as a repeat
+  // report. The ending room's rival set must include that
+  // loss-join token: with only {term:9} as rival, the orphan
+  // intersected the predecessor alone and confirmed it,
+  // freeing the tickless receipt to confirm the ending room
+  // on ambiguous evidence. Post-fix the orphan confirms
+  // neither room, the tickless receipt binds
+  // predecessor-first, and the ending room waits for its own
+  // fresh loss. No UI sequence is known to create this
+  // orphan record (the loss stop belongs to the ending
+  // room, so a live capture keys it to that room), so the
+  // regression drives adjudicate directly on the synthetic
+  // episode Sol probed.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const termS = (seq, tick) => ({seq, tick});
+      const rec = stopSet => ({stopSet: new Set(stopSet),
+        bodyCounter: -1, contradictedSeq: 0});
+      const ep = {baseRef: 10, startSeq: 4, baseConfirm503Seq: 4,
+        confirmed503AtStart: true,
+        candidates: [{seq: 8, tick: 3}, {seq: 12, tick: 2}],
+        stops: [termS(6, 6), termS(9, 4),
+          {seq: 10, tick: null, is503: true, receiptSeq: 10},
+          {seq: 11, tick: 4, loss: true, roomStart: 8}],
+        lossByRoom: new Map([['i:7', rec(['term:6', 'loss:11'])]])};
+      const o = adjudicate(ep);
+      const orphanConfirms = +lossConfirmsRoom(ep, o.RKey, o.RStopSet, 999,
+          [{key: o.RPredKey, set: o.RPredStopSet}])
+        + +lossConfirmsRoom(ep, o.RPredKey, o.RPredStopSet, 999,
+          [{key: o.RKey, set: o.RStopSet}]);
+      // The ending room's own fresh loss confirms it by
+      // identity; the orphan still confirms neither.
+      ep.lossByRoom.set(o.RKey, rec([...o.RStopSet]));
+      const freshConfirms = lossConfirmsRoom(ep, o.RKey, o.RStopSet, 999,
+        [{key: o.RPredKey, set: o.RPredStopSet}]);
+      return {key: o.RKey, predKey: o.RPredKey,
+        stopSet: [...o.RStopSet], predSet: [...o.RPredStopSet],
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        orphanConfirms, freshConfirms};
+    })()`, r.ctx);
+    assert.equal(out.key, 'c:8');
+    assert.deepEqual([...out.stopSet].sort(), ['loss:11', 'term:9']);
+    assert.deepEqual([...out.predSet], ['term:6']);
+    assert.equal(out.orphanConfirms, 0); // spanning record confirms neither
+    assert.equal(out.confirmSeq, Infinity); // tickless spent predecessor-first
+    assert.equal(out.freshConfirms, true); // ending room's own loss confirms it
+  }
 }
 
 (async () => {

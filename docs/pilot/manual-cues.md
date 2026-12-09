@@ -143,7 +143,13 @@ said or did before receiving help.
   record migrated with its boundary when a delayed report
   joined it — a tickless 503 requested after the later
   room's stop instead confirms the later room, and the next
-  snapshot recovers. A
+  snapshot recovers. Each room keeps its own confirmation
+  across successive rooms: a tickless 503 requested after
+  the next room's first snapshot belongs to that next room
+  and is never spent confirming the room before it, so
+  when two rooms in a row each end on termination evidence
+  followed by their own tickless 503, each successor
+  recovers on its predecessor's receipt. A
   connection loss likewise confirms only the room whose poll
   failed: when later implied rooms' stops intervene, a
   snapshot below their final tick stays Ended until the last
