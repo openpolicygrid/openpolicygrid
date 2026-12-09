@@ -2321,6 +2321,18 @@ class ConsentFixture:
         a replacement landing after its file's unit in
         the last scan is still caught. An fstat error
         fails closed.
+
+        Round 23 (Sol r22 defect 4): the bracket does
+        not observe an in-place rewrite, which changes
+        a file's signature without changing the
+        directory's. The post-listing verification
+        therefore runs three rotations, each ending
+        with a different file's unit, all required to
+        agree; a rewrite landing during any rotation
+        is observed by a later rotation's unit for
+        that file. A file's cutoff is its unit in the
+        final rotation — a rewrite after that unit is
+        within §5's post-confirmation bound.
         """
         marker, witness, receipt = self._evidence_paths(session_id, role)
         held = {}
@@ -2500,9 +2512,43 @@ class ConsentFixture:
                 # during enumeration changes an entry
                 # signature or a held-identity cross-check
                 # and fails confirmation.
+                #
+                # Round 23 (Sol r22 defect 4): a replacement
+                # is an entry change the directory bracket
+                # catches, but an in-place rewrite is not —
+                # rewriting the receipt in place after its
+                # unit in the (receipt, witness, marker)
+                # closing scan, while the witness is being
+                # checked, changes the receipt's signature
+                # without changing the directory's, and no
+                # later observation re-read it. The
+                # post-listing verification therefore runs
+                # three rotations, each ending with a
+                # different file as its last unit, and
+                # requires all three to agree with the
+                # earlier scans: a rewrite landing during
+                # any rotation is observed by that file's
+                # unit in a later rotation (or in its own
+                # unit, where the re-read follows the held
+                # check). Per-file cutoff, stated honestly:
+                # a file's final observation is its unit
+                # in the last rotation; an in-place
+                # rewrite landing after that unit, during
+                # the remaining units of the last
+                # rotation, is inside the post-confirmation
+                # bound §5 already states for substitutions
+                # after successful confirmation — the
+                # normal retry writer in any case guards
+                # against truncating already-durable
+                # evidence.
                 closing = scan((receipt, witness, marker))
                 if closing != second or not matches(closing):
                     return False
+                for rotation in ((witness, marker, receipt),
+                                 (marker, receipt, witness)):
+                    rotated = scan(rotation)
+                    if rotated != closing or not matches(rotated):
+                        return False
                 # Round 22: close the bracket. The
                 # directory signature must be identical
                 # to the one taken before the first
@@ -2996,11 +3042,15 @@ class ConsentFixture:
         marker removal, so an abort from that gate
         discards on identity alone — the quarantine
         removal re-verifies the identity before deleting
-        either way), and the set of entries this attempt
-        created inside the destination (round 21: the
-        owner marker plus every entry the copy creates
-        from the source tree), which scopes deletion to
-        attempt-created entries only. A substituted
+        either way), and the identity map of entries
+        this attempt created inside the destination
+        (round 21: the owner marker plus every entry
+        the copy creates from the source tree; round
+        23: each entry bound to the ``(st_dev,
+        st_ino)`` recorded at its creation, updated
+        live as entries are created), which scopes
+        deletion to attempt-created entries only and
+        identity-verifies every removal. A substituted
         destination names a different inode and is never
         owned, whatever token it carries.
         """
@@ -3051,9 +3101,26 @@ class ConsentFixture:
         source = os.fspath(source)
         destination = os.fspath(destination)
         syscall_number = cls._RENAMEAT2_SYSCALL.get(platform.machine())
+        # Round 23 (Sol r22 defect 3): capability
+        # detection itself can fail before any errno
+        # exists — ``ctypes.CDLL(None)`` raising
+        # ``OSError`` (loader failure) or resolving
+        # ``libc.syscall`` raising ``AttributeError``
+        # (missing symbol). Detection failure means
+        # renameat2 is unavailable, so it falls through
+        # to the exclusive ``mkdir`` claim below exactly
+        # like an ENOSYS result, instead of escaping
+        # past the fallback (and, for AttributeError,
+        # past ``_restore_quarantine``'s diagnostics).
+        syscall_function = None
         if syscall_number is not None:
-            libc = ctypes.CDLL(None, use_errno=True)
-            result = libc.syscall(
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                syscall_function = libc.syscall
+            except (OSError, AttributeError):
+                syscall_function = None
+        if syscall_function is not None:
+            result = syscall_function(
                 syscall_number, -100, os.fsencode(source),
                 -100, os.fsencode(destination), 1)
             if result == 0:
@@ -3134,6 +3201,15 @@ class ConsentFixture:
             raise OSError(
                 f"quarantine restore failed; tree remains at "
                 f"{trash}: {error}") from (cause or error)
+        except Exception as error:
+            # Round 23 (Sol r22 defect 3): a non-OSError
+            # failure inside the rename (a missing
+            # syscall symbol surfacing as AttributeError,
+            # say) must not bypass the diagnostic that
+            # names the quarantined tree's location.
+            raise OSError(
+                f"quarantine restore failed; tree remains at "
+                f"{trash}: {error}") from (cause or error)
 
     @classmethod
     def _remove_attempt_entries(cls, trash, created_entries):
@@ -3148,7 +3224,31 @@ class ConsentFixture:
         removed deepest-first, created directories only
         once empty, and every other entry is foreign —
         preserved in place and returned for reporting.
+
+        Round 23 (Sol r22 defect 1): ``created_entries``
+        maps each attempt-created relative path to the
+        ``(st_dev, st_ino)`` identity recorded at its
+        creation, and removal verifies that identity
+        by ``lstat`` immediately before removing. An
+        entry replaced after its creation — a foreign
+        file renamed over the attempt's placeholder,
+        say — names a different inode and is foreign:
+        preserved in place and reported, never deleted
+        on the strength of its path alone.
         """
+        def attempt_owned(entry):
+            rel = entry.relative_to(trash).as_posix()
+            recorded = created_entries.get(rel)
+            if recorded is None:
+                return None
+            try:
+                entry_stat = os.lstat(entry)
+            except OSError:
+                return None
+            if (entry_stat.st_dev, entry_stat.st_ino) != recorded:
+                return None
+            return entry_stat
+
         entries = []
         for root, dirs, files in os.walk(trash):
             for name in dirs + files:
@@ -3157,10 +3257,10 @@ class ConsentFixture:
             key=lambda entry: len(entry.relative_to(trash).parts),
             reverse=True)
         for entry in entries:
-            rel = entry.relative_to(trash).as_posix()
-            if rel not in created_entries:
+            entry_stat = attempt_owned(entry)
+            if entry_stat is None:
                 continue
-            if entry.is_symlink() or not entry.is_dir():
+            if not stat.S_ISDIR(entry_stat.st_mode):
                 cls._remove_tree(entry)
             else:
                 try:
@@ -3174,9 +3274,10 @@ class ConsentFixture:
         foreign = []
         for root, dirs, files in os.walk(trash):
             for name in dirs + files:
-                rel = (Path(root) / name).relative_to(trash).as_posix()
-                if rel not in created_entries:
-                    foreign.append(rel)
+                entry = Path(root) / name
+                if attempt_owned(entry) is None:
+                    foreign.append(
+                        entry.relative_to(trash).as_posix())
         return foreign
 
     def _discard_attempt_backup(self, backup, proof):
@@ -3601,9 +3702,26 @@ class ConsentFixture:
                     owner_token = hashlib.sha256(
                         f"{session_id}|{os.getpid()}|{time.time_ns()}|{id(self)}"
                         .encode()).hexdigest()
-                    created_entries = {self._BACKUP_OWNER_MARKER}
+                    # Round 23 (Sol r22 defects 1-2):
+                    # ``created_entries`` maps each
+                    # attempt-created entry to the
+                    # ``(st_dev, st_ino)`` identity recorded
+                    # at its creation, and the proof holds
+                    # the live mapping — updated the moment
+                    # each entry is created — so a failure
+                    # partway through precreation discards
+                    # exactly the entries created so far
+                    # instead of treating them as foreign
+                    # (round 22 snapshotted the set into
+                    # the proof only after the whole walk
+                    # succeeded). Cleanup verifies each
+                    # entry's recorded identity before
+                    # removing it, so an entry replaced
+                    # after creation is preserved as
+                    # foreign, never deleted by path.
+                    created_entries = {}
                     proof = (backup, (identity, owner_token, False,
-                                      frozenset(created_entries)))
+                                      created_entries))
                     # Emptiness is verified through the held
                     # descriptor immediately before the
                     # marker write (round 21): a destination
@@ -3613,6 +3731,11 @@ class ConsentFixture:
                         raise OSError(
                             "raw backup destination not empty at creation")
                     self._write_backup_owner_marker(backup_fd, owner_token)
+                    marker_stat = os.stat(
+                        self._BACKUP_OWNER_MARKER, dir_fd=backup_fd,
+                        follow_symlinks=False)
+                    created_entries[self._BACKUP_OWNER_MARKER] = (
+                        marker_stat.st_dev, marker_stat.st_ino)
                     if not self._backup_owned_by_attempt(backup, proof[1]):
                         raise OSError(
                             "raw backup ownership lost before copy")
@@ -3659,67 +3782,187 @@ class ConsentFixture:
                     # landing at any point before its
                     # creation moment is detected, never
                     # adopted.
-                    for root, dirs, files in os.walk(raw_active):
-                        root = Path(root)
-                        kept_dirs = []
-                        for name in dirs:
-                            source_entry = root / name
-                            rel = source_entry.relative_to(
-                                raw_active).as_posix()
-                            destination = backup / rel
-                            if source_entry.is_symlink():
-                                # Recording trees hold regular
-                                # files and directories only; a
-                                # symlink source entry is
-                                # outside the recording
-                                # contract and fails closed
-                                # rather than being copied
-                                # through.
-                                raise OSError(
-                                    "raw backup source entry is a "
-                                    f"symlink: {rel}")
-                            else:
-                                kept_dirs.append(name)
-                                try:
-                                    destination.mkdir(exist_ok=False)
-                                except FileExistsError:
-                                    entry_stat = os.lstat(destination)
-                                    if not stat.S_ISDIR(
-                                            entry_stat.st_mode):
-                                        raise OSError(
-                                            "raw backup destination "
-                                            "entry is not a directory: "
-                                            f"{rel}")
-                                    # Foreign directory: the copy
-                                    # may fill it, but it is
-                                    # never recorded as
-                                    # attempt-created.
+                    #
+                    # Round 23 descriptor-bound fill (Sol
+                    # r22 defect 1): round 22 closed each
+                    # placeholder descriptor and let the
+                    # copy reopen the path, so a foreign
+                    # file renamed over the placeholder
+                    # between close and fill was
+                    # overwritten by the copy and then
+                    # deleted by abort cleanup on the
+                    # strength of its recorded path. The
+                    # placeholder descriptors now stay
+                    # open and the copy fills through them
+                    # (``copy_function``), so the bytes
+                    # land in the inode this attempt
+                    # exclusively created whatever the
+                    # path names by fill time; the fill
+                    # verifies the path still names that
+                    # inode, and a post-copy sweep
+                    # re-verifies every recorded entry's
+                    # identity, failing closed on any
+                    # replacement during the copy. Each
+                    # entry's ``(st_dev, st_ino)`` is
+                    # recorded at creation in the live
+                    # proof mapping (defect 2), so cleanup
+                    # identity-verifies every removal.
+                    placeholders = {}
+                    try:
+                        for root, dirs, files in os.walk(raw_active):
+                            root = Path(root)
+                            kept_dirs = []
+                            for name in dirs:
+                                source_entry = root / name
+                                rel = source_entry.relative_to(
+                                    raw_active).as_posix()
+                                destination = backup / rel
+                                if source_entry.is_symlink():
+                                    # Recording trees hold regular
+                                    # files and directories only; a
+                                    # symlink source entry is
+                                    # outside the recording
+                                    # contract and fails closed
+                                    # rather than being copied
+                                    # through.
+                                    raise OSError(
+                                        "raw backup source entry is a "
+                                        f"symlink: {rel}")
                                 else:
-                                    created_entries.add(rel)
-                        dirs[:] = kept_dirs
-                        for name in files:
-                            source_entry = root / name
-                            rel = source_entry.relative_to(
-                                raw_active).as_posix()
-                            destination = backup / rel
-                            if source_entry.is_symlink():
-                                raise OSError(
-                                    "raw backup source entry is a "
-                                    f"symlink: {rel}")
+                                    kept_dirs.append(name)
+                                    try:
+                                        destination.mkdir(exist_ok=False)
+                                    except FileExistsError:
+                                        entry_stat = os.lstat(destination)
+                                        if not stat.S_ISDIR(
+                                                entry_stat.st_mode):
+                                            raise OSError(
+                                                "raw backup destination "
+                                                "entry is not a directory: "
+                                                f"{rel}")
+                                        # Foreign directory: the copy
+                                        # may fill it, but it is
+                                        # never recorded as
+                                        # attempt-created.
+                                    else:
+                                        created_stat = os.lstat(
+                                            destination)
+                                        created_entries[rel] = (
+                                            created_stat.st_dev,
+                                            created_stat.st_ino)
+                            dirs[:] = kept_dirs
+                            for name in files:
+                                source_entry = root / name
+                                rel = source_entry.relative_to(
+                                    raw_active).as_posix()
+                                destination = backup / rel
+                                if source_entry.is_symlink():
+                                    raise OSError(
+                                        "raw backup source entry is a "
+                                        f"symlink: {rel}")
+                                try:
+                                    placeholder = os.open(
+                                        destination,
+                                        os.O_WRONLY | os.O_CREAT
+                                        | os.O_EXCL, 0o600)
+                                except FileExistsError:
+                                    raise OSError(
+                                        "raw backup destination entry "
+                                        f"already exists: {rel}")
+                                created_stat = os.fstat(placeholder)
+                                created_entries[rel] = (
+                                    created_stat.st_dev,
+                                    created_stat.st_ino)
+                                placeholders[rel] = placeholder
+
+                        def fill_via_descriptor(source_entry,
+                                                destination_entry):
+                            rel = Path(destination_entry).relative_to(
+                                backup).as_posix()
+                            fd = placeholders.pop(rel, None)
+                            if fd is None:
+                                # A source entry that appeared
+                                # after the precreation walk is
+                                # still created exclusively and
+                                # recorded at creation; a path
+                                # already occupied is foreign
+                                # and fails the copy closed.
+                                try:
+                                    fd = os.open(
+                                        destination_entry,
+                                        os.O_WRONLY | os.O_CREAT
+                                        | os.O_EXCL, 0o600)
+                                except FileExistsError:
+                                    raise OSError(
+                                        "raw backup destination entry "
+                                        f"already exists: {rel}")
+                                created_stat = os.fstat(fd)
+                                created_entries[rel] = (
+                                    created_stat.st_dev,
+                                    created_stat.st_ino)
                             try:
-                                placeholder = os.open(
-                                    destination,
-                                    os.O_WRONLY | os.O_CREAT
-                                    | os.O_EXCL, 0o600)
-                            except FileExistsError:
+                                source_stat = os.lstat(source_entry)
+                                if not stat.S_ISREG(
+                                        source_stat.st_mode):
+                                    raise OSError(
+                                        "raw backup source entry is "
+                                        f"not a regular file: {rel}")
+                                with open(source_entry,
+                                          "rb") as source_stream:
+                                    while True:
+                                        chunk = source_stream.read(
+                                            1024 * 1024)
+                                        if not chunk:
+                                            break
+                                        view = memoryview(chunk)
+                                        while view:
+                                            written = os.write(fd, view)
+                                            view = view[written:]
+                                os.fchmod(fd, stat.S_IMODE(
+                                    source_stat.st_mode))
+                                os.utime(fd, ns=(
+                                    source_stat.st_atime_ns,
+                                    source_stat.st_mtime_ns))
+                                held_stat = os.fstat(fd)
+                                placed_stat = os.lstat(
+                                    destination_entry)
+                                if (placed_stat.st_dev,
+                                        placed_stat.st_ino) != (
+                                            held_stat.st_dev,
+                                            held_stat.st_ino):
+                                    raise OSError(
+                                        "raw backup entry replaced "
+                                        f"during copy: {rel}")
+                            finally:
+                                os.close(fd)
+                            return destination_entry
+
+                        shutil.copytree(
+                            raw_active, backup, dirs_exist_ok=True,
+                            copy_function=fill_via_descriptor)
+                        if placeholders:
+                            raise OSError(
+                                "raw backup source entry vanished "
+                                "during copy: "
+                                f"{sorted(placeholders)}")
+                        for rel, recorded in created_entries.items():
+                            try:
+                                placed_stat = os.lstat(backup / rel)
+                            except OSError:
                                 raise OSError(
-                                    "raw backup destination entry "
-                                    f"already exists: {rel}")
-                            os.close(placeholder)
-                            created_entries.add(rel)
-                    proof = (backup, (identity, owner_token, False,
-                                      frozenset(created_entries)))
-                    shutil.copytree(raw_active, backup, dirs_exist_ok=True)
+                                    "raw backup entry replaced "
+                                    f"during copy: {rel}")
+                            if (placed_stat.st_dev,
+                                    placed_stat.st_ino) != recorded:
+                                raise OSError(
+                                    "raw backup entry replaced "
+                                    f"during copy: {rel}")
+                    finally:
+                        for placeholder_fd in placeholders.values():
+                            try:
+                                os.close(placeholder_fd)
+                            except OSError:
+                                pass
                     if not self._backup_owned_by_attempt(backup, proof[1]):
                         raise OSError(
                             "raw backup ownership lost during copy")
@@ -3764,7 +4007,7 @@ class ConsentFixture:
                             "raw backup ownership lost before completion")
                     os.unlink(self._BACKUP_OWNER_MARKER, dir_fd=backup_fd)
                     proof = (backup, (identity, owner_token, True,
-                                      frozenset(created_entries)))
+                                      created_entries))
                     if self._backup_path_identity(backup) != identity:
                         raise OSError(
                             "raw backup substituted during marker removal")
@@ -11513,6 +11756,243 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertFalse(backup_dir.exists())
         self.assertFalse((session_dir / "derived.publish.json").exists())
 
+    def test_placeholder_replacement_never_overwritten_or_deleted(self):
+        # Round 23 (Sol r22 defect 1): a foreign file is
+        # renamed over the attempt's trace.jsonl
+        # placeholder after its exclusive creation, and
+        # a withdrawal lands at the same moment. The
+        # copy fills through the exclusively created
+        # descriptor, so the foreign inode is never
+        # overwritten; the fill's identity check fails
+        # the copy closed; and abort cleanup verifies
+        # each entry's recorded identity, so the
+        # replacement is preserved as foreign instead
+        # of deleted on the strength of its path.
+        # (Round 22 closed the placeholder, let the
+        # copy reopen the path — overwriting the
+        # foreign file — and deleted it on abort
+        # because its path was recorded.)
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        trace = backup / "trace.jsonl"
+        real_open = os.open
+        replaced = []
+
+        def open_then_replace(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if (flags & os.O_EXCL) and Path(path).name == "trace.jsonl" \
+                    and not replaced:
+                replaced.append(True)
+                staging = trace.with_name("foreign-staging")
+                staging.write_bytes(b"foreign-bytes")
+                os.rename(staging, trace)
+                self._plant_pending_marker(SESSION_ID, "car")
+            return fd
+
+        def runner(path):
+            return capture_inputs(path)
+
+        with mock.patch.object(os, "open", open_then_replace):
+            with self.assertRaises(OSError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(replaced, "placeholder replacement not exercised")
+        self.assertEqual(trace.read_bytes(), b"foreign-bytes",
+                         "copy overwrote or abort deleted the "
+                         "foreign replacement")
+        self.assertFalse((backup / ".opg-attempt-owner").exists(),
+                         "attempt owner marker survived abort")
+        self.assertFalse(
+            (self.root / "pilot" / SESSION_ID / "recording").exists(),
+            "aborted capture left its recording behind")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_partial_precreation_failure_discards_created_entries(self):
+        # Round 23 (Sol r22 defect 2): precreation
+        # creates a_dir/f_a.txt and z_dir, then meets a
+        # foreign z_dir/f_z.txt and fails. The proof
+        # holds the live identity map, updated at each
+        # creation, so abort cleanup discards the
+        # entries created before the failure and
+        # preserves only the foreign file. (Round 22
+        # snapshotted the created set into the proof
+        # only after the whole walk succeeded, so the
+        # failure handler treated the attempt's own
+        # partial entries as foreign and left them.)
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        real_walk = os.walk
+        real_open = os.open
+        planted = []
+
+        def sorted_walk(top, *args, **kwargs):
+            for root, dirs, files in real_walk(top, *args, **kwargs):
+                dirs.sort()
+                files.sort()
+                yield root, dirs, files
+
+        def open_then_plant(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if (flags & os.O_EXCL) and Path(path).name == "f_a.txt" \
+                    and not planted:
+                planted.append(True)
+                (backup / "z_dir" / "f_z.txt").write_bytes(
+                    b"foreign-bytes")
+            return fd
+
+        def runner(path):
+            sources = capture_inputs(path)
+            for name in ("a_dir", "z_dir"):
+                extra_dir = Path(path) / name
+                extra_dir.mkdir()
+                (extra_dir / f"f_{name[0]}.txt").write_bytes(
+                    b"nested-bytes")
+            return sources
+
+        with mock.patch.object(os, "walk", sorted_walk), \
+                mock.patch.object(os, "open", open_then_plant):
+            with self.assertRaises(OSError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(planted, "foreign entry not planted")
+        self.assertFalse((backup / "a_dir").exists(),
+                         "partial precreation entries leaked")
+        self.assertEqual(
+            (backup / "z_dir" / "f_z.txt").read_bytes(),
+            b"foreign-bytes",
+            "abort deleted the foreign entry")
+        self.assertFalse((backup / ".opg-attempt-owner").exists(),
+                         "attempt owner marker survived abort")
+        self.assertFalse(
+            (self.root / "pilot" / SESSION_ID / "recording").exists(),
+            "aborted capture left its recording behind")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_rename_noreplace_falls_back_when_detection_fails(self):
+        # Round 23 (Sol r22 defect 3): renameat2
+        # capability detection fails before any errno
+        # exists — the loader raises OSError, or the
+        # syscall symbol is missing (AttributeError).
+        # Detection failure means renameat2 is
+        # unavailable: the rename falls through to the
+        # exclusive mkdir claim, and a restore under
+        # the same failure still surfaces the
+        # diagnostic naming the quarantined tree.
+        # (Round 22 let both failures escape before the
+        # errno dispatch; AttributeError also bypassed
+        # the restore diagnostics.)
+        source = self.root / "rename-source"
+        destination = self.root / "rename-destination"
+        source.mkdir()
+        (source / "entry.txt").write_bytes(b"payload")
+        with mock.patch.object(ctypes, "CDLL",
+                               side_effect=OSError("loader failed")):
+            ConsentFixture._rename_noreplace(source, destination)
+        self.assertEqual((destination / "entry.txt").read_bytes(),
+                         b"payload")
+        self.assertFalse(source.exists())
+
+        class NoSyscall:
+            def __getattr__(self, name):
+                raise AttributeError(name)
+
+        source2 = self.root / "rename-source-2"
+        destination2 = self.root / "rename-destination-2"
+        source2.mkdir()
+        (source2 / "entry.txt").write_bytes(b"payload-2")
+        with mock.patch.object(ctypes, "CDLL", return_value=NoSyscall()):
+            ConsentFixture._rename_noreplace(source2, destination2)
+        self.assertEqual((destination2 / "entry.txt").read_bytes(),
+                         b"payload-2")
+        self.assertFalse(source2.exists())
+
+        trash = self.root / "quarantined-tree"
+        trash.mkdir()
+        (trash / "entry.txt").write_bytes(b"payload-3")
+        occupied = self.root / "occupied-backup"
+        occupied.mkdir()
+        (occupied / "foreign.txt").write_bytes(b"foreign")
+        with mock.patch.object(ctypes, "CDLL", return_value=NoSyscall()):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._restore_quarantine(trash, occupied)
+        self.assertIn(str(trash), str(raised.exception),
+                      "restore failure lost the tree location")
+        self.assertEqual((trash / "entry.txt").read_bytes(),
+                         b"payload-3")
+        self.assertEqual((occupied / "foreign.txt").read_bytes(),
+                         b"foreign")
+
+    def test_receipt_rewritten_in_place_during_closing_fails(self):
+        # Round 23 (Sol r22 defect 4): the receipt is
+        # rewritten in place — same inode, same length
+        # — after its unit in the first post-listing
+        # scan, while the witness is being checked.
+        # The directory bracket cannot observe an
+        # in-place rewrite, so the closing
+        # verification runs three rotations, each
+        # ending with a different file's unit: a later
+        # rotation re-reads the receipt, observes the
+        # changed signature, and fails confirmation.
+        # (Round 22's single closing scan returned
+        # True without re-observing the receipt.)
+        self.complete_trial()
+        self.fx._record_revocation_marker(SESSION_ID, "car")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        state_dir = self.root / "pilot" / "state"
+        receipt = state_dir / f"{SESSION_ID}.revoked-car.durable.synced"
+        receipt_bytes = receipt.read_bytes()
+        receipt_ino = receipt.stat().st_ino
+        real_fsync_dir = ConsentFixture._fsync_dir
+        real_signature = ConsentFixture._evidence_entry_signature
+        armed = []
+        witness_reads = []
+        rewritten = []
+
+        def arming_fsync_dir(path):
+            result = real_fsync_dir(path)
+            if Path(path) == state_dir:
+                armed.append(True)
+            return result
+
+        def rewrite_receipt_during_closing(path):
+            signature = real_signature(path)
+            if armed and Path(path).name.endswith(".durable"):
+                witness_reads.append(True)
+                # Post-sync scans: forward (witness reads
+                # 1-2), reverse (3-4), then the first
+                # post-listing scan checks receipt, then
+                # witness (read 5) — rewrite the receipt
+                # in place there, after its own unit in
+                # that scan already passed.
+                if len(witness_reads) == 5 and not rewritten:
+                    rewritten.append(True)
+                    mutated = bytearray(receipt_bytes)
+                    mutated[len(mutated) // 2] ^= 0x01
+                    with open(receipt, "r+b") as stream:
+                        stream.write(bytes(mutated))
+                    bumped = receipt.stat().st_mtime_ns + 1_000_000_000
+                    os.utime(receipt, ns=(bumped, bumped))
+            return signature
+
+        with mock.patch.object(ConsentFixture, "_fsync_dir",
+                               staticmethod(arming_fsync_dir)), \
+                mock.patch.object(
+                    ConsentFixture, "_evidence_entry_signature",
+                    staticmethod(rewrite_receipt_during_closing)):
+            self.assertFalse(
+                self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+                "receipt rewritten in place during closing "
+                "still confirmed")
+        self.assertTrue(armed, "directory sync arming not exercised")
+        self.assertTrue(rewritten, "in-place rewrite not exercised")
+        self.assertEqual(receipt.stat().st_ino, receipt_ino,
+                         "rewrite replaced the inode; not in place")
+        with open(receipt, "r+b") as stream:
+            stream.write(receipt_bytes)
+        self.assertTrue(
+            self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+            "fresh confirmation over restored evidence did not confirm")
+
     def test_consent_record_holds_opaque_per_seat_fields_only(self):
         record = self.fx.records[SESSION_ID]
         self.assertEqual(set(record), {"session_id", "seats", "started", "completed",
@@ -11640,6 +12120,10 @@ class DocumentTieInTest(unittest.TestCase):
                        "closed on every exit path",
                        "substituted during the final evidence read",
                        "creation-derived",
+                       "held placeholder",
+                       "three rotations",
+                       "in-place rewrite",
+                       "capability",
                        "withdrawal cutoff",
                        "identity sample taken immediately after",
                        "post-completion withdrawal",

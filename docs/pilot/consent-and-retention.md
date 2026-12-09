@@ -199,9 +199,22 @@ Deletion is entry-scoped, and the entry record is
 creation-derived, not source-derived: before copying, the
 attempt creates every destination entry itself —
 directories exclusively, files as exclusive placeholders
-the copy then fills — and records an entry only when its
-own creation succeeds. Abort cleanup removes only those
-attempt-created entries (the owner marker included). A
+the copy then fills through the held placeholder
+descriptors, never by reopening the path — and records
+an entry, bound to the device and inode observed at its
+creation, only when its own creation succeeds. The
+record is live: it is updated at each creation, so a
+failure partway through precreation discards exactly
+the entries created before it. Abort cleanup removes
+only those attempt-created entries (the owner marker
+included), verifying each entry's recorded identity
+immediately before removing it; an entry replaced
+after its creation names a different inode and is
+foreign — preserved and reported, and the copy itself
+fails closed when a fill or the post-copy identity
+sweep observes such a replacement, so a foreign file
+renamed over a placeholder is neither overwritten by
+the copy nor deleted by the abort. A
 destination entry that already exists at its creation
 moment is foreign: a foreign directory — including one
 added after the emptiness check at a path the source
@@ -239,7 +252,9 @@ deleting and removes through a rename quarantine: the
 move to the attempt-unique trash name is an atomic
 no-replace rename (`renameat2` with
 `RENAME_NOREPLACE`, or an exclusively claimed name where
-renameat2 is unavailable), so a pre-existing quarantine
+renameat2 is unavailable — including when capability
+detection itself fails, as when the loader or the
+syscall symbol cannot be resolved), so a pre-existing quarantine
 directory — including one a concurrent creator lands at
 the candidate name at any moment before the rename — is
 never overwritten; a taken candidate moves nothing and
@@ -500,7 +515,10 @@ reporting zero fails confirmation closed, because no
 verified inode stands behind the match. Identity is
 then re-verified after the listing, since a buffered
 listing can supply the old inode while the receipt is
-replaced before enumeration finishes. The whole closing
+replaced before enumeration finishes. The post-listing
+re-verification runs three rotations, each ending with
+a different file's interleaved unit, and requires all
+three to agree. The whole closing
 verification is bracketed by the state directory's own
 identity signature (device, inode, modification and
 change times), read before the first scan and again as
@@ -514,7 +532,19 @@ checked, or during the listing's enumeration — therefore
 changes an entry signature, a held-identity cross-check,
 a listed inode number, or the directory signature and
 fails confirmation, because the replacement inode was
-never synced. An fstat error during verification fails
+never synced. An in-place rewrite changes a file's own
+signature without changing the directory's, so the
+bracket alone cannot observe it; the rotations close
+that window for rewrites landing during any rotation
+before a file's final unit, because a later rotation
+re-reads that file and observes the changed signature.
+Each file's cutoff is its interleaved unit in the final
+rotation: an in-place rewrite landing after that unit,
+during the remaining units of the final rotation, is
+inside the post-confirmation bound stated below for
+substitutions after successful confirmation, and the
+normal retry writer in any case never truncates
+already-durable evidence. An fstat error during verification fails
 confirmation closed. Evidence
 paths must be regular files by lstat: a symlink at an
 evidence path fails confirmation as pending, and the
