@@ -58,6 +58,7 @@ record a new tuple; the digests below then no longer apply.
 | T01 source inventory | 347 files, SHA-256 `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4` (see `docs/release/source-receipt.md`) |
 | Python requirement | `>=3.10` (pyproject `requires-python`, METADATA `Requires-Python`, and the bootstrap guard all agree) |
 | Archive SHA-256 (recorded build) | `d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b` |
+| Current receipt (post-T11, 2026-12-08) | source `695f084`; inventory `49f5d5a745d0e9288194bfa6dcfad88e9331657eaa3be44681d9fc67da76c9bc`; archive `1733713a5154c77ac7510dc9977f04a05c439476add1fdfc163d0c98627826b2` (416878 bytes); member-inventory `b9b0b7c9baba6c1b4e66e017bb3c7479fdc85d7c5de59d7f6aa4f09ac0b883df`; changed pinned paths `opg/index.html`, `tests/browser_controls_harness.cjs` (see `docs/release/source-receipt.md`) |
 | Archive size | 411430 bytes |
 | Member-inventory SHA-256 | `4f4dd08b24c740782ce35e47b6818d8e5215caaeb90e7c44bb5be491a5fdc607` (SHA-256 of sorted `<member-sha256>  <member>` lines) |
 | Build environment (recorded) | Linux x86_64, Python 3.12.3, 2026-12-09T06:10Z |
@@ -160,7 +161,10 @@ or any generated output.
 
 ```sh
 git rev-parse HEAD
-# expect b74eda912948e7712cccd5c80aad985bbfdd0b02 for this receipt
+# expect b74eda912948e7712cccd5c80aad985bbfdd0b02 for the historical
+# receipt above; for the current post-T11 receipt use 695f084
+# (the receipt commit on top changes only tests/docs, never
+# inventoried or packaged bytes, so both digest pairs still verify)
 # (the T06 fix commits on top of it change only this document and
 # tests/test_release_inventory.py, never packaged sources)
 git cat-file -e 729c849361b89388fab8581ec97c3824b7505e4f^{commit}

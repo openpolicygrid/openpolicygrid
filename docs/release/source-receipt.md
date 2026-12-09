@@ -124,3 +124,50 @@ docs/release/source-receipt.md, test invocation:
 python3 -m unittest discover -s tests -p test_portable_build.py -v
 (7 passed, 0 skipped, exit 0, both passes), artifact scope: receipt
 only, raw logs private, known gaps: as above}
+
+## Current receipt — post-T11 preview (2026-12-08)
+
+Status: recorded under the two-receipt ruling (Codex Sol, 2026-12-08):
+the historical T01 receipt above is preserved and verified against
+Git blob bytes at the pin; this current receipt binds the working
+tree after intentional pinned-file changes. It is not a release, a
+merge, or authorization to push, publish, or deploy.
+
+- Source commit: `695f084` (integration candidate: T11 human UI
+  `e41c707` + T11 fix `3c6ff8f` on `2f1ffed`). The receipt commit
+  itself changes only `tests/test_release_inventory.py` and release
+  docs, none of which are in the inventory selector or the archive,
+  so these digests are stable across it.
+- Changed pinned paths (complete list, verified by byte comparison
+  against pin blobs): `opg/index.html`,
+  `tests/browser_controls_harness.cjs`. All other 345 pinned paths
+  are byte-identical to the pin.
+- Current source inventory: 347 files, SHA-256
+  `49f5d5a745d0e9288194bfa6dcfad88e9331657eaa3be44681d9fc67da76c9bc`.
+- Historical inventory (pin blobs): SHA-256
+  `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4`.
+- Current archive: SHA-256
+  `1733713a5154c77ac7510dc9977f04a05c439476add1fdfc163d0c98627826b2`,
+  416878 bytes, 54 members, member-inventory SHA-256
+  `b9b0b7c9baba6c1b4e66e017bb3c7479fdc85d7c5de59d7f6aa4f09ac0b883df`.
+  Two clean builds byte-identical (`cmp` clean).
+- Historical archive (rebuilt from a `git archive` export of the
+  pin with the pinned builder): SHA-256
+  `d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b`.
+- Environment: Linux x86_64, Python 3.12.3, 2026-12-09T07:30Z.
+- Verification: `tests/test_release_inventory.py` asserts both
+  receipts (historical blob inventory + historical archive rebuild;
+  current inventory + current archive/member digests + changed-path
+  list), plus post-pin-addition and byte-change/missing-file guards
+  against the current digest.
+
+## Receipt renewal
+
+Future intentional changes to pinned files renew the current receipt
+only in a serialized release-owner change with: named principal
+reviewer approval, a reviewed pinned-path diff (the changed-path
+list above must be regenerated, never hand-edited), two
+byte-identical clean builds, and green historical, current, and
+affected regression checks. The historical T01 receipt never
+changes. A pinned-file change without a renewed receipt fails
+`test_t01_source_inventory_tie_back` by design.

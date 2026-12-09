@@ -30,6 +30,27 @@ T01_INVENTORY_SHA256 = (
     "97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4"
 )
 T01_INVENTORY_FILES = 347
+T01_ARCHIVE_SHA256 = (
+    "d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b"
+)
+# Current receipt (T11, 2026-12-08): intentional pinned-file changes
+# opg/index.html and tests/browser_controls_harness.cjs. Renewal rule:
+# docs/release/source-receipt.md, "Receipt renewal".
+CURRENT_SOURCE_COMMIT = "695f084"
+CURRENT_INVENTORY_SHA256 = (
+    "49f5d5a745d0e9288194bfa6dcfad88e9331657eaa3be44681d9fc67da76c9bc"
+)
+CURRENT_ARCHIVE_SHA256 = (
+    "1733713a5154c77ac7510dc9977f04a05c439476add1fdfc163d0c98627826b2"
+)
+CURRENT_ARCHIVE_SIZE = 416878
+CURRENT_MEMBER_SHA256 = (
+    "b9b0b7c9baba6c1b4e66e017bb3c7479fdc85d7c5de59d7f6aa4f09ac0b883df"
+)
+CURRENT_CHANGED_PINNED_PATHS = (
+    "opg/index.html",
+    "tests/browser_controls_harness.cjs",
+)
 SELF_PATH = "tests/test_release_inventory.py"
 RECEIPT_PATH = ROOT / "docs" / "release" / "source-receipt.md"
 
@@ -131,6 +152,25 @@ def _t01_inventory(candidate_paths=None, byte_overrides=None):
         lines.append(f"{_sha256(data)}  {relative}\n")
     inventory = "".join(lines)
     return ordered, inventory, _sha256(inventory.encode("utf-8"))
+
+
+def _historical_t01_inventory():
+    """Hash Git blob bytes at the pin for the pinned T01 path set."""
+    lines = []
+    for relative in _pinned_t01_paths():
+        result = subprocess.run(
+            ["git", "-C", str(ROOT), "cat-file", "blob",
+             f"{PINNED_SOURCE}:{relative}"],
+            capture_output=True, timeout=30,
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                f"pinned blob unavailable for {relative}: "
+                f"{result.stderr.decode('utf-8', 'replace')}"
+            )
+        lines.append(f"{_sha256(result.stdout)}  {relative}\n")
+    inventory = "".join(lines)
+    return inventory, _sha256(inventory.encode("utf-8"))
 
 
 def _assert_packaged_within_pinned(packaged):
@@ -286,22 +326,74 @@ class TestReleaseInventory(unittest.TestCase):
             self.assertNotIn(example, names)
 
     def test_t01_source_inventory_tie_back(self):
+        # Two-receipt model (Sol ruling 2026-12-08): the historical
+        # T01 receipt is verified against Git blob bytes at the pin;
+        # the current receipt binds the working tree after intentional
+        # pinned-file changes. See docs/release/source-receipt.md.
         receipt = RECEIPT_PATH.read_text(encoding="utf-8")
         self.assertIn(PINNED_SOURCE, receipt)
         self.assertIn(T01_INVENTORY_SHA256, receipt)
+        self.assertIn(T01_ARCHIVE_SHA256, receipt)
         self.assertIn(f"Inventory files | {T01_INVENTORY_FILES}", receipt)
+        self.assertIn(CURRENT_INVENTORY_SHA256, receipt)
+        self.assertIn(CURRENT_ARCHIVE_SHA256, receipt)
+        self.assertIn(CURRENT_MEMBER_SHA256, receipt)
+        for changed in CURRENT_CHANGED_PINNED_PATHS:
+            self.assertIn(changed, receipt)
         pinned = _pinned_t01_paths()
         self.assertEqual(len(pinned), T01_INVENTORY_FILES)
         self.assertNotIn(SELF_PATH, pinned)
+        _hist_inventory, hist_digest = _historical_t01_inventory()
+        self.assertEqual(hist_digest, T01_INVENTORY_SHA256)
         ordered, _inventory, digest = _t01_inventory()
         self.assertEqual(ordered, pinned)
         self.assertEqual(len(ordered), T01_INVENTORY_FILES)
-        self.assertEqual(digest, T01_INVENTORY_SHA256)
+        self.assertEqual(digest, CURRENT_INVENTORY_SHA256)
+        changed = tuple(
+            relative for relative in pinned
+            if _sha256((ROOT / relative).read_bytes())
+            != _sha256(subprocess.run(
+                ["git", "-C", str(ROOT), "cat-file", "blob",
+                 f"{PINNED_SOURCE}:{relative}"],
+                capture_output=True, timeout=30, check=True,
+            ).stdout)
+        )
+        self.assertEqual(changed, CURRENT_CHANGED_PINNED_PATHS)
         _assert_packaged_within_pinned(SOURCE_FILES)
         for name in SOURCE_FILES:
             path = ROOT / name
             self.assertTrue(path.is_file() and not path.is_symlink(), name)
             self.assertEqual(path.resolve(), path, name)
+
+    def test_historical_archive_rebuilds_from_pin(self):
+        export = self.scratch / "pin-export"
+        export.mkdir()
+        archive_tar = subprocess.run(
+            ["git", "-C", str(ROOT), "archive", PINNED_SOURCE],
+            capture_output=True, timeout=60,
+        )
+        self.assertEqual(archive_tar.returncode, 0, archive_tar.stderr)
+        untar = subprocess.run(
+            ["tar", "-x", "-C", str(export)],
+            input=archive_tar.stdout, capture_output=True, timeout=60,
+        )
+        self.assertEqual(untar.returncode, 0, untar.stderr)
+        output = self.scratch / "historical.pyz"
+        built = subprocess.run(
+            [sys.executable, "tools/build_portable.py", str(output)],
+            cwd=export, env=self.env, capture_output=True, text=True,
+            timeout=60,
+        )
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertEqual(_sha256(output.read_bytes()), T01_ARCHIVE_SHA256)
+
+    def test_current_archive_matches_current_receipt(self):
+        for archive_path in (self.first, self.second):
+            data = archive_path.read_bytes()
+            self.assertEqual(_sha256(data), CURRENT_ARCHIVE_SHA256)
+            self.assertEqual(len(data), CURRENT_ARCHIVE_SIZE)
+            _inventory, member_digest = _member_inventory(archive_path)
+            self.assertEqual(member_digest, CURRENT_MEMBER_SHA256)
 
     def test_post_pin_addition_leaves_tie_back_unchanged(self):
         pinned = _pinned_t01_paths()
@@ -316,13 +408,13 @@ class TestReleaseInventory(unittest.TestCase):
         ordered, _inventory, digest = _t01_inventory(candidate_paths=candidates)
         self.assertEqual(ordered, pinned)
         self.assertEqual(len(ordered), T01_INVENTORY_FILES)
-        self.assertEqual(digest, T01_INVENTORY_SHA256)
+        self.assertEqual(digest, CURRENT_INVENTORY_SHA256)
 
     def test_pinned_byte_change_or_missing_file_fails_tie_back(self):
         _ordered, _inventory, digest = _t01_inventory(
             byte_overrides={"opg/engine.py": b"tampered pinned bytes\n"},
         )
-        self.assertNotEqual(digest, T01_INVENTORY_SHA256)
+        self.assertNotEqual(digest, CURRENT_INVENTORY_SHA256)
         with self.assertRaises(AssertionError):
             _t01_inventory(byte_overrides={"opg/engine.py": None})
         with self.assertRaises(AssertionError):
