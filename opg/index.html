@@ -186,8 +186,20 @@ function latchEnded(reference,confirmation){
   baseConfirm503Seq:confirmation==='503'?requestSeq:Infinity,
   confirmed503:confirmation==='503',confirmed503AtStart:confirmation==='503',
   confirm503Seq:confirmation==='503'?requestSeq:Infinity,
-  lossConfirmed:confirmation==='loss',lossBodyCounter:bodyCounter,lossContradictedSeq:undefined,
-  lossStopSet:confirmation==='loss'?new Set([null]):new Set(),
+  lossConfirmed:confirmation==='loss',
+  // Loss confirmation state is per-room, never a single episode
+  // slot: each room whose stop a connection failure confirmed
+  // keeps its own record — the room's stop reports the loss
+  // bound to, the snapshot-body counter when the loss was
+  // received, and the first snapshot sequence whose body
+  // contradicted it — keyed by the room's identity (its first
+  // snapshot sequence, an implied room's stop sequence, or null
+  // for the base room). A delayed failure for an earlier room
+  // records only that room's entry; it can never erase a later
+  // room's confirmation.
+  lossByRoom:new Map(confirmation==='loss'
+   ?[[null,{stopSet:new Set([null]),bodyCounter,contradictedSeq:undefined}]]:[]),
+  continuationBodyCounter:bodyCounter,continuationRoomKey:null,
   ownStopReportedSeq:null,
   continuationTick:null,continuationSeq:null,recoveryHighWater:-1};
  stopConfirmed=confirmation==='503';lossSinceLatch=confirmation==='loss';
@@ -235,6 +247,19 @@ function upsertStop(seq,tick,msg,extra={}){
  // kept when the body later enriches the same stop.
  if(receiptSeq!==undefined&&stop.receiptSeq===undefined)stop.receiptSeq=receiptSeq;
  return stop;
+}
+// Whether some room's uncontradicted connection failure confirms
+// the stop of the room identified by predStopSet: stop sets are
+// disjoint across rooms, so a record whose stop set intersects
+// predStopSet is that room's own record, judged on its own body
+// counter and contradiction sequence.
+function lossConfirmsRoom(ep,predStopSet,latestSeq){
+ for(const rec of ep.lossByRoom.values()){
+  if(bodyCounter>rec.bodyCounter
+   &&latestSeq>=(rec.contradictedSeq??Infinity)
+   &&[...rec.stopSet].some(seq=>predStopSet.has(seq)))return true;
+ }
+ return false;
 }
 function adjudicate(ep){
  // Simulate the room chain in tick order. Candidates are taken in
@@ -309,16 +334,15 @@ function adjudicate(ep){
  // the stop of the room identified by predStopSet, for a
  // candidate whose latest snapshot is latestSeq: the loss gate
  // in applyChain, restated for binding. Loss evidence binds to
- // its own room (ep.lossStopSet, the room's stop reports
- // recorded when the failure was received): an earlier room's
- // loss confirms only that room, so once the chain has advanced
- // past it — a later room replacing the stop set — the loss
- // confirms no later room, while further stop reports of the
- // same room join its set and never displace the confirmation.
- const lossConfirmsFor=(predStopSet,latestSeq)=>ep.lossConfirmed
-  &&[...ep.lossStopSet].some(seq=>predStopSet.has(seq))
-  &&bodyCounter>ep.lossBodyCounter
-  &&latestSeq>=(ep.lossContradictedSeq??Infinity);
+ // its own room's record (ep.lossByRoom, keyed by room): an
+ // earlier room's loss confirms only that room, so once the
+ // chain has advanced past it the loss confirms no later room,
+ // while further stop reports of the same room join its set
+ // and never displace the confirmation. Each room's record
+ // carries its own body counter and contradiction sequence, so
+ // a delayed failure for one room neither erases nor re-arms
+ // another room's confirmation.
+ const lossConfirmsFor=(predStopSet,latestSeq)=>lossConfirmsRoom(ep,predStopSet,latestSeq);
  // A tickless 503 binds to the earliest room in the chain whose
  // stop is still unconfirmed and whose start boundary precedes
  // the receipt's request sequence: it confirms that room at its
@@ -680,7 +704,7 @@ function applyChain(fromSnapshot,arrivingSeq=-1){
  }
  if(roomEnded&&ep.continuationTick!==null&&ep.continuationSeq===recovery?.seq
     &&cont&&cont.seq===lastSnapshotSeq
-    &&cont.tick>=ep.continuationTick&&ep.lossBodyCounter<cont.bodyCounter
+    &&cont.tick>=ep.continuationTick&&ep.continuationBodyCounter<cont.bodyCounter
     &&!latchedPollOutstanding(cont.seq)){
   roomEnded=false;endedLastTick=null;terminationMessage='';
   stopConfirmed=false;lossSinceLatch=false;latchSeq=-1;confirmSeq=-1;
@@ -704,7 +728,7 @@ function applyChain(fromSnapshot,arrivingSeq=-1){
  // over: when a recovered room stops again before settling, its own
  // 503 receipt governs the next recovery. A connection failure
  // confirms only its own room's stop — the room whose poll failed,
- // recorded as lossStopSet — and only while no snapshot body
+ // recorded in that room's lossByRoom record — and only while no snapshot body
  // has completed after it was received; recovery past any later
  // room (implied rooms included) requires that room's own
  // confirmation. The candidate snapshot's own body completion counts at
@@ -768,9 +792,8 @@ function applyChain(fromSnapshot,arrivingSeq=-1){
  }
  const confirmed=out.live&&!stopEvidencePending&&(out.live.confirmSeq!==Infinity
   ?out.live.latestSeq>out.live.confirmSeq&&(!roomEnded||!activePollOutstanding)
-  :ep.lossConfirmed&&[...ep.lossStopSet].some(seq=>out.live.predStopSet.has(seq))
-   &&bodyCounter>ep.lossBodyCounter
-   &&out.live.latestSeq>=ep.lossContradictedSeq&&!pollOutstanding);
+  :lossConfirmsRoom(ep,out.live.predStopSet,out.live.latestSeq)
+   &&!pollOutstanding);
  if(out.live&&confirmed){
   if(roomEnded){
    // Any evidence receipt re-adjudicates the set and applies the
@@ -929,8 +952,8 @@ function noteLiveSnapshot(path,httpStatus,data,seq){
  if(episode){
   if(seq<=episode.startSeq)return; // pre-end response; never a candidate
   bodyCounter++; // snapshot body completed after the latch
-  if(episode.lossConfirmed&&bodyCounter>episode.lossBodyCounter
-     &&episode.lossContradictedSeq===undefined)episode.lossContradictedSeq=seq;
+  for(const rec of episode.lossByRoom.values())
+   if(bodyCounter>rec.bodyCounter&&rec.contradictedSeq===undefined)rec.contradictedSeq=seq;
   lastSnapshotSeq=seq;
   const frame=data.road&&Array.isArray(data.actors)?data
    :(data.road&&data.ego?{road:data.road,actors:[data.ego,...(data.nearby||[])]}:null);
@@ -1167,21 +1190,36 @@ async function request(path,method='GET',body,token,invite){
     // room's own confirmation.
     const issue=inFlight.get(seq);
     const issueRoomStart=issue?issue.roomStart:null;
-    let lossStopSet;
+    // The record is stored under the bound room's own key and
+    // extends only that room's record: a delayed failure for an
+    // earlier room can never replace a later room's loss
+    // confirmation, and a repeat failure for the same room
+    // re-arms only its own record.
+    let lossKey,lossStopSet;
     if(!roomEnded&&recovery&&seq>recovery.seq){
      upsertStop(seq,lastLiveTick,'',{loss:true,gen,roomStart:recovery.seq,receiptSeq:requestSeq,bodySettled:true});
      episode.continuationTick=lastLiveTick;
      episode.continuationSeq=recovery.seq;
-     lossStopSet=new Set([seq]);
+     episode.continuationRoomKey=recovery.seq;
+     lossKey=recovery.seq;lossStopSet=new Set([seq]);
     }else if(issueRoomStart!==null){
      upsertStop(seq,issue.tick,'',{loss:true,gen,roomStart:issueRoomStart,receiptSeq:requestSeq,bodySettled:true});
      const out=adjudicate(episode);
+     lossKey=issueRoomStart;
      lossStopSet=out.RRoomStart===issueRoomStart?new Set(out.RStopSet):new Set([seq]);
     }else{
-     lossStopSet=new Set(adjudicate(episode).RStopSet);
+     const out=adjudicate(episode);
+     lossKey=out.RRoomStart!==null?out.RRoomStart
+      :(out.RStopSet.has(null)?null:out.RBoundary);
+     lossStopSet=new Set(out.RStopSet);
     }
-    episode.lossConfirmed=true;episode.lossBodyCounter=bodyCounter;episode.lossContradictedSeq=undefined;
-    episode.lossStopSet=lossStopSet;
+    const priorLoss=episode.lossByRoom.get(lossKey);
+    if(priorLoss)for(const s of priorLoss.stopSet)lossStopSet.add(s);
+    episode.lossByRoom.set(lossKey,
+     {stopSet:lossStopSet,bodyCounter,contradictedSeq:undefined});
+    episode.lossConfirmed=true;
+    if(episode.continuationSeq!==null&&lossKey===episode.continuationRoomKey)
+     episode.continuationBodyCounter=bodyCounter;
     lossSinceLatch=true;
     applyChain(false);
    }else if(!episode&&!roomEnded&&recovery&&gen===roomGeneration&&seq>recovery.seq){
