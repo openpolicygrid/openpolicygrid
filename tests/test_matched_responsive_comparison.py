@@ -11,8 +11,10 @@ re-freeze before any outcome run) is untouched by this file.
 
 The matching gate below is a test-layer contract fixture, in the same
 spirit as the T14 consent fixture: it states the pair-key, identity,
-reset-receipt, responsiveness, and denominator rules that a primary
-contrast must satisfy, and the tests ground each rule in real runtime
+reset-receipt, counterpart-mode, and denominator rules that a primary
+contrast must satisfy (it does not require or validate a
+responsiveness witness; witness qualification belongs to the
+T03/T18 protocol layer), and the tests ground each rule in real runtime
 behavior (`opg.evaluate`, `opg.policy_plan`, `opg.policy_compare`,
 `opg.policy_spec`, `opg.external_crossing_plan`) wherever the runtime
 already enforces it. Where the runtime does not yet enforce a rule
@@ -327,7 +329,12 @@ class ResponsiveFixtureTest(unittest.TestCase):
         self.assertEqual(outcome["baseline"]["policies"]["walker"],
                          outcome["candidate"]["policies"]["walker"])
         # Fresh trajectories: walker actions agree before the witness
-        # tick and differ at it.
+        # tick and differ at it. Matching pre-witness actions show no
+        # earlier divergence in these captures; they do not prove the
+        # car divergence alone caused the reaction. The gate does not
+        # require or validate this witness (see
+        # test_gate_does_not_require_witness); witness qualification
+        # belongs to the T03/T18 protocol layer.
         _, left = run(self.scenario, STOP_CAR, sdk_walker_policy(), capture=True)
         _, right = run(self.scenario, FAST_CAR, sdk_walker_policy(), capture=True)
         tick = witness["action_tick"]
@@ -337,6 +344,22 @@ class ResponsiveFixtureTest(unittest.TestCase):
             elif a["tick"] == tick:
                 self.assertNotEqual(a["actions"]["walker"], b["actions"]["walker"])
                 break
+
+    def test_gate_does_not_require_witness(self):
+        # The T17 gate checks counterpart mode, pair key, identity,
+        # receipts, and denominators. It neither requires nor
+        # validates a responsiveness witness: a pair whose arms show
+        # no counterpart reaction is still admitted. Witness
+        # qualification is a T03/T18 protocol-layer question.
+        metrics = run(self.scenario, STOP_CAR,
+                      sdk_walker_policy())["metrics"]
+        baseline = arm_record("baseline", STOP_IDENTITY, self.key,
+                              metrics=metrics)
+        candidate = arm_record("candidate", FAST_IDENTITY, self.key,
+                               metrics=metrics)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "evaluable")
+        self.assertEqual(verdict["contrast"]["joint_success_delta"], 0)
 
     def test_valid_pair_produces_contrast(self):
         outcome = compare(self.scenario, STOP_CAR, FAST_CAR, sdk_walker_policy())
@@ -410,6 +433,10 @@ class PairKeyRefusalTest(unittest.TestCase):
         self.assertNotEqual(wide_actions, narrow_actions)
 
     def test_changed_latency_class_refuses(self):
+        # TimingDelay is the evaluator's modeled delay semantics.
+        # This fixture supports the modeled class distinction and
+        # warm-up behaviour only; it is not evidence about real
+        # latency behaviour.
         delay = TimingDelay("walker", observation_ticks=3, actuation_ticks=2)
         delayed, frames = run(self.scenario, FAST_CAR, sdk_walker_policy(),
                               capture=True, delay=delay)
@@ -546,7 +573,10 @@ class ResetAndSeedTest(unittest.TestCase):
         self.assertEqual(verdict["reason"], "missing_reset_receipt:candidate")
 
         # With an explicit reset + receipt, the arm reproduces the
-        # fresh behavior and the pair is evaluable.
+        # fresh behavior and the pair is evaluable. This demonstrates
+        # the receipt convention (perform reset, then issue receipt);
+        # it does not prove a presented receipt is truthful — see
+        # test_receipt_is_self_asserted_field_consistency_only.
         state["runs"] = 0
         reset_run = run(self.scenario, leaky, "gap")
         self.assertEqual(reset_run["metrics"], first["metrics"])
@@ -557,6 +587,43 @@ class ResetAndSeedTest(unittest.TestCase):
             reset_receipt=reset_receipt("candidate", self.key,
                                         leaky_identity, fresh_digest))
         verdict = evaluate_pair(baseline, receipted)
+        self.assertEqual(verdict["status"], "evaluable")
+
+    def test_receipt_is_self_asserted_field_consistency_only(self):
+        # Receipts are self-asserted records. The gate checks field
+        # consistency (arm, seed, controller digest, declared fresh
+        # state); it cannot verify that a reset actually occurred or
+        # that the digest describes real state. A receipt issued
+        # without performing the reset therefore passes the gate,
+        # and the inconsistency is detectable only behaviorally:
+        # the unreset arm's metrics differ from the fresh outcome.
+        state = {"runs": 0}
+
+        def leaky_factory(ctx):
+            state["runs"] += 1
+            throttle = 0.85 if state["runs"] == 1 else 0.3
+            return lambda obs: {"steer": 0, "throttle": throttle, "brake": 0}
+
+        leaky = LocalPolicy("fixture-leaky-car", leaky_factory)
+        leaky_identity = identity("leaky-v1", {"controller": "leaky",
+                                               "external_state": "run-counter"})
+        fresh_digest = _digest({"runs": 0})
+        fresh = run(self.scenario, leaky, "gap")
+        unreset = run(self.scenario, leaky, "gap")  # no reset performed
+        self.assertNotEqual(unreset["metrics"], fresh["metrics"])
+
+        baseline = arm_record("baseline", FAST_IDENTITY, self.key,
+                              metrics=fresh["metrics"])
+        forged = arm_record(
+            "candidate", leaky_identity, self.key,
+            metrics=unreset["metrics"], stateful=True,
+            fresh_state_digest=fresh_digest,
+            reset_receipt=reset_receipt("candidate", self.key,
+                                        leaky_identity, fresh_digest))
+        # Field-consistent, so the gate admits it. Receipt
+        # authenticity is outside this gate; only a behavioral
+        # probe (fresh vs actual outcome, as above) exposes it.
+        verdict = evaluate_pair(baseline, forged)
         self.assertEqual(verdict["status"], "evaluable")
 
     def test_fresh_factory_is_the_runtime_reset_contract(self):
@@ -586,8 +653,10 @@ class ResetAndSeedTest(unittest.TestCase):
         one = run(self.scenario, policy, "gap")
         two = run(self.scenario, policy, "gap")
         # Same scenario seed -> same per-role policy seed in both arms
-        # (common random numbers), so declared-seed stochasticity is
-        # reproducible arm to arm.
+        # (common random numbers), so a generator seeded by ctx.seed
+        # is reproducible arm to arm when draw consumption matches.
+        # Fairness under differing consumption is not established
+        # (see test_differing_draw_consumption_diverges_stream).
         self.assertEqual(one["metrics"], two["metrics"])
         self.assertEqual(one["policies"]["car"]["seed"],
                          two["policies"]["car"]["seed"])
@@ -595,6 +664,21 @@ class ResetAndSeedTest(unittest.TestCase):
         self.assertNotEqual(other_seed["policies"]["car"]["seed"],
                             one["policies"]["car"]["seed"])
         self.assertNotEqual(other_seed["metrics"], one["metrics"])
+
+    def test_differing_draw_consumption_diverges_stream(self):
+        # Common random numbers pair arms draw-for-draw only while
+        # consumption matches. If one arm consumes an extra draw,
+        # subsequent draws from the same seeded stream diverge, so
+        # CRN fairness under differing consumption is not
+        # established by the shared seed alone.
+        seed = run(self.scenario, STOP_CAR, "gap")["policies"]["car"]["seed"]
+        matched = random.Random(seed)
+        extra = random.Random(seed)
+        matched_draws = [matched.random() for _ in range(4)]
+        extra.random()  # one extra consumed draw
+        extra_draws = [extra.random() for _ in range(4)]
+        self.assertNotEqual(matched_draws, extra_draws)
+        self.assertEqual(extra_draws[0], matched_draws[1])
 
 
 class ReplayControlTest(unittest.TestCase):
@@ -688,6 +772,9 @@ class DenominatorTest(unittest.TestCase):
         verdict = evaluate_pair(baseline, missing)
         self.assertEqual(verdict["status"], "missing_pair")
         self.assertEqual(verdict["reason"], "arm_missing:candidate")
+        # Single-pair behaviour only: whether the downstream
+        # >=10-evaluable-pair gate (T18/T19) consumes this
+        # missing-pair record correctly is not verified by T17.
         self.assertIsNone(verdict["contrast"])
         self.assertEqual(verdict["denominator"],
                          {"attempted": 1, "evaluable": 0,

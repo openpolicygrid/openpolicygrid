@@ -60,16 +60,21 @@ means a mismatched arm is refused by existing code today; "gap"
 means the T17 contract requires the field and the test-layer gate
 refuses on mismatch, but no runtime artifact carries it yet.
 
+Pair-key completeness holds **only for the declared fields of this
+synthetic key**. It is not a proof that every outcome-relevant
+input is bound: see the build-digest and float-nondeterminism
+limits in the table and in "Known gaps and out of scope".
+
 | Field | Definition | Bound / verified in existing code | Gap |
 | --- | --- | --- | --- |
-| Backend / build | Kinematic backend identity, runner version, step size, and the build of the evaluating code | Scenario manifest carries `backend` (`kinematic-dev`) and `step_seconds`, both validated in `Scenario.from_manifest`; the plan binds `runner` (`opg.reactive.v1`) and `validate_plan` refuses any other value; `policy_compare` rechecks the arm outcome's runner | No source/build digest is bound in any plan, arm, or comparison artifact. The T01 source receipt exists outside the runtime artifacts. T17 fixture binds `build_digest` = SHA-256 of `opg/evaluate.py` |
+| Backend / build | Kinematic backend identity, runner version, step size, and the build of the evaluating code | Scenario manifest carries `backend` (`kinematic-dev`) and `step_seconds`, both validated in `Scenario.from_manifest`; the plan binds `runner` (`opg.reactive.v1`) and `validate_plan` refuses any other value; `policy_compare` rechecks the arm outcome's runner | No source/build digest is bound in any plan, arm, or comparison artifact. The T01 source receipt exists outside the runtime artifacts. The T17 fixture's `build_digest` hashes **only `opg/evaluate.py`**; engine and dependency versions within the same backend label are not independently bound, and float nondeterminism across environments is not addressed |
 | Scenario / start digest | Canonical digest of the one start both arms share | `scenario_digest` is bound in the plan; `policy_compare` re-derives the arm's scenario via `Scenario.from_manifest` and rechecks the digest; the captured-case verifier re-derives scenario and plan from copied sources and `captured_policy_compare` refuses unless plan, scenario, and case digests all bind (T16: one scenario for both arms; T13 chain links L5–L7) | None for the kinematic paths |
 | Compared role | The single role whose controller changes (`car` or `walker`) | Plan `role`; arm `external_role` checked against it; outcome `policies` keyed by role with the changed role bound to the external-pipe identity | None |
 | Counterpart implementation + configuration | The unchanged role's controller, identified by code digest + configuration digest, rerun afresh per arm | The plan binds only the fixed opposite policy **name** (`fixed_opposite_policy`, a builtin name); `policy_offline` reruns it afresh per arm through `evaluate.run`, which invokes the policy factory and resets the engine per run. Rule-table counterparts have an executable identity available (`opg.policy_spec.spec_digest`, embedded in the `rules-v1:<digest>` policy name) | The counterpart's code/config digest is not carried in plan, arm, or comparison artifacts; a same-name counterpart with changed code would not be detected by the runtime. T17 requires the digest pair (fixture: SDK walker `code_digest` = SHA-256 of `examples/policy_sdk_v1/common.py`, `config_digest` over the adapter configuration) |
-| Seed | Scenario seed; per-role policy seeds derive from it | Plan `seed` must equal the arm outcome's scenario seed; `evaluate._prepare_policy` derives each role's policy seed deterministically as SHA-256 of `opg.reactive.local.v1:{seed}:{role}` (common random numbers across arms), and `policy_compare` recomputes the expected external-pipe seed | None |
+| Seed | Scenario seed; per-role policy seeds derive from it | Plan `seed` must equal the arm outcome's scenario seed; `evaluate._prepare_policy` derives each role's policy seed deterministically as SHA-256 of `opg.reactive.local.v1:{seed}:{role}` (common random numbers across arms), and `policy_compare` recomputes the expected external-pipe seed | The shared seed gives reproducibility for a generator seeded by it; fairness under differing random-draw consumption between arms is **not established** — if the arms consume different numbers of draws, subsequent draws can diverge (see "Seed behaviour") |
 | Horizon | Offline tick horizon, identical for both arms | Plan `horizon_ticks`; arm `steps` must equal it, `decisions` must equal it, and metric counts are bounded by it (overlap episodes ≤ ticks+1, co-occupancy ≤ ticks, completion time ≤ ticks × 0.05 s) in `policy_compare._metrics` | None |
 | Observation capabilities | What each controller may observe: capability class per role, including any scoped projection (radius, adapter translation) | The wire schema (`opg.policy-stdio.v1`) is bound in plan and arm result; the external role's scoped projection (nearby peer within `NEARBY_RADIUS_M = 22` m) is fixed in `policy_offline._project` | The capability class itself is not a bound field: the evaluator's full numeric pre-step observation class is named in no artifact, and a changed projection radius or adapter would not be detected. T03 Appendix A.3 freezes the 22 m adapter text for protocol stages; T17 makes the class an explicit key field (`full_numeric_prestep`, `scoped_nearby_22m`, …) |
-| Latency mode | Timing class: synchronous, or a declared simulated delay (role, observation ticks, actuation ticks) including its warm-up behaviour | `evaluate.TimingDelay` models per-role observation/actuation delay (≤ 20 ticks) and a delayed run emits a `timing_delay` record; warm-up applies the neutral fallback until history and queue fill. The plan/compare path refuses delayed outcomes by shape (the arm outcome key set is exact), and the external-crossing workflow enforces a 30 ms reply deadline with next-tick eligibility, invalidating stale arms | Latency is not bound as a class in plan or comparison artifacts, so a delayed-timing experiment cannot be distinguished from a synchronous one by its artifacts alone. Per protocol §2, delayed timing is a different experiment and is never pooled with synchronous results |
+| Latency mode | Timing class: synchronous, or a declared simulated delay (role, observation ticks, actuation ticks) including its warm-up behaviour | `evaluate.TimingDelay` models per-role observation/actuation delay (≤ 20 ticks) and a delayed run emits a `timing_delay` record; warm-up applies the neutral fallback until history and queue fill. The plan/compare path refuses delayed outcomes by shape (the arm outcome key set is exact), and the external-crossing workflow enforces a 30 ms reply deadline with next-tick eligibility, invalidating stale arms | Latency is not bound as a class in plan or comparison artifacts, so a delayed-timing experiment cannot be distinguished from a synchronous one by its artifacts alone. Per protocol §2, delayed timing is a different experiment and is never pooled with synchronous results. The changed-class fixture exercises the evaluator's **modeled** delay semantics (`TimingDelay`); it is not evidence about real latency behaviour |
 | Full run settings | Everything else that could differ between arms: warm-up, abstention handling, arm order, external stochasticity disclosure | Abstention mode (`neutral_brake_or_stop`) and scope string are bound in the arm result; arm order is baseline then candidate in `evaluate.compare` / `compare_walkers` and protocol §5.4; synchronous mode has zero warm-up (first action comes from the tick-0 observation) | External stochasticity disclosure is not bound anywhere (see below); warm-up is implicit in the latency class rather than declared |
 
 ## Controller identity: digest, not label
@@ -122,6 +127,18 @@ later card with `opg/` write scope.
   the arm, seed, controller digest, and fresh state, makes the
   pair non-evaluable. There is no receipt mechanism in the runtime
   today; the receipt is a T17 contract requirement.
+
+  Receipts are **self-asserted records checked for field
+  consistency only**. No mechanism in this gate verifies that a
+  reset actually occurred, or that `state_digest` describes the
+  controller's real state; receipt authenticity is outside this
+  gate. The test demonstrates the convention by performing the
+  reset and then issuing the receipt — it does not prove a
+  presented receipt is truthful. A receipt claiming a fresh-state
+  digest inconsistent with the controller's actual behaviour is
+  detectable only behaviorally (for example, by a probe action
+  sequence whose outcome differs from the fresh-state outcome),
+  and this gate performs no such probe.
 - **Warm-up.** Synchronous mode has zero warm-up ticks: both
   policies act on the tick-0 pre-step observation. Delayed mode's
   warm-up is part of its latency class: until observation history
@@ -134,10 +151,16 @@ later card with `opg/` write scope.
 - **Seed behaviour.** The only sanctioned randomness channel is
   `PolicyContext.seed`, derived deterministically from the scenario
   seed and role, identical across arms for a given role (common
-  random numbers). A controller that draws only from a generator
-  seeded by `ctx.seed` is reproducible arm to arm; the tests show
+  random numbers). Same seed → same role seed gives
+  reproducibility for the seeded generator: a controller that
+  draws only from a generator seeded by `ctx.seed`, consuming
+  draws identically, is reproducible arm to arm; the tests show
   identical metrics across arms and different metrics under a
-  different scenario seed.
+  different scenario seed. Fairness under **differing**
+  random-draw consumption is not established: if the two arms
+  consume different numbers of draws from the shared stream,
+  subsequent draws can diverge, and common random numbers then
+  no longer pair the arms draw-for-draw.
 - **External stochasticity disclosure.** Any randomness beyond the
   declared seed (wall-clock, unseeded generators, nondeterministic
   model serving) must be disclosed in the pair key's run settings.
@@ -149,14 +172,26 @@ later card with `opg/` write scope.
 
 The primary comparison **reruns a fixed responsive counterpart
 afresh in each arm**, so the counterpart may react differently to
-each candidate. Responsiveness is checked, not assumed: a
-qualifying witness is the counterpart's first different action
-occurring strictly after the changed role's first different action,
-with the counterpart observing a different changed-role pose/speed
-at that response (`evaluate.compare` emits `walker_response` with
+each candidate. The T17 gate requires the counterpart **mode**
+to be `fresh_responsive` in both arms; it does **not** require
+or validate a responsiveness witness, and a pair with no witness
+is not refused by this gate. Witness qualification — whether a
+counterpart's first different action, occurring strictly after
+the changed role's first different action with a different
+observed changed-role pose/speed, counts as a qualifying
+response — belongs to the T03/T18 protocol layer
+(`evaluate.compare` emits `walker_response` with
 `after_car_divergence` and `car_observations_differ`;
 `compare_walkers` emits `car_response` only when both conditions
 hold — the asymmetry is recorded in protocol §3.2).
+
+The worked fixture below demonstrates a local reaction only: the
+car actions diverge at tick 1 and the walker's action and
+observation diverge at tick 49. The matching pre-witness walker
+actions show no earlier divergence **in those captures**; they
+are not proof that the car divergence alone caused the reaction
+(walker state or other unobserved factors are not excluded by
+this fixture).
 
 - **Action replay is a negative control only.** Replaying recorded
   counterpart actions against a changed candidate cannot react; in
@@ -204,6 +239,12 @@ hold — the asymmetry is recorded in protocol §3.2).
   (pairs attempted, evaluable per stage, common starts, every
   exclusion with reason) govern any multi-encounter reporting. The
   independent unit is the encounter, never the tick.
+- T17 verifies **single-pair behaviour only**. Whether the
+  downstream ≥10-evaluable-pair gate (T18/T19) correctly consumes
+  these missing-pair records — counting them in attempted
+  denominators, applying common-start rules, and refusing stages
+  below the threshold — is **not verified by T17** and must be
+  established at that layer.
 
 ## Gate procedure
 
@@ -232,9 +273,13 @@ both arms.
 - Car actions first differ at tick 1. The walker's first different
   action is at tick 49: against the baseline car (observed at
   x = −10.37 m, speed 2.24 m/s) it crosses; against the candidate
-  car (x = −7.78 m, speed 4.62 m/s) it waits. The witness
-  qualifies: strictly after car divergence, with different observed
-  car states.
+  car (x = −7.78 m, speed 4.62 m/s) it waits — a local reaction
+  strictly after car divergence, with different observed car
+  states. The gate does not require or validate this witness
+  (see above); whether it qualifies as protocol evidence is a
+  T03/T18 question, and the matching pre-tick-49 actions show
+  only that no earlier divergence appears in these captures, not
+  that the car divergence alone caused the reaction.
 - Baseline: walker completes (14.7 s), car times out → joint
   success false. Candidate: car completes (5.25 s), walker waits
   for the car to pass and completes (17.3 s), zero overlap episodes
@@ -263,25 +308,52 @@ reported as such.
   integrity against issued artifacts, not authorship or controller
   identity (trace-chain.md, "Integrity, provenance,
   authentication").
-- The witness proves the counterpart reacted in this pair; it does
-  not prove a supplied controller obeys its determinism contract in
-  general, and a missing witness in one pair does not prove the
-  counterpart never reacts (protocol §3.2).
+- The gate neither requires nor validates a responsiveness
+  witness; the fixture's tick-49 reaction is a local
+  demonstration, and matching pre-witness actions show no earlier
+  divergence in those captures — not proof that the car
+  divergence alone caused the reaction. Witness qualification
+  belongs to the T03/T18 protocol layer. A missing witness in
+  one pair does not prove the counterpart never reacts
+  (protocol §3.2).
+- Pair-key completeness covers only the declared fields of the
+  synthetic key. The fixture `build_digest` hashes only
+  `opg/evaluate.py`; engine/dependency versions within the same
+  backend label are not independently bound, and float
+  nondeterminism across environments is not addressed.
+- Reset/reseed receipts are self-asserted and checked for field
+  consistency only; nothing here verifies a reset occurred or
+  that a fresh-state digest describes real state. A false receipt
+  is detectable only behaviorally, and this gate runs no
+  behavioral probe.
+- Common random numbers give reproducibility for the seeded
+  generator; fairness under differing random-draw consumption
+  between arms is not established.
+- The latency-class fixture supports the evaluator's modeled
+  delay semantics, not real latency behaviour.
+- Denominators are verified at single-pair level only; correct
+  consumption of missing-pair records by the downstream
+  ≥10-evaluable-pair gate (T18/T19) is unverified by T17.
 - Kinematic preview only. No CARLA coordinate or physics
   translation, no human-session comparison, no delayed-timing
   pooling, and no T03 stage execution (see the rollout gate above).
 
 ## Verification
 
-`tests/test_matched_responsive_comparison.py` (20 tests) covers:
-the qualifying witness and fresh-trajectory property; the valid
-pair contrast; per-field pair-key refusals; changed counterpart
-configuration (refusal + behavioral difference); changed latency
-class (refusal + delay warm-up semantics); observation-capability
-change (refusal + behavioral difference); digest-vs-label identity
-including the runtime labels-only gap; rule-spec digest identity;
-stateful-controller leak detection and reset receipts; the
-fresh-factory reset contract; common-random-number seed behaviour;
+`tests/test_matched_responsive_comparison.py` (23 tests) covers:
+the local reaction witness and fresh-trajectory property (the
+gate itself requires no witness); the valid pair contrast,
+including a witness-free pair the gate still admits; per-field
+pair-key refusals; changed counterpart configuration (refusal +
+behavioral difference); changed latency class (refusal + modeled
+delay warm-up semantics); observation-capability change (refusal
++ behavioral difference); digest-vs-label identity including the
+runtime labels-only gap; rule-spec digest identity;
+stateful-controller leak detection and reset receipts, including
+a self-asserted receipt the gate cannot catch without a
+behavioral probe; the fresh-factory reset contract;
+common-random-number seed behaviour, including stream divergence
+under differing draw consumption;
 replay as negative control only; the external-crossing fixed-action
 class; missing/errored arms as recorded missing pairs; inconsistent
 denominators; and the runtime plan's bound pair-key subset.
