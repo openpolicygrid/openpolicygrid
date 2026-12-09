@@ -1472,7 +1472,13 @@ class ConsentFixture:
         believed the write durable. Failures therefore propagate;
         the guarantee itself is bounded by storage honoring fsync.
         """
-        fd = os.open(path, os.O_RDONLY)
+        # Round 28 (Sol r27 defect 3, audit):
+        # O_DIRECTORY makes a non-directory
+        # substituted at the path fail closed
+        # instead of blocking the open (a
+        # writerless FIFO at the path would hang
+        # a plain read-only open).
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
         finally:
@@ -3472,6 +3478,28 @@ class ConsentFixture:
         verify-to-unlink window is closed within
         the cooperating-writer model: cooperating
         writers never mutate staging entries.
+
+        Round 28 (Sol r27 defects 1-3): staging
+        bookkeeping records the intent before the
+        forward rename, so an interruption after
+        the rename completes still finds the entry
+        mid-staging; recovery renames it back or
+        names its staging location, and preserved
+        entries and staging leftovers are named on
+        every exception exit path, not only in
+        the normal-path report. Teardown removes
+        the staging directory only while its
+        pathname still names the claimed
+        directory identity recorded at claim
+        verification; a substitute pathname is
+        preserved and reported. Staged identity
+        checks type-check by stat and open
+        nonblocking, so a FIFO substituted for a
+        verified file takes the restore path
+        instead of hanging cleanup on a
+        writerless open; verification opens of
+        recorded entries are nonblocking for the
+        same reason.
         """
         def verified(entry, parent_fd=None):
             rel = entry.relative_to(trash).as_posix()
@@ -3499,12 +3527,22 @@ class ConsentFixture:
             if not stat.S_ISREG(entry_stat.st_mode):
                 return None
             try:
+                # Round 28 (Sol r27 defect 3, audit):
+                # the open is nonblocking. The stat
+                # above saw a regular file, but a
+                # FIFO substituted in the
+                # stat-to-open window would block a
+                # plain read-only open forever; the
+                # descriptor signature check below
+                # refuses the entry instead.
                 if parent_fd is not None:
                     fd = os.open(entry.name,
-                                 os.O_RDONLY | os.O_NOFOLLOW,
+                                 os.O_RDONLY | os.O_NOFOLLOW
+                                 | os.O_NONBLOCK,
                                  dir_fd=parent_fd)
                 else:
-                    fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW)
+                    fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW
+                                 | os.O_NONBLOCK)
             except OSError:
                 return None
             try:
@@ -3547,7 +3585,8 @@ class ConsentFixture:
         # like a writer that substitutes confirmed
         # evidence after a §5 confirmation).
         staging = {"path": None, "fd": None, "counter": 0,
-                   "preserved": [], "current": None}
+                   "preserved": [], "current": None,
+                   "identity": None}
 
         def claim_staging():
             if staging["fd"] is not None:
@@ -3586,15 +3625,44 @@ class ConsentFixture:
                             sampled.st_dev, sampled.st_ino):
                     raise OSError(
                         "removal staging replaced during "
-                        "claim; failing closed")
+                        f"claim at {candidate}; failing closed")
+                # Round 28 (Sol r27 defect 2): record
+                # the claimed directory's identity
+                # only after verification. Teardown
+                # removes the staging pathname only
+                # while it still names this identity;
+                # a claim whose identity never
+                # verified is never removed by
+                # pathname.
+                staging["identity"] = (
+                    held_stat.st_dev, held_stat.st_ino)
                 return
             raise OSError(
                 "no free removal staging name; failing closed")
 
         def staged_matches(staged_name, signature, digest):
+            # Round 28 (Sol r27 defect 3): type-check
+            # by stat before opening, and open
+            # nonblocking. A FIFO substituted at the
+            # source is renamed into staging whole;
+            # a plain read-only open of a writerless
+            # FIFO blocks forever, hanging cleanup
+            # before it can restore or report the
+            # substitution. A non-regular staged
+            # entry is a mismatch and takes the
+            # restore path.
+            try:
+                staged_stat = os.stat(
+                    staged_name, dir_fd=staging["fd"],
+                    follow_symlinks=False)
+            except OSError:
+                return False
+            if not stat.S_ISREG(staged_stat.st_mode):
+                return False
             try:
                 fd = os.open(staged_name,
-                             os.O_RDONLY | os.O_NOFOLLOW,
+                             os.O_RDONLY | os.O_NOFOLLOW
+                             | os.O_NONBLOCK,
                              dir_fd=staging["fd"])
             except OSError:
                 return False
@@ -3729,6 +3797,26 @@ class ConsentFixture:
                     claim_staging()
                     staged_name = f"e{staging['counter']}"
                     staging["counter"] += 1
+                    # Round 28 (Sol r27 defect 1):
+                    # record the staging intent
+                    # BEFORE the forward rename. An
+                    # interruption landing after the
+                    # rename completes but before
+                    # bookkeeping previously stranded
+                    # the entry in staging with the
+                    # recovery handler seeing no
+                    # pending entry; with the intent
+                    # recorded first, recovery always
+                    # knows the entry is mid-staging
+                    # and renames it back or names
+                    # its location. The intent is
+                    # cleared only when the rename
+                    # provably moved nothing
+                    # (vanished source, occupied
+                    # staging name) or after the
+                    # entry is unlinked or restored.
+                    staging["current"] = (
+                        staged_name, parent_fd, entry.name, rel)
                     try:
                         cls._rename_noreplace_at(
                             parent_fd, entry.name,
@@ -3737,6 +3825,7 @@ class ConsentFixture:
                         # The verified entry vanished
                         # before the rename: nothing
                         # attempt-owned remains here.
+                        staging["current"] = None
                         owned.pop(rel, None)
                         continue
                     except FileExistsError:
@@ -3744,11 +3833,10 @@ class ConsentFixture:
                         # nothing moved, so the entry
                         # stays at its path, preserved
                         # and reported.
+                        staging["current"] = None
                         owned.pop(rel, None)
                         continue
                     staged_path = staging["path"] / staged_name
-                    staging["current"] = (
-                        staged_name, parent_fd, entry.name, rel)
                     if not staged_matches(
                             staged_name, signature, digest):
                         try:
@@ -3889,21 +3977,106 @@ class ConsentFixture:
             # the restore itself fails, the error
             # names the staging location where the
             # entry is preserved.
+            #
+            # Round 28 (Sol r27 defect 1): the
+            # staging intent is recorded before the
+            # forward rename, so this handler sees
+            # every mid-staging entry, including
+            # one whose forward rename completed
+            # before an interruption. The restore
+            # is guarded against interruptions of
+            # its own: a rename-back that raises
+            # anything leaves the entry stranded
+            # only if it still sits in staging —
+            # if the staged name is gone, the
+            # restore landed (or the forward rename
+            # never did) and nothing is stranded.
+            # Preserved entries and unexpected
+            # staging leftovers are named on every
+            # exception exit path, not only in the
+            # normal-path report.
+            notes = []
             current = staging["current"]
             if current is not None:
                 staged_name, parent_fd, name, _rel = current
                 staging["current"] = None
+                restored = False
                 try:
                     cls._rename_noreplace_at(
                         staging["fd"], staged_name,
                         parent_fd, name)
-                except OSError as restore_error:
-                    raise OSError(
+                    restored = True
+                except BaseException:
+                    try:
+                        os.stat(staged_name,
+                                dir_fd=staging["fd"],
+                                follow_symlinks=False)
+                    except OSError:
+                        restored = True
+                if not restored:
+                    notes.append(
                         "removal staging entry preserved at "
-                        f"{staging['path'] / staged_name}: "
-                        f"{error}") from restore_error
+                        f"{staging['path'] / staged_name}")
+            accounted = set()
+            for rel, staged_path in staging["preserved"]:
+                notes.append(
+                    f"{rel} preserved in removal staging "
+                    f"at {staged_path}")
+                accounted.add(Path(staged_path).name)
+            if current is not None and notes:
+                accounted.add(current[0])
+            if staging["fd"] is not None:
+                try:
+                    leftovers = os.listdir(staging["fd"])
+                except OSError:
+                    leftovers = []
+                for leftover in sorted(leftovers):
+                    if leftover not in accounted:
+                        notes.append(
+                            "removal staging leftover "
+                            "preserved at "
+                            f"{staging['path'] / leftover}")
+            if notes:
+                raise OSError(
+                    "; ".join(notes) + f": {error}") from error
             raise
         finally:
+            # Round 28 (Sol r27 defect 2): an
+            # emptied staging directory is removed
+            # only while its pathname still names
+            # the claimed directory. The claimed
+            # identity is compared against both the
+            # held descriptor (sampled before it
+            # closes) and the pathname; a pathname
+            # naming a substitute — or a claim
+            # whose identity never verified — is
+            # preserved and reported, never
+            # removed. A staging directory holding
+            # preserved entries (or an entry caught
+            # mid-staging) likewise stays for the
+            # report to name.
+            if staging["path"] is not None \
+                    and staging["current"] is None \
+                    and not staging["preserved"] \
+                    and staging["identity"] is not None \
+                    and staging["fd"] is not None:
+                try:
+                    held_stat = os.fstat(staging["fd"])
+                    placed_stat = os.lstat(staging["path"])
+                    identity_ok = (
+                        (held_stat.st_dev, held_stat.st_ino)
+                        == staging["identity"]
+                        == (placed_stat.st_dev,
+                            placed_stat.st_ino)
+                        and stat.S_ISDIR(placed_stat.st_mode))
+                except OSError:
+                    identity_ok = False
+                if identity_ok:
+                    try:
+                        os.rmdir(staging["path"])
+                        staging["path"] = None
+                    except OSError:
+                        pass
             for dir_fd in held_dirs.values():
                 try:
                     os.close(dir_fd)
@@ -3921,19 +4094,6 @@ class ConsentFixture:
                     os.close(temp_parent_fd)
                 except OSError:
                     pass
-            if staging["path"] is not None \
-                    and staging["current"] is None \
-                    and not staging["preserved"]:
-                # An emptied staging directory is
-                # removed on every exit path; one
-                # holding preserved entries (or an
-                # entry caught mid-staging) stays for
-                # the report to name.
-                try:
-                    os.rmdir(staging["path"])
-                    staging["path"] = None
-                except OSError:
-                    pass
         foreign = []
         for root, dirs, files in os.walk(trash):
             for name in dirs + files:
@@ -3942,24 +4102,36 @@ class ConsentFixture:
                 if rel not in owned:
                     foreign.append(rel)
         if staging["path"] is not None:
+            # Round 28 (Sol r27 defect 2): the
+            # staging directory survived teardown —
+            # it holds preserved entries, its
+            # pathname no longer names the claimed
+            # directory, its claim never verified,
+            # or removal failed. Name what remains
+            # instead of retrying an unverified
+            # rmdir by pathname.
+            accounted = set()
             for rel, staged_path in staging["preserved"]:
                 foreign.append(
                     f"{rel} (preserved in removal staging "
                     f"at {staged_path})")
-            if not staging["preserved"]:
-                try:
-                    os.rmdir(staging["path"])
-                except OSError:
-                    # Unexpected leftovers in staging
-                    # are named, never silently left
-                    # behind.
-                    for root, dirs, files in os.walk(
-                            staging["path"]):
-                        for name in dirs + files:
-                            leftover = Path(root) / name
-                            foreign.append(
-                                "removal staging leftover "
-                                f"preserved at {leftover}")
+                accounted.add(Path(staged_path).name)
+            leftovers = []
+            for root, dirs, files in os.walk(staging["path"]):
+                for name in dirs + files:
+                    leftover = Path(root) / name
+                    if leftover.parent == staging["path"] \
+                            and leftover.name in accounted:
+                        continue
+                    leftovers.append(leftover)
+            for leftover in leftovers:
+                foreign.append(
+                    "removal staging leftover preserved "
+                    f"at {leftover}")
+            if not leftovers and not staging["preserved"]:
+                foreign.append(
+                    "removal staging directory preserved "
+                    f"at {staging['path']}")
         return foreign
 
     def _discard_attempt_backup(self, backup, proof):
@@ -4913,10 +5085,26 @@ class ConsentFixture:
                                 placed_digest = (
                                     self._descriptor_digest(held_fd))
                             else:
+                                # Round 28 (Sol r27 defect
+                                # 3, audit): nonblocking
+                                # open plus a type check,
+                                # so a FIFO substituted
+                                # after the placed-stat
+                                # check fails closed as a
+                                # replacement instead of
+                                # hanging the sweep.
                                 read_fd = os.open(
                                     backup / rel,
-                                    os.O_RDONLY | os.O_NOFOLLOW)
+                                    os.O_RDONLY | os.O_NOFOLLOW
+                                    | os.O_NONBLOCK)
                                 try:
+                                    if not stat.S_ISREG(
+                                            os.fstat(
+                                                read_fd).st_mode):
+                                        raise OSError(
+                                            "raw backup entry "
+                                            "replaced during "
+                                            f"copy: {rel}")
                                     placed_digest = (
                                         self._descriptor_digest(read_fd))
                                 finally:
@@ -5382,7 +5570,13 @@ class ConsentFixture:
             entries = []
             for name in sorted(os.listdir(dir_fd)):
                 try:
-                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW,
+                    # Round 28 (Sol r27 defect 3,
+                    # audit): nonblocking open; the
+                    # fstat type check below refuses
+                    # a FIFO instead of hanging on
+                    # its writerless open.
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW
+                                 | os.O_NONBLOCK,
                                  dir_fd=dir_fd)
                 except OSError:
                     return None
@@ -13852,6 +14046,287 @@ class ConsentDryRunTest(unittest.TestCase):
                 for entry in foreign),
             f"staging location not named in report: {foreign}")
 
+    def test_interrupt_after_forward_staging_rename_restores(self):
+        # Round 28 (Sol r27 defect 1): the forward
+        # rename into removal staging completes and
+        # a KeyboardInterrupt lands before the
+        # bookkeeping records the staged entry. The
+        # recovery handler must still see the entry
+        # as mid-staging, rename it back to its
+        # path, and let the interruption propagate
+        # — never strand the entry in staging with
+        # no diagnostic naming its location.
+        trash = self.root / "staging-interrupt-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        interrupted = []
+
+        def rename_then_interrupt(cls, src_fd, src_name,
+                                  dst_fd, dst_name):
+            result = real_rename_at(src_fd, src_name,
+                                    dst_fd, dst_name)
+            if not interrupted:
+                interrupted.append(True)
+                raise KeyboardInterrupt
+            return result
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(rename_then_interrupt)):
+            with self.assertRaises(KeyboardInterrupt):
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(interrupted,
+                        "forward staging rename not exercised")
+        self.assertEqual(target.read_bytes(), b"attempt-bytes",
+                         "entry stranded in staging after "
+                         "interruption following the forward "
+                         "rename")
+        staging = trash.with_name(trash.name + ".stage")
+        self.assertFalse(staging.exists(),
+                         "staging directory left behind after "
+                         "interruption recovery")
+
+    def test_interrupt_during_staging_rename_back_names_location(self):
+        # Round 28 (Sol r27 defect 1): the staged
+        # entry fails re-verification and every
+        # rename-back attempt is interrupted. The
+        # entry stays preserved in staging and the
+        # raised diagnostic must name its staging
+        # location instead of letting the
+        # interruption escape silently.
+        trash = self.root / "staging-rename-back-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        real_digest = ConsentFixture._descriptor_digest
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        digest_calls = []
+        swapped = []
+        rename_back_attempts = []
+
+        def digest_then_swap_file(fd):
+            result = real_digest(fd)
+            digest_calls.append(True)
+            if len(digest_calls) == 2 and not swapped:
+                swapped.append(True)
+                target.unlink()
+                target.write_bytes(b"foreign-regular-bytes")
+            return result
+
+        def rename_interrupt_back(cls, src_fd, src_name,
+                                  dst_fd, dst_name):
+            if src_name.startswith("e") and dst_name == "trace.jsonl":
+                rename_back_attempts.append(True)
+                raise KeyboardInterrupt
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        with mock.patch.object(ConsentFixture, "_descriptor_digest",
+                               staticmethod(digest_then_swap_file)), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(rename_interrupt_back)):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(swapped and rename_back_attempts,
+                        "interrupted rename-back not exercised")
+        staging = trash.with_name(trash.name + ".stage")
+        staged = list(staging.iterdir())
+        self.assertEqual(len(staged), 1,
+                         "entry not preserved in staging after "
+                         "interrupted rename-back")
+        self.assertEqual(staged[0].read_bytes(),
+                         b"foreign-regular-bytes",
+                         "staged entry bytes altered")
+        self.assertIn(str(staged[0]), str(raised.exception),
+                      "staging location not named in the "
+                      "diagnostic after interrupted rename-back")
+
+    def test_staging_teardown_preserves_substitute_directory(self):
+        # Round 28 (Sol r27 defect 2): after the
+        # staged entry is unlinked, the claimed
+        # staging directory is moved aside and an
+        # empty replacement installed at its path.
+        # Teardown must verify the pathname still
+        # names the claimed directory before any
+        # rmdir: the replacement is another
+        # writer's directory and is preserved and
+        # reported, never removed.
+        trash = self.root / "staging-teardown-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        staging = trash.with_name(trash.name + ".stage")
+        moved_aside = trash.with_name(trash.name + ".stage-moved")
+        real_unlink = os.unlink
+        substituted = []
+
+        def unlink_then_substitute_staging(path, *args, **kwargs):
+            result = real_unlink(path, *args, **kwargs)
+            if kwargs.get("dir_fd") is not None \
+                    and not substituted:
+                substituted.append(True)
+                os.rename(staging, moved_aside)
+                staging.mkdir()
+            return result
+
+        with mock.patch("os.unlink", unlink_then_substitute_staging):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(substituted,
+                        "staging substitution not exercised")
+        self.assertTrue(staging.is_dir(),
+                        "teardown removed the substitute "
+                        "staging directory")
+        self.assertTrue(moved_aside.is_dir(),
+                        "claimed staging directory lost")
+        self.assertTrue(
+            any("removal staging" in entry for entry in foreign),
+            f"staging substitution not reported: {foreign}")
+
+    def test_fifo_substituted_at_source_does_not_hang(self):
+        # Round 28 (Sol r27 defect 3): a FIFO is
+        # substituted for the verified file after
+        # second-phase verification and renamed
+        # into staging. The staged identity check
+        # must type-check without a blocking open:
+        # opening a writerless FIFO read-only
+        # blocks forever, so cleanup would hang
+        # instead of restoring and reporting the
+        # substitution. The cleanup runs in a
+        # thread with a timeout guard so a hang
+        # fails the test instead of the suite.
+        trash = self.root / "staging-fifo-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        substituted = []
+
+        def fifo_then_rename(cls, src_fd, src_name,
+                             dst_fd, dst_name):
+            if not substituted:
+                substituted.append(True)
+                os.unlink(src_name, dir_fd=src_fd)
+                os.mkfifo(src_name, dir_fd=src_fd)
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        outcome = {}
+
+        def run_cleanup():
+            try:
+                outcome["foreign"] = (
+                    ConsentFixture._remove_attempt_entries(
+                        trash, created_entries))
+            except BaseException as error:  # noqa: BLE001
+                outcome["error"] = error
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(fifo_then_rename)):
+            worker = threading.Thread(target=run_cleanup,
+                                      daemon=True)
+            worker.start()
+            worker.join(timeout=20)
+        self.assertFalse(worker.is_alive(),
+                         "cleanup hung on the substituted FIFO")
+        self.assertTrue(substituted,
+                        "FIFO substitution not exercised")
+        self.assertNotIn("error", outcome,
+                         f"cleanup raised: {outcome.get('error')}")
+        self.assertTrue(stat.S_ISFIFO(os.lstat(target).st_mode),
+                        "substituted FIFO not restored to its "
+                        "path")
+        self.assertEqual(outcome["foreign"], ["trace.jsonl"],
+                         "substituted FIFO omitted from the "
+                         "foreign report")
+
+    def test_fifo_at_entry_path_does_not_hang_verification(self):
+        # Round 28 (Sol r27 defect 3, audit): the
+        # entry verifies as a regular file by stat
+        # and a FIFO is substituted before the
+        # verification open. The open must not
+        # block on the writerless FIFO: it is
+        # nonblocking, the descriptor's signature
+        # refuses the entry, and the FIFO is
+        # preserved and reported.
+        trash = self.root / "entry-fifo-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        real_open = os.open
+        substituted = []
+
+        def open_then_fifo(path, flags, *args, **kwargs):
+            # Phase-two verification addresses the
+            # entry by name through the held parent
+            # descriptor; substitute the FIFO in
+            # the stat-to-open window of that call.
+            if kwargs.get("dir_fd") is not None \
+                    and path == "trace.jsonl" \
+                    and not substituted:
+                substituted.append(True)
+                os.unlink(path, dir_fd=kwargs["dir_fd"])
+                os.mkfifo(path, dir_fd=kwargs["dir_fd"])
+            return real_open(path, flags, *args, **kwargs)
+
+        outcome = {}
+
+        def run_cleanup():
+            try:
+                outcome["foreign"] = (
+                    ConsentFixture._remove_attempt_entries(
+                        trash, created_entries))
+            except BaseException as error:  # noqa: BLE001
+                outcome["error"] = error
+
+        with mock.patch("os.open", open_then_fifo):
+            worker = threading.Thread(target=run_cleanup,
+                                      daemon=True)
+            worker.start()
+            worker.join(timeout=20)
+        self.assertFalse(worker.is_alive(),
+                         "cleanup hung verifying the FIFO entry")
+        self.assertTrue(substituted,
+                        "FIFO substitution not exercised")
+        self.assertNotIn("error", outcome,
+                         f"cleanup raised: {outcome.get('error')}")
+        self.assertTrue(stat.S_ISFIFO(os.lstat(target).st_mode),
+                        "FIFO entry removed or altered")
+        self.assertEqual(outcome["foreign"], ["trace.jsonl"],
+                         "FIFO entry omitted from the foreign "
+                         "report")
+
     def test_post_mkdir_sampling_failure_not_masked_by_open(self):
         # Round 27 (Sol r26 defect 2): the lstat
         # sampling a just-created backup directory
@@ -14120,6 +14595,13 @@ class DocumentTieInTest(unittest.TestCase):
                        "preserved in\nstaging with its staging location named",
                        "cooperating writers never mutate",
                        "directory substituted for the verified",
+                       "staging intent is recorded before the forward",
+                       "names the staging location where the",
+                       "every exception",
+                       "only\nwhile its pathname still names the claimed",
+                       "substitute directory installed at the",
+                       "type-check before",
+                       "hanging cleanup on a blocking open",
                        "sample the created directory likewise fails",
                        "names the sampling failure",
                        "byte-identical rebuild leaves"):

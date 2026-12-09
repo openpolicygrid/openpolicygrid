@@ -288,7 +288,26 @@ entry whose restore is blocked is preserved in
 staging with its staging location named in the
 report, never deleted. A genuine deletion failure
 still propagates, restoring the entry and then the
-tree before the original error is reported. The copy itself fails closed when a fill
+tree before the original error is reported. The
+staging intent is recorded before the forward
+rename, so an interruption landing after the rename
+completes still finds the entry mid-staging:
+recovery renames it back to its path, and when the
+restore itself is interrupted or refused the raised
+diagnostic names the staging location where the
+entry is preserved; preserved entries and staging
+leftovers are likewise named on every exception
+exit path, not only in the normal-path report. The
+staging directory is removed at teardown only
+while its pathname still names the claimed
+directory identity recorded when the claim was
+verified — a substitute directory installed at the
+staging pathname is preserved and reported, never
+removed. Staged identity checks type-check before
+opening and open nonblocking, so a non-regular
+entry substituted for a verified file (a FIFO, for
+example) takes the mismatch restore path instead
+of hanging cleanup on a blocking open. The copy itself fails closed when a fill
 or the post-copy sweep observes such a replacement,
 so a foreign file renamed over a placeholder is
 neither overwritten by the copy nor deleted by the
