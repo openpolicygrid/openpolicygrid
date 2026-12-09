@@ -183,25 +183,108 @@ def pair_key(*, scenario, role="car", counterpart=None,
     }
 
 
-def fresh_execution(key):
-    """Execution record: counterpart policy executed afresh this arm."""
-    return {"kind": "fresh_policy", "fresh_per_arm": True,
-            "counterpart_digest": _identity_digest(key["counterpart"])}
+def _actions_digest(actions_by_tick):
+    """Digest of a captured counterpart action stream, by tick."""
+    canonical = [[tick, {name: float(value)
+                          for name, value in sorted(action.items())}]
+                 for tick, action in sorted(actions_by_tick.items())]
+    return _digest(canonical)
 
 
-def replay_execution(key, recorded_actions):
-    """Execution record: recorded counterpart actions replayed."""
-    return {"kind": "recorded_replay", "fresh_per_arm": False,
-            "counterpart_digest": _identity_digest(key["counterpart"]),
-            "recorded_actions_digest": _digest(
-                {str(tick): action
-                 for tick, action in sorted(recorded_actions.items())})}
+def _policy_descriptor(spec):
+    """Descriptor of the counterpart policy object actually executed."""
+    if isinstance(spec, LocalPolicy):
+        return {"kind": "local", "name": spec.name,
+                "factory": f"{spec.factory.__module__}."
+                           f"{spec.factory.__qualname__}"}
+    return {"kind": "builtin", "name": spec}
 
 
-def fixed_execution(key):
-    """Execution record: constant counterpart action, no observation."""
-    return {"kind": "fixed_action", "fresh_per_arm": False,
-            "counterpart_digest": _identity_digest(key["counterpart"])}
+def builtin_counterpart_identity(role, name):
+    """Executable identity for a builtin counterpart policy."""
+    return identity(name, {"builtin": f"{role}:{name}"})
+
+
+def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
+                replay_actions=None, fixed_action=None):
+    """Execute one arm and capture its counterpart execution evidence.
+
+    The execution record is built from the actual run, never
+    supplied by the caller: the mode source is how counterpart
+    actions were produced (policy callable invoked per tick, a
+    recorded action list replayed, or a constant action), the
+    action-stream digest is computed from the captured frames, and
+    policy invocations are counted by a wrapper around the
+    counterpart factory. An arm record without this capture carries
+    no execution evidence and the gate refuses it.
+    """
+    counterpart_role = "walker" if key["role"] == "car" else "car"
+    invocations = {"count": 0}
+    recorded_digest = None
+    if replay_actions is not None:
+        source_kind = "recorded_replay"
+        recorded_digest = _actions_digest(replay_actions)
+
+        def replay_factory(ctx):
+            return lambda obs: dict(replay_actions[obs.tick + 1])
+
+        counterpart = LocalPolicy("fixture-replay-counterpart",
+                                  replay_factory)
+        executed_spec = counterpart
+    elif fixed_action is not None:
+        source_kind = "fixed_action"
+        counterpart = LocalPolicy(
+            "fixture-fixed-counterpart",
+            lambda ctx: lambda obs: dict(fixed_action))
+        executed_spec = counterpart
+    else:
+        source_kind = "fresh_policy"
+        counterpart = (walker_policy if counterpart_role == "walker"
+                       else car_policy)
+        executed_spec = counterpart
+        if isinstance(counterpart, LocalPolicy):
+            original_factory = counterpart.factory
+
+            def counting_factory(ctx):
+                act = original_factory(ctx)
+
+                def wrapped(obs):
+                    invocations["count"] += 1
+                    return act(obs)
+
+                return wrapped
+
+            counterpart = LocalPolicy(counterpart.name, counting_factory)
+
+    car = counterpart if counterpart_role == "car" else car_policy
+    walker = counterpart if counterpart_role == "walker" else walker_policy
+    result, frames = run(scenario, car, walker, capture=True, delay=delay)
+    actions = {frame["tick"]: dict(frame["actions"][counterpart_role])
+               for frame in frames}
+    if not isinstance(executed_spec, LocalPolicy):
+        # Builtin counterpart: evaluate.run invokes it once per tick.
+        invocations["count"] = len(frames)
+    execution = {
+        "kind": source_kind,
+        "fresh_per_arm": source_kind == "fresh_policy",
+        "counterpart_digest": _identity_digest(key["counterpart"]),
+        "executed_policy": _policy_descriptor(executed_spec),
+        "policy_invocations": invocations["count"],
+        "action_stream_digest": _actions_digest(actions),
+    }
+    if recorded_digest is not None:
+        execution["recorded_actions_digest"] = recorded_digest
+    return {"result": result, "frames": frames, "execution": execution,
+            "counterpart_actions": actions}
+
+
+def arm_from_execution(arm, ident, key, executed, **kwargs):
+    """Build an arm record from an execute_arm capture."""
+    return arm_record(arm, ident, key,
+                      metrics=executed["result"]["metrics"],
+                      counterpart_execution=executed["execution"],
+                      counterpart_actions=executed["counterpart_actions"],
+                      **kwargs)
 
 
 def derived_counterpart_mode(execution):
@@ -221,16 +304,20 @@ def derived_counterpart_mode(execution):
 def arm_record(arm, ident, key, *, status="complete", metrics=None,
                steps=None, stateful=False, reset_receipt=None,
                fresh_state_digest=None, counterpart_execution=None,
+               counterpart_actions=None,
                counterpart_stateful=False, counterpart_reset_receipt=None,
                counterpart_fresh_state_digest=None):
-    if counterpart_execution is None:
-        counterpart_execution = fresh_execution(key)
+    # Execution evidence is required, never defaulted: a record
+    # built from metrics alone carries counterpart_execution=None
+    # and the gate refuses it. Use arm_from_execution with an
+    # execute_arm capture.
     return {"arm": arm, "identity": ident, "pair_key": key,
             "status": status, "metrics": metrics,
             "steps": key["horizon_ticks"] if steps is None else steps,
             "stateful": stateful, "reset_receipt": reset_receipt,
             "fresh_state_digest": fresh_state_digest,
             "counterpart_execution": counterpart_execution,
+            "counterpart_actions": counterpart_actions,
             "counterpart_stateful": counterpart_stateful,
             "counterpart_reset_receipt": counterpart_reset_receipt,
             "counterpart_fresh_state_digest": counterpart_fresh_state_digest}
@@ -257,25 +344,74 @@ def _counterpart_key_equal(left, right):
     return all(left.get(f) == right.get(f) for f in fields)
 
 
+_METRIC_FIELDS = {"progress", "dual_completion",
+                  "approximate_overlap_episodes",
+                  "minimum_signed_point_to_car_box_clearance_m",
+                  "conflict_zone_center_cooccupancy_ticks",
+                  "physics_contact"}
+_PROGRESS_FIELDS = {"goal_reached", "completion_time_s", "timed_out",
+                    "axis_progress_fraction"}
+
+
+def _is_count(value, maximum):
+    return type(value) is int and 0 <= value <= maximum
+
+
+def _is_finite_number(value):
+    return (type(value) in (int, float) and math.isfinite(value))
+
+
 def _metric_bounds_refusal(name, record):
-    """Metric counts must lie within bounds set by the horizon."""
+    """Validate metrics against the evaluator schema and horizon.
+
+    Mirrors opg.policy_compare._metrics: exact field sets, counts
+    bounded by the horizon, completion times finite and within
+    [STEP_SECONDS, rounded horizon duration] when reached (None
+    otherwise), dual_completion consistent with per-role progress.
+    Malformed values refuse cleanly; nothing here raises.
+    """
     horizon = record["pair_key"]["horizon_ticks"]
     metrics = record["metrics"]
-    if not isinstance(metrics, dict):
+    if not isinstance(metrics, dict) or set(metrics) != _METRIC_FIELDS:
         return f"metric_out_of_bounds:{name}:metrics"
-    episodes = metrics.get("approximate_overlap_episodes")
-    if (not isinstance(episodes, int) or isinstance(episodes, bool)
-            or not 0 <= episodes <= horizon + 1):
+    if not _is_count(metrics["approximate_overlap_episodes"], horizon + 1):
         return f"metric_out_of_bounds:{name}:approximate_overlap_episodes"
-    if not isinstance(metrics.get("dual_completion"), bool):
-        return f"metric_out_of_bounds:{name}:dual_completion"
-    co_occupancy = metrics.get("co_occupancy_ticks")
-    if co_occupancy is not None and not 0 <= co_occupancy <= horizon:
-        return f"metric_out_of_bounds:{name}:co_occupancy_ticks"
-    for field in ("car_completion_seconds", "walker_completion_seconds"):
-        value = metrics.get(field)
-        if value is not None and not 0 <= value <= horizon * STEP_SECONDS + 1e-9:
+    if not _is_count(metrics["conflict_zone_center_cooccupancy_ticks"],
+                     horizon):
+        return (f"metric_out_of_bounds:{name}:"
+                "conflict_zone_center_cooccupancy_ticks")
+    if not _is_finite_number(
+            metrics["minimum_signed_point_to_car_box_clearance_m"]):
+        return (f"metric_out_of_bounds:{name}:"
+                "minimum_signed_point_to_car_box_clearance_m")
+    if metrics["physics_contact"] != "unavailable":
+        return f"metric_out_of_bounds:{name}:physics_contact"
+    progress = metrics["progress"]
+    if not isinstance(progress, dict) or set(progress) != {"car", "walker"}:
+        return f"metric_out_of_bounds:{name}:progress"
+    duration = round(horizon * STEP_SECONDS, 9)
+    for role in ("car", "walker"):
+        row = progress[role]
+        field = f"progress.{role}"
+        if not isinstance(row, dict) or set(row) != _PROGRESS_FIELDS:
             return f"metric_out_of_bounds:{name}:{field}"
+        reached, timed_out = row["goal_reached"], row["timed_out"]
+        completion = row["completion_time_s"]
+        ratio = row["axis_progress_fraction"]
+        if type(reached) is not bool or type(timed_out) is not bool \
+                or reached == timed_out:
+            return f"metric_out_of_bounds:{name}:{field}"
+        if reached:
+            if not _is_finite_number(completion) \
+                    or not STEP_SECONDS <= completion <= duration:
+                return f"metric_out_of_bounds:{name}:{field}.completion_time_s"
+        elif completion is not None:
+            return f"metric_out_of_bounds:{name}:{field}.completion_time_s"
+        if not _is_finite_number(ratio) or not 0 <= ratio <= 1:
+            return f"metric_out_of_bounds:{name}:{field}.axis_progress_fraction"
+    if metrics["dual_completion"] is not all(
+            progress[role]["goal_reached"] for role in ("car", "walker")):
+        return f"metric_out_of_bounds:{name}:dual_completion"
     return None
 
 
@@ -293,10 +429,75 @@ def _receipt_refusal(name, record, *, stateful, receipt, fresh_digest,
     return None
 
 
+def _execution_refusal(name, record):
+    """Counterpart execution evidence must bind to the captured run."""
+    execution = record.get("counterpart_execution")
+    if not isinstance(execution, dict):
+        return f"missing_counterpart_execution:{name}"
+    derived = derived_counterpart_mode(execution)
+    declared = record["pair_key"]["counterpart"]["mode"]
+    if derived != declared:
+        return f"counterpart_mode_mismatch:{name}:{derived}"
+    if derived != "fresh_responsive":
+        return "non_responsive_counterpart:" + derived
+    if (execution.get("counterpart_digest")
+            != _identity_digest(record["pair_key"]["counterpart"])):
+        return f"counterpart_execution_digest_mismatch:{name}"
+    actions = record.get("counterpart_actions")
+    horizon = record["pair_key"]["horizon_ticks"]
+    if not isinstance(actions, dict) \
+            or set(actions) != set(range(1, horizon + 1)):
+        return f"counterpart_actions_unbound:{name}"
+    if _actions_digest(actions) != execution.get("action_stream_digest"):
+        return f"counterpart_action_digest_mismatch:{name}"
+    if execution.get("policy_invocations") != horizon:
+        return f"counterpart_invocation_mismatch:{name}"
+    return None
+
+
+def _arm_invalid_reason(name, record):
+    """First per-arm refusal for a present, complete arm, or None."""
+    if record["arm"] != name:
+        return f"arm_name_mismatch:{name}"
+    if record["steps"] != record["pair_key"]["horizon_ticks"]:
+        return f"denominator_mismatch:{name}"
+    bounds = _metric_bounds_refusal(name, record)
+    if bounds is not None:
+        return bounds
+    refusal = _execution_refusal(name, record)
+    if refusal is not None:
+        return refusal
+    if not record["pair_key"]["run_settings"].get("external_stochasticity"):
+        return f"undisclosed_stochasticity:{name}"
+    refusal = _receipt_refusal(
+        name, record, stateful=record["stateful"],
+        receipt=record["reset_receipt"],
+        fresh_digest=record["fresh_state_digest"],
+        ident=record["identity"],
+        missing_reason="missing_reset_receipt",
+        mismatch_reason="reset_receipt_mismatch")
+    if refusal is not None:
+        return refusal
+    return _receipt_refusal(
+        name, record, stateful=record["counterpart_stateful"],
+        receipt=record["counterpart_reset_receipt"],
+        fresh_digest=record["counterpart_fresh_state_digest"],
+        ident=record["pair_key"]["counterpart"],
+        missing_reason="missing_counterpart_reset_receipt",
+        mismatch_reason="counterpart_reset_receipt_mismatch")
+
+
 def evaluate_pair(baseline, candidate):
-    """Apply the T17 matching rules; emit a contrast only if all pass."""
+    """Apply the T17 matching rules; emit a contrast only if all pass.
+
+    Missing slots are collected before present arms are validated,
+    so the missing list never depends on validation order: both
+    arms absent lists both, and an invalid present arm is recorded
+    alongside (never instead of) a missing counterpart slot.
+    """
     records = {"baseline": baseline, "candidate": candidate}
-    denominator = {"attempted": 1, "evaluable": 0, "missing": []}
+    denominator = {"attempted": 1, "evaluable": 0, "missing": [],
+                   "invalid": []}
 
     def refuse(status, reason):
         return {"status": status, "reason": reason, "contrast": None,
@@ -307,55 +508,24 @@ def evaluate_pair(baseline, candidate):
         return refuse("non_evaluable",
                       f"duplicate_arm:{present[0]['arm']}")
 
+    missing = []
+    invalid = []
     for name, record in records.items():
-        if record is None:
-            denominator["missing"].append(name)
-            return refuse("missing_pair", f"arm_missing:{name}")
-        if record["arm"] != name:
-            return refuse("non_evaluable", f"arm_name_mismatch:{name}")
-        if record["status"] != "complete":
-            denominator["missing"].append(name)
-            return refuse("missing_pair", f"arm_{record['status']}:{name}")
-        if record["steps"] != record["pair_key"]["horizon_ticks"]:
-            return refuse("non_evaluable", f"denominator_mismatch:{name}")
-        bounds = _metric_bounds_refusal(name, record)
-        if bounds is not None:
-            return refuse("non_evaluable", bounds)
-        # Counterpart mode is bound to execution, not to the declared
-        # label: a replay executed arm tagged fresh_responsive is
-        # refused as a primary contrast.
-        derived = derived_counterpart_mode(record["counterpart_execution"])
-        declared = record["pair_key"]["counterpart"]["mode"]
-        if derived != declared:
-            return refuse("non_evaluable",
-                          f"counterpart_mode_mismatch:{name}:{derived}")
-        if derived != "fresh_responsive":
-            return refuse("non_evaluable",
-                          "non_responsive_counterpart:" + derived)
-        if (record["counterpart_execution"].get("counterpart_digest")
-                != _identity_digest(record["pair_key"]["counterpart"])):
-            return refuse("non_evaluable",
-                          f"counterpart_execution_digest_mismatch:{name}")
-        if not record["pair_key"]["run_settings"].get("external_stochasticity"):
-            return refuse("non_evaluable", f"undisclosed_stochasticity:{name}")
-        refusal = _receipt_refusal(
-            name, record, stateful=record["stateful"],
-            receipt=record["reset_receipt"],
-            fresh_digest=record["fresh_state_digest"],
-            ident=record["identity"],
-            missing_reason="missing_reset_receipt",
-            mismatch_reason="reset_receipt_mismatch")
-        if refusal is not None:
-            return refuse("non_evaluable", refusal)
-        refusal = _receipt_refusal(
-            name, record, stateful=record["counterpart_stateful"],
-            receipt=record["counterpart_reset_receipt"],
-            fresh_digest=record["counterpart_fresh_state_digest"],
-            ident=record["pair_key"]["counterpart"],
-            missing_reason="missing_counterpart_reset_receipt",
-            mismatch_reason="counterpart_reset_receipt_mismatch")
-        if refusal is not None:
-            return refuse("non_evaluable", refusal)
+        if record is None or record["status"] != "complete":
+            missing.append(name)
+            continue
+        reason = _arm_invalid_reason(name, record)
+        if reason is not None:
+            invalid.append(reason)
+    denominator["missing"] = missing
+    denominator["invalid"] = invalid
+    if missing:
+        first = missing[0]
+        record = records[first]
+        status = "missing" if record is None else record["status"]
+        return refuse("missing_pair", f"arm_{status}:{first}")
+    if invalid:
+        return refuse("non_evaluable", invalid[0])
 
     for field in _KEY_FIELDS:
         if field == "counterpart":
@@ -480,31 +650,31 @@ class ResponsiveFixtureTest(unittest.TestCase):
         # pair), and the gate admits the pair with delta 0.
         scenario = _scenario(horizon=60, car_x=-30.0)
         key = pair_key(scenario=scenario)
-        left, left_frames = run(scenario, STOP_CAR, sdk_walker_policy(),
-                                capture=True)
-        right, right_frames = run(scenario, FAST_CAR, sdk_walker_policy(),
-                                  capture=True)
-        self.assertEqual([f["actions"]["walker"] for f in left_frames],
-                         [f["actions"]["walker"] for f in right_frames])
-        baseline = arm_record("baseline", STOP_IDENTITY, key,
-                              metrics=left["metrics"])
-        candidate = arm_record("candidate", FAST_IDENTITY, key,
-                               metrics=right["metrics"])
+        left = execute_arm(scenario, STOP_CAR, sdk_walker_policy(), key=key)
+        right = execute_arm(scenario, FAST_CAR, sdk_walker_policy(), key=key)
+        self.assertEqual([f["actions"]["walker"] for f in left["frames"]],
+                         [f["actions"]["walker"] for f in right["frames"]])
+        baseline = arm_from_execution("baseline", STOP_IDENTITY, key, left)
+        candidate = arm_from_execution("candidate", FAST_IDENTITY, key, right)
         verdict = evaluate_pair(baseline, candidate)
         self.assertEqual(verdict["status"], "evaluable")
         self.assertEqual(verdict["contrast"]["joint_success_delta"], 0)
         self.assertEqual(verdict["contrast"]["overlap_episodes_delta"], 0)
 
     def test_valid_pair_produces_contrast(self):
-        outcome = compare(self.scenario, STOP_CAR, FAST_CAR, sdk_walker_policy())
-        baseline = arm_record("baseline", STOP_IDENTITY, self.key,
-                              metrics=outcome["baseline"]["metrics"])
-        candidate = arm_record("candidate", FAST_IDENTITY, self.key,
-                               metrics=outcome["candidate"]["metrics"])
+        left = execute_arm(self.scenario, STOP_CAR, sdk_walker_policy(),
+                           key=self.key)
+        right = execute_arm(self.scenario, FAST_CAR, sdk_walker_policy(),
+                            key=self.key)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, left)
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       self.key, right)
         verdict = evaluate_pair(baseline, candidate)
         self.assertEqual(verdict["status"], "evaluable")
         self.assertEqual(verdict["denominator"],
-                         {"attempted": 1, "evaluable": 1, "missing": []})
+                         {"attempted": 1, "evaluable": 1, "missing": [],
+                          "invalid": []})
         self.assertEqual(verdict["contrast"]["joint_success_delta"], 1)
         self.assertEqual(verdict["contrast"]["overlap_episodes_delta"], 0)
 
@@ -513,19 +683,21 @@ class PairKeyRefusalTest(unittest.TestCase):
     def setUp(self):
         self.scenario = _scenario()
         self.key = pair_key(scenario=self.scenario)
-        metrics = run(self.scenario, STOP_CAR, sdk_walker_policy())["metrics"]
-        self.baseline = arm_record("baseline", STOP_IDENTITY, self.key,
-                                   metrics=metrics)
-        self.candidate = arm_record("candidate", FAST_IDENTITY, self.key,
-                                    metrics=metrics)
+        executed = execute_arm(self.scenario, STOP_CAR,
+                               sdk_walker_policy(), key=self.key)
+        self.baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                           self.key, executed)
+        self.candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                            self.key, executed)
 
     def _mutated_candidate(self, mutate):
         candidate = copy.deepcopy(self.candidate)
         mutate(candidate["pair_key"])
         # The arm was executed under its declared key, so the
-        # execution record binds the mutated counterpart digest.
-        candidate["counterpart_execution"] = fresh_execution(
-            candidate["pair_key"])
+        # execution record binds the mutated counterpart digest
+        # (captured actions and their digest are unchanged).
+        candidate["counterpart_execution"]["counterpart_digest"] = \
+            _identity_digest(candidate["pair_key"]["counterpart"])
         return candidate
 
     def test_pair_key_field_mutations_refuse(self):
@@ -535,7 +707,7 @@ class PairKeyRefusalTest(unittest.TestCase):
             "scenario_sha256": lambda k: k.update(
                 scenario_sha256=scenario_digest(_scenario(car_x=-12.0))),
             "role": lambda k: k.update(role="walker"),
-            "seed": lambda k: k.update(seed=778),
+            "seed": lambda k: k.update(seed=k["seed"] ^ 1),
             "horizon_ticks": lambda k: k.update(horizon_ticks=399),
             "observation_capabilities": lambda k: k["observation_capabilities"].update(
                 counterpart="scoped_nearby_4m"),
@@ -547,8 +719,20 @@ class PairKeyRefusalTest(unittest.TestCase):
                 if field == "horizon_ticks":
                     # Keep the arm internally consistent so the refusal
                     # comes from the pair-key comparison, not the
-                    # denominator check (covered separately).
-                    candidate["steps"] = candidate["pair_key"]["horizon_ticks"]
+                    # denominator check (covered separately): steps,
+                    # captured actions, invocation count, and the
+                    # action-stream digest all bind the mutated
+                    # horizon.
+                    horizon = candidate["pair_key"]["horizon_ticks"]
+                    candidate["steps"] = horizon
+                    candidate["counterpart_actions"] = {
+                        tick: action for tick, action in
+                        candidate["counterpart_actions"].items()
+                        if tick <= horizon}
+                    execution = candidate["counterpart_execution"]
+                    execution["policy_invocations"] = horizon
+                    execution["action_stream_digest"] = _actions_digest(
+                        candidate["counterpart_actions"])
                 verdict = evaluate_pair(self.baseline, candidate)
                 self.assertEqual(verdict["status"], "non_evaluable")
                 self.assertIsNone(verdict["contrast"])
@@ -608,8 +792,11 @@ class PairKeyRefusalTest(unittest.TestCase):
             latency={"mode": "simulated_delay", "role": "walker",
                      "observation_ticks": 3, "actuation_ticks": 2,
                      "warmup": "neutral_fallback_until_history_fills"})
-        candidate = arm_record("candidate", FAST_IDENTITY, candidate_key,
-                               metrics=delayed["metrics"])
+        delayed_capture = execute_arm(self.scenario, FAST_CAR,
+                                      sdk_walker_policy(),
+                                      key=candidate_key, delay=delay)
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       candidate_key, delayed_capture)
         verdict = evaluate_pair(self.baseline, candidate)
         self.assertEqual(verdict["reason"], "latency_mode_mismatch")
         self.assertIsNone(verdict["contrast"])
@@ -642,22 +829,24 @@ class IdentityTest(unittest.TestCase):
     def setUp(self):
         self.scenario = _scenario(horizon=120)
         self.key = pair_key(scenario=self.scenario)
-        self.metrics = run(self.scenario, STOP_CAR, sdk_walker_policy())["metrics"]
+        self.executed = execute_arm(self.scenario, STOP_CAR,
+                                    sdk_walker_policy(), key=self.key)
+        self.metrics = self.executed["result"]["metrics"]
 
     def test_identity_is_digest_not_label(self):
         same_code_a = identity("label-a", {"controller": "x", "throttle": 0.5})
         same_code_b = identity("label-b", {"controller": "x", "throttle": 0.5})
-        baseline = arm_record("baseline", same_code_a, self.key,
-                              metrics=self.metrics)
-        candidate = arm_record("candidate", same_code_b, self.key,
-                               metrics=self.metrics)
+        baseline = arm_from_execution("baseline", same_code_a, self.key,
+                                      self.executed)
+        candidate = arm_from_execution("candidate", same_code_b, self.key,
+                                       self.executed)
         verdict = evaluate_pair(baseline, candidate)
         self.assertEqual(verdict["reason"], "non_distinct_identity")
 
         # Same label, different code digest: distinct identities.
         other_code = identity("label-a", {"controller": "x", "throttle": 0.85})
-        candidate = arm_record("candidate", other_code, self.key,
-                               metrics=self.metrics)
+        candidate = arm_from_execution("candidate", other_code, self.key,
+                                       self.executed)
         verdict = evaluate_pair(baseline, candidate)
         self.assertEqual(verdict["status"], "evaluable")
 
@@ -701,6 +890,11 @@ class ResetAndSeedTest(unittest.TestCase):
     def setUp(self):
         self.scenario = _scenario(horizon=120)
         self.key = pair_key(scenario=self.scenario)
+        # Leaky-controller fixtures run against the builtin "gap"
+        # counterpart, so their pair key binds that identity.
+        self.gap_key = pair_key(
+            scenario=self.scenario,
+            counterpart=builtin_counterpart_identity("walker", "gap"))
 
     def test_stateful_controller_reset_receipt(self):
         state = {"runs": 0}
@@ -714,17 +908,18 @@ class ResetAndSeedTest(unittest.TestCase):
         leaky_identity = identity("leaky-v1", {"controller": "leaky",
                                                "external_state": "run-counter"})
         fresh_digest = _digest({"runs": 0})
-        first = run(self.scenario, leaky, "gap")
-        leaked = run(self.scenario, leaky, "gap")
+        first = execute_arm(self.scenario, leaky, "gap", key=self.gap_key)
+        leaked = execute_arm(self.scenario, leaky, "gap", key=self.gap_key)
         # Without a reset, external state leaks: the same controller
         # behaves differently in the second arm.
-        self.assertNotEqual(first["metrics"], leaked["metrics"])
+        self.assertNotEqual(first["result"]["metrics"],
+                            leaked["result"]["metrics"])
 
-        baseline = arm_record("baseline", FAST_IDENTITY, self.key,
-                              metrics=first["metrics"])
-        unreceipted = arm_record("candidate", leaky_identity, self.key,
-                                 metrics=leaked["metrics"], stateful=True,
-                                 fresh_state_digest=fresh_digest)
+        baseline = arm_from_execution("baseline", FAST_IDENTITY,
+                                      self.gap_key, first)
+        unreceipted = arm_from_execution(
+            "candidate", leaky_identity, self.gap_key, leaked,
+            stateful=True, fresh_state_digest=fresh_digest)
         verdict = evaluate_pair(baseline, unreceipted)
         self.assertEqual(verdict["reason"], "missing_reset_receipt:candidate")
 
@@ -734,13 +929,14 @@ class ResetAndSeedTest(unittest.TestCase):
         # it does not prove a presented receipt is truthful — see
         # test_receipt_is_self_asserted_field_consistency_only.
         state["runs"] = 0
-        reset_run = run(self.scenario, leaky, "gap")
-        self.assertEqual(reset_run["metrics"], first["metrics"])
-        receipted = arm_record(
-            "candidate", leaky_identity, self.key,
-            metrics=reset_run["metrics"], stateful=True,
-            fresh_state_digest=fresh_digest,
-            reset_receipt=reset_receipt("candidate", self.key,
+        reset_run = execute_arm(self.scenario, leaky, "gap",
+                                key=self.gap_key)
+        self.assertEqual(reset_run["result"]["metrics"],
+                         first["result"]["metrics"])
+        receipted = arm_from_execution(
+            "candidate", leaky_identity, self.gap_key, reset_run,
+            stateful=True, fresh_state_digest=fresh_digest,
+            reset_receipt=reset_receipt("candidate", self.gap_key,
                                         leaky_identity, fresh_digest))
         verdict = evaluate_pair(baseline, receipted)
         self.assertEqual(verdict["status"], "evaluable")
@@ -764,17 +960,18 @@ class ResetAndSeedTest(unittest.TestCase):
         leaky_identity = identity("leaky-v1", {"controller": "leaky",
                                                "external_state": "run-counter"})
         fresh_digest = _digest({"runs": 0})
-        fresh = run(self.scenario, leaky, "gap")
-        unreset = run(self.scenario, leaky, "gap")  # no reset performed
-        self.assertNotEqual(unreset["metrics"], fresh["metrics"])
+        fresh = execute_arm(self.scenario, leaky, "gap", key=self.gap_key)
+        unreset = execute_arm(self.scenario, leaky, "gap",
+                              key=self.gap_key)  # no reset performed
+        self.assertNotEqual(unreset["result"]["metrics"],
+                            fresh["result"]["metrics"])
 
-        baseline = arm_record("baseline", FAST_IDENTITY, self.key,
-                              metrics=fresh["metrics"])
-        forged = arm_record(
-            "candidate", leaky_identity, self.key,
-            metrics=unreset["metrics"], stateful=True,
-            fresh_state_digest=fresh_digest,
-            reset_receipt=reset_receipt("candidate", self.key,
+        baseline = arm_from_execution("baseline", FAST_IDENTITY,
+                                      self.gap_key, fresh)
+        forged = arm_from_execution(
+            "candidate", leaky_identity, self.gap_key, unreset,
+            stateful=True, fresh_state_digest=fresh_digest,
+            reset_receipt=reset_receipt("candidate", self.gap_key,
                                         leaky_identity, fresh_digest))
         # Field-consistent, so the gate admits it. Receipt
         # authenticity is outside this gate; only a behavioral
@@ -783,14 +980,15 @@ class ResetAndSeedTest(unittest.TestCase):
         self.assertEqual(verdict["status"], "evaluable")
 
     def test_stateful_requires_declared_fresh_state_digest(self):
-        metrics = run(self.scenario, STOP_CAR, sdk_walker_policy())["metrics"]
-        baseline = arm_record("baseline", FAST_IDENTITY, self.key,
-                              metrics=metrics)
+        executed = execute_arm(self.scenario, STOP_CAR,
+                               sdk_walker_policy(), key=self.key)
+        baseline = arm_from_execution("baseline", FAST_IDENTITY,
+                                      self.key, executed)
         # A receipt whose state_digest is None, matching an
         # undeclared (None) fresh-state digest, must not pass:
         # stateful controllers declare a non-empty fresh digest.
-        undeclared = arm_record(
-            "candidate", STOP_IDENTITY, self.key, metrics=metrics,
+        undeclared = arm_from_execution(
+            "candidate", STOP_IDENTITY, self.key, executed,
             stateful=True, fresh_state_digest=None,
             reset_receipt=reset_receipt("candidate", self.key,
                                         STOP_IDENTITY, None))
@@ -800,20 +998,21 @@ class ResetAndSeedTest(unittest.TestCase):
         self.assertIsNone(verdict["contrast"])
 
     def test_stateful_counterpart_requires_receipt(self):
-        metrics = run(self.scenario, STOP_CAR, sdk_walker_policy())["metrics"]
-        baseline = arm_record("baseline", STOP_IDENTITY, self.key,
-                              metrics=metrics)
+        executed = execute_arm(self.scenario, STOP_CAR,
+                               sdk_walker_policy(), key=self.key)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, executed)
         fresh_digest = _digest({"counterpart_runs": 0})
-        unreceipted = arm_record("candidate", FAST_IDENTITY, self.key,
-                                 metrics=metrics,
-                                 counterpart_stateful=True,
-                                 counterpart_fresh_state_digest=fresh_digest)
+        unreceipted = arm_from_execution(
+            "candidate", FAST_IDENTITY, self.key, executed,
+            counterpart_stateful=True,
+            counterpart_fresh_state_digest=fresh_digest)
         verdict = evaluate_pair(baseline, unreceipted)
         self.assertEqual(
             verdict["reason"],
             "missing_counterpart_reset_receipt:candidate")
-        receipted = arm_record(
-            "candidate", FAST_IDENTITY, self.key, metrics=metrics,
+        receipted = arm_from_execution(
+            "candidate", FAST_IDENTITY, self.key, executed,
             counterpart_stateful=True,
             counterpart_fresh_state_digest=fresh_digest,
             counterpart_reset_receipt=reset_receipt(
@@ -837,44 +1036,82 @@ class ResetAndSeedTest(unittest.TestCase):
         self.assertEqual(one["metrics"], two["metrics"])
 
     def test_seed_common_random_numbers(self):
-        def stochastic_factory(ctx):
+        # One scenario (seed 777, one horizon, one pair key). Two
+        # stochastic cars draw from generators seeded by ctx.seed:
+        # the matched car consumes one draw per act; the extra-draw
+        # car consumes two. Common random numbers make matched
+        # consumption reproducible arm to arm, but fairness under
+        # differing consumption is not established: the extra draw
+        # shifts every subsequent draw, so the action streams (and
+        # metrics) diverge under the identical seed and horizon.
+        def matched_factory(ctx):
+            rng = random.Random(ctx.seed)
+            return lambda obs: {"steer": 0,
+                                "throttle": 0.5 + 0.3 * rng.random(),
+                                "brake": 0}
+
+        def extra_factory(ctx):
             rng = random.Random(ctx.seed)
 
             def act(obs):
+                rng.random()  # extra consumed draw
                 return {"steer": 0, "throttle": 0.5 + 0.3 * rng.random(),
                         "brake": 0}
+
             return act
 
-        policy = LocalPolicy("fixture-stochastic-car", stochastic_factory)
-        one = run(self.scenario, policy, "gap")
-        two = run(self.scenario, policy, "gap")
-        # Same scenario seed -> same per-role policy seed in both arms
-        # (common random numbers), so a generator seeded by ctx.seed
-        # is reproducible arm to arm when draw consumption matches.
-        # Fairness under differing consumption is not established
-        # (see test_differing_draw_consumption_diverges_stream).
-        self.assertEqual(one["metrics"], two["metrics"])
-        self.assertEqual(one["policies"]["car"]["seed"],
-                         two["policies"]["car"]["seed"])
-        other_seed = run(_scenario(seed=778, horizon=120), policy, "gap")
-        self.assertNotEqual(other_seed["policies"]["car"]["seed"],
-                            one["policies"]["car"]["seed"])
-        self.assertNotEqual(other_seed["metrics"], one["metrics"])
+        matched_policy = LocalPolicy("fixture-stochastic-car",
+                                     matched_factory)
+        extra_policy = LocalPolicy("fixture-stochastic-extra-car",
+                                   extra_factory)
+        one = execute_arm(self.scenario, matched_policy, "gap",
+                          key=self.gap_key)
+        two = execute_arm(self.scenario, matched_policy, "gap",
+                          key=self.gap_key)
+        extra = execute_arm(self.scenario, extra_policy, "gap",
+                            key=self.gap_key)
+        # Same scenario seed -> same per-role policy seed in every
+        # arm (common random numbers), and matched consumption is
+        # reproducible.
+        self.assertEqual(one["result"]["metrics"],
+                         two["result"]["metrics"])
+        self.assertEqual(one["result"]["policies"]["car"]["seed"],
+                         extra["result"]["policies"]["car"]["seed"])
+        self.assertEqual(one["frames"][0]["actions"]["car"],
+                         two["frames"][0]["actions"]["car"])
+        # Differing consumption under the identical seed/horizon:
+        # the extra car's first used draw is the stream's second
+        # draw, so its action stream diverges from tick 1.
+        matched_actions = [f["actions"]["car"] for f in one["frames"]]
+        extra_actions = [f["actions"]["car"] for f in extra["frames"]]
+        self.assertNotEqual(matched_actions, extra_actions)
+        self.assertNotEqual(one["result"]["metrics"],
+                            extra["result"]["metrics"])
+        # Both arms share the identical pair key; only the changed
+        # role's identity (draw consumption) differs.
+        matched_identity = identity("stochastic-v1",
+                                    {"draws_per_act": 1})
+        extra_identity = identity("stochastic-v2", {"draws_per_act": 2})
+        verdict = evaluate_pair(
+            arm_from_execution("baseline", matched_identity,
+                               self.gap_key, one),
+            arm_from_execution("candidate", extra_identity,
+                               self.gap_key, extra))
+        self.assertEqual(verdict["status"], "evaluable")
 
-    def test_differing_draw_consumption_diverges_stream(self):
-        # Common random numbers pair arms draw-for-draw only while
-        # consumption matches. If one arm consumes an extra draw,
-        # subsequent draws from the same seeded stream diverge, so
-        # CRN fairness under differing consumption is not
-        # established by the shared seed alone.
-        seed = run(self.scenario, STOP_CAR, "gap")["policies"]["car"]["seed"]
-        matched = random.Random(seed)
-        extra = random.Random(seed)
-        matched_draws = [matched.random() for _ in range(4)]
-        extra.random()  # one extra consumed draw
-        extra_draws = [extra.random() for _ in range(4)]
-        self.assertNotEqual(matched_draws, extra_draws)
-        self.assertEqual(extra_draws[0], matched_draws[1])
+    def test_fixture_uses_only_seed_777(self):
+        # No fixture execution uses any seed other than 777 (the
+        # frozen cohort is seeds 0-11; seed hygiene keeps every
+        # synthetic run on the one declared fixture seed).
+        source = Path(__file__).read_text(encoding="utf-8")
+        import re as _re
+        seed_literals = set(_re.findall(r"seed=(\d+)", source))
+        self.assertLessEqual(seed_literals, {"777"})
+        plan_seeds = _re.findall(r"make_external_crossing_plan\((\d+)",
+                                 source)
+        self.assertEqual(plan_seeds, ["777"])
+        self.assertEqual(FIXTURE_SEED, 777)
+        self.assertEqual(self.scenario.seed, 777)
 
 
 class ReplayControlTest(unittest.TestCase):
@@ -883,35 +1120,40 @@ class ReplayControlTest(unittest.TestCase):
         self.key = pair_key(scenario=self.scenario)
 
     def test_replay_counterpart_is_negative_control_only(self):
-        baseline_result, frames = run(self.scenario, STOP_CAR,
-                                      sdk_walker_policy(), capture=True)
-        recorded = {f["tick"]: dict(f["actions"]["walker"]) for f in frames}
+        baseline_capture = execute_arm(self.scenario, STOP_CAR,
+                                       sdk_walker_policy(), key=self.key)
+        recorded = baseline_capture["counterpart_actions"]
 
-        def replay_factory(ctx):
-            return lambda obs: dict(recorded[obs.tick + 1])
-
-        replay_result, replay_frames = run(
-            self.scenario, FAST_CAR,
-            LocalPolicy("fixture-replay-walker", replay_factory), capture=True)
+        replay_key = pair_key(scenario=self.scenario,
+                              counterpart_mode="replay_negative_control")
+        replay_capture = execute_arm(self.scenario, FAST_CAR,
+                                     sdk_walker_policy(), key=replay_key,
+                                     replay_actions=recorded)
+        replay_result = replay_capture["result"]
         # Replay cannot react: walker actions are byte-identical to
         # the baseline recording even though the car changed, and the
         # replayed crossing overlaps the car that the responsive
         # walker avoided.
-        self.assertTrue(all(f["actions"]["walker"] == recorded[f["tick"]]
-                            for f in replay_frames))
+        self.assertTrue(all(
+            f["actions"]["walker"] == recorded[f["tick"]]
+            for f in replay_capture["frames"]))
         responsive = run(self.scenario, FAST_CAR, sdk_walker_policy())
         self.assertEqual(responsive["metrics"]["approximate_overlap_episodes"], 0)
         self.assertGreaterEqual(
             replay_result["metrics"]["approximate_overlap_episodes"], 1)
+        # The execution record is built from the capture: replay
+        # source, recorded digest checked against captured actions.
+        execution = replay_capture["execution"]
+        self.assertEqual(execution["kind"], "recorded_replay")
+        self.assertEqual(execution["recorded_actions_digest"],
+                         execution["action_stream_digest"])
+        self.assertEqual(execution["action_stream_digest"],
+                         _actions_digest(recorded))
 
-        baseline = arm_record("baseline", STOP_IDENTITY, self.key,
-                              metrics=baseline_result["metrics"])
-        replay_key = pair_key(scenario=self.scenario,
-                              counterpart_mode="replay_negative_control")
-        replay_arm = arm_record(
-            "candidate", FAST_IDENTITY, replay_key,
-            metrics=replay_result["metrics"],
-            counterpart_execution=replay_execution(replay_key, recorded))
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, baseline_capture)
+        replay_arm = arm_from_execution("candidate", FAST_IDENTITY,
+                                        replay_key, replay_capture)
         verdict = evaluate_pair(baseline, replay_arm)
         self.assertEqual(verdict["status"], "non_evaluable")
         self.assertEqual(verdict["reason"],
@@ -919,12 +1161,10 @@ class ReplayControlTest(unittest.TestCase):
         self.assertIsNone(verdict["contrast"])
 
         # Mode is bound to execution, not the declared label: the
-        # same replay execution tagged fresh_responsive in the pair
+        # same replay capture tagged fresh_responsive in the pair
         # key is refused as a primary contrast.
-        mislabeled = arm_record(
-            "candidate", FAST_IDENTITY, self.key,
-            metrics=replay_result["metrics"],
-            counterpart_execution=replay_execution(self.key, recorded))
+        mislabeled = arm_from_execution("candidate", FAST_IDENTITY,
+                                        self.key, replay_capture)
         verdict = evaluate_pair(baseline, mislabeled)
         self.assertEqual(verdict["status"], "non_evaluable")
         self.assertEqual(
@@ -936,8 +1176,47 @@ class ReplayControlTest(unittest.TestCase):
         self.assertEqual(control["class"], "negative_control")
         self.assertFalse(control["responsive"])
 
+    def test_replay_metrics_without_execution_capture_refused(self):
+        # The public helper path: replay metrics handed to
+        # arm_record with no execution capture must not become a
+        # primary contrast. Execution evidence is required, never
+        # defaulted to a fresh record.
+        baseline_capture = execute_arm(self.scenario, STOP_CAR,
+                                       sdk_walker_policy(), key=self.key)
+        recorded = baseline_capture["counterpart_actions"]
+        replay_capture = execute_arm(self.scenario, FAST_CAR,
+                                     sdk_walker_policy(), key=self.key,
+                                     replay_actions=recorded)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, baseline_capture)
+        bare = arm_record("candidate", FAST_IDENTITY, self.key,
+                          metrics=replay_capture["result"]["metrics"])
+        verdict = evaluate_pair(baseline, bare)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "missing_counterpart_execution:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+        # A forged fresh record whose action-stream digest does not
+        # match the captured actions supplied with the arm is
+        # refused: the digest is checked against captured execution.
+        forged_execution = dict(replay_capture["execution"],
+                                kind="fresh_policy", fresh_per_arm=True,
+                                action_stream_digest=_digest("forged"))
+        forged = arm_record(
+            "candidate", FAST_IDENTITY, self.key,
+            metrics=replay_capture["result"]["metrics"],
+            counterpart_execution=forged_execution,
+            counterpart_actions=replay_capture["counterpart_actions"])
+        verdict = evaluate_pair(baseline, forged)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "counterpart_action_digest_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
     def test_external_crossing_counterpart_is_fixed_action(self):
-        plan = make_external_crossing_plan(13, "car", "first", "second")
+        plan = make_external_crossing_plan(777, "car", "first", "second")
         validate_external_crossing_plan(plan)
         # The external-crossing counterpart is a constant action: it
         # takes no observation and cannot react, so that workflow's
@@ -946,14 +1225,17 @@ class ReplayControlTest(unittest.TestCase):
         self.assertEqual(set(plan["counterpart"]), {"role", "action"})
         self.assertEqual(plan["counterpart"]["action"],
                          {"dx": 0, "dy": 1, "speed": 1.4})
-        metrics = run(self.scenario, STOP_CAR, sdk_walker_policy())["metrics"]
-        baseline = arm_record("baseline", STOP_IDENTITY, self.key,
-                              metrics=metrics)
+        baseline_capture = execute_arm(self.scenario, STOP_CAR,
+                                       sdk_walker_policy(), key=self.key)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, baseline_capture)
         fixed_key = pair_key(scenario=self.scenario,
                              counterpart_mode="fixed_action")
-        candidate = arm_record("candidate", FAST_IDENTITY, fixed_key,
-                               metrics=metrics,
-                               counterpart_execution=fixed_execution(fixed_key))
+        fixed_capture = execute_arm(
+            self.scenario, FAST_CAR, sdk_walker_policy(), key=fixed_key,
+            fixed_action={"dx": 0, "dy": 1, "speed": 1.4})
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       fixed_key, fixed_capture)
         verdict = evaluate_pair(baseline, candidate)
         self.assertEqual(verdict["reason"],
                          "non_responsive_counterpart:fixed_action")
@@ -970,6 +1252,11 @@ class DenominatorTest(unittest.TestCase):
                                          "baseline", 0.3)
         self.candidate_arm = _runtime_arm(self.plan, self.scenario,
                                           "candidate", 0.85)
+        # Gate records carry captured execution evidence from a
+        # real fixture run on the same scenario/key.
+        self.executed = execute_arm(self.scenario, STOP_CAR,
+                                    sdk_walker_policy(), key=self.key)
+        self.metrics = self.executed["result"]["metrics"]
 
     def test_missing_arm_records_missing_pair_no_contrast(self):
         report = compare_arms(self.plan, self.baseline_arm)
@@ -977,9 +1264,8 @@ class DenominatorTest(unittest.TestCase):
         self.assertEqual(report["missing_arms"], ["candidate"])
         self.assertNotIn("candidate_minus_baseline", report)
 
-        metrics = self.baseline_arm["result"]["outcome"]["metrics"]
-        baseline = arm_record("baseline", STOP_IDENTITY, self.key,
-                              metrics=metrics)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
         missing = arm_record("candidate", FAST_IDENTITY, self.key,
                              status="missing")
         verdict = evaluate_pair(baseline, missing)
@@ -991,42 +1277,173 @@ class DenominatorTest(unittest.TestCase):
         self.assertIsNone(verdict["contrast"])
         self.assertEqual(verdict["denominator"],
                          {"attempted": 1, "evaluable": 0,
-                          "missing": ["candidate"]})
+                          "missing": ["candidate"], "invalid": []})
 
     def test_absent_arm_is_missing_pair_not_exception(self):
-        metrics = self.baseline_arm["result"]["outcome"]["metrics"]
-        baseline = arm_record("baseline", STOP_IDENTITY, self.key,
-                              metrics=metrics)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
         verdict = evaluate_pair(baseline, None)
         self.assertEqual(verdict["status"], "missing_pair")
         self.assertEqual(verdict["reason"], "arm_missing:candidate")
         self.assertIsNone(verdict["contrast"])
         self.assertEqual(verdict["denominator"]["missing"], ["candidate"])
 
+    def test_missing_slots_collected_before_validation(self):
+        # Missing reporting never depends on validation order.
+        # Both arms absent: both slots are listed.
+        verdict = evaluate_pair(None, None)
+        self.assertEqual(verdict["status"], "missing_pair")
+        self.assertEqual(verdict["reason"], "arm_missing:baseline")
+        self.assertEqual(verdict["denominator"]["missing"],
+                         ["baseline", "candidate"])
+        self.assertIsNone(verdict["contrast"])
+
+        # Invalid baseline + absent candidate: the candidate is
+        # still listed missing, and the baseline's invalidity is
+        # recorded alongside it.
+        invalid_baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, self.key, self.executed,
+            steps=self.key["horizon_ticks"] - 1)
+        verdict = evaluate_pair(invalid_baseline, None)
+        self.assertEqual(verdict["status"], "missing_pair")
+        self.assertEqual(verdict["reason"], "arm_missing:candidate")
+        self.assertEqual(verdict["denominator"]["missing"], ["candidate"])
+        self.assertEqual(verdict["denominator"]["invalid"],
+                         ["denominator_mismatch:baseline"])
+        self.assertIsNone(verdict["contrast"])
+
+        # Absent baseline + invalid candidate: symmetric.
+        invalid_candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, self.key, self.executed,
+            steps=self.key["horizon_ticks"] - 1)
+        verdict = evaluate_pair(None, invalid_candidate)
+        self.assertEqual(verdict["status"], "missing_pair")
+        self.assertEqual(verdict["reason"], "arm_missing:baseline")
+        self.assertEqual(verdict["denominator"]["missing"], ["baseline"])
+        self.assertEqual(verdict["denominator"]["invalid"],
+                         ["denominator_mismatch:candidate"])
+
     def test_duplicate_arm_names_refused(self):
-        metrics = self.baseline_arm["result"]["outcome"]["metrics"]
-        baseline = arm_record("baseline", STOP_IDENTITY, self.key,
-                              metrics=metrics)
-        duplicate = arm_record("baseline", FAST_IDENTITY, self.key,
-                               metrics=metrics)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
+        duplicate = arm_from_execution("baseline", FAST_IDENTITY,
+                                       self.key, self.executed)
         verdict = evaluate_pair(baseline, duplicate)
         self.assertEqual(verdict["status"], "non_evaluable")
         self.assertEqual(verdict["reason"], "duplicate_arm:baseline")
         self.assertIsNone(verdict["contrast"])
 
     def test_metric_bounds_validated_by_gate(self):
-        metrics = self.baseline_arm["result"]["outcome"]["metrics"]
-        baseline = arm_record("baseline", STOP_IDENTITY, self.key,
-                              metrics=metrics)
-        inflated = dict(metrics, approximate_overlap_episodes=999)
-        candidate = arm_record("candidate", FAST_IDENTITY, self.key,
-                               metrics=inflated)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
+        inflated = dict(self.metrics, approximate_overlap_episodes=999)
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, self.key,
+            {**self.executed,
+             "result": {**self.executed["result"], "metrics": inflated}})
         verdict = evaluate_pair(baseline, candidate)
         self.assertEqual(verdict["status"], "non_evaluable")
         self.assertEqual(
             verdict["reason"],
             "metric_out_of_bounds:candidate:approximate_overlap_episodes")
         self.assertIsNone(verdict["contrast"])
+
+    def test_metric_bounds_use_evaluator_schema(self):
+        # The gate validates the evaluator's real schema fields
+        # (conflict_zone_center_cooccupancy_ticks,
+        # progress[role].completion_time_s), mirroring
+        # opg.policy_compare._metrics. Malformed values refuse
+        # cleanly; the gate never raises on them.
+        scenario = _scenario()  # horizon 400 -> 20.0 s duration
+        key = pair_key(scenario=scenario)
+        executed = execute_arm(scenario, STOP_CAR, sdk_walker_policy(),
+                               key=key)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      key, executed)
+        good = executed["result"]["metrics"]
+
+        def candidate_with(mutate):
+            metrics = copy.deepcopy(good)
+            mutate(metrics)
+            return arm_from_execution(
+                "candidate", FAST_IDENTITY, key,
+                {**executed,
+                 "result": {**executed["result"], "metrics": metrics}})
+
+        cases = {
+            "negative cooccupancy": (
+                lambda m: m.update(
+                    conflict_zone_center_cooccupancy_ticks=-1),
+                "conflict_zone_center_cooccupancy_ticks"),
+            "NaN cooccupancy": (
+                lambda m: m.update(
+                    conflict_zone_center_cooccupancy_ticks=float("nan")),
+                "conflict_zone_center_cooccupancy_ticks"),
+            "string cooccupancy": (
+                lambda m: m.update(
+                    conflict_zone_center_cooccupancy_ticks="3"),
+                "conflict_zone_center_cooccupancy_ticks"),
+            "cooccupancy over horizon": (
+                lambda m: m.update(
+                    conflict_zone_center_cooccupancy_ticks=401),
+                "conflict_zone_center_cooccupancy_ticks"),
+            "zero completion time": (
+                lambda m: m["progress"]["walker"].update(
+                    goal_reached=True, timed_out=False,
+                    completion_time_s=0),
+                "progress.walker.completion_time_s"),
+            "completion beyond duration": (
+                lambda m: m["progress"]["walker"].update(
+                    goal_reached=True, timed_out=False,
+                    completion_time_s=999),
+                "progress.walker.completion_time_s"),
+            "NaN completion time": (
+                lambda m: m["progress"]["car"].update(
+                    goal_reached=True, timed_out=False,
+                    completion_time_s=float("nan")),
+                "progress.car.completion_time_s"),
+            "completion without goal": (
+                lambda m: m["progress"]["car"].update(
+                    goal_reached=False, timed_out=True,
+                    completion_time_s=1.0),
+                "progress.car.completion_time_s"),
+            "negative overlap": (
+                lambda m: m.update(approximate_overlap_episodes=-1),
+                "approximate_overlap_episodes"),
+            "NaN overlap": (
+                lambda m: m.update(
+                    approximate_overlap_episodes=float("nan")),
+                "approximate_overlap_episodes"),
+            "dual completion inconsistent": (
+                lambda m: m.update(dual_completion=True),
+                "dual_completion"),
+            "flat alias is not the schema": (
+                lambda m: m.update(co_occupancy_ticks="3"),
+                "metrics"),
+        }
+        for label, (mutate, field) in cases.items():
+            with self.subTest(case=label):
+                verdict = evaluate_pair(baseline, candidate_with(mutate))
+                self.assertEqual(verdict["status"], "non_evaluable")
+                self.assertEqual(
+                    verdict["reason"],
+                    f"metric_out_of_bounds:candidate:{field}")
+                self.assertIsNone(verdict["contrast"])
+
+        # Valid boundary values are admitted: cooccupancy at the
+        # horizon, completion at one step and at full duration.
+        def boundary(metrics):
+            metrics["conflict_zone_center_cooccupancy_ticks"] = 400
+            metrics["progress"]["car"].update(
+                goal_reached=True, timed_out=False,
+                completion_time_s=STEP_SECONDS)
+            metrics["progress"]["walker"].update(
+                goal_reached=True, timed_out=False,
+                completion_time_s=round(400 * STEP_SECONDS, 9))
+            metrics["dual_completion"] = True
+
+        verdict = evaluate_pair(baseline, candidate_with(boundary))
+        self.assertEqual(verdict["status"], "evaluable")
 
     def test_errored_arm_is_missing_pair(self):
         def broken_factory(ctx):
@@ -1037,9 +1454,8 @@ class DenominatorTest(unittest.TestCase):
         with self.assertRaises(PolicyError):
             run(self.scenario, LocalPolicy("fixture-broken-car", broken_factory),
                 "gap")
-        metrics = self.baseline_arm["result"]["outcome"]["metrics"]
-        baseline = arm_record("baseline", STOP_IDENTITY, self.key,
-                              metrics=metrics)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
         errored = arm_record("candidate", FAST_IDENTITY, self.key,
                              status="error")
         verdict = evaluate_pair(baseline, errored)
@@ -1064,11 +1480,11 @@ class DenominatorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare_arms(self.plan, self.baseline_arm, undecided)
 
-        metrics = self.baseline_arm["result"]["outcome"]["metrics"]
-        baseline = arm_record("baseline", STOP_IDENTITY, self.key,
-                              metrics=metrics)
-        short_record = arm_record("candidate", FAST_IDENTITY, self.key,
-                                  metrics=metrics, steps=119)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
+        short_record = arm_from_execution("candidate", FAST_IDENTITY,
+                                          self.key, self.executed,
+                                          steps=119)
         verdict = evaluate_pair(baseline, short_record)
         self.assertEqual(verdict["reason"], "denominator_mismatch:candidate")
 

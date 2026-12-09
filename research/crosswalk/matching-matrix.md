@@ -166,13 +166,16 @@ later card with `opg/` write scope.
   random numbers). Same seed → same role seed gives
   reproducibility for the seeded generator: a controller that
   draws only from a generator seeded by `ctx.seed`, consuming
-  draws identically, is reproducible arm to arm; the tests show
-  identical metrics across arms and different metrics under a
-  different scenario seed. Fairness under **differing**
-  random-draw consumption is not established: if the two arms
-  consume different numbers of draws from the shared stream,
-  subsequent draws can diverge, and common random numbers then
-  no longer pair the arms draw-for-draw.
+  draws identically, is reproducible arm to arm. Fairness under
+  **differing** random-draw consumption is not established: if
+  the two arms consume different numbers of draws from the
+  shared stream, subsequent draws diverge and common random
+  numbers no longer pair the arms draw-for-draw. The fixture
+  demonstrates both halves on the single fixture scenario (seed
+  777, one horizon, one pair key): matched consumption
+  reproduces identical metrics, and an extra-draw controller
+  diverges from tick 1 under the identical seed. Every fixture
+  execution uses seed 777 only.
 - **External stochasticity disclosure.** Any randomness beyond the
   declared seed (wall-clock, unseeded generators, nondeterministic
   model serving) must be disclosed in the pair key's run settings.
@@ -185,12 +188,24 @@ later card with `opg/` write scope.
 The primary comparison **reruns a fixed responsive counterpart
 afresh in each arm**, so the counterpart may react differently to
 each candidate. The counterpart **mode is bound to execution,
-not to a declared label**: each arm carries an execution record
-(fresh policy execution per arm, recorded-action replay, or
-fixed action, with the executed counterpart's digest), the gate
-derives the mode from that record, and a declared mode that
-disagrees with the execution — a replay tagged
-`fresh_responsive` — is refused as a primary contrast. The gate
+not to a declared label**: each arm carries execution evidence
+captured from its actual run — how counterpart actions were
+produced (policy callable invoked per tick, a recorded action
+list replayed, or a constant action), the executed counterpart's
+digest, the counted policy invocations, and an action-stream
+digest computed from the captured frames. The gate derives the
+mode from that evidence, recomputes the action-stream digest
+from the captured actions supplied with the arm, and requires
+the invocation count to equal the horizon. Execution evidence
+is required, never defaulted: an arm record built from metrics
+alone (no capture) is refused, a declared mode that disagrees
+with the execution — a replay tagged `fresh_responsive` — is
+refused as a primary contrast, and a forged execution record
+whose action-stream digest does not match the captured actions
+is refused. (A record fabricated consistently across every
+field is self-asserted evidence of the same class as a reset
+receipt; binding execution evidence at the runtime source
+remains the runtime gap recorded below.) The gate
 requires the derived mode to be `fresh_responsive` in both arms;
 it does **not** require
 or validate a responsiveness witness, and a pair with no witness
@@ -247,12 +262,24 @@ this fixture).
   no contrast, is never scored as zero, and is never replaced.
 - An absent arm is a recorded missing pair, never an exception
   or a scored zero; duplicate arm names refuse outright.
+  Missing slots are collected **before** present arms are
+  validated, so the missing list never depends on validation
+  order: both arms absent lists both slots, and an invalid
+  present arm is recorded in the denominator's `invalid` list
+  alongside — never instead of — a missing slot.
 - Inconsistent denominators refuse: arm steps or decisions not
-  equal to the pair-key horizon, or metric counts outside their
-  tick bounds (overlap episodes ≤ horizon+1, co-occupancy ≤
-  horizon, completion times ≤ horizon × step seconds). The T17
-  gate validates these bounds itself; the runtime enforces them
-  in `policy_compare`
+  equal to the pair-key horizon, or metrics outside the
+  evaluator schema's bounds. The gate validates the **real
+  schema fields**, mirroring `policy_compare._metrics`: exact
+  field sets; `approximate_overlap_episodes` ≤ horizon+1;
+  `conflict_zone_center_cooccupancy_ticks` ≤ horizon;
+  `progress[role].completion_time_s` finite and within
+  [step seconds, rounded horizon duration] when the goal was
+  reached, `None` otherwise; `dual_completion` consistent with
+  per-role progress. Malformed values (negative, NaN, wrong
+  type) refuse cleanly with a named field — the gate never
+  raises on them. The runtime enforces the same bounds in
+  `policy_compare`
   (steps/decisions equality, `_metrics` bounds); `compare_arms`
   with one arm returns `incomplete` with `missing_arms` and no
   delta; a duplicate arm raises; `captured_policy_compare` refuses
@@ -277,9 +304,9 @@ order (the order fixes the reported reason when several fail):
 
 | # | Check | Refusal |
 | --- | --- | --- |
-| 1 | Both arms present (an absent arm is a recorded missing pair), distinctly named, and complete | `missing_pair` (`arm_missing:<arm>` / `arm_error:<arm>`), recorded in the denominator; `duplicate_arm:<arm>` / `arm_name_mismatch:<arm>` |
-| 2 | Each arm's steps equal its pair-key horizon and metric counts lie within horizon bounds | `denominator_mismatch:<arm>` / `metric_out_of_bounds:<arm>:<field>` |
-| 3 | Counterpart mode derived from the arm's execution record is `fresh_responsive`, the declared mode agrees, and the executed counterpart digest matches the key | `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_execution_digest_mismatch:<arm>` |
+| 1 | Missing slots collected first (absent or non-complete arms), then present arms validated; both arms distinctly named | `missing_pair` (`arm_missing:<arm>` / `arm_error:<arm>`), all missing slots in the denominator with present-arm invalidity in `invalid`; `duplicate_arm:<arm>` / `arm_name_mismatch:<arm>` |
+| 2 | Each arm's steps equal its pair-key horizon and metrics satisfy the evaluator schema bounds (real fields, mirroring `policy_compare._metrics`) | `denominator_mismatch:<arm>` / `metric_out_of_bounds:<arm>:<field>` |
+| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, executed digest matches the key, action-stream digest recomputes from captured actions, invocations equal the horizon | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_execution_digest_mismatch:<arm>` / `counterpart_actions_unbound:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` |
 | 4 | External stochasticity disclosed in both keys | `undisclosed_stochasticity:<arm>` |
 | 5 | Stateful controllers and stateful counterparts declare a non-empty fresh-state digest and present a matching reset/reseed receipt | `undeclared_fresh_state_digest:<arm>` / `missing_reset_receipt:<arm>` / `reset_receipt_mismatch:<arm>` / `missing_counterpart_reset_receipt:<arm>` / `counterpart_reset_receipt_mismatch:<arm>` |
 | 6 | Pair keys identical, field by field (counterpart compared on code+config digests and mode, never label) | `counterpart_identity_mismatch`, `latency_mode_mismatch`, `observation_capability_mismatch`, or `pair_key_mismatch:<field>` — a changed counterpart version or timing class refuses the contrast outright |
@@ -364,7 +391,7 @@ reported as such.
 
 ## Verification
 
-`tests/test_matched_responsive_comparison.py` (29 tests) covers:
+`tests/test_matched_responsive_comparison.py` (32 tests) covers:
 the local reaction witness and fresh-trajectory property (the
 gate itself requires no witness); the valid pair contrast,
 including a witness-free pair of two genuinely fresh runs the
@@ -379,11 +406,21 @@ stateful-controller leak detection and reset receipts, including
 a self-asserted receipt the gate cannot catch without a
 behavioral probe, an undeclared fresh-state digest refusal, and
 stateful-counterpart receipts; the fresh-factory reset contract;
-common-random-number seed behaviour, including stream divergence
-under differing draw consumption;
+common-random-number seed behaviour on the single seed-777
+scenario (matched consumption reproduces; extra-draw consumption
+diverges under the identical seed, horizon, and pair key), plus
+a seed-hygiene test that no fixture execution uses any other
+seed;
 replay as negative control only, including a replay execution
-mislabeled `fresh_responsive` refused by execution binding; the
+mislabeled `fresh_responsive` refused by execution binding,
+replay metrics without an execution capture refused (evidence
+is never defaulted), and a forged execution record refused by
+action-digest cross-check against captured actions; the
 external-crossing fixed-action class; missing/errored/absent arms
-as recorded missing pairs; duplicate arm names; gate-level metric
-bounds; inconsistent denominators; and the runtime plan's bound
+as recorded missing pairs, with missing slots collected before
+validation (both-absent and invalid-plus-absent orders);
+duplicate arm names; gate-level metric bounds on the evaluator's
+real schema fields (negative/NaN/string co-occupancy, zero and
+over-duration completion times, valid boundary values admitted);
+inconsistent denominators; and the runtime plan's bound
 pair-key subset.
