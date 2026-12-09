@@ -2336,6 +2336,170 @@ async function assertLatchRaces(script) {
     assert.equal(roomElements.status.textContent, 'Waiting · Watching the room at tick 0.', order);
     assert.ok(rolesEnabled(roomElements), order);
   }
+
+  // Sol r13 regressions, driven through the page's own request()
+  // with held probe polls so issue order and delivery order are
+  // controlled independently.
+  const probeRoom = async () => {
+    const pending = new Map(), worlds = [];
+    const ok = body => ({status: 200, ok: true, json: async () => body});
+    const room = makeRoom(path => {
+      if (path === '/world' && !worlds.armed) return ok(worldAt(10));
+      if (path === '/world') return new Promise((resolve, reject) => worlds.push({resolve, reject}));
+      if (!path.startsWith('/probe-')) return ok({});
+      return new Promise((resolve, reject) => pending.set(path, {resolve, reject}));
+    });
+    await sleep(0); // initial tick-10 snapshot settles
+    worlds.armed = true;
+    const issue = name => {
+      const path = '/probe-' + name;
+      room.ctx.probePath = path;
+      const promise = vm.runInContext('request(probePath).catch(()=>{})', room.ctx);
+      const wait = pending.get(path);
+      return {answer: resp => {wait.resolve(resp); return promise;},
+        lose: () => {wait.reject(new TypeError('probe loss')); return promise;}};
+    };
+    const world = () => {
+      const promise = vm.runInContext("request('/world').catch(()=>{})", room.ctx);
+      const wait = worlds.at(-1);
+      return {answer: tick => {wait.resolve(ok(worldAt(tick))); return promise;}};
+    };
+    return {...room, issue, world};
+  };
+  const s503 = tick => ({status: 503, ok: false,
+    json: async () => tick === undefined ? {} : {snapshot_tick: tick}});
+  const term = tick => ({status: 200, ok: true, json: async () => ({termination: {
+    termination_schema: 1, kind: 'opg_paired_trial_termination', last_tick: tick,
+    stage: 'started', trace_sha256: 'a'.repeat(64), reason: 'graceful_stop'}})});
+
+  // Defect 1: an old poll must not enable roles while the active
+  // room's stop poll is pending. A's poll is issued after B's
+  // tick-2 snapshot request and held across B's recovery; B's
+  // connection loss latches Ended; B's tick-3 continuation is
+  // held while B's poll is pending. A's delayed tick-10 503
+  // then enters the chain as B's corrected final tick, but the
+  // recovery it would grant stays deferred — Ended with roles
+  // disabled — until B's poll settles: a tick-3 503 keeps Ended
+  // (and a post-confirmation tick-0 snapshot recovers), while a
+  // benign settle applies the held recovery at once.
+  for (const settle of ['stop', 'benign']) {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const b = r.world(), old = r.issue('A-old');
+    await b.answer(2); // B provisionally recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/, settle);
+    assert.ok(rolesEnabled(r.roomElements), settle);
+    await r.issue('B-loss').lose(); // B connection loss latches Ended
+    assert.equal(r.roomElements.status.textContent, stopped, settle);
+    assert.ok(rolesDisabled(r.roomElements), settle);
+    const b3 = r.world(), keep = r.issue('B-poll');
+    await b3.answer(3); // tick-3 continuation held while B's poll is pending
+    assert.equal(r.roomElements.status.textContent, stopped, settle);
+    assert.ok(rolesDisabled(r.roomElements), settle);
+    await old.answer(s503(10)); // A's delayed 503 must not enable roles
+    assert.equal(r.roomElements.status.textContent, stopped, settle);
+    assert.ok(rolesDisabled(r.roomElements), settle);
+    if (settle === 'stop') {
+      await keep.answer(s503(3)); // B's pending poll reports B stopped at 3
+      assert.equal(r.roomElements.status.textContent, stopped, settle);
+      assert.ok(rolesDisabled(r.roomElements), settle);
+      assert.equal(vm.runInContext('endedLastTick', r.ctx), 3, settle);
+      await r.world().answer(0); // post-confirmation snapshot recovers
+      assert.equal(r.roomElements.status.textContent,
+        'Waiting · Watching the room at tick 0.', settle);
+      assert.ok(rolesEnabled(r.roomElements), settle);
+    } else {
+      await keep.answer({status: 200, ok: true, json: async () => ({})});
+      // Benign settle: the held recovery applies at once.
+      assert.match(r.roomElements.status.textContent, /^Live/, settle);
+      assert.equal(r.roomElements.tick.textContent, 'Map tick: 3', settle);
+      assert.ok(rolesEnabled(r.roomElements), settle);
+    }
+  }
+
+  // Defect 3: a same-tick repeat must not erase an earlier
+  // confirmation. B's tick-4 503 confirms B; a termination-only
+  // repeat at tick 4 follows. A tick-5 snapshot holds Ended (at
+  // or beyond the reference), and the tick-3 snapshot then
+  // recovers on B's preserved confirmation.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('B-stop').answer(s503(4));
+    await r.issue('B-repeat').answer(term(4));
+    await r.world().answer(5);
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 4);
+    await r.world().answer(3);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.equal(r.roomElements.tick.textContent, 'Map tick: 3');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Defect 2 (minimal): an implied room's own tickless 503
+  // confirms it at its implied tick. B's termination-only stop
+  // at tick 4 leaves a tick-3 snapshot Ended; B's tickless 503
+  // confirms B at tick 4 — the reference stays 4, never drops
+  // to the candidate's tick — and the fresh tick-3 snapshot
+  // recovers.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('B-implied').answer(term(4));
+    await r.world().answer(3);
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 4);
+    await r.issue('B-confirm').answer(s503()); // B's own tickless 503
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 4);
+    await r.world().answer(3); // snapshot after B's confirmation recovers
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.equal(r.roomElements.tick.textContent, 'Map tick: 3');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Defect 2 (120-order sweep): two implied stops (termination
+  // evidence at ticks 7 and 4) and two older tickless receipts
+  // are issued before the tick-3 candidate; all 120 delivery
+  // orders hold Ended with roles disabled at every step. C's
+  // own 503 then confirms C at tick 4 — tickless or reporting
+  // tick 4 — the reference stays 4, and the fresh tick-3
+  // snapshot recovers in every order.
+  {
+    const permutations = items => items.length
+      ? items.flatMap((x, i) => permutations(items.filter((_, j) => i !== j)).map(p => x + p))
+      : [''];
+    assert.equal(permutations(['A', 'B', 'C', 'D', 'S']).length, 120);
+    for (const matchingTick of [undefined, 4]) {
+      for (const delivery of permutations(['A', 'B', 'C', 'D', 'S'])) {
+        const r = await probeRoom();
+        await r.issue('base-end').answer(s503(10));
+        const older = r.issue('old-A'), impB = r.issue('B-implied'),
+          mid = r.issue('old-B'), impC = r.issue('C-implied'), candidate = r.world();
+        const todo = {A: () => older.answer(s503()), B: () => impB.answer(term(7)),
+          C: () => mid.answer(s503()), D: () => impC.answer(term(4)),
+          S: () => candidate.answer(3)};
+        const label = `${delivery} matching ${matchingTick}`;
+        for (const key of delivery) {
+          await todo[key]();
+          assert.match(r.roomElements.status.textContent, /^Ended/, `${label} after ${key}`);
+          assert.ok(rolesDisabled(r.roomElements), `${label} after ${key}`);
+        }
+        assert.equal(vm.runInContext('endedLastTick', r.ctx), 4, label);
+        await r.issue('C-confirm').answer(s503(matchingTick));
+        assert.match(r.roomElements.status.textContent, /^Ended/, label);
+        assert.ok(rolesDisabled(r.roomElements), label);
+        assert.equal(vm.runInContext('endedLastTick', r.ctx), 4, label);
+        await r.world().answer(3);
+        assert.match(r.roomElements.status.textContent, /^Live/, label);
+        assert.equal(r.roomElements.tick.textContent, 'Map tick: 3', label);
+        assert.ok(rolesEnabled(r.roomElements), label);
+      }
+    }
+  }
 }
 
 (async () => {
