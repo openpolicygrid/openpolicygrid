@@ -384,6 +384,13 @@ Transitions to quarantine:
   sequenced when the fallback recovers it, and only a
   completion recorded after that sequence — never the bare
   durable bit an earlier sync left behind — proves it durable.
+  The completion publishes its durable bit and its sequence
+  stamp in one update, so no interrupt point exists between
+  the two: a box whose durable bit stands without a stamp
+  beside recorded landing sequences proves no coverage at
+  all, and only a box with no sequence evidence keeps the
+  legacy reading that its recorded landings preceded its
+  sync.
   A landing also counts only in the directory it landed in: a
   write whose rename landed in one directory and then raised
   rechecks the record path before recording, and a mismatch
@@ -399,12 +406,26 @@ Transitions to quarantine:
   names the decision's directory, and a classification already
   recorded in shared state survives an interrupt that
   preempts its delivery — the retry helper reads the recorded
-  state instead of substituting an unknown. An interrupted
-  re-assertion likewise applies the current-directory check
-  before accepting a commit recorded before the replacement,
-  and pre-seal commit recovery pins the directory before its
-  confirmation read and syncs only the pinned descriptor
-  while the path still names it
+  state instead of substituting an unknown. Seal recovery
+  applies the same binding before it reads: its pin must
+  equal the decision's directory — the stamped identity,
+  else the inspected identity the attempt bound its
+  mutations to — so a path that switched to a replacement
+  before the pin leaves the classification inconclusive
+  instead of publishing the replacement's commit record as
+  this decision's seal state. An unproven stamped identity
+  publishes nothing either; it is recovered only from
+  evidence already bound to the decision (the rename box's
+  synced identity, else the inspected identity), never from
+  a fresh path sample that could name a replacement. An
+  interrupted re-assertion likewise applies the
+  current-directory check before accepting a commit recorded
+  before the replacement, and pre-seal commit recovery pins
+  the directory before its confirmation read, syncs only
+  the pinned descriptor, and rechecks the path after the
+  confirming fsync — a replacement landing during the fsync
+  re-raises the original write error instead of proceeding
+  to the marker unlink on evidence from two directories
   reports not durable even when a preceding write synced the
   same directory. Error returns perform the same
   directory-identity recheck as success returns: an unlink that
@@ -436,7 +457,17 @@ Transitions to quarantine:
   sync of a replacement directory may count it as
   denial made durable there, and covered-denial and
   sync proofs count a landing only in the directory it
-  landed in. Confirmation reads are descriptor-relative
+  landed in. The fallback's verification load is bound to
+  the directory its confirming fsync synced: the load reads
+  descriptor-relative under a pin whose identity must equal
+  the stamped and synced identities, and the identity the
+  load reports having read must equal them too, so a load
+  that read a replacement throughout — the path returning
+  to the synced directory before the final sample — pairs
+  no foreign marker with the sync; the round retries, and
+  exhaustion leaves the classification pending with
+  ambiguity recorded, never durable denial. Confirmation
+  reads are descriptor-relative
   under the pin that governs their confirming sync —
   seal recovery, trio re-assertion, and sealed-commit
   re-assertion all pin before they read and read
