@@ -1550,6 +1550,24 @@ class NativeSupervisor:
                         # even when every retry then fails.
                         cls._record_denial_fsync_completion(
                             sink, box)
+                        # Stamp the grant-event ordering at
+                        # completion: which grant avenue
+                        # landings this fsync could have
+                        # persisted is decided by the
+                        # avenue sequence as it stood when
+                        # the fsync completed, recorded here
+                        # at the fsync itself (the retry
+                        # loop re-runs this recording when
+                        # an interrupt preempts it), never
+                        # reconstructed from a later state
+                        # in which avenues may have landed
+                        # after this fsync (see
+                        # _grant_fsync_proven).
+                        if sink is not None:
+                            box[
+                                "grant_event_seq_at_completion"
+                            ] = sink.get(
+                                "grant_event_seq", 0)
                         # A completed fsync is the one event
                         # that resolves ambiguity: it proves
                         # the directory state durable, so any
@@ -1983,6 +2001,10 @@ class NativeSupervisor:
                 sink.get("grant_overwrite_verified")),
             "grant_mutation_uncertain": bool(
                 sink.get("grant_mutation_uncertain")),
+            "grant_avenues_complete_seq": sink.get(
+                "grant_avenues_complete_seq", 0),
+            "grant_verified_box": sink.get(
+                "grant_verified_box") or {},
         }
 
     @classmethod
@@ -1993,12 +2015,25 @@ class NativeSupervisor:
         avenues = set(snapshot["grant_avenues"])
         if avenue is not None:
             avenues.add(avenue)
+        complete_seq = snapshot.get(
+            "grant_avenues_complete_seq", 0)
+        if avenue is not None \
+                and cls._GRANT_AVENUES <= avenues \
+                and not complete_seq:
+            # This mutation's proven landing completed
+            # the avenue set: stamp the ordering now,
+            # at the re-derivation that proved it.
+            complete_seq = sink.get("grant_event_seq", 0) + 1
+            sink["grant_event_seq"] = complete_seq
         sink.update({
             "grant_avenues": avenues,
             "grant_overwrite_verified":
                 snapshot["grant_overwrite_verified"],
             "grant_mutation_uncertain":
                 snapshot["grant_mutation_uncertain"],
+            "grant_avenues_complete_seq": complete_seq,
+            "grant_verified_box": snapshot.get(
+                "grant_verified_box") or {},
         })
 
     @classmethod
@@ -2080,7 +2115,95 @@ class NativeSupervisor:
             "grant_overwrite_landed": False,
             "grant_fsync_completed": False,
             "grant_fsync_box": {},
+            "grant_avenues_complete_seq": 0,
+            "grant_verified_box": {},
         })
+
+    @classmethod
+    def _box_covered_denial(cls, box):
+        """Whether the box carries a landed denial mutation.
+
+        A landed classification counts, per-mutation or
+        through the widening aggregate an interrupt
+        between the two recordings can leave standing
+        alone: the aggregate is set only by a landed
+        recording, never by an uncertain one (see
+        _record_uncertain_mutation), so an
+        uncertain-only box — a mutation whose landing
+        was never proven either way — covers no denial
+        a fsync could be proven to have persisted.
+        """
+        return cls._box_landed(box)
+
+    @classmethod
+    def _grant_fsync_proven(cls, sink):
+        """The fsync box proving a grant fsync completed, or None.
+
+        A grant fsync's completion proof must exist in
+        shared state before any recording of it can be
+        preempted, exactly like the denial proof: the
+        recorded grant completion and the shared grant
+        fsync box (shared before its fsync runs, its
+        ``durable`` set on the fsync's own line) prove
+        it directly. The fallback's confirming fsync
+        runs denial-side, so its box is never the grant
+        box; its grant classification is instead
+        witnessed in shared state before the grant
+        recording runs — a re-read verifying the trio
+        records the very box it classified
+        (``grant_verified_box``), and complete grant
+        avenues are ordered against the fsync by the
+        grant-event sequence stamped into the box at
+        completion, so avenues landing only after the
+        fsync can never borrow its completion. Either
+        witness proves the fsync persisted the grant
+        trio: the box covered no landed denial
+        mutation (a denial landing in the box is what
+        the fsync persisted instead), it is not a
+        confirming fsync over verified visible denial,
+        and no denial landing or uncertain mutation
+        has since revoked the witness (each clears it
+        in the same update that revokes the proofs).
+        An uncertain grant mutation blocks every
+        witness until a fresh re-read rebuilds it.
+        """
+        if sink is None:
+            return None
+        if sink.get("grant_mutation_uncertain"):
+            return None
+        grant_box = sink.get("grant_fsync_box") or {}
+        if sink.get("grant_fsync_completed") \
+                or grant_box.get("durable"):
+            return grant_box
+        boxes = list(sink.get("denial_fsync_boxes") or [])
+        latest = sink.get("denial_fsync_box") or {}
+        if latest and all(existing is not latest
+                          for existing in boxes):
+            boxes.append(latest)
+        verified_box = sink.get("grant_verified_box") or {}
+        if verified_box and sink.get(
+                "grant_overwrite_verified"):
+            for box in boxes:
+                if box is verified_box \
+                        and box.get("durable") \
+                        and not cls._box_covered_denial(box) \
+                        and not box.get(
+                            "denial_confirmed_visible"):
+                    return box
+        complete_seq = sink.get(
+            "grant_avenues_complete_seq", 0)
+        if complete_seq and cls._grant_overwrite_landed(
+                sink):
+            for box in boxes:
+                if box.get("durable") \
+                        and not cls._box_covered_denial(box) \
+                        and not box.get(
+                            "denial_confirmed_visible") \
+                        and box.get(
+                            "grant_event_seq_at_completion",
+                            -1) >= complete_seq:
+                    return box
+        return None
 
     @classmethod
     def _denial_fsync_proven(cls, sink):
@@ -2106,9 +2229,7 @@ class NativeSupervisor:
         """
         if sink is None:
             return False
-        grant_box = sink.get("grant_fsync_box") or {}
-        if sink.get("grant_fsync_completed") \
-                or grant_box.get("durable"):
+        if cls._grant_fsync_proven(sink) is not None:
             return False
         if sink.get("denial_durable"):
             return True
@@ -2157,6 +2278,8 @@ class NativeSupervisor:
             "grant_fsync_completed": True,
             "grant_fsync_box": box if box is not None
             else sink.get("grant_fsync_box") or {},
+            "grant_verified_box": box if box is not None
+            else sink.get("grant_verified_box") or {},
             "denial_durable": False,
             "denial_fsync_completed": False,
             "denial_fsync_covered": [],
@@ -2220,12 +2343,27 @@ class NativeSupervisor:
                 "grant_overwrite_landed": False,
                 "grant_fsync_completed": False,
                 "grant_fsync_box": {},
+                "grant_avenues_complete_seq": 0,
+                "grant_verified_box": {},
             })
         elif side == "grant" and avenue is not None:
             avenues = sink.setdefault("grant_avenues", set())
             avenues.add(avenue)
+            # Order the landing against fsync
+            # completions: the sequence increments on
+            # every avenue landing, and the completion
+            # stamp records the sequence at which the
+            # set became complete, so a fsync can be
+            # proven to have run over the complete set
+            # only when its own completion stamp (see
+            # _fsync_dir) reaches it.
+            seq = sink.get("grant_event_seq", 0) + 1
+            sink["grant_event_seq"] = seq
             if cls._GRANT_AVENUES <= avenues:
                 sink["grant_overwrite_landed"] = True
+                if not sink.get(
+                        "grant_avenues_complete_seq"):
+                    sink["grant_avenues_complete_seq"] = seq
 
     @classmethod
     def _record_uncertain_mutation(cls, key=None):
@@ -2292,10 +2430,19 @@ class NativeSupervisor:
                     "grant_overwrite_landed": False,
                     "grant_fsync_completed": False,
                     "grant_fsync_box": {},
+                    "grant_avenues_complete_seq": 0,
+                    "grant_verified_box": {},
                 })
             if durability_box is not None:
-                durability_box.update(
-                    {"landed": True, "uncertain": True})
+                # The box records uncertainty only,
+                # never a landing: an uncertain mutation
+                # may have landed, but no proof may
+                # promote it to one — a fsync over an
+                # uncertain-only box proves no durable
+                # denial (see _box_covered_denial), and
+                # consumers re-derive the landing from
+                # the destination state instead.
+                durability_box.update({"uncertain": True})
                 cls._record_mutation_classification(
                     durability_box, key, "uncertain")
         elif side == "grant":
@@ -2307,6 +2454,8 @@ class NativeSupervisor:
                     "grant_fsync_completed": False,
                     "grant_fsync_box": {},
                     "grant_mutation_uncertain": True,
+                    "grant_avenues_complete_seq": 0,
+                    "grant_verified_box": {},
                 })
             if durability_box is not None:
                 durability_box.update({"uncertain": True})
@@ -3558,6 +3707,8 @@ class NativeSupervisor:
                         "grant_overwrite_landed": False,
                         "grant_fsync_completed": False,
                         "grant_fsync_box": {},
+                        "grant_avenues_complete_seq": 0,
+                        "grant_verified_box": {},
                     })
             type(self)._durability_box_local.box = None
             side_local.side = previous_side
@@ -3669,6 +3820,18 @@ class NativeSupervisor:
             outcome_box.update({
                 "grant_overwrite_verified": True,
                 "grant_mutation_uncertain": False,
+                # Witness the fsync this re-read
+                # classifies, in the same update: the
+                # confirming fsync completed before the
+                # re-read and no mutation lands between
+                # them, so this box persisted exactly
+                # the trio just verified. Recording the
+                # box here — before the grant-completion
+                # recording below runs — leaves the
+                # proof in shared state even when an
+                # interrupt preempts that recording
+                # (see _grant_fsync_proven).
+                "grant_verified_box": denial_box,
             })
         if denial_box["durable"] and (
                 landed or denial_outstanding
@@ -3970,7 +4133,9 @@ class NativeSupervisor:
         return bool(outcome_box and (
             outcome_box.get("denial_classification_pending")
             or outcome_box.get("denial_durable")
-            or cls._denial_fsync_proven(outcome_box)))
+            or cls._denial_fsync_proven(outcome_box))
+            and cls._grant_fsync_proven(outcome_box)
+            is None)
 
     @classmethod
     def _commit_recorded(cls, outcome_box):
@@ -4025,11 +4190,23 @@ class NativeSupervisor:
         if outcome_box is not None \
                 and outcome_box.get(
                     "denial_classification_pending"):
-            return self._fail_closed_after_unproven_commit(
-                generation, attempt, target_state,
-                target_detail, outcome_box,
-                denial_unknown=bool(
-                    outcome_box.get("denial_unknown")))
+            proven_box = type(self)._grant_fsync_proven(
+                outcome_box)
+            if proven_box is None:
+                return self._fail_closed_after_unproven_commit(
+                    generation, attempt, target_state,
+                    target_detail, outcome_box,
+                    denial_unknown=bool(
+                        outcome_box.get("denial_unknown")))
+            # A grant fsync's completion is proven
+            # from shared state — its classification
+            # witness was recorded before the grant
+            # recording an interrupt preempted — so
+            # the pending classification is resolved
+            # as a grant: record the completion and
+            # fall through to the commit recording.
+            type(self)._record_grant_fsync_completion(
+                outcome_box, proven_box)
         if outcome_box is not None \
                 and (outcome_box.get("denial_durable")
                      or type(self)._denial_fsync_proven(
@@ -4528,6 +4705,19 @@ class NativeSupervisor:
                     # is superseded by the fsynced trio.
                     type(self)._record_grant_fsync_completion(
                         outcome_box, box)
+                elif outcome_box is not None:
+                    # Standing on the seal beside a grant
+                    # fsync proven from shared state (an
+                    # earlier fallback fsync whose grant
+                    # recording was preempted): record
+                    # that completion so no stale denial
+                    # flag stands beside the commit.
+                    proven_box = type(self) \
+                        ._grant_fsync_proven(outcome_box)
+                    if proven_box is not None:
+                        type(self) \
+                            ._record_grant_fsync_completion(
+                                outcome_box, proven_box)
                 self._generation = generation
                 self._attempt = attempt
                 self._max_generation = max(
@@ -4664,6 +4854,16 @@ class NativeSupervisor:
                             "quarantine evidence; world remains "
                             "quarantined")
             return False
+        if outcome_box is not None:
+            # A grant fsync proven from shared state
+            # (an earlier fallback fsync whose grant
+            # recording was preempted) supersedes any
+            # stale denial flag beside this commit.
+            proven_box = type(self)._grant_fsync_proven(
+                outcome_box)
+            if proven_box is not None:
+                type(self)._record_grant_fsync_completion(
+                    outcome_box, proven_box)
         self._generation = generation
         self._attempt = attempt
         self._max_generation = max(self._max_generation, generation)
@@ -4732,13 +4932,9 @@ class NativeSupervisor:
                 if outcome_box is not None:
                     if self._commit_recorded(outcome_box):
                         return True
-                    grant_box = outcome_box.get(
-                        "grant_fsync_box") or {}
-                    if not outcome_box.get(
-                            "grant_mutation_uncertain") \
-                            and (outcome_box.get(
-                                    "grant_fsync_completed")
-                                 or grant_box.get("durable")):
+                    grant_box = type(self) \
+                        ._grant_fsync_proven(outcome_box)
+                    if grant_box is not None:
                         # A grant fsync completed over the
                         # verified trio — recorded into
                         # shared state at the fsync itself —
@@ -4803,6 +4999,9 @@ class NativeSupervisor:
         outcome_box.setdefault("grant_fsync_completed", False)
         outcome_box.setdefault("denial_fsync_completed", False)
         outcome_box.setdefault("grant_mutation_uncertain", False)
+        outcome_box.setdefault("grant_event_seq", 0)
+        outcome_box.setdefault("grant_avenues_complete_seq", 0)
+        outcome_box.setdefault("grant_verified_box", {})
         outcome_box["denial_unknown"] = bool(
             outcome_box.get("denial_unknown")
             or outcome_box["denial_unknown_dirs"])

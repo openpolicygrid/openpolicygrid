@@ -598,7 +598,16 @@ Transitions to quarantine:
   earlier grant proof, because it may have replaced
   the visible state those proofs described; only a
   mutation proven not landed leaves grant proof
-  intact. The invalidation is interrupt-atomic: it
+  intact. The durability box, however, records the
+  uncertainty alone — never a landing: an
+  uncertain-only box proves no durable denial after
+  a confirming fsync, however the fsync completed,
+  because only a per-mutation landed classification
+  (or visible denial verified before the fsync)
+  proves the fsync persisted denial. Consumers
+  re-derive the uncertain mutation's landing from
+  its destination state instead of promoting the
+  uncertainty. The invalidation is interrupt-atomic: it
   lands as a single update swapping in the
   invalidated proof state, so no interrupt point
   exists between "mutation uncertain" and "proofs
@@ -735,7 +744,21 @@ Transitions to quarantine:
   persisted, and a later denial landing clearing
   the grant proofs cannot resurrect it either:
   replay follows the grant fsync until a new
-  denial fsync completes. An unreadable
+  denial fsync completes. The fallback's confirming
+  fsync runs denial-side, so its box is never the
+  grant box: its grant classification is witnessed
+  in shared state before the grant recording runs —
+  a re-read verifying the trio records the very box
+  it classified, and complete grant avenues are
+  ordered against the fsync by a grant-event
+  sequence stamped into the box at completion, so
+  avenues landing only after the fsync can never
+  borrow its completion. An interrupt preempting
+  the grant recording therefore cannot lose the
+  completed grant fsync: recovery proves it from
+  the witness, records the completion, and the
+  commit stands exactly as the success path would
+  have recorded it. An unreadable
   verification with attempt-wide denial outstanding fails
   closed the same way — the fsync may have persisted that
   denial, and no commit is recorded on a guess. The sync

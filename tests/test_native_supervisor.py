@@ -4345,7 +4345,11 @@ class NativeSupervisorTest(unittest.TestCase):
             start + index for index, line in enumerate(source_lines)
             if '_record_grant_fsync_completion(' in line]
         self.assertTrue(flag_lines)
-        target_line = flag_lines[-1]
+        # The durable-box recording after the fsync
+        # rounds (later call sites record an earlier
+        # proven grant fsync on the seal-standing
+        # paths, which this scenario does not take).
+        target_line = flag_lines[1]
         fired = []
 
         def tracer(frame, event, arg):
@@ -4685,7 +4689,11 @@ class NativeSupervisorTest(unittest.TestCase):
             self.assertFalse(box["landed"])
             side_local.side = "denial"
             NativeSupervisor._record_uncertain_mutation()
-            self.assertTrue(box["landed"])
+            # Sol r28: an uncertain denial mutation
+            # records uncertainty only — never a
+            # landing a fsync could be proven to have
+            # persisted.
+            self.assertFalse(box["landed"])
             self.assertTrue(box["uncertain"])
         finally:
             side_local.side = None
@@ -6678,6 +6686,246 @@ class NativeSupervisorTest(unittest.TestCase):
         fresh = self.supervisor()
         self.assertEqual(fresh.status()["state"], "idle")
         self.clean_run(fresh)
+
+    def test_fallback_grant_proof_survives_recording_interrupt(
+            self):
+        # Sol r28 defect 1: the fallback classified its
+        # completed confirming fsync as a grant (the
+        # re-read verified the sealed trio), but the
+        # fsync box stayed registered denial-side until
+        # _record_grant_fsync_completion's update ran.
+        # A KeyboardInterrupt on that update line, with
+        # every later read and fsync failing EIO, lost
+        # the grant proof: _reassert_recorded returned
+        # False over the grant the fsync persisted. The
+        # classification witness is now recorded in
+        # shared state before the grant recording runs
+        # (the re-read records the box it classified),
+        # so the recovery handler proves the grant
+        # fsync from shared state and records the
+        # commit exactly as the success path would.
+        import errno
+        import inspect
+        import stat as stat_module
+        import sys
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = \
+            self._grant_proven_by_landings_outcome(
+                supervisor)
+        outcome.update({
+            "denial_durable": True,
+            "denial_fsync_covered": ["write:quarantine"],
+            "grant_fsync_completed": False,
+            "grant_fsync_box": {},
+            "committed": False})
+        durable = {"snapshot": None}
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_unlink = os.unlink
+        real_fsync = os.fsync
+        real_load_state = supervisor._load_state
+        fired = []
+
+        def tracking_fsync(parent):
+            result = real_fsync_dir(parent)
+            durable["snapshot"] = \
+                self._durable_snapshot(record_paths)
+            return result
+
+        def commit_unlink_eio(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(
+                    errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        def dir_fsync_eio_after_interrupt(fd):
+            if fired and stat_module.S_ISDIR(
+                    os.fstat(fd).st_mode):
+                raise OSError(
+                    errno.EIO, "dir fsync EIO (injected)")
+            return real_fsync(fd)
+
+        def load_state_eio_after_interrupt():
+            if fired:
+                raise OSError(
+                    errno.EIO, "read EIO (injected)")
+            return real_load_state()
+
+        source_lines, start = inspect.getsourcelines(
+            NativeSupervisor._record_grant_fsync_completion)
+        update_lines = [
+            start + index
+            for index, line in enumerate(source_lines)
+            if "sink.update({" in line]
+        self.assertEqual(len(update_lines), 1)
+        target_line = update_lines[0]
+
+        def tracer(frame, event, arg):
+            if event == "line" \
+                    and frame.f_lineno == target_line \
+                    and frame.f_code.co_name == \
+                    "_record_grant_fsync_completion" \
+                    and not fired:
+                fired.append(True)
+                raise KeyboardInterrupt(
+                    "interrupt on grant recording "
+                    "(injected)")
+            return tracer
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    NativeSupervisor, "_fsync_dir",
+                    staticmethod(tracking_fsync)), \
+                    mock.patch.object(
+                        supervisor,
+                        "_write_quarantine_marker",
+                        side_effect=OSError(
+                            "marker write rejected")), \
+                    mock.patch.object(
+                        os, "unlink", commit_unlink_eio), \
+                    mock.patch.object(
+                        os, "fsync",
+                        dir_fsync_eio_after_interrupt), \
+                    mock.patch.object(
+                        supervisor, "_load_state",
+                        load_state_eio_after_interrupt):
+                sys.settrace(tracer)
+                try:
+                    # Phase 1: the fallback classifies
+                    # its completed fsync as a grant and
+                    # the interrupt preempts the grant
+                    # recording's update.
+                    with self.assertRaises(KeyboardInterrupt):
+                        supervisor \
+                            ._fail_closed_after_unproven_commit(
+                                1, attempt, "idle", "",
+                                outcome)
+                finally:
+                    sys.settrace(None)
+                self.assertTrue(fired)
+                self.assertFalse(outcome["committed"])
+                # Phase 2: recovery with every later
+                # read and fsync failing EIO. The grant
+                # proof recorded before the interrupt
+                # resolves the pending classification,
+                # so the commit stands on the fsync
+                # that already persisted the grant.
+                result = supervisor._reassert_recorded(
+                    1, attempt, "idle", "", outcome,
+                    denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertTrue(result)
+        self.assertTrue(outcome["committed"])
+        self.assertFalse(outcome["denial_durable"])
+        self.assertFalse(
+            outcome["denial_classification_pending"])
+        self.assertFalse(
+            NativeSupervisor._denial_fsync_proven(outcome))
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "idle")
+        self.assertTrue(self._replay_grants(
+            durable["snapshot"], record_paths))
+        self.clean_run(fresh)
+
+    def test_uncertain_only_box_never_proves_durable_denial(
+            self):
+        # Sol r28 defect 2: _record_uncertain_mutation
+        # set the box's aggregate ``landed`` even when
+        # the only keyed classification was uncertain,
+        # so the retained-box scan promoted an
+        # uncertain mutation — a rejected commit unlink
+        # whose immediate stat failed, while the grant
+        # still stands — to proven durable denial after
+        # a confirming fsync. An uncertain-only box now
+        # proves nothing: the fsync over it records no
+        # denial proof, classification stays resolved,
+        # and the grant stands. A landed denial
+        # mutation in the box still proves durable
+        # denial after the same fsync (control), and
+        # the grant-side symmetric case — an uncertain
+        # grant mutation — never proves a grant fsync.
+        import errno
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt = "a" * 32
+        sink = {
+            "state": "landed", "generation": 1,
+            "attempt": attempt,
+            "denial_classification_pending": False,
+            "denial_durable": False,
+            "denial_fsync_completed": False,
+            "grant_fsync_completed": False,
+            "grant_fsync_box": {},
+            "grant_mutation_uncertain": False,
+            "committed": False}
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        side_local = NativeSupervisor._mutation_side_local
+        box_local = NativeSupervisor._durability_box_local
+        sink_local.box = sink
+        try:
+            # Uncertain-only denial box + confirming
+            # fsync: no denial proof.
+            box = {"landed": False, "durable": False}
+            box_local.box = box
+            side_local.side = "denial"
+            NativeSupervisor._record_uncertain_mutation(
+                ("unlink", "commit", attempt))
+            self.assertFalse(box["landed"])
+            self.assertTrue(box["uncertain"])
+            NativeSupervisor._fsync_dir(
+                os.path.dirname(self.state_path))
+            self.assertTrue(box["durable"])
+            self.assertFalse(
+                NativeSupervisor._denial_fsync_proven(sink))
+            self.assertFalse(
+                NativeSupervisor._classification_unresolved(
+                    sink))
+            # Control: a landed denial mutation in the
+            # box proves durable denial after the fsync.
+            landed_box = {"landed": False, "durable": False}
+            box_local.box = landed_box
+            NativeSupervisor._record_mutation_classification(
+                landed_box, ("write", "quarantine", attempt),
+                "landed")
+            NativeSupervisor._fsync_dir(
+                os.path.dirname(self.state_path))
+            self.assertTrue(
+                NativeSupervisor._denial_fsync_proven(sink))
+            # Grant-side symmetric case: an uncertain
+            # grant mutation never proves a grant fsync,
+            # even over a completed fsync.
+            grant_sink = {
+                "generation": 1, "attempt": attempt,
+                "grant_mutation_uncertain": False,
+                "grant_fsync_completed": False,
+                "grant_fsync_box": {},
+                "grant_avenues": {"init", "state", "commit",
+                                  "marker_absent"},
+                "grant_overwrite_landed": True,
+                "grant_avenues_complete_seq": 1,
+                "grant_event_seq": 1}
+            sink_local.box = grant_sink
+            grant_box = {"landed": False, "durable": False}
+            box_local.box = grant_box
+            side_local.side = "grant"
+            NativeSupervisor._record_uncertain_mutation(
+                ("write", "state", attempt))
+            NativeSupervisor._fsync_dir(
+                os.path.dirname(self.state_path))
+            self.assertIsNone(
+                NativeSupervisor._grant_fsync_proven(
+                    grant_sink))
+        finally:
+            side_local.side = None
+            box_local.box = None
+            sink_local.box = None
+        self.clean_run(supervisor)
 
     def _grant_proven_by_landings_outcome(self, supervisor):
         # Records for Sol r19's probes, on a real
