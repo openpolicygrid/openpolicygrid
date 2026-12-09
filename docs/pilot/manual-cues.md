@@ -143,6 +143,11 @@ said or did before receiving help.
   failed: when later implied rooms' stops intervene, a
   snapshot below their final tick stays Ended until the last
   implied room's stop is confirmed by its own evidence.
+  Successive implied rooms each keep their own loss
+  confirmation, keyed by that room's stop: a later implied
+  room's loss neither re-arms nor erases an earlier implied
+  room's confirmation, and recovery past each implied room
+  is gated on that room's own evidence.
   Further stop reports of that same room do not displace its
   loss confirmation: a room that recovers at tick 2, loses
   its connection, and then also reports a corrected final

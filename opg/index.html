@@ -630,7 +630,12 @@ function adjudicate(ep){
    if(s.msg)endMsg=s.msg;}
   used.add(s.seq);
  }
- return {R,live,liveStartR,endMsg,RStopSet,RRoomStart};
+ // RBoundary is part of the result: the latched failure handler
+ // keys an implied room's loss-confirmation record by it (the
+ // stop sequence that set the chain-end reference), so omitting
+ // it would key every implied room's record under `undefined`
+ // and merge distinct rooms' loss state.
+ return {R,live,liveStartR,endMsg,RStopSet,RRoomStart,RBoundary};
 }
 function latchedPollOutstanding(exceptSeq){
  // Any in-flight request issued in the latched room's generation
