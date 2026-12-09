@@ -5617,138 +5617,954 @@ class ConsentFixture:
         locations naming the trash tree are
         rewritten to their restored
         counterparts.
+
+        Round 39 (red-team D-1..D-9): the
+        correction now inspects the whole
+        exception chain — a cause or
+        unsuppressed context link naming the
+        trash tree triggers correction even
+        when the outer error names only the
+        staging sibling. Path boundaries use a
+        terminator whitelist (end, whitespace,
+        quote, bracket, child path, or
+        sentence punctuation followed by a
+        terminator), so sibling suffixes such
+        as ``~``, ``+old``, ``:stream``,
+        ``,bak`` and combining marks never
+        trigger a spurious correction while
+        sentence-final punctuation no longer
+        blocks a real one. Hostile attribute
+        access (raising filename/args
+        properties, interrupt-raising
+        ``__fspath__``) is guarded per probe
+        and cannot abort the text correction.
+        The rebuilt detail is scrubbed through
+        the same rewrites with errno included
+        only as an int, the args traversal
+        covers dict keys, sets, nested
+        exceptions and iterators with the
+        budget charged per item popped, and
+        placeholder locations rewrite
+        recursively through containers.
+        ``..`` re-entry spellings are
+        normalized lexically so a corrected
+        path never still denotes the
+        quarantine tree, ascii/json escaped
+        renderings are rewritten, and the
+        corrected error is audited after
+        construction — rendering, filename,
+        args, errno/strerror, chain and
+        locations must all name the restored
+        tree and no trash form, or a plain
+        OSError reports the restore instead.
+        A symlink-spelled filename remains a
+        documented residual: fixture syscalls
+        always use the trash spelling, so no
+        symlink spelling reaches the helper.
         """
+        import builtins as _builtins
+        plain_oserror = _builtins.OSError
         trash_path = Path(trash)
         backup_path = Path(backup)
         trash_text = str(trash_path)
         backup_text = str(backup_path)
 
+        def _segments(text):
+            # Lexical segment stack: empty and "."
+            # segments drop out, ".." pops (a
+            # no-op at an absolute root, kept for
+            # relative spellings). No filesystem
+            # access: symlink spellings are the
+            # documented D-10 residual.
+            absolute = text.startswith("/")
+            stack = []
+            for segment in text.split("/"):
+                if segment in ("", "."):
+                    continue
+                if segment == "..":
+                    if stack and stack[-1] != "..":
+                        stack.pop()
+                    elif not absolute:
+                        stack.append(segment)
+                    continue
+                stack.append(segment)
+            return absolute, stack
+
+        trash_absolute, trash_segments = _segments(trash_text)
+
         def restored_for(value):
-            # Round 38 (Sol r37 defect 4): a bytes
-            # filename (os.fsencode of the trash
-            # path) is decoded before the component
-            # check; Path(bytes) rejects it and
-            # the stale quarantine path would
-            # otherwise pass both checks.
+            # Round 39 (D-3, D-8): every failure
+            # mode of the probe — bytes decode,
+            # PathLike __fspath__ raising an
+            # interrupt, hostile str subclasses —
+            # is contained here, and the spelling
+            # is normalized lexically before the
+            # component check so a ".." re-entry
+            # maps to its true restored file
+            # instead of a path still denoting
+            # the quarantine tree.
             try:
                 if isinstance(value, (bytes, bytearray)):
-                    value = os.fsdecode(value)
-                relative = Path(value).relative_to(trash_path)
-            except Exception:
+                    text = os.fsdecode(bytes(value))
+                elif isinstance(value, os.PathLike):
+                    text = os.fspath(value)
+                    if isinstance(text, (bytes, bytearray)):
+                        text = os.fsdecode(bytes(text))
+                elif isinstance(value, str):
+                    text = value
+                else:
+                    return None
+                if not isinstance(text, str):
+                    return None
+                absolute, stack = _segments(text)
+                if absolute != trash_absolute:
+                    return None
+                if stack[:len(trash_segments)] != trash_segments:
+                    return None
+                relative = stack[len(trash_segments):]
+                if not relative:
+                    return backup_path
+                return backup_path.joinpath(*relative)
+            except BaseException:
                 return None
-            if str(relative) == ".":
-                return backup_path
-            return backup_path / relative
 
-        def repr_interior(text):
-            rendered = repr(text)
+        def _interior(rendered):
             if len(rendered) >= 2:
                 return rendered[1:-1]
             return rendered
 
-        forms = [(trash_text, backup_text)]
-        escaped_trash = repr_interior(trash_text)
-        if escaped_trash != trash_text:
-            forms.append(
-                (escaped_trash, repr_interior(backup_text)))
-        # Round 38 (Sol r37 defect 4): a bytes
-        # filename renders as the repr of its
-        # fsencoded form (caf\xc3\xa9), which
-        # matches neither the raw nor the
-        # str-repr-escaped form.
-        bytes_trash = repr(os.fsencode(trash_text))[2:-1]
-        if bytes_trash not in (trash_text, escaped_trash):
-            forms.append(
-                (bytes_trash,
-                 repr(os.fsencode(backup_text))[2:-1]))
+        # Round 39 (D-9): the rewrite forms now
+        # cover the ascii() and json.dumps
+        # escaped renderings beside the raw,
+        # repr-escaped and bytes forms.
+        forms = []
+        seen_forms = set()
+        for old, new in (
+                (trash_text, backup_text),
+                (_interior(repr(trash_text)),
+                 _interior(repr(backup_text))),
+                (repr(os.fsencode(trash_text))[2:-1],
+                 repr(os.fsencode(backup_text))[2:-1]),
+                (_interior(ascii(trash_text)),
+                 _interior(ascii(backup_text))),
+                (_interior(json.dumps(trash_text)),
+                 _interior(json.dumps(backup_text)))):
+            if old and old not in seen_forms:
+                seen_forms.add(old)
+                forms.append((old, new))
+        backup_forms = [new for _old, new in forms]
+
+        # Round 39 (D-2): terminator whitelist.
+        # A trash spelling ends at end of text,
+        # whitespace, a quote, a closing
+        # bracket, a child path, or sentence
+        # punctuation that is itself followed
+        # by a terminator — never at a sibling
+        # suffix such as "~", "+old",
+        # ":stream", ",bak", "=v2" or a
+        # combining mark.
+        _terminator = (
+            r"(?=$|\s|['\"`)\]}>]"
+            r"|[.,;:!?]+(?=$|\s|['\"`)\]}>]))")
+        _tail = r"(?P<tail>/[^\s'\"`)\]}>]*)"
+        _left = r"(?<![\w.\-])"
+
+        def _tail_relative(old_segments, tail):
+            # Normalize a matched child tail
+            # against the trash segments. Returns
+            # (relative segments, sentence
+            # suffix, trailing-slash flag), or
+            # None when the spelling denotes a
+            # path outside the trash tree.
+            suffix = ""
+            core = tail
+            last = core.rsplit("/", 1)[-1]
+            if last not in ("", ".", ".."):
+                stripped = last.rstrip(".,;:!?")
+                if stripped and stripped != last:
+                    suffix = last[len(stripped):]
+                    core = core[:len(core) - len(last)] + stripped
+            stack = list(old_segments)
+            for segment in core[1:].split("/"):
+                if segment in ("", "."):
+                    continue
+                if segment == "..":
+                    if stack:
+                        stack.pop()
+                    continue
+                stack.append(segment)
+            if stack[:len(old_segments)] != old_segments:
+                return None
+            return (stack[len(old_segments):], suffix,
+                    core.endswith("/"))
+
+        def _replacement(new, old_segments, phrase):
+            def replace(match):
+                tail = match.group("tail")
+                prefix = "tree restored at " if phrase else ""
+                if tail is None:
+                    return prefix + new
+                resolved = _tail_relative(old_segments, tail)
+                if resolved is None:
+                    return match.group(0)
+                relative, suffix, trailing = resolved
+                result = prefix + new
+                if relative:
+                    result += "/" + "/".join(relative)
+                if trailing:
+                    result += "/"
+                return result + suffix
+            return replace
+
+        compiled = []
+        for old, new in forms:
+            old_segments = [
+                segment for segment in old.split("/")
+                if segment not in ("",)]
+            compiled.append((
+                old, new, old_segments,
+                re.compile(
+                    r"tree remains at " + re.escape(old)
+                    + r"(?:%s|%s)" % (_tail, _terminator)),
+                re.compile(
+                    _left + re.escape(old)
+                    + r"(?:%s|%s)" % (_tail, _terminator))))
+
+        def rewrite_text(text):
+            try:
+                if not isinstance(text, str):
+                    return text, False
+                rewritten = text
+                for old, new, old_segments, phrase_pat, \
+                        path_pat in compiled:
+                    if old not in rewritten:
+                        continue
+                    rewritten = phrase_pat.sub(
+                        _replacement(new, old_segments, True),
+                        rewritten)
+                    rewritten = path_pat.sub(
+                        _replacement(new, old_segments, False),
+                        rewritten)
+                return rewritten, rewritten != text
+            except BaseException:
+                return text, False
 
         def text_names_trash(text):
             if not isinstance(text, str):
                 return False
-            for old, _new in forms:
-                if re.search(
-                        r"(?<![\w.\-])" + re.escape(old)
-                        + r"(?![\w.\-])", text):
+            return rewrite_text(text)[1]
+
+        def path_present(text, olds):
+            # Boundary-aware presence: the backup
+            # counts as named only at a real path
+            # boundary, so a trash name that
+            # merely extends the backup spelling
+            # (raw vs raw-discard) does not pass.
+            try:
+                if not isinstance(text, str):
+                    return False
+                for old in olds:
+                    if old not in text:
+                        continue
+                    old_segments = [
+                        segment for segment in old.split("/")
+                        if segment not in ("",)]
+                    pattern = re.compile(
+                        _left + re.escape(old)
+                        + r"(?:%s|%s)" % (_tail, _terminator))
+                    for match in pattern.finditer(text):
+                        tail = match.group("tail")
+                        if tail is None:
+                            return True
+                        if _tail_relative(
+                                old_segments, tail) is not None:
+                            return True
+                return False
+            except BaseException:
+                return False
+
+        def leaf_names_trash(item):
+            try:
+                if restored_for(item) is not None:
                     return True
-                if re.search(
-                        r"(?<![\w.\-])" + re.escape(old)
-                        + r"/", text):
-                    return True
-            return False
+                if isinstance(item, (bytes, bytearray)):
+                    text = os.fsdecode(bytes(item))
+                elif isinstance(item, os.PathLike):
+                    try:
+                        text = os.fspath(item)
+                    except BaseException:
+                        return False
+                    if isinstance(text, (bytes, bytearray)):
+                        text = os.fsdecode(bytes(text))
+                    if not isinstance(text, str):
+                        return False
+                else:
+                    text = item
+                return text_names_trash(text)
+            except BaseException:
+                return False
 
         def value_names_trash(value):
-            # Round 38 (Sol r37 defect 2): the
-            # traversal is iterative with a
-            # visited set, so cyclic or deeply
-            # nested args cannot exhaust the
-            # recursion limit and trigger a
-            # correction that names no quarantine
-            # reference. Exhausting the visit
-            # budget is inconclusive and reports
-            # no reference: the original error
-            # then propagates unless the textual
-            # rewrite independently triggers.
+            # Round 39 (D-6): the traversal covers
+            # dict keys and values, sets and
+            # frozensets, nested exceptions (their
+            # filename, args, locations and chain
+            # links) and iterators. The budget is
+            # charged per item popped, so a trash
+            # path anywhere in a large flat list
+            # is checked before the budget can
+            # exhaust, and sequence order is
+            # preserved so an early element is
+            # reached early. Exhausting the budget
+            # stays inconclusive: no reference is
+            # reported and the original error
+            # propagates unless another check
+            # independently triggers.
             stack = [value]
             seen = set()
-            budget = 10000
+            budget = 100000
             while stack:
+                if budget <= 0:
+                    return False
+                budget -= 1
                 item = stack.pop()
-                if isinstance(
-                        item, (str, os.PathLike,
-                               bytes, bytearray)):
-                    if restored_for(item) is not None:
-                        return True
-                    if text_names_trash(
-                            os.fsdecode(item)
-                            if isinstance(
-                                item, (bytes, bytearray))
-                            else str(item)):
-                        return True
+                try:
+                    if isinstance(
+                            item, (str, os.PathLike,
+                                   bytes, bytearray)):
+                        if leaf_names_trash(item):
+                            return True
+                        continue
+                    if isinstance(item, BaseException):
+                        if id(item) in seen:
+                            continue
+                        seen.add(id(item))
+                        try:
+                            if text_names_trash(str(item)):
+                                return True
+                        except BaseException:
+                            pass
+                        for attr in ("filename", "filename2",
+                                     "winerror", "args",
+                                     "stranded_locations",
+                                     "placeholder_location"):
+                            try:
+                                attr_value = getattr(
+                                    item, attr, None)
+                            except BaseException:
+                                continue
+                            if attr_value is not None:
+                                stack.append(attr_value)
+                        try:
+                            cause = item.__cause__
+                        except BaseException:
+                            cause = None
+                        if cause is not None:
+                            stack.append(cause)
+                        try:
+                            suppressed = (
+                                item.__suppress_context__)
+                        except BaseException:
+                            suppressed = True
+                        if not suppressed:
+                            try:
+                                context = item.__context__
+                            except BaseException:
+                                context = None
+                            if context is not None:
+                                stack.append(context)
+                        continue
+                    if isinstance(item, dict):
+                        if id(item) in seen:
+                            continue
+                        seen.add(id(item))
+                        try:
+                            pairs = list(item.items())
+                        except BaseException:
+                            continue
+                        for key, member in reversed(pairs):
+                            stack.append(member)
+                            stack.append(key)
+                        continue
+                    if isinstance(
+                            item, (tuple, list, set, frozenset)):
+                        if id(item) in seen:
+                            continue
+                        seen.add(id(item))
+                        try:
+                            members = list(item)
+                        except BaseException:
+                            continue
+                        stack.extend(reversed(members))
+                        continue
+                    if hasattr(item, "__next__") and hasattr(
+                            item, "__iter__"):
+                        if id(item) in seen:
+                            continue
+                        seen.add(id(item))
+                        members = []
+                        try:
+                            for member in item:
+                                members.append(member)
+                                if len(members) > budget:
+                                    break
+                        except BaseException:
+                            pass
+                        stack.extend(reversed(members))
+                        continue
+                    try:
+                        if text_names_trash(str(item)):
+                            return True
+                    except BaseException:
+                        pass
+                except BaseException:
                     continue
-                if isinstance(item, (tuple, list)):
-                    marker = id(item)
-                    if marker in seen:
-                        continue
-                    seen.add(marker)
-                    budget -= len(item)
-                    if budget < 0:
-                        return False
-                    stack.extend(item)
-                elif isinstance(item, dict):
-                    marker = id(item)
-                    if marker in seen:
-                        continue
-                    seen.add(marker)
-                    budget -= len(item)
-                    if budget < 0:
-                        return False
-                    stack.extend(item.values())
             return False
 
-        def rewrite_location(value):
-            # Round 38 (Sol r37 audit): placeholder
-            # signal locations are rewritten to
-            # their restored counterparts when
-            # they name the trash tree, so the
-            # corrected exception's attributes do
-            # not expose the stale quarantine
-            # spelling to a direct inspector.
-            # Staging locations outside the tree
-            # keep their spelling: the restore
-            # does not rename them.
-            restored = restored_for(value)
-            if restored is None:
+        def location_names_trash(value, seen=None, depth=0):
+            try:
+                if depth > 32:
+                    return False
+                if isinstance(
+                        value, (str, os.PathLike,
+                                bytes, bytearray)):
+                    return leaf_names_trash(value)
+                if isinstance(value, dict):
+                    if seen is None:
+                        seen = set()
+                    if id(value) in seen:
+                        return False
+                    seen.add(id(value))
+                    return any(
+                        location_names_trash(member, seen,
+                                             depth + 1)
+                        for pair in value.items()
+                        for member in pair)
+                if isinstance(value, (tuple, list, set,
+                                      frozenset)):
+                    if seen is None:
+                        seen = set()
+                    if id(value) in seen:
+                        return False
+                    seen.add(id(value))
+                    return any(
+                        location_names_trash(member, seen,
+                                             depth + 1)
+                        for member in value)
+                return False
+            except BaseException:
+                return False
+
+        def rewrite_location_value(value, seen=None, depth=0):
+            # Round 39 (D-7): locations rewrite
+            # recursively through tuples, lists,
+            # sets, frozensets and dicts, and a
+            # container type that cannot be
+            # reconstructed (a namedtuple built
+            # from a generator) falls back to a
+            # plain tuple instead of dropping the
+            # attribute.
+            try:
+                if depth > 32:
+                    return value
+                if isinstance(
+                        value, (str, os.PathLike,
+                                bytes, bytearray)):
+                    restored = restored_for(value)
+                    if restored is not None:
+                        if isinstance(value, (bytes, bytearray)):
+                            return os.fsencode(restored)
+                        if isinstance(value, os.PathLike) \
+                                and not isinstance(value, str):
+                            return restored
+                        return str(restored)
+                    try:
+                        if isinstance(value, (bytes, bytearray)):
+                            text = os.fsdecode(bytes(value))
+                        elif isinstance(value, os.PathLike):
+                            text = os.fspath(value)
+                            if isinstance(
+                                    text, (bytes, bytearray)):
+                                text = os.fsdecode(bytes(text))
+                        else:
+                            text = value
+                        if isinstance(text, str):
+                            rewritten, changed = rewrite_text(
+                                text)
+                            if changed:
+                                if isinstance(
+                                        value, (bytes, bytearray)):
+                                    return os.fsencode(rewritten)
+                                if isinstance(value, os.PathLike) \
+                                        and not isinstance(
+                                            value, str):
+                                    return Path(rewritten)
+                                return rewritten
+                    except BaseException:
+                        pass
+                    return value
+                if seen is None:
+                    seen = set()
+                if id(value) in seen:
+                    return value
+                if isinstance(value, dict):
+                    seen.add(id(value))
+                    return {
+                        rewrite_location_value(
+                            key, seen, depth + 1):
+                        rewrite_location_value(
+                            member, seen, depth + 1)
+                        for key, member in value.items()}
+                if isinstance(value, tuple):
+                    seen.add(id(value))
+                    rewritten = [
+                        rewrite_location_value(
+                            member, seen, depth + 1)
+                        for member in value]
+                    if hasattr(value, "_fields"):
+                        try:
+                            return type(value)(*rewritten)
+                        except BaseException:
+                            return tuple(rewritten)
+                    try:
+                        return type(value)(rewritten)
+                    except BaseException:
+                        return tuple(rewritten)
+                if isinstance(value, list):
+                    seen.add(id(value))
+                    rewritten = [
+                        rewrite_location_value(
+                            member, seen, depth + 1)
+                        for member in value]
+                    try:
+                        return type(value)(rewritten)
+                    except BaseException:
+                        return rewritten
+                if isinstance(value, (set, frozenset)):
+                    seen.add(id(value))
+                    rewritten = [
+                        rewrite_location_value(
+                            member, seen, depth + 1)
+                        for member in value]
+                    try:
+                        return type(value)(rewritten)
+                    except BaseException:
+                        try:
+                            return frozenset(rewritten)
+                        except BaseException:
+                            return tuple(rewritten)
                 return value
-            if isinstance(value, (bytes, bytearray)):
-                return os.fsencode(restored)
-            if isinstance(value, os.PathLike):
-                return restored
-            return str(restored)
+            except BaseException:
+                return value
+
+        def error_names_trash(candidate):
+            # One error's own exposure: filename
+            # attributes, args, rendered text and
+            # placeholder locations, each probed
+            # under its own guard so a hostile
+            # attribute cannot abort the rest.
+            names = False
+            restored_filename = None
+            restored_filename2 = None
+            for attr in ("filename", "filename2"):
+                try:
+                    original = getattr(candidate, attr, None)
+                except BaseException:
+                    continue
+                if original is not None:
+                    restored = restored_for(original)
+                    if restored is not None:
+                        names = True
+                        if attr == "filename":
+                            restored_filename = restored
+                        else:
+                            restored_filename2 = restored
+            try:
+                winerror_value = getattr(
+                    candidate, "winerror", None)
+            except BaseException:
+                winerror_value = None
+            if winerror_value is not None and \
+                    leaf_names_trash(winerror_value):
+                names = True
+                if restored_filename2 is None:
+                    restored_filename2 = restored_for(
+                        winerror_value)
+            try:
+                args_value = getattr(candidate, "args", ())
+            except BaseException:
+                args_value = ()
+            if value_names_trash(args_value):
+                names = True
+            try:
+                rendered = str(candidate)
+            except BaseException:
+                rendered = ""
+            if rendered and text_names_trash(rendered):
+                names = True
+            for attr in ("stranded_locations",
+                         "placeholder_location"):
+                try:
+                    locations = getattr(candidate, attr, None)
+                except BaseException:
+                    continue
+                if locations is not None and \
+                        location_names_trash(locations):
+                    names = True
+            return names, restored_filename, restored_filename2
+
+        def chain_links(candidate):
+            links = []
+            try:
+                cause = candidate.__cause__
+            except BaseException:
+                cause = None
+            if cause is not None:
+                links.append(cause)
+            try:
+                suppressed = candidate.__suppress_context__
+            except BaseException:
+                suppressed = True
+            if not suppressed:
+                try:
+                    context = candidate.__context__
+                except BaseException:
+                    context = None
+                if context is not None:
+                    links.append(context)
+            return links
+
+        def chain_names_trash(candidate):
+            seen = {id(candidate)}
+            stack = list(chain_links(candidate))
+            budget = 64
+            while stack:
+                if budget <= 0:
+                    return False
+                budget -= 1
+                link = stack.pop()
+                if id(link) in seen:
+                    continue
+                seen.add(id(link))
+                if not isinstance(link, BaseException):
+                    continue
+                if error_names_trash(link)[0]:
+                    return True
+                stack.extend(chain_links(link))
+            return False
+
+        def safe_errno(candidate):
+            try:
+                value = getattr(candidate, "errno", None)
+            except BaseException:
+                return None
+            if isinstance(value, int) \
+                    and not isinstance(value, bool):
+                return value
+            return None
+
+        def safe_strerror(candidate):
+            # Round 39 (D-5): strerror text passes
+            # through the same rewrites as the
+            # rendered detail, so a hostile
+            # strerror naming the trash tree
+            # cannot leak into the corrected
+            # message.
+            try:
+                value = getattr(candidate, "strerror", None)
+            except BaseException:
+                value = None
+            if value is None:
+                return "error"
+            try:
+                if isinstance(value, (bytes, bytearray)):
+                    text = os.fsdecode(bytes(value))
+                elif isinstance(value, str):
+                    text = value
+                else:
+                    text = str(value)
+            except BaseException:
+                return "error"
+            return rewrite_text(text)[0]
+
+        def parts_detail(candidate, restored_filename,
+                         restored_filename2):
+            target = restored_filename
+            if target is None:
+                target = restored_filename2
+            errno_value = safe_errno(candidate)
+            if target is not None and errno_value is not None:
+                detail = (
+                    f"[Errno {errno_value}] "
+                    f"{safe_strerror(candidate)}: "
+                    f"{str(target)!r}")
+            elif target is not None:
+                detail = (
+                    f"{safe_strerror(candidate)}: "
+                    f"{str(target)!r}")
+            else:
+                detail = (
+                    "the original failure named the "
+                    "quarantine path")
+            return rewrite_text(detail)[0]
 
         def build_corrected(detail):
+            detail = rewrite_text(detail)[0]
             message = (
                 f"raw backup discard failed; tree restored "
                 f"at {backup_path}: {detail}")
+            if text_names_trash(message):
+                message = (
+                    f"raw backup discard failed; tree "
+                    f"restored at {backup_path}: the "
+                    f"original failure named the "
+                    f"quarantine path")
+            intended_locations = {}
+            for attr in ("stranded_locations",
+                         "placeholder_location"):
+                try:
+                    locations = getattr(error, attr)
+                except AttributeError:
+                    continue
+                except BaseException:
+                    continue
+                intended_locations[attr] = \
+                    rewrite_location_value(locations)
+
+            def finish(corrected, with_locations):
+                # Round 39 (D-4): sanitize the
+                # structured attributes a hostile
+                # constructor may have planted,
+                # then audit the result — the
+                # rendering must name the restored
+                # tree at a path boundary and no
+                # trash form may survive in the
+                # rendering, filename, args,
+                # errno/strerror, chain or
+                # locations, read back repeatedly
+                # so a flipping property cannot
+                # pass on one clean read.
+                try:
+                    for attr in ("filename", "filename2"):
+                        try:
+                            current = getattr(
+                                corrected, attr, None)
+                        except BaseException:
+                            return None
+                        if current is None:
+                            continue
+                        restored = restored_for(current)
+                        if restored is not None:
+                            if isinstance(
+                                    current, (bytes, bytearray)):
+                                replacement = os.fsencode(
+                                    restored)
+                            elif isinstance(
+                                    current, os.PathLike) \
+                                    and not isinstance(
+                                        current, str):
+                                replacement = restored
+                            else:
+                                replacement = str(restored)
+                            try:
+                                setattr(corrected, attr,
+                                        replacement)
+                            except BaseException:
+                                return None
+                        elif leaf_names_trash(current):
+                            try:
+                                setattr(corrected, attr, None)
+                            except BaseException:
+                                return None
+                    try:
+                        current_args = getattr(
+                            corrected, "args", ())
+                    except BaseException:
+                        return None
+                    if value_names_trash(current_args):
+                        try:
+                            corrected.args = (message,)
+                        except BaseException:
+                            return None
+                    try:
+                        current_errno = getattr(
+                            corrected, "errno", None)
+                    except BaseException:
+                        return None
+                    if current_errno is not None and not (
+                            isinstance(current_errno, int)
+                            and not isinstance(
+                                current_errno, bool)):
+                        try:
+                            corrected.errno = None
+                        except BaseException:
+                            return None
+                    try:
+                        current_winerror = getattr(
+                            corrected, "winerror", None)
+                    except BaseException:
+                        return None
+                    if current_winerror is not None and not (
+                            isinstance(current_winerror, int)
+                            and not isinstance(
+                                current_winerror, bool)):
+                        try:
+                            corrected.winerror = None
+                        except BaseException:
+                            return None
+                    try:
+                        current_strerror = getattr(
+                            corrected, "strerror", None)
+                    except BaseException:
+                        return None
+                    if current_strerror is not None:
+                        try:
+                            if isinstance(
+                                    current_strerror,
+                                    (bytes, bytearray)):
+                                strerror_text = os.fsdecode(
+                                    bytes(current_strerror))
+                            elif isinstance(
+                                    current_strerror, str):
+                                strerror_text = current_strerror
+                            else:
+                                strerror_text = str(
+                                    current_strerror)
+                        except BaseException:
+                            return None
+                        rewritten, changed = rewrite_text(
+                            strerror_text)
+                        if changed:
+                            try:
+                                corrected.strerror = rewritten
+                            except BaseException:
+                                return None
+                    try:
+                        if corrected.__cause__ is not None \
+                                or corrected.__context__ \
+                                is not None:
+                            corrected.__cause__ = None
+                            corrected.__context__ = None
+                            corrected.__suppress_context__ = \
+                                True
+                    except BaseException:
+                        return None
+                    if with_locations:
+                        for attr, value in \
+                                intended_locations.items():
+                            try:
+                                setattr(corrected, attr, value)
+                            except BaseException:
+                                return None
+                    try:
+                        rendered = str(corrected)
+                    except BaseException:
+                        return None
+                    if not path_present(rendered, backup_forms):
+                        return None
+                    if text_names_trash(rendered):
+                        return None
+                    try:
+                        representation = repr(corrected)
+                    except BaseException:
+                        return None
+                    if text_names_trash(representation):
+                        return None
+                    for attr in ("filename", "filename2"):
+                        try:
+                            current = getattr(
+                                corrected, attr, None)
+                        except BaseException:
+                            return None
+                        if current is not None and \
+                                leaf_names_trash(current):
+                            return None
+                    try:
+                        current_args = getattr(
+                            corrected, "args", ())
+                    except BaseException:
+                        return None
+                    if value_names_trash(current_args):
+                        return None
+                    try:
+                        current_errno = getattr(
+                            corrected, "errno", None)
+                    except BaseException:
+                        return None
+                    if current_errno is not None and not (
+                            isinstance(current_errno, int)
+                            and not isinstance(
+                                current_errno, bool)):
+                        return None
+                    try:
+                        current_winerror = getattr(
+                            corrected, "winerror", None)
+                    except BaseException:
+                        return None
+                    if current_winerror is not None and not (
+                            isinstance(current_winerror, int)
+                            and not isinstance(
+                                current_winerror, bool)):
+                        return None
+                    try:
+                        current_strerror = getattr(
+                            corrected, "strerror", None)
+                    except BaseException:
+                        return None
+                    if current_strerror is not None:
+                        try:
+                            if isinstance(
+                                    current_strerror,
+                                    (bytes, bytearray)):
+                                strerror_text = os.fsdecode(
+                                    bytes(current_strerror))
+                            elif isinstance(
+                                    current_strerror, str):
+                                strerror_text = current_strerror
+                            else:
+                                strerror_text = str(
+                                    current_strerror)
+                        except BaseException:
+                            return None
+                        if text_names_trash(strerror_text):
+                            return None
+                    if chain_names_trash(corrected):
+                        return None
+                    for attr in ("stranded_locations",
+                                 "placeholder_location"):
+                        if with_locations and \
+                                attr in intended_locations:
+                            expected = intended_locations[attr]
+                            for _read in range(3):
+                                try:
+                                    read_back = getattr(
+                                        corrected, attr)
+                                except BaseException:
+                                    return None
+                                if location_names_trash(
+                                        read_back):
+                                    return None
+                                try:
+                                    matches = (
+                                        read_back == expected)
+                                except BaseException:
+                                    return None
+                                if not matches:
+                                    return None
+                        else:
+                            try:
+                                read_back = getattr(
+                                    corrected, attr, None)
+                            except BaseException:
+                                return None
+                            if read_back is not None and \
+                                    location_names_trash(
+                                        read_back):
+                                return None
+                    return corrected
+                except BaseException:
+                    return None
+
             # Round 38 (Sol r37 defect 1): the
             # construction guard catches
             # BaseException. A subclass
@@ -5759,106 +6575,105 @@ class ConsentFixture:
             # construction attempt — and must not
             # replace the cleanup error being
             # reported; the plain-OSError
-            # fallback runs instead.
+            # fallback runs instead. The plain
+            # fallback is built through the
+            # builtins module so a patched module
+            # global cannot defeat it.
             try:
-                corrected = type(error)(message)
+                candidate = type(error)(message)
             except BaseException:
-                corrected = OSError(message)
-            try:
-                renders_restored = (
-                    backup_text in str(corrected))
-            except BaseException:
-                renders_restored = False
-            if not renders_restored:
-                # A subclass whose rendering hides its
-                # message (a custom __str__) would
-                # defeat the correction; report
-                # through a plain OSError instead.
-                corrected = OSError(message)
-            for attr in ("stranded_locations",
-                         "placeholder_location"):
-                if hasattr(error, attr):
-                    try:
-                        locations = getattr(error, attr)
-                        if isinstance(
-                                locations, (tuple, list)):
-                            locations = type(locations)(
-                                rewrite_location(location)
-                                for location in locations)
-                        else:
-                            locations = rewrite_location(
-                                locations)
-                        setattr(corrected, attr, locations)
-                    except BaseException:
-                        pass
-            return corrected
+                candidate = None
+            if candidate is not None:
+                finished = finish(candidate, True)
+                if finished is not None:
+                    return finished
+            finished = finish(plain_oserror(message), True)
+            if finished is not None:
+                return finished
+            finished = finish(plain_oserror(message), False)
+            if finished is not None:
+                return finished
+            return plain_oserror(
+                f"raw backup discard failed; tree "
+                f"restored at {backup_path}")
 
         triggered = False
+        restored_filename = None
+        restored_filename2 = None
         try:
-            structured = False
-            restored_filename = None
-            for attr in ("filename", "filename2"):
-                original = getattr(error, attr, None)
-                if original is not None:
-                    restored = restored_for(original)
-                    if restored is not None:
-                        structured = True
-                        if attr == "filename":
-                            restored_filename = restored
-            if value_names_trash(getattr(error, "args", ())):
-                structured = True
+            # Round 39 (D-3): the text rewrite is
+            # computed independently of the
+            # structured probes, each of which is
+            # guarded on its own, so hostile
+            # attribute access cannot abort the
+            # correction before the text check.
             try:
                 detail = str(error)
             except BaseException:
                 detail = ""
-            rewritten = False
-            for old, new in forms:
-                # Round 38 (Sol r37 defect 3): the
-                # phrase rewrite is boundary-aware
-                # like the path rewrite. "tree
-                # remains at <trash>.stage" names
-                # the staging sibling, which the
-                # restore never moved, and must not
-                # be reported as <backup>.stage.
-                detail, count = re.subn(
-                    r"tree remains at " + re.escape(old)
-                    + r"(?![\w.\-])",
-                    lambda _match, new=new:
-                        f"tree restored at {new}",
-                    detail)
-                rewritten = rewritten or count > 0
-                detail, count = re.subn(
-                    r"(?<![\w.\-])" + re.escape(old) + r"/",
-                    lambda _match, new=new: new + "/",
-                    detail)
-                rewritten = rewritten or count > 0
-                detail, count = re.subn(
-                    r"(?<![\w.\-])" + re.escape(old)
-                    + r"(?![\w.\-/])",
-                    lambda _match, new=new: new,
-                    detail)
-                rewritten = rewritten or count > 0
-            triggered = rewritten or structured
+            detail, rewritten = rewrite_text(detail)
+            outer_names, restored_filename, \
+                restored_filename2 = error_names_trash(error)
+            # Round 39 (D-1): walk the cause and
+            # unsuppressed-context links, bounded
+            # and cycle-safe; any link naming the
+            # trash tree triggers correction.
+            chain_link = None
+            chain_filename = None
+            chain_filename2 = None
+            seen_links = {id(error)}
+            link_stack = list(chain_links(error))
+            link_budget = 64
+            while link_stack:
+                if link_budget <= 0:
+                    break
+                link_budget -= 1
+                link = link_stack.pop()
+                if id(link) in seen_links:
+                    continue
+                seen_links.add(id(link))
+                if not isinstance(link, BaseException):
+                    continue
+                link_names, link_filename, link_filename2 = \
+                    error_names_trash(link)
+                if link_names and chain_link is None:
+                    chain_link = link
+                    chain_filename = link_filename
+                    chain_filename2 = link_filename2
+                link_stack.extend(chain_links(link))
+            outer_triggered = rewritten or outer_names
+            triggered = outer_triggered or chain_link is not None
             if not triggered:
                 return error
-            if not rewritten:
-                # The path is exposed only through
-                # structured attributes (a custom
-                # __str__, or args the rendered text
-                # hides): rebuild the detail from
-                # parts so no stale rendering of the
-                # quarantine path survives.
-                if (restored_filename is not None
-                        and isinstance(error, OSError)
-                        and error.errno is not None):
-                    detail = (
-                        f"[Errno {error.errno}] "
-                        f"{error.strerror or 'error'}: "
-                        f"{str(restored_filename)!r}")
+            if outer_triggered:
+                if not rewritten:
+                    # The path is exposed only through
+                    # structured attributes (a custom
+                    # __str__, or args the rendered
+                    # text hides): rebuild the detail
+                    # from scrubbed parts so no stale
+                    # rendering of the quarantine path
+                    # survives.
+                    detail = parts_detail(
+                        error, restored_filename,
+                        restored_filename2)
+            else:
+                # Only a chain link named the trash
+                # tree: report from that link, so
+                # the outer staging spelling drops
+                # with the chain it rode in on.
+                try:
+                    link_text = str(chain_link)
+                except BaseException:
+                    link_text = ""
+                rewritten_link, link_changed = rewrite_text(
+                    link_text)
+                if link_changed and rewritten_link:
+                    detail = rewritten_link
                 else:
-                    detail = (
-                        "the original failure named the "
-                        "quarantine path")
+                    detail = parts_detail(
+                        chain_link, chain_filename,
+                        chain_filename2)
             return build_corrected(detail)
         except BaseException:
             # Correction must never raise while the
@@ -5877,18 +6692,12 @@ class ConsentFixture:
             if not triggered:
                 return error
             try:
-                if isinstance(error, OSError) \
-                        and error.errno is not None:
-                    detail = (
-                        f"[Errno {error.errno}] "
-                        f"{error.strerror or 'error'}")
-                else:
-                    detail = (
-                        f"original failure of type "
-                        f"{type(error).__name__}")
+                detail = parts_detail(
+                    error, restored_filename,
+                    restored_filename2)
                 return build_corrected(detail)
             except BaseException:
-                return OSError(
+                return plain_oserror(
                     f"raw backup discard failed; tree "
                     f"restored at {backup_path}")
 
@@ -18061,6 +18870,536 @@ class ConsentDryRunTest(unittest.TestCase):
             str(backup / "claim"),
             "placeholder location not rewritten "
             "to its restored counterpart")
+
+    def test_chain_link_naming_trash_triggers_correction(self):
+        # Round 39 (D-1): a staging-only outer
+        # error whose cause or unsuppressed
+        # context names the quarantine tree was
+        # returned unchanged, so the traceback
+        # printed the stale quarantine path
+        # after the restore. Any chain link
+        # naming the trash tree now triggers
+        # the correction, which drops the chain.
+        trash = self.root / ".opg-discard-chain-token"
+        backup = self.root / "chain-backup"
+
+        def raise_corrected(error):
+            try:
+                raise error
+            except BaseException as raised:
+                restored = (
+                    ConsentFixture._restored_discard_error(
+                        raised, trash, backup))
+            raise restored
+
+        def traceback_text(error):
+            try:
+                raise_corrected(error)
+            except BaseException as raised:
+                return "".join(
+                    __import__("traceback").format_exception(
+                        type(raised), raised,
+                        raised.__traceback__))
+
+        inner = OSError(
+            errno.EIO, "io", str(trash / "file"))
+        try:
+            raise inner
+        except OSError:
+            outer = OSError(
+                f"removal staging unavailable: "
+                f"{trash}.stage")
+            try:
+                raise outer
+            except OSError as captured:
+                outer = captured
+        corrected = ConsentFixture._restored_discard_error(
+            outer, trash, backup)
+        self.assertIsNot(
+            corrected, outer,
+            "context link naming the trash tree did "
+            "not trigger correction")
+        self.assertNotIn(
+            ".opg-discard-", traceback_text(outer),
+            "traceback resurrects the quarantine "
+            "path through the context link")
+        deep = OSError(
+            errno.EIO, "io", str(trash / "deep"))
+        middle = OSError("mid failure")
+        middle.__cause__ = deep
+        outer = OSError("discard failed")
+        outer.__cause__ = middle
+        corrected = ConsentFixture._restored_discard_error(
+            outer, trash, backup)
+        self.assertIsNot(
+            corrected, outer,
+            "depth-2 cause naming the trash tree "
+            "did not trigger correction")
+        self.assertNotIn(
+            ".opg-discard-", traceback_text(outer),
+            "traceback resurrects the quarantine "
+            "path through the depth-2 cause")
+
+    def test_sentence_punctuation_and_sibling_boundaries(self):
+        # Round 39 (D-2): the old path-boundary
+        # blacklist treated sibling suffixes
+        # (~, +old, :stream, @host, ,bak, ;1,
+        # =v2, combining marks) as terminators
+        # and corrected errors naming a
+        # different tree, while a sentence-final
+        # period blocked every rewrite. The
+        # terminator whitelist corrects
+        # sentence punctuation and leaves every
+        # sibling spelling untouched.
+        trash = self.root / ".opg-discard-boundary-token"
+        backup = self.root / "boundary-backup"
+        for text in (
+                f"tree remains at {trash}.",
+                f"tree remains at {trash}...",
+                f"failed at {trash}.",
+                f"tree remains at {trash}. Retry later.",
+                f"tree remains at {trash}!"):
+            error = OSError(text)
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIsNot(
+                corrected, error,
+                f"sentence punctuation blocked "
+                f"correction: {text!r}")
+            self.assertIn(
+                f"tree restored at {backup}",
+                str(corrected),
+                f"corrected diagnostic does not name "
+                f"the restored tree: {text!r}")
+            self.assertNotIn(
+                ".opg-discard-", str(corrected),
+                f"corrected diagnostic carries the "
+                f"quarantine path: {text!r}")
+        for suffix in ("~", "+old", ":stream", "@host",
+                       ",bak", ";1", "=v2", "́file",
+                       "-1", "2"):
+            error = OSError(f"failed at {trash}{suffix}")
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIs(
+                corrected, error,
+                f"sibling suffix {suffix!r} triggered "
+                f"a spurious correction")
+        error = OSError(
+            f"failed at {trash}/child and {trash}~")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            f"{backup}/child", str(corrected),
+            "real child path was not rewritten")
+        self.assertIn(
+            f"{trash}~", str(corrected),
+            "tilde sibling was rewritten under "
+            "the restored tree")
+
+    def test_hostile_attribute_access_keeps_text_correction(self):
+        # Round 39 (D-3): a filename/args
+        # property raising, or a PathLike
+        # filename whose __fspath__ raises an
+        # interrupt, aborted the correction
+        # before the text check ran, so an
+        # error plainly naming the trash tree
+        # propagated unchanged. Each attribute
+        # probe is now guarded independently
+        # and the text rewrite runs on its own.
+        trash = self.root / ".opg-discard-hostile-token"
+        backup = self.root / "hostile-backup"
+
+        class BadFilename(OSError):
+            @property
+            def filename(self):
+                raise RuntimeError("no filename")
+
+            @filename.setter
+            def filename(self, value):
+                pass
+
+        class BadArgs(OSError):
+            @property
+            def args(self):
+                raise KeyboardInterrupt
+
+            @args.setter
+            def args(self, value):
+                pass
+
+        class BadPathLike(os.PathLike):
+            def __fspath__(self):
+                raise KeyboardInterrupt
+
+        class PhraseStr(OSError):
+            def __str__(self):
+                return f"tree remains at {trash}"
+
+        cases = [
+            BadFilename(f"tree remains at {trash}"),
+            BadArgs(f"tree remains at {trash}"),
+        ]
+        pathlike_error = PhraseStr("x")
+        pathlike_error.filename = BadPathLike()
+        cases.append(pathlike_error)
+        for error in cases:
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIsNot(
+                corrected, error,
+                f"hostile attribute access blocked "
+                f"correction for {type(error).__name__}")
+            self.assertIn(
+                f"tree restored at {backup}",
+                str(corrected),
+                "corrected diagnostic does not name "
+                "the restored tree")
+            self.assertNotIn(
+                ".opg-discard-", str(corrected),
+                "corrected diagnostic carries the "
+                "quarantine path")
+
+    def test_corrected_error_audit_rejects_stale_rendering(self):
+        # Round 39 (D-4): the corrected-error
+        # audit checked only that the backup
+        # appeared in the rendering, so a
+        # subclass rendering both trees, a
+        # backup that is a prefix of the trash
+        # name, a constructor planting trash
+        # values in filename/args/strerror, and
+        # a flipping placeholder property all
+        # kept stale quarantine spellings. The
+        # audit now requires the restored tree
+        # present and no trash form anywhere,
+        # sanitizes the structured attributes,
+        # and falls back to a plain OSError.
+        trash = self.root / ".opg-discard-audit-token"
+        backup = self.root / "audit-backup"
+
+        class BothNames(OSError):
+            def __str__(self):
+                return f"restored at {backup}; was {trash}"
+
+        error = BothNames(errno.EIO, "io", str(trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            type(corrected), OSError,
+            "rendering naming both trees was kept")
+        self.assertNotIn(
+            ".opg-discard-", str(corrected),
+            "corrected diagnostic carries the "
+            "quarantine path")
+        prefix_trash = self.root / "raw-discard"
+        prefix_backup = self.root / "raw"
+
+        class PrefixStr(OSError):
+            def __str__(self):
+                return str(prefix_trash)
+
+        error = PrefixStr(
+            errno.EIO, "io", str(prefix_trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, prefix_trash, prefix_backup)
+        self.assertNotEqual(
+            str(corrected), str(prefix_trash),
+            "prefix geometry let the trash "
+            "rendering pass as the backup")
+
+        class SetsFilename(OSError):
+            def __init__(self, *args):
+                super().__init__(*args)
+                if args and "tree restored at" in str(
+                        args[0]):
+                    self.filename = str(trash)
+
+            def __str__(self):
+                return str(self.args[0]) if self.args else ""
+
+        error = SetsFilename(errno.EIO, "io", str(trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertNotEqual(
+            getattr(corrected, "filename", None),
+            str(trash),
+            "corrected filename still names the "
+            "quarantine tree")
+
+        class SetsArgs(OSError):
+            def __init__(self, *args):
+                super().__init__(*args)
+                if args and "tree restored at" in str(
+                        args[0]):
+                    self.args = (str(trash),)
+
+            def __str__(self):
+                return f"tree restored at {backup}"
+
+        error = SetsArgs(errno.EIO, "io", str(trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertNotIn(
+            ".opg-discard-", repr(corrected.args),
+            "corrected args still name the "
+            "quarantine tree")
+
+        class FlipLoc(OSError):
+            calls = 0
+
+            @property
+            def placeholder_location(self):
+                FlipLoc.calls += 1
+                if FlipLoc.calls % 2 == 1:
+                    return str(trash / "claim")
+                return str(trash) + ".stage"
+
+            @placeholder_location.setter
+            def placeholder_location(self, value):
+                pass
+
+        error = FlipLoc(errno.EIO, "io", str(trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            type(corrected), OSError,
+            "flipping placeholder property kept "
+            "the hostile subclass")
+
+    def test_rebuilt_detail_scrubs_hostile_parts(self):
+        # Round 39 (D-5): the rebuilt detail
+        # interpolated strerror and errno
+        # verbatim, so a strerror naming the
+        # trash tree, a string errno equal to
+        # the trash path, or a bytes strerror
+        # leaked the quarantine spelling into
+        # the corrected text. Rebuilt parts now
+        # pass through the same rewrites and
+        # errno is included only as an int.
+        trash = self.root / ".opg-discard-detail-token"
+        backup = self.root / "detail-backup"
+
+        class Hiding(OSError):
+            def __str__(self):
+                return "discard failed"
+
+        cases = [
+            Hiding(errno.EIO, f"bad at {trash}",
+                   str(trash)),
+            Hiding(errno.EIO, os.fsencode(trash),
+                   str(trash)),
+        ]
+        hostile_errno = Hiding(
+            errno.EIO, "io", str(trash))
+        hostile_errno.errno = str(trash)
+        cases.append(hostile_errno)
+        for error in cases:
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIn(
+                f"tree restored at {backup}",
+                str(corrected),
+                "corrected diagnostic does not name "
+                "the restored tree")
+            self.assertNotIn(
+                ".opg-discard-", str(corrected),
+                "rebuilt detail leaked the "
+                "quarantine path")
+
+    def test_args_traversal_covers_containers_and_exceptions(self):
+        # Round 39 (D-6): the args traversal
+        # missed dict keys, sets, nested
+        # exceptions, and generators, and its
+        # budget was charged by container
+        # length before any element was
+        # checked, so a trash path in a large
+        # list escaped. The traversal now
+        # covers those shapes and charges the
+        # budget per item popped.
+        trash = self.root / ".opg-discard-args2-token"
+        backup = self.root / "args2-backup"
+
+        class Hiding(OSError):
+            def __str__(self):
+                return "discard failed"
+
+        nested = OSError(errno.EIO, "io", str(trash))
+        deep = OSError(errno.EIO, "io", str(trash / "deep"))
+        middle = OSError("mid")
+        middle.__cause__ = deep
+        cases = [
+            ({str(trash): 1},),
+            ({str(trash)},),
+            (frozenset({str(trash)}),),
+            (nested,),
+            ({"k": nested},),
+            (middle,),
+            ((item for item in [str(trash)]),),
+            (["x"] * 10001 + [str(trash)],),
+            ([str(trash)] + ["x"] * 10000,),
+            (["x"] * 6000, ["y"] * 6000 + [str(trash)]),
+        ]
+        for args in cases:
+            error = Hiding("x")
+            error.args = args
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIsNot(
+                corrected, error,
+                f"args shape escaped correction: "
+                f"{type(args[0]).__name__}")
+            self.assertIn(
+                f"tree restored at {backup}",
+                str(corrected),
+                "corrected diagnostic does not name "
+                "the restored tree")
+
+    def test_placeholder_locations_rewrite_recursively(self):
+        # Round 39 (D-7): placeholder locations
+        # in frozensets, dicts, and nested
+        # tuples kept their quarantine
+        # spellings, and a namedtuple location
+        # container lost the attribute entirely
+        # when reconstruction raised. Locations
+        # now rewrite recursively and fall back
+        # to a plain tuple instead of dropping.
+        trash = self.root / ".opg-discard-loc-token"
+        backup = self.root / "loc-backup"
+        claim = str(trash / "claim")
+        restored_claim = str(backup / "claim")
+        staging = str(trash) + ".stage"
+
+        def corrected_with(**attrs):
+            error = OSError(errno.EIO, "io", str(trash))
+            for name, value in attrs.items():
+                setattr(error, name, value)
+            return ConsentFixture._restored_discard_error(
+                error, trash, backup)
+
+        corrected = corrected_with(
+            stranded_locations=frozenset({claim}))
+        self.assertEqual(
+            corrected.stranded_locations,
+            frozenset({restored_claim}),
+            "frozenset locations not rewritten")
+        corrected = corrected_with(
+            stranded_locations=((claim,),))
+        self.assertEqual(
+            corrected.stranded_locations,
+            ((restored_claim,),),
+            "nested tuple locations not rewritten")
+        corrected = corrected_with(
+            stranded_locations={"a": claim})
+        self.assertEqual(
+            corrected.stranded_locations,
+            {"a": restored_claim},
+            "dict locations not rewritten")
+        from collections import namedtuple
+        locs = namedtuple("Locs", ["a", "b"])
+        corrected = corrected_with(
+            stranded_locations=locs(claim, staging))
+        self.assertTrue(
+            hasattr(corrected, "stranded_locations"),
+            "namedtuple locations were dropped")
+        self.assertEqual(
+            tuple(corrected.stranded_locations),
+            (restored_claim, staging),
+            "namedtuple locations not rewritten")
+        corrected = corrected_with(
+            placeholder_location=(
+                f"{trash}/../{trash.name}/claim"))
+        self.assertEqual(
+            corrected.placeholder_location,
+            restored_claim,
+            "dotdot placeholder location not "
+            "normalized to the restored claim")
+
+    def test_dotdot_reentry_spelling_is_normalized(self):
+        # Round 39 (D-8): a filename spelling
+        # the trash tree through a ".."
+        # re-entry rewrote to a restored path
+        # still denoting the quarantine tree
+        # (raw-backup/../.opg-discard-...).
+        # Spellings are now normalized
+        # lexically before the restored
+        # counterpart is computed, in both the
+        # structured check and the text rewrite.
+        trash = self.root / ".opg-discard-dotdot-token"
+        backup = self.root / "dotdot-backup"
+        reentry = f"{trash}/../{trash.name}/file"
+        error = OSError(errno.EIO, "io", reentry)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            str(backup / "file"), str(corrected),
+            "dotdot filename not normalized to "
+            "the restored file")
+        self.assertNotIn(
+            "/../", str(corrected),
+            "corrected diagnostic still denotes "
+            "the quarantine tree through dotdot")
+        self.assertNotIn(
+            ".opg-discard-", str(corrected),
+            "corrected diagnostic carries the "
+            "quarantine path")
+        error = OSError(f"failed at {reentry}")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            str(backup / "file"), str(corrected),
+            "dotdot text spelling not normalized "
+            "to the restored file")
+        self.assertNotIn(
+            "/../", str(corrected),
+            "corrected text still denotes the "
+            "quarantine tree through dotdot")
+        error = OSError(
+            errno.EIO, "io", f"{trash}/sub/../file")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            str(backup / "file"), str(corrected),
+            "sub/dotdot filename not normalized")
+        self.assertNotIn(
+            "/../", str(corrected),
+            "corrected diagnostic keeps a dotdot "
+            "segment")
+
+    def test_ascii_and_json_escaped_renderings_corrected(self):
+        # Round 39 (D-9): ascii() and
+        # json.dumps renderings of a non-ASCII
+        # quarantine path escaped the rewrite
+        # forms. Both escaped spellings are
+        # now rewritten like the raw and
+        # repr-escaped forms.
+        parent = self.root / "café"
+        trash = parent / ".opg-discard-esc-token"
+        backup = parent / "raw-backup"
+        for text in (
+                f"failed at {ascii(str(trash))}",
+                f"failed at {json.dumps(str(trash))}"):
+            error = OSError(text)
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIsNot(
+                corrected, error,
+                f"escaped rendering escaped "
+                f"correction: {text!r}")
+            self.assertIn(
+                f"tree restored at {backup}",
+                str(corrected),
+                "corrected diagnostic does not name "
+                "the restored tree")
+            self.assertNotIn(
+                ".opg-discard-", str(corrected),
+                "corrected diagnostic carries the "
+                "quarantine path")
 
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
