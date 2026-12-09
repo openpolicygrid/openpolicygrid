@@ -250,7 +250,17 @@ releases) while ensuring the child cannot keep the lock alive —
 and block on its own acquisition — after the parent dies holding
 it. An explicit unlock through the duplicate is never used, since
 unlocking the shared description would release the parent's hold.
-The same close-the-duplicate reset applies to the build lock. Fork safety does not depend on hook ordering: every entry
+The same close-the-duplicate reset applies to the build lock.
+Registration covers the acquisition window itself: every lock fd
+is registered in an in-flight registry immediately after it is
+opened — before `flock` and before the inode checks — on both
+acquisition paths (build and consent) and in the best-effort
+preload, and registration transfers to the build registry or the
+fixture's consent fd only after acquisition succeeds. A fork
+anywhere inside that window therefore inherits a tracked
+duplicate, which the child's reset closes; no untracked locked
+duplicate can strand the lock after the parent dies and block
+the child's own acquisition. Fork safety does not depend on hook ordering: every entry
 point (temp routing, build lock, consent lock, state load) checks
 the pid first and self-resets if the process forked since state
 was initialized — a lazy pid-check reset at entry, in addition to
@@ -297,7 +307,16 @@ and a checksum over all of them. A
 directory fsync failure fails the withdrawal closed (it raises,
 deletes nothing, and must be retried) instead of proceeding as
 if durable. The durability guarantee is bounded by storage
-honoring fsync. Reader contract: a visible marker is not yet
+honoring fsync. Repeat withdrawal is crash-monotonic: a retry
+never downgrades durable evidence. If the existing
+marker+witness already validate as durable, the retry rewrites
+nothing; otherwise it preserves the validated witness's day (or
+a complete marker's day) instead of stamping a new day, and
+rewrites only bytes that actually differ — a byte-identical
+marker or witness is fsynced in place, never truncated — so a
+crash anywhere in the retry leaves evidence at least as strong
+as it found it: durable stays durable, and pending stays
+pending until the witness fsync lands. Reader contract: a visible marker is not yet
 durability, and a witness file's mere existence is not
 durability either — the witness is read and validated. A marker
 whose writer's directory fsync is pending or failed (no
@@ -315,11 +334,15 @@ alone (marker file deleted afterwards) is durable, because the
 witness carries the full record and is created only after the
 marker entry is durable, so marker deletion cannot un-revoke
 the seat. Threat-model bound, stated honestly: the public
-checksum detects corruption and tearing, and the witness proves
-the writer completed the fsync sequence only against crash/tear
-failures among cooperating processes; it cannot stop a
-malicious writer fabricating both files consistently, which is
-outside the modeled threat. Destructive actions require a
+checksum detects corruption and tearing; it is not a MAC and
+cannot authenticate the writer. A correctly checksummed witness
+fabricated on its own validates as durable even if the marker
+fsync sequence never ran, and it cannot stop a
+malicious writer fabricating both files consistently either. The witness
+therefore proves the writer completed the fsync sequence only
+against crash/tear failures among cooperating processes;
+fabrication of the witness alone (or of both files) is excluded
+from the bound, which is the modeled threat. Destructive actions require a
 durable marker re-read under the consent flock. Withdrawal
 then publishes durability under the consent flock: it
 re-validates marker and witness, allocates the revocation
@@ -374,15 +397,22 @@ snapshot token before reporting success: a canonical copy
 swapped by a writer bypassing the advisory flock after the
 last pre-confirmation snapshot voids the release (un-confirms
 it and restores the prior released/recipients state) so the
-swapped bytes never qualify for recipient notifications. A
+swapped bytes never qualify for recipient notifications. The
+void is crash-safe: only after that re-verification passes is
+the entry persisted finalized, before `released` returns, and
+the next load voids any confirmed-but-unfinalized entry — so a
+releaser killed after detecting the swap but before the void
+replacement lands still leaves an entry the next load voids,
+and withdrawal records preemption rather than a
+committed-release notification. A
 non-cooperating writer is outside the advisory-lock model;
 the post-confirmation check detects the swap before the
-release is reported, and a swap after that check is
-post-commit tampering caught at the next verification like
-any later change. A releaser killed before confirmation
-leaves an unconfirmed entry that the next load voids, and
-withdrawal records preemption for it rather than release
-notifications. Commit-point ordering: a withdrawal whose
+release is reported, and a swap landing between that check
+and the finalize persist is post-commit tampering caught at
+the next verification like any later change. A releaser killed
+before confirmation leaves an unconfirmed entry that the next
+load voids, and withdrawal records preemption for it rather
+than release notifications. Commit-point ordering: a withdrawal whose
 durability publishes before a publication or release commit
 point wins and the operation refuses; a withdrawal publishing
 after the commit point applies to subsequent releases and
@@ -469,13 +499,29 @@ restore the copies first, then restore the journal's recorded
 prior binding (or the cleared binding, when undo removes the
 publication) and persist it, and only then unlink the journal
 — the journal unlink is the last step, because the journal is
-the only on-disk record of the prior binding. A binding
+the only on-disk record of the prior binding. The prior
+binding is persisted only after the restored copies verify
+against it and the session's anchored trace digest (both
+copies hashing through pinned fds with production
+verification); shape validity alone never suffices, and
+restored copies that do not verify are removed with the
+binding cleared instead of persisting a binding over
+unverified bytes. Undo is replay-safe: before restoring
+anything it durably marks the journal `undo_started`, so a
+kill mid-restore, after the binding persist, or at the
+journal unlink replays into an undo that treats a missing
+superseded copy as already restored only when `undo_started`
+was already durable and the canonical copy verifies — byte
+equality alone never proves restoration, because cleanup
+destroying a superseded copy leaves the same absence. A binding
 application killed after its persist with the copies then
 mismatched is therefore repaired as copies plus prior binding
 together, never copies restored under the stale persisted
 binding; and a crash during durable-marker undo at the journal
 unlink leaves the binding already repaired, never stale, with
-the journal still present for the next recovery to finish.
+the journal still present for the next recovery to finish —
+and that replay preserves the restored copies and the
+repaired binding, completing only the unlink.
 Deeply nested journal JSON (a 10,000-level array, which exhausts
 the decoder) is treated as malformed, never a crash before
 cleanup. The active
@@ -633,18 +679,20 @@ deletion status.
 - **After release:** revocation stops all future distribution and
   triggers deletion of operator-held copies under §7.2. Copies already
   shared with named recipients cannot be recalled by the operator; the
-  operator notifies every recipient of **every** confirmed release the
+  operator notifies every recipient of **every** committed
+  (confirmed and finalized, §5) release the
   session ever made (a second release under a new scope never erases
   the first release's recipients) and records each notification
   (recipient ID, date, that release's scope) in the deletion receipt.
   A release preempted before its confirmation commit point (§5)
   — a pending or durable marker at its final revocation re-read,
-  or a copy swap caught by its post-confirmation verification —
+  a copy swap caught by its post-confirmation verification, or
+  a releaser killed before finalization —
   never reached recipients: it is voided and recorded as a
   preemption notice, not a release notification. A release that
-  confirmed before withdrawal's flock-held durability
-  publication stands and its recipients are notified as
-  recipients of a committed release. This
+  confirmed and finalized before withdrawal's flock-held
+  durability publication stands and its recipients are notified
+  as recipients of a committed release. This
   limit is stated to the participant before Consent B is asked. No
   stronger promise is made.
 - Revocation state is checked at export time, at sharing time, and
@@ -828,6 +876,12 @@ production room machinery. No human data is involved.
    (closing the duplicate preserves the parent's hold), and
    when a parent dies holding the flock the child acquires
    instead of keeping the lock alive and blocking on itself.
+   The same holds for a fork inside the acquisition window
+   itself — after the lock fd is opened but before `flock` and
+   the inode checks complete, on the consent path, the build
+   path, and the preload: the in-flight registration makes the
+   duplicate tracked, the child's reset closes it, and the
+   child acquires its own flock once the parent dies.
    Fork safety does not depend on hook ordering:
    a child entering routing, the build lock, the consent lock, or
    state load before this module's at-fork handler runs (stale
@@ -878,6 +932,13 @@ production room machinery. No human data is involved.
     durable (release refuses, nothing is destroyed or
     persisted as revoked), while a validated witness alone
     after marker deletion is durable and cannot be un-revoked.
+    Repeat withdrawal is crash-monotonic: a later-day retry
+    killed at the witness step leaves durable evidence intact
+    (marker and witness bytes unchanged, still durable), a
+    torn marker beside a validated witness is repaired to the
+    witness's day, and a complete marker beside an empty
+    witness keeps its original day when the retry lands the
+    witness.
     Release ordering is exercised at both sides of the commit
     point: marker and witness landing after the unconfirmed
     persist void the release at its final revocation re-read
@@ -890,7 +951,12 @@ production room machinery. No human data is involved.
     the following number, never a reuse. A canonical copy
     swapped after the confirmation persist is caught by the
     post-confirmation snapshot re-verification and voids the
-    release before it is reported. Publish undo after cleanup destroyed exactly
+    release before it is reported; a releaser killed after
+    detecting the swap but before the void replacement — or
+    after confirmation but before finalization — leaves a
+    confirmed-but-unfinalized entry the next load voids, and
+    withdrawal records preemption, never a committed-release
+    notification. Publish undo after cleanup destroyed exactly
     one superseded copy clears the binding instead of reapplying
     the prior binding over mixed copies. A copy swapped during
     journal verification of the other copy never reaches binding
@@ -900,7 +966,14 @@ production room machinery. No human data is involved.
     (binding persisted before the journal unlink), and a crash
     during durable-marker undo at the journal unlink leaves
     the binding already repaired with the journal still
-    present for the next recovery.
+    present for the next recovery — whose replay preserves
+    the restored copies and the repaired binding instead of
+    deleting them. A kill mid-undo-restore (first copy
+    restored, second not yet) replays to completion under
+    the durable `undo_started` marker, and mismatch rollback
+    over a tampered superseded copy removes the copies and
+    clears the binding rather than persisting the prior
+    binding over unverified bytes.
     Release refuses a recording ID, seat token, actor ID, session
     ID, token-shaped or path-like recipient before any state
     mutation — including uppercase 64-hex tokens and uppercase
