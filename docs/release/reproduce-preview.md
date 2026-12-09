@@ -185,7 +185,7 @@ sha256sum "$WORK/first/openpolicygrid.pyz" "$WORK/second/openpolicygrid.pyz"
 # expect d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b
 # (411430 bytes, member-inventory 4f4dd08b24c740782ce35e47b6818d8e5215caaeb90e7c44bb5be491a5fdc607)
 cd - >/dev/null
-git checkout 06abaea
+git checkout f1b9778
 python3 -m unittest discover -s tests -p test_release_inventory.py -v
 # expect 13 tests OK; the historical tests among them verify the
 # pin-blob inventory (97d9b01b…) and rebuild d0b04530… from the pin
@@ -201,7 +201,7 @@ The archive bytes are identical at both (the receipt commit changes
 only tests/docs outside the inventory selector and archive).
 
 ```sh
-git checkout 06abaea
+git checkout f1b9778
 git rev-parse HEAD
 # expect the receipt commit (source commit 8a8955b)
 git cat-file -e 729c849361b89388fab8581ec97c3824b7505e4f^{commit}
