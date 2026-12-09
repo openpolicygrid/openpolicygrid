@@ -2,7 +2,8 @@
 
 Drives one ``opg.server.Room`` in-process with two independent client
 threads (car and walker policy seats) and records monotonic wall time per
-0.05 s nominal step, decomposed into stages:
+0.05 s nominal step as component timings (not an additive decomposition
+of the step; see the accounting note below):
 
 - ``input_sample``: read a coherent snapshot under the room lock and build
   the role-scoped observation for one client.
@@ -18,6 +19,22 @@ threads (car and walker policy seats) and records monotonic wall time per
   capture bookkeeping).
 - ``handoff``: publish the post-tick snapshot to clients (status read plus
   a defensive copy) before the next step.
+
+Stage timings are component timings, not slices that sum to the step
+duration.  The two clients run concurrently between barriers, so their
+stage samples overlap in wall time and summing them double-counts it.
+``adapter_apply`` and ``serialize`` are sub-timings inside
+``Room.advance``; ``world_tick`` is defined as the advance residual
+(advance minus those two), so those three sum to the advance duration
+by construction and to nothing else.  ``wall_step`` is the full
+per-step wall duration from step start through handoff, excluding the
+pacing sleep; it additionally contains barrier coordination, thread
+wake/scheduling delays, lock waits, and loop overhead that no stage
+times.  That unattributed part is reported explicitly as
+``residual_ms`` = wall_step - advance - handoff - (slowest client's
+input_sample+policy_compute+queue sum) per step.  Percentiles of
+different stages must not be summed or compared as shares of
+``wall_step``.
 
 The driver advances the room exactly once per scheduled step.  If work
 overruns the schedule it records a stall and resynchronizes the target,
@@ -54,7 +71,19 @@ CLIENT_STAGES = ("input_sample", "policy_compute", "queue")
 ROLES = ("car", "walker")
 NOMINAL_HZ = 1.0 / DT
 GATE_MIN_REAL_TIME_FACTOR = 0.95
+# The card's "p95 tick duration" gate applies to wall_step: the per-step
+# wall duration from step start through handoff, excluding the pacing
+# sleep.  That is the tick-duration metric because the client sampling,
+# policy compute, queueing, advance, and handoff must all complete
+# inside the nominal 50 ms period to sustain 20 Hz; the advance-only
+# duration excludes client and coordination work and would understate
+# the tick.  advance_ms percentiles are reported for reference only and
+# are not gated.
 GATE_MAX_P95_TICK_MS = 55.0
+GATE_METRIC_DEFINITION = (
+    "p95 of wall_step_ms: per-step wall duration from step start through "
+    "handoff, excluding pacing sleep (the tick-duration metric). "
+    "advance_ms p95 is reported for reference only and is not gated.")
 
 
 # --------------------------------------------------------------------------
@@ -65,12 +94,14 @@ def percentile(sorted_values, pct):
     """Nearest-rank percentile of an already-sorted sequence.
 
     rank = ceil(pct/100 * n); returns the value at that 1-based rank.
-    Returns None for an empty sequence (a missing sample set).
+    An invalid ``pct`` raises ValueError even for an empty sequence, so
+    a caller bug is never masked as missing data.  An empty sequence
+    with a valid ``pct`` returns None (a missing sample set).
     """
-    if not sorted_values:
-        return None
     if not 0 < pct <= 100:
         raise ValueError("pct must be in (0, 100]")
+    if not sorted_values:
+        return None
     rank = math.ceil(pct / 100.0 * len(sorted_values))
     return sorted_values[max(0, rank - 1)]
 
@@ -112,14 +143,103 @@ def real_time_factor(sim_seconds, wall_seconds):
     return sim_seconds / wall_seconds
 
 
+class PacingSchedule:
+    """Nominal-period pacing target with stall resynchronization.
+
+    Mirrors ``Room.run``: after each step the target advances by one
+    period; if the step overran, a stall is counted, lateness is
+    recorded, and the target resynchronizes to now (the caller then
+    sleeps zero).  Simulated time is never shortened and the schedule
+    never asks for a double tick to catch up.
+    """
+
+    def __init__(self, dt, start):
+        self.dt = dt
+        self.target = start
+        self.stalls = 0
+        self.max_lateness_ms = 0.0
+
+    def reset(self, now):
+        """Re-anchor at ``now`` and clear stall accounting (warmup end)."""
+        self.target = now
+        self.stalls = 0
+        self.max_lateness_ms = 0.0
+
+    def after_step(self, now):
+        """Return seconds to sleep before the next step."""
+        self.target += self.dt
+        wait = self.target - now
+        if wait < 0:
+            self.stalls += 1
+            self.max_lateness_ms = max(self.max_lateness_ms, -wait * 1000.0)
+            self.target = now
+            return 0.0
+        return wait
+
+
+class StepIntervalTracker:
+    """Step-start intervals over the steady window only.
+
+    The interval that crosses from the last warmup step into the steady
+    window is discarded: the first recorded interval spans the first
+    two steady step starts, so a run of S steady steps yields S-1
+    intervals and warmup is excluded from this statistic too.
+    """
+
+    def __init__(self, warmup_steps):
+        self.warmup_steps = warmup_steps
+        self.intervals_ms = []
+        self._previous_start = None
+
+    def record(self, step, start):
+        if step == self.warmup_steps:
+            # Steady window opens here; do not emit the crossing interval.
+            self._previous_start = start
+            return
+        if step > self.warmup_steps and self._previous_start is not None:
+            self.intervals_ms.append((start - self._previous_start) * 1000.0)
+        self._previous_start = start
+
+
+def compute_residuals_ms(wall_step_ms, advance_ms, handoff_ms,
+                         client_stage_ms_by_role):
+    """Per-step unattributed wall time, in milliseconds.
+
+    residual = wall_step - advance - handoff - slowest client's
+    (input_sample + policy_compute + queue) sum.  Client stages run
+    concurrently, so only the slowest client's path lies on the wall
+    clock; the residual is the barrier coordination, thread wake,
+    lock-wait, and loop overhead that no stage times.  Series are
+    aligned by steady-step index and truncated to the shortest, so a
+    missing client sample never fabricates a residual.
+    """
+    client_lengths = [len(client_stage_ms_by_role[role][stage])
+                      for role in client_stage_ms_by_role
+                      for stage in CLIENT_STAGES]
+    count = min([len(wall_step_ms), len(advance_ms), len(handoff_ms)]
+                + client_lengths)
+    residuals = []
+    for index in range(count):
+        slowest_client = max(
+            sum(client_stage_ms_by_role[role][stage][index]
+                for stage in CLIENT_STAGES)
+            for role in client_stage_ms_by_role)
+        residuals.append(wall_step_ms[index] - advance_ms[index]
+                         - handoff_ms[index] - slowest_client)
+    return residuals
+
+
 def evaluate_gate(*, rtf, wall_step_summary, unclassified_missed,
                   unclassified_overflow):
     """Evaluate the proposed T35 live gate from summary values.
 
-    Gate: nominal 20 Hz pacing with real-time factor >= 0.95, p95 wall
-    step <= 55 ms, and no unclassified missed decisions or queue
-    overflow.  Returns per-check booleans plus an overall verdict; a
-    missing statistic fails its check rather than passing by default.
+    Gate: nominal 20 Hz pacing with real-time factor >= 0.95, p95 tick
+    duration <= 55 ms, and no unclassified missed decisions or queue
+    overflow.  "Tick duration" is wall_step (per-step wall duration
+    excluding pacing sleep; see GATE_METRIC_DEFINITION); the
+    advance-only p95 is reference only and never gates.  Returns
+    per-check booleans plus an overall verdict; a missing statistic
+    fails its check rather than passing by default.
     """
     p95 = wall_step_summary.get("p95_ms")
     checks = {
@@ -128,7 +248,8 @@ def evaluate_gate(*, rtf, wall_step_summary, unclassified_missed,
         "no_unclassified_missed": unclassified_missed == 0,
         "no_unclassified_overflow": unclassified_overflow == 0,
     }
-    return {"checks": checks, "passed": all(checks.values())}
+    return {"checks": checks, "passed": all(checks.values()),
+            "metric": GATE_METRIC_DEFINITION}
 
 
 # --------------------------------------------------------------------------
@@ -216,7 +337,8 @@ def scoped_observation(snapshot, role):
 # --------------------------------------------------------------------------
 
 class PacingRun:
-    def __init__(self, *, steps, warmup_steps, fake_clock=False):
+    def __init__(self, *, steps, warmup_steps, fake_clock=False,
+                 fake_step_durations=None):
         if steps < 1:
             raise ValueError("steps must be positive")
         if not 0 <= warmup_steps < steps:
@@ -224,11 +346,18 @@ class PacingRun:
         self.steps = steps
         self.warmup_steps = warmup_steps
         self.fake_clock = fake_clock
+        # Fake-clock step durations (seconds of fake time per step,
+        # indexed by step; DT beyond the list).  A duration above DT
+        # deterministically exercises stall resynchronization.
+        self.fake_step_durations = list(fake_step_durations or [])
         self._fake_now = 1000.0
         self.stage_ms = {stage: [] for stage in STAGES}
         self.wall_step_ms = []
         self.advance_ms = []
-        self.step_interval_ms = []
+        self.handoff_ms = []
+        self._interval_tracker = StepIntervalTracker(warmup_steps)
+        self.step_interval_ms = self._interval_tracker.intervals_ms
+        self.residual_ms = []
         self.counters = {
             "steps_executed": 0,
             "warmup_steps_excluded": 0,
@@ -320,8 +449,7 @@ class PacingRun:
 
         steady_start = None
         steady_end = None
-        previous_step_start = None
-        target = self._clock()
+        schedule = PacingSchedule(DT, self._clock())
         try:
             for step in range(self.steps):
                 if self._stop.is_set():
@@ -329,11 +457,8 @@ class PacingRun:
                 step_start = time.perf_counter()
                 if step == self.warmup_steps:
                     steady_start = time.perf_counter()
-                    target = self._clock()
-                if previous_step_start is not None and step > self.warmup_steps:
-                    self.step_interval_ms.append(
-                        (step_start - previous_step_start) * 1000.0)
-                previous_step_start = step_start
+                    schedule.reset(self._clock())
+                self._interval_tracker.record(step, step_start)
 
                 start_barrier.wait()
                 done_barrier.wait()
@@ -365,25 +490,24 @@ class PacingRun:
                     self.stage_ms["world_tick"].append(
                         max(0.0, advance_ms - adapter_ms - serialize_ms))
                     self.stage_ms["handoff"].append(handoff_ms)
+                    self.handoff_ms.append(handoff_ms)
                     self.advance_ms.append(advance_ms)
                     self.wall_step_ms.append(
                         (time.perf_counter() - step_start) * 1000.0)
 
                 if self.fake_clock:
-                    self._fake_now += DT
+                    duration = (self.fake_step_durations[step]
+                                if step < len(self.fake_step_durations)
+                                else DT)
+                    self._fake_now += duration
+                    schedule.after_step(self._fake_now)
                 else:
-                    target += DT
-                    now = self._clock()
-                    wait = target - now
-                    if wait < 0:
-                        self.counters["stalls"] += 1
-                        self.counters["overruns_resynced"] += 1
-                        self.counters["max_lateness_ms"] = max(
-                            self.counters["max_lateness_ms"], -wait * 1000.0)
-                        target = now
-                        wait = 0.0
+                    wait = schedule.after_step(self._clock())
                     if wait > 0:
                         time.sleep(wait)
+                self.counters["stalls"] = schedule.stalls
+                self.counters["overruns_resynced"] = schedule.stalls
+                self.counters["max_lateness_ms"] = schedule.max_lateness_ms
                 steady_end = time.perf_counter()
         finally:
             self._stop.set()
@@ -401,11 +525,18 @@ class PacingRun:
         return self._summary(room, steady_start, steady_end)
 
     def _merge_client_samples(self):
+        steady_client_ms = {}
         for role in ROLES:
             samples = self._client_samples.get(role, {})
+            steady_client_ms[role] = {}
             for stage in CLIENT_STAGES:
                 values = samples.get(stage, [])
-                self.stage_ms[stage].extend(values[self.warmup_steps:])
+                steady = values[self.warmup_steps:]
+                steady_client_ms[role][stage] = steady
+                self.stage_ms[stage].extend(steady)
+        self.residual_ms = compute_residuals_ms(
+            self.wall_step_ms, self.advance_ms, self.handoff_ms,
+            steady_client_ms)
 
     def _account_applied(self, trace, room):
         # Steady-window accounting only: frames at ticks <= warmup_steps
@@ -473,6 +604,17 @@ class PacingRun:
             "wall_step_ms": wall_summary,
             "advance_ms": summarize_samples(self.advance_ms),
             "step_interval_ms": summarize_samples(self.step_interval_ms),
+            "residual_ms": summarize_samples(self.residual_ms),
+            "accounting_note": (
+                "Stage timings are component timings, not an additive "
+                "breakdown of wall_step: client stages run concurrently, "
+                "adapter_apply/serialize are sub-timings inside advance, "
+                "and world_tick is the advance residual by construction. "
+                "residual_ms = wall_step - advance - handoff - slowest "
+                "client stage sum (barrier coordination, thread wake, "
+                "lock waits, loop overhead). Step intervals cover "
+                "steady-to-steady starts only (steady_steps - 1 samples); "
+                "the warmup-crossing interval is excluded."),
             "stages_ms": {stage: summarize_samples(self.stage_ms[stage])
                           for stage in STAGES},
             "counters": dict(self.counters),
