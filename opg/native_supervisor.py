@@ -56,25 +56,52 @@ Ownership model, stated plainly:
   all carry the same generation and the same reset-attempt nonce
   with no quarantine marker present. Each reset attempt mints a
   fresh nonce and advances the generation past every generation
-  any readable record carries; if any record is unreadable (a
-  transient read error, as opposed to corrupt content), reset
-  refuses outright rather than guess a generation, so a stale
-  commit record can never validate a later attempt. Reset writes
-  the commit record — fsynced — while the quarantine marker is
-  still asserted, and only then unlinks the marker, so a commit
-  whose fsync fails still denies claims with no restore needed;
-  if the marker unlink's fsync then fails, restore re-denies
-  through independent avenues that include unlinks (commit,
-  state, init records), which deny claims visibly even when every
-  restore write fails before its rename. Restore never writes a
-  commit record, so it can never manufacture the missing commit
-  evidence that claims require. Clock readings and timeouts are
+  any JSON-parseable record carries as a valid nonnegative
+  integer — including an otherwise malformed record, whose
+  parseable generation still enters the scan; if any record is
+  unreadable (a transient read error, as opposed to corrupt
+  content), reset refuses outright rather than guess a
+  generation, so a stale commit record can never validate a
+  later attempt. Reset writes the commit record — fsynced,
+  still unsealed — while the quarantine marker is still
+  asserted, unlinks the marker and fsyncs the directory, and
+  only then seals the commit record: claims require a sealed
+  commit record, so the commit is not claimable until the
+  unlink's fsync has succeeded, and an unlink fsync failure
+  denies claims in the same boot even when every restore write
+  and unlink also fails. The seal rename is the commit point:
+  a seal visible to a re-read commits the reset in the same
+  boot even if its directory fsync fails (a confirming fsync
+  is attempted first; after a crash the unsealed record may
+  resurrect, which denies claims — the safe direction). Any
+  failure before the seal lands — including KeyboardInterrupt
+  or SystemExit anywhere in the commit region — restores
+  non-claimable visibility through independent avenues (the
+  quarantine marker, a quarantined state record, an init
+  re-base, and record unlinks) before the flock is released
+  and the failure re-raised; restore catches BaseException on
+  each avenue so one interrupted avenue cannot skip the rest,
+  and it never unlinks the last evidence record — a sole
+  remaining record already denies claims, and a record-free
+  directory would read as fresh. Restore never writes a commit
+  record, so it can never manufacture the missing commit
+  evidence that claims require. The lock file itself is
+  prior-use evidence by existence: a lock file present before
+  initialization — even size-zero or partial, as a holder
+  interrupted mid-write leaves it — refuses fresh
+  initialization, which only a lock file this very
+  initialization created (O_EXCL) can permit. Clock readings and timeouts are
   validated like the gated session's and compared exactly
   (integer readings and integer timeouts are never rounded
   through float; elapsed arithmetic is exact rational
-  arithmetic): a non-finite start reading refuses before
-  invocation, and a backward or non-finite elapsed reading
-  quarantines as a clock fault, distinct from a deadline timeout. A supervisor that starts and finds a previous lease
+  arithmetic; a Fraction timeout is snapshotted to an exact
+  built-in Fraction from its stored numerator and denominator
+  before any comparison, so a Fraction subclass with lying or
+  raising comparisons can neither pass validation dishonestly
+  nor strand the lease at the deadline comparison): a
+  non-finite start reading refuses before invocation, and a
+  backward or non-finite elapsed reading quarantines as a clock
+  fault, distinct from a deadline timeout. A supervisor that starts and finds a previous lease
   interrupted mid-flight (leased/running/cleaned) re-reads the state
   under the host lock before recovering, so it cannot overwrite a
   rival's completed cleanup, and quarantines only a lease that is
@@ -326,13 +353,32 @@ class _HostLock:
         self._path = Path(path)
         self._fd = None
         self._token = None
+        # True when the most recent acquire found the lock file
+        # already present (created by an earlier holder, however
+        # briefly). Fresh initialization consults this: only an
+        # acquire that created the lock file itself (O_EXCL) may
+        # treat the directory as fresh, so a size-zero or partial
+        # holder record left by a holder interrupted between
+        # creating the file and writing its record still counts
+        # as prior-use evidence.
+        self._file_preexisted = False
+
+    @property
+    def file_preexisted(self):
+        """Whether the lock file predates the current hold."""
+        return self._file_preexisted
 
     def acquire(self):
         if fcntl is None:
             raise SupervisorError("flock is unavailable on this platform; refusing to lease")
         if self._fd is not None:
             raise LeaseUnavailable("this supervisor already holds the host lock")
-        fd = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fd = os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            preexisted = False
+        except FileExistsError:
+            fd = os.open(self._path, os.O_RDWR, 0o600)
+            preexisted = True
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -346,10 +392,15 @@ class _HostLock:
         # as ownership proof and grants no clock authority. If recording
         # it fails, the flock must not leak: closing the descriptor
         # releases the flock, so close it before reporting failure.
+        # The record is written before truncating to its length, so
+        # the file never passes through a size-zero state that a
+        # concurrent constructor could mistake for no prior use
+        # (existence is the evidence in any case; see file_preexisted).
         record = json.dumps({"pid": os.getpid(), "schema": SCHEMA}).encode("ascii")
         try:
-            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, record)
+            os.ftruncate(fd, len(record))
             os.fsync(fd)
         except OSError as exc:
             os.close(fd)
@@ -357,6 +408,7 @@ class _HostLock:
                 f"host lock holder record could not be written: {exc}") from exc
         self._fd = fd
         self._token = object()
+        self._file_preexisted = preexisted
         return self._token
 
     def release(self, token=None):
@@ -424,10 +476,12 @@ class NativeSupervisor:
         self._init_marker_path = Path(str(self._state_path) + ".init.json")
         self._quarantine_marker_path = Path(
             str(self._state_path) + ".quarantine.json")
-        # The reset commit record: written last by operator reset.
-        # Claims require its generation to agree with the state
-        # record and the init marker, so a reset that fails before
-        # this write lands durably can never reopen claims.
+        # The reset commit record: written unsealed by operator
+        # reset under the asserted quarantine marker and sealed
+        # only after the marker unlink is fsynced. Claims require
+        # a sealed record whose generation and attempt nonce agree
+        # with the state record and the init marker, so a reset
+        # that fails before the seal lands can never reopen claims.
         self._commit_record_path = Path(
             str(self._state_path) + ".commit.json")
         self._inspect_handles = inspect_handles
@@ -508,10 +562,18 @@ class NativeSupervisor:
             return True
         if not include_lock_record:
             return False
+        # The lock file is prior-use evidence by existence, not by
+        # size: a holder interrupted between creating the file and
+        # writing its record leaves a size-zero (or partial) file
+        # that must refuse fresh initialization. A stat error other
+        # than absence also fails closed.
         try:
-            return self._lock_path.stat().st_size > 0
-        except OSError:
+            self._lock_path.stat()
+            return True
+        except FileNotFoundError:
             return False
+        except OSError:
+            return True
 
     def _initialize_or_load(self):
         if self._evidence_present():
@@ -526,7 +588,15 @@ class NativeSupervisor:
             return self._load_state()
         try:
             # Under our own lock the holder record we just wrote is not
-            # prior-use evidence; only markers/state count here.
+            # prior-use evidence; only markers/state count here. But a
+            # lock file that predates this acquire is prior-use
+            # evidence even at size zero: a competitor may have
+            # created it, been interrupted mid-record, and released
+            # the flock between our first evidence check and this
+            # acquisition. Only a lock file this acquire created
+            # (O_EXCL) can belong to a fresh directory.
+            if self._lock.file_preexisted:
+                return self._load_state()
             if self._evidence_present(include_lock_record=False):
                 return self._load_state()
             # No visible evidence, but a transient read error can
@@ -572,13 +642,32 @@ class NativeSupervisor:
             return False
         return attempt
 
+    @staticmethod
+    def _scan_generation_of(raw):
+        """Generation a record contributes to the reset scan.
+
+        Any JSON-parseable record carrying a valid nonnegative
+        integer generation contributes it to the scan, even when
+        the record is otherwise malformed (wrong schema, invalid
+        state value, malformed nonce): discarding a malformed
+        record's generation would let a reset reuse it. Content
+        that does not parse as JSON contributes nothing — its
+        generation is not parseable — and a missing generation
+        field reads as the legacy generation 0.
+        """
+        if not isinstance(raw, dict):
+            return None
+        return NativeSupervisor._generation_of(raw)
+
     def _read_init_marker(self):
         """Return (status, generation, attempt) for the init marker.
 
         Status is "absent", "ok", "corrupt" (content unreadable as
         a record), or "unreadable" (a transient read error such as
         EIO: the record may exist with a generation the scan cannot
-        see, so reset must refuse rather than guess).
+        see, so reset must refuse rather than guess). A corrupt
+        but JSON-parseable record still returns its parseable
+        generation for the scan.
         """
         try:
             raw = json.loads(self._init_marker_path.read_text(encoding="utf-8"))
@@ -588,13 +677,13 @@ class NativeSupervisor:
             return "unreadable", None, None
         except ValueError:
             return "corrupt", None, None
+        generation = self._scan_generation_of(raw)
         if not isinstance(raw, dict) or raw.get("schema") != INIT_SCHEMA \
                 or raw.get("initialized") is not True:
-            return "corrupt", None, None
-        generation = self._generation_of(raw)
+            return "corrupt", generation, None
         attempt = self._attempt_of(raw)
         if generation is None or attempt is False:
-            return "corrupt", None, None
+            return "corrupt", generation, None
         return "ok", generation, attempt
 
     def _read_quarantine_marker(self):
@@ -608,34 +697,42 @@ class NativeSupervisor:
             return "unreadable", None, None
         except ValueError:
             return "corrupt", None, None
+        generation = self._scan_generation_of(raw) \
+            if isinstance(raw, dict) and "generation" in raw else None
         if not isinstance(raw, dict) or raw.get("schema") != QUARANTINE_SCHEMA \
                 or type(raw.get("detail")) is not str:
+            return "corrupt", None, generation
+        if "generation" in raw and generation is None:
             return "corrupt", None, None
-        generation = None
-        if "generation" in raw:
-            generation = self._generation_of(raw)
-            if generation is None:
-                return "corrupt", None, None
         return "ok", raw["detail"], generation
 
     def _read_commit_record(self):
-        """Return (status, generation, attempt) for the commit record."""
+        """Return (status, generation, attempt, sealed) for the commit record.
+
+        ``sealed`` is True only when the record carries an
+        explicit ``sealed: true``: reset writes the commit record
+        unsealed while the quarantine marker is asserted and
+        seals it only after the marker unlink is fsynced, so an
+        unsealed (or legacy, pre-seal) commit record denies
+        claims. A corrupt but JSON-parseable record still
+        returns its parseable generation for the scan.
+        """
         try:
             raw = json.loads(
                 self._commit_record_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return "absent", None, None
+            return "absent", None, None, False
         except OSError:
-            return "unreadable", None, None
+            return "unreadable", None, None, False
         except ValueError:
-            return "corrupt", None, None
+            return "corrupt", None, None, False
+        generation = self._scan_generation_of(raw)
         if not isinstance(raw, dict) or raw.get("schema") != COMMIT_SCHEMA:
-            return "corrupt", None, None
-        generation = self._generation_of(raw)
+            return "corrupt", generation, None, False
         attempt = self._attempt_of(raw)
         if generation is None or "generation" not in raw or attempt is False:
-            return "corrupt", None, None
-        return "ok", generation, attempt
+            return "corrupt", generation, None, False
+        return "ok", generation, attempt, raw.get("sealed") is True
 
     def _read_state_record(self):
         """Return (status, raw, generation, attempt) for the state file.
@@ -643,7 +740,10 @@ class NativeSupervisor:
         The state record is always read, even when another record
         is corrupt, so its generation always enters the reset
         generation scan: a corrupt init marker must never hide the
-        state record's generation and let a reset reuse it.
+        state record's generation and let a reset reuse it. A
+        malformed but JSON-parseable state record (for example an
+        invalid state value carrying generation 9) likewise
+        contributes its parseable generation to the scan.
         """
         try:
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
@@ -653,20 +753,20 @@ class NativeSupervisor:
             return "unreadable", None, None, None
         except ValueError:
             return "corrupt", None, None, None
+        generation = self._scan_generation_of(raw)
         if not isinstance(raw, dict) or raw.get("schema") != SCHEMA \
                 or raw.get("state") not in STATES:
-            return "corrupt", None, None, None
-        generation = self._generation_of(raw)
+            return "corrupt", None, generation, None
         attempt = self._attempt_of(raw)
         if generation is None or attempt is False:
-            return "corrupt", None, None, None
+            return "corrupt", None, generation, None
         return "ok", raw, generation, attempt
 
     def _load_state(self):
         init_status, init_generation, init_attempt = self._read_init_marker()
         quarantine_status, quarantine_detail, marker_generation = \
             self._read_quarantine_marker()
-        commit_status, commit_generation, commit_attempt = \
+        commit_status, commit_generation, commit_attempt, commit_sealed = \
             self._read_commit_record()
         state_status, raw, state_generation, state_attempt = \
             self._read_state_record()
@@ -736,6 +836,14 @@ class NativeSupervisor:
             # completed durably, so nothing is claimable.
             return "quarantined", \
                 "reset commit record missing; failing closed"
+        if not commit_sealed:
+            # The commit record is written unsealed and sealed
+            # only after the quarantine-marker unlink is fsynced:
+            # an unsealed commit record is a reset that never
+            # reached its commit point, so nothing is claimable
+            # even with the marker visibly absent.
+            return "quarantined", \
+                "reset commit record not sealed; failing closed"
         if state_generation != init_generation \
                 or commit_generation != state_generation \
                 or state_attempt != init_attempt \
@@ -833,9 +941,10 @@ class NativeSupervisor:
             record["attempt"] = attempt
         self._write_json_atomic(self._quarantine_marker_path, record)
 
-    def _write_commit_record(self, generation, attempt=_KEEP_ATTEMPT):
+    def _write_commit_record(self, generation, attempt=_KEEP_ATTEMPT,
+                             sealed=False):
         record = {"schema": COMMIT_SCHEMA, "generation": generation,
-                  "pid": os.getpid()}
+                  "sealed": sealed, "pid": os.getpid()}
         effective_attempt = self._attempt if attempt is self._KEEP_ATTEMPT \
             else attempt
         if effective_attempt is not None:
@@ -864,31 +973,46 @@ class NativeSupervisor:
             return True, False
         return True, True
 
+    def _evidence_record_count(self):
+        """How many durable evidence records are currently present."""
+        return sum(1 for path in (self._init_marker_path,
+                                  self._quarantine_marker_path,
+                                  self._commit_record_path,
+                                  self._state_path)
+                   if path.exists())
+
     def _restore_quarantine_visibility(self, detail, attempt_generation,
                                        attempt, committed_attempt):
         """Best-effort: make the on-disk record non-claimable again.
 
         Restore re-asserts denial through independent avenues,
         each sufficient on its own and each attempted even when
-        another raises a raw OSError: the quarantine marker, a
-        quarantined state record, the init marker rewritten at
-        the attempt generation with the committed attempt nonce —
-        a combination that disagrees with the committed trio on
-        generation and with the attempt trio on nonce, so it can
-        never complete a claimable trio — and record unlinks (a
-        visible unlink denies claims even when every restore
-        write fails before its rename). Restore never writes a
-        commit record, and never rewrites the init marker onto
-        the committed generation and nonce: either could
-        manufacture the missing evidence and complete a claimable
-        trio the reset never committed (for example by repairing
-        a corrupt init marker into agreement with a stale idle
-        state and commit record). Restore also never removes the
-        last evidence record: a directory with no records at all
-        reads as fresh and would initialize straight to idle, so
-        unlinks stop as soon as one lands durably, and the init
-        record is unlinked only while the quarantine marker
-        remains as evidence.
+        another raises — a raw OSError, or KeyboardInterrupt /
+        SystemExit interrupting one avenue, never skips the
+        rest: the quarantine marker, a quarantined state record,
+        the init marker rewritten at the attempt generation with
+        the committed attempt nonce — a combination that
+        disagrees with the committed trio on generation and with
+        the attempt trio on nonce, so it can never complete a
+        claimable trio — and record unlinks (a visible unlink
+        denies claims even when every restore write fails before
+        its rename). Restore never writes a commit record, and
+        never rewrites the init marker onto the committed
+        generation and nonce: either could manufacture the
+        missing evidence and complete a claimable trio the reset
+        never committed (for example by repairing a corrupt init
+        marker into agreement with a stale idle state and commit
+        record). Restore also never removes the last evidence
+        record: any single remaining record (init, quarantine,
+        commit, or state) already denies claims on its own, so
+        denial never requires deleting it, while a directory
+        with no records at all could read as fresh. Unlinks
+        therefore stop as soon as one lands durably, never
+        unlink while only one evidence record remains, and the
+        init record is unlinked only while the quarantine marker
+        remains as evidence. After the avenues run, restore
+        re-reads the record and retries the marker and commit
+        unlink once if claims would still be grantable.
         """
         self._state = "quarantined"
         self._detail = detail
@@ -904,17 +1028,54 @@ class NativeSupervisor:
             try:
                 write()
                 restored = True
-            except (SupervisorError, OSError):
+            except BaseException:
                 pass
         candidates = [self._commit_record_path, self._state_path]
-        if self._quarantine_marker_path.exists():
+        try:
+            marker_present = self._quarantine_marker_path.exists()
+        except BaseException:
+            marker_present = False
+        if marker_present:
             candidates.append(self._init_marker_path)
         for path in candidates:
-            landed, durable = self._unlink_record(path)
+            try:
+                if self._evidence_record_count() <= 1:
+                    # Never delete the last evidence record: it
+                    # already denies claims by itself.
+                    break
+                landed, durable = self._unlink_record(path)
+            except BaseException:
+                continue
             if landed:
                 restored = True
                 if durable:
                     break
+        # Verify denial from the record itself; if claims would
+        # still be grantable (for example a sealed commit landed
+        # before the failure and every avenue above was
+        # interrupted), retry the two strongest avenues once.
+        try:
+            visible_state, _ = self._load_state()
+        except BaseException:
+            visible_state = "quarantined"
+        self._state = "quarantined"
+        self._detail = detail
+        if visible_state != "quarantined":
+            try:
+                self._write_quarantine_marker(
+                    detail, generation=attempt_generation, attempt=attempt)
+                restored = True
+            except BaseException:
+                pass
+            try:
+                if self._evidence_record_count() > 1:
+                    landed, _ = self._unlink_record(
+                        self._commit_record_path)
+                    restored = restored or landed
+            except BaseException:
+                pass
+            self._state = "quarantined"
+            self._detail = detail
         return restored
 
     def _persist_state_inner(self, *, clear_quarantine=False,
@@ -947,8 +1108,9 @@ class NativeSupervisor:
             #      commit record still carries the previous
             #      generation and nonce;
             #   5. write the commit record on the attempt
-            #      generation and nonce and fsync it — still
-            #      non-claimable, because the marker is present, so
+            #      generation and nonce, unsealed, and fsync it —
+            #      still non-claimable, because the marker is
+            #      present and claims require a sealed commit, so
             #      a commit fsync failure denies claims with no
             #      restore needed. If the commit rename is visible
             #      but its fsync failed, durability is confirmed
@@ -956,22 +1118,47 @@ class NativeSupervisor:
             #      matching THIS attempt's generation and nonce may
             #      be so confirmed: a stale commit from an earlier
             #      attempt can never validate this one;
-            #   6. unlink the marker and fsync the directory (the
-            #      commit point; if the fsync fails the marker may
-            #      be visibly absent, so restore re-denies through
-            #      unlinks and writes, and a crash before the fsync
-            #      can only resurrect the marker);
-            #   7. re-read under the flock and require the
-            #      committed idle record at this attempt's
-            #      generation and nonce before reporting success.
-            # Any failure restores non-claimable visibility through
-            # independent avenues (marker, quarantined state,
-            # record unlinks, init re-base — never a commit write),
-            # catching OSError as well as SupervisorError so one
-            # failed avenue cannot skip the others. Claims require
-            # the flock, which reset holds throughout, so the
-            # criterion is the record visible when the flock is
-            # released: after any reset failure it must deny claims.
+            #   6. unlink the marker and fsync the directory. If
+            #      the fsync fails the marker may be visibly
+            #      absent, but the commit record is still unsealed,
+            #      so claims deny in the same boot even when every
+            #      restore write and unlink also fails; a crash
+            #      before the fsync can only resurrect the marker,
+            #      which also denies. The commit is therefore not
+            #      claimable until this fsync has succeeded;
+            #   7. re-read under the flock and require the attempt
+            #      trio (idle state, init, unsealed commit at this
+            #      attempt's generation and nonce, marker absent,
+            #      records readable) before sealing;
+            #   8. seal the commit record (rewrite it sealed and
+            #      fsync). The seal rename is the commit point: a
+            #      seal confirmed visible by re-read commits the
+            #      reset in the same boot even if its directory
+            #      fsync fails — a confirming fsync is attempted,
+            #      and after a crash the unsealed record may
+            #      resurrect, which denies claims (the safe
+            #      direction; reboot denial after a seal fsync
+            #      failure is bounded by storage behavior, never a
+            #      grant). A seal write that fails before its
+            #      rename leaves the unsealed record denying.
+            #   9. re-read under the flock and require the sealed
+            #      committed idle record before reporting success.
+            # Any failure before the seal is confirmed visible —
+            # including KeyboardInterrupt or SystemExit anywhere
+            # in the commit region — restores non-claimable
+            # visibility through independent avenues (marker,
+            # quarantined state, record unlinks, init re-base —
+            # never a commit write), catching BaseException so an
+            # interrupted avenue cannot skip the others, and only
+            # then re-raises; the flock is released only after
+            # the denial attempt. Claims require the flock, which
+            # reset holds throughout, so the criterion is the
+            # record visible when the flock is released: after any
+            # reset failure it must deny claims. The one exception
+            # is an interruption after the seal rename has landed
+            # whose rollback storage rejects entirely: the commit
+            # then stands and reset reports success — reset never
+            # raises over a grantable record.
             if self._records_unreadable:
                 raise SupervisorError(
                     "operator reset refused: supervisor records are "
@@ -979,6 +1166,8 @@ class NativeSupervisor:
                     "generation")
             committed_generation = self._generation
             committed_attempt = self._attempt
+            target_state = self._state
+            target_detail = self._detail
             new_generation = self._max_generation + 1
             attempt = uuid.uuid4().hex
             detail = ("operator reset in progress; reset did not "
@@ -994,7 +1183,8 @@ class NativeSupervisor:
                                          generation=new_generation,
                                          attempt=attempt)
                 try:
-                    self._write_commit_record(new_generation, attempt=attempt)
+                    self._write_commit_record(new_generation, attempt=attempt,
+                                              sealed=False)
                 except (SupervisorError, OSError):
                     # The commit rename may be visible while its
                     # directory fsync failed. Confirm durability
@@ -1006,7 +1196,7 @@ class NativeSupervisor:
                     # validate this one. If the confirming fsync
                     # also fails, the failure propagates and
                     # restore re-asserts denial.
-                    commit_status, commit_generation, commit_attempt = \
+                    commit_status, commit_generation, commit_attempt, _ = \
                         self._read_commit_record()
                     if commit_status != "ok" \
                             or commit_generation != new_generation \
@@ -1018,6 +1208,60 @@ class NativeSupervisor:
                 except FileNotFoundError:
                     pass
                 self._fsync_dir(self._state_path.parent)
+                # Pre-seal verification: the attempt trio must be
+                # visible and readable with the marker absent
+                # while the commit is still unsealed (and therefore
+                # still denying). A KeyboardInterrupt here leaves
+                # an unsealed commit record, which denies claims
+                # even if restore cannot land a single mutation.
+                init_status, init_generation, init_attempt = \
+                    self._read_init_marker()
+                quarantine_status, _, _ = self._read_quarantine_marker()
+                commit_status, commit_generation, commit_attempt, \
+                    commit_sealed = self._read_commit_record()
+                state_status, state_raw, state_generation, state_attempt = \
+                    self._read_state_record()
+                if init_status != "ok" \
+                        or init_generation != new_generation \
+                        or init_attempt != attempt \
+                        or quarantine_status != "absent" \
+                        or commit_status != "ok" \
+                        or commit_generation != new_generation \
+                        or commit_attempt != attempt \
+                        or commit_sealed \
+                        or state_status != "ok" \
+                        or state_raw.get("state") != self._state \
+                        or state_generation != new_generation \
+                        or state_attempt != attempt:
+                    raise SupervisorError(
+                        "operator reset commit could not be verified "
+                        "under the host lock")
+                # Seal: the commit point. Only now — after the
+                # marker unlink is fsynced and the trio verified —
+                # may the commit record become claimable.
+                try:
+                    self._write_commit_record(new_generation, attempt=attempt,
+                                              sealed=True)
+                except (SupervisorError, OSError):
+                    # The seal rename may be visible while its
+                    # directory fsync failed. A seal confirmed
+                    # visible by re-read commits the reset in this
+                    # boot: attempt one confirming fsync, and
+                    # commit either way — after a crash the
+                    # unsealed record may resurrect, which denies
+                    # claims, never grants them. A seal that is
+                    # not visible propagates and restore re-denies.
+                    commit_status, commit_generation, commit_attempt, \
+                        commit_sealed = self._read_commit_record()
+                    if commit_status != "ok" \
+                            or commit_generation != new_generation \
+                            or commit_attempt != attempt \
+                            or not commit_sealed:
+                        raise
+                    try:
+                        self._fsync_dir(self._state_path.parent)
+                    except SupervisorError:
+                        pass
                 state, _ = self._load_state()
                 if state != self._state \
                         or self._generation != new_generation \
@@ -1026,7 +1270,7 @@ class NativeSupervisor:
                     raise SupervisorError(
                         "operator reset commit could not be verified "
                         "under the host lock")
-            except (SupervisorError, OSError):
+            except BaseException:
                 self._generation = committed_generation
                 self._attempt = committed_attempt
                 self._max_generation = max(self._max_generation,
@@ -1035,6 +1279,29 @@ class NativeSupervisor:
                     "operator reset could not durably clear quarantine "
                     "evidence; world remains quarantined",
                     new_generation, attempt, committed_attempt)
+                # Reset never raises over a grantable record. A
+                # sealed, agreeing attempt trio can only be
+                # visible if the seal rename already landed; if
+                # restore could not re-deny it (storage rejecting
+                # every restore mutation), the commit stands and
+                # reset reports success consistently. In every
+                # other case the record denies and the original
+                # failure propagates.
+                try:
+                    visible_state, _ = self._load_state()
+                except BaseException:
+                    visible_state = "quarantined"
+                if visible_state == target_state \
+                        and self._generation == new_generation \
+                        and self._attempt == attempt \
+                        and not self._records_unreadable:
+                    self._state = target_state
+                    self._detail = target_detail
+                    return
+                self._state = "quarantined"
+                self._detail = ("operator reset could not durably clear "
+                                "quarantine evidence; world remains "
+                                "quarantined")
                 raise
             return
         if initialize:
@@ -1044,7 +1311,7 @@ class NativeSupervisor:
             # crash between writes leaves missing state or a
             # missing commit record, both fail-closed.
             self._write_init_marker(self._generation)
-            self._write_commit_record(self._generation)
+            self._write_commit_record(self._generation, sealed=True)
             self._write_state_record(self._state, self._detail)
             return
         if repair_init or not self._init_marker_path.exists():
@@ -1135,12 +1402,18 @@ class NativeSupervisor:
         if plan is not None:
             validated = validate_plan(plan)
             horizon = validated["horizon_ticks"]
+            bound_timeout = validated["timeout_seconds"]
+            if isinstance(bound_timeout, Fraction):
+                bound_timeout = NativeSupervisor._canonical_fraction(
+                    bound_timeout)
+            else:
+                # Exact rational bound: Fraction(float) is exact,
+                # so the grant-bound timeout never rounds.
+                bound_timeout = Fraction(bound_timeout)
             return {
                 "expected_ticks": horizon + PRIMING_TICKS,
                 "plan_sha256": plan_digest(validated),
-                # Exact rational bound: Fraction(float) is exact,
-                # so the grant-bound timeout never rounds.
-                "timeout_seconds": Fraction(validated["timeout_seconds"]),
+                "timeout_seconds": bound_timeout,
             }
         if horizon_ticks is None:
             raise ValueError(
@@ -1330,6 +1603,35 @@ class NativeSupervisor:
             f"clock returned a non-finite reading: {reading!r}")
 
     @staticmethod
+    def _canonical_fraction(value):
+        """Snapshot a Fraction as an exact built-in Fraction.
+
+        A Fraction subclass can override comparisons (or the
+        numerator/denominator properties) to lie or raise, so
+        the stored exact parts are read through Fraction's own
+        property getters — bypassing any subclass override —
+        validated as exact ints, and rebuilt as a built-in
+        Fraction before any comparison touches the value. Every
+        later comparison is then total exact rational arithmetic
+        that cannot raise or lie.
+        """
+        if type(value) is Fraction:
+            return value
+        if not isinstance(value, Fraction):
+            raise ValueError("value is not a Fraction")
+        try:
+            numerator = Fraction.numerator.fget(value)
+            denominator = Fraction.denominator.fget(value)
+        except Exception as exc:
+            raise ValueError(
+                "Fraction timeout could not be snapshotted exactly") from exc
+        if type(numerator) is not int or type(denominator) is not int \
+                or denominator <= 0:
+            raise ValueError(
+                "Fraction timeout could not be snapshotted exactly")
+        return Fraction(numerator, denominator)
+
+    @staticmethod
     def _validate_timeout(timeout_seconds, bound_timeout):
         """Return the effective timeout as an exact Fraction.
 
@@ -1338,10 +1640,15 @@ class NativeSupervisor:
         a deadline such as 2**53 + 3 is never rounded up to
         2**53 + 4 before comparison, and equality at the exact
         deadline breaches. A float timeout becomes Fraction(float),
-        which is exact for binary floats. When the grant bound a
-        plan timeout, a run-time timeout may not exceed it — the
-        plan timeout fixed at grant time cannot be extended at run
-        time — and that comparison is exact too.
+        which is exact for binary floats. A Fraction timeout is
+        snapshotted to an exact built-in Fraction (see
+        _canonical_fraction) before any comparison, so a subclass
+        whose __le__ lies about zero or raises at the deadline
+        comparison is canonicalized into honest exact arithmetic.
+        When the grant bound a plan timeout, a run-time timeout
+        may not exceed it — the plan timeout fixed at grant time
+        cannot be extended at run time — and that comparison is
+        exact too.
         """
         if type(timeout_seconds) is int:
             value = Fraction(timeout_seconds)
@@ -1352,7 +1659,12 @@ class NativeSupervisor:
                     "(supply it, or bind a plan with a timeout)")
             value = Fraction(timeout_seconds)
         elif isinstance(timeout_seconds, Fraction):
-            value = timeout_seconds
+            try:
+                value = NativeSupervisor._canonical_fraction(timeout_seconds)
+            except ValueError:
+                raise ValueError(
+                    "timeout_seconds must be a positive finite number "
+                    "(supply it, or bind a plan with a timeout)") from None
         else:
             raise ValueError(
                 "timeout_seconds must be a positive finite number "
@@ -1362,8 +1674,16 @@ class NativeSupervisor:
                 "timeout_seconds must be a positive finite number "
                 "(supply it, or bind a plan with a timeout)")
         if bound_timeout is not None:
-            bound = bound_timeout if isinstance(bound_timeout, Fraction) \
-                else Fraction(bound_timeout)
+            if isinstance(bound_timeout, Fraction):
+                bound = NativeSupervisor._canonical_fraction(bound_timeout)
+            elif type(bound_timeout) is int:
+                bound = Fraction(bound_timeout)
+            elif type(bound_timeout) is float \
+                    and math.isfinite(bound_timeout):
+                bound = Fraction(bound_timeout)
+            else:
+                raise ValueError(
+                    "grant-bound plan timeout is not an exact finite number")
             if value > bound:
                 raise ValueError(
                     f"timeout_seconds {timeout_seconds} exceeds the "
@@ -1422,6 +1742,18 @@ class NativeSupervisor:
                         "bound tick advances the frame by exactly one")
             except (ValueError, OverflowError, TypeError):
                 self._refuse_run(lease, "run refused: invalid lease parameters")
+                raise
+            except BaseException:
+                # An interruption during parameter validation must
+                # not strand the persisted leased state or the
+                # flock: refuse the unused lease (which releases
+                # the lock even if its own transition fails), then
+                # re-raise.
+                try:
+                    self._refuse_run(
+                        lease, "run refused: invalid lease parameters")
+                except BaseException:
+                    pass
                 raise
             lease._consumed = True
             try:
@@ -1509,16 +1841,32 @@ class NativeSupervisor:
                     "run clock fault after invocation; deadline "
                     "compliance unproven, world restoration unproven")
                 failure.__cause__ = exc
-        if not clock_fault and not timed_out \
-                and elapsed >= timeout_seconds:
-            # A return at or after the deadline is not trusted: the
-            # bounded run's own guarantees lapsed (the gated session
-            # treats elapsed >= timeout as expired), so restoration
-            # is unproven.
-            timed_out = True
-            if failure is None:
-                failure = TimeoutError(
-                    "gated run exceeded its deadline; world restoration unproven")
+        if not clock_fault and not timed_out:
+            # The timeout was canonicalized to an exact built-in
+            # Fraction at validation, so this comparison is total;
+            # guard it anyway: a comparison exception must
+            # quarantine and release like a clock fault, never
+            # strand the persisted running state or the flock
+            # outside the release path below.
+            try:
+                breach = elapsed >= timeout_seconds
+            except BaseException as exc:
+                clock_fault = True
+                if failure is None:
+                    failure = TimeoutError(
+                        "run clock fault after invocation; deadline "
+                        "compliance unproven, world restoration unproven")
+                    failure.__cause__ = exc
+                breach = False
+            if breach:
+                # A return at or after the deadline is not trusted: the
+                # bounded run's own guarantees lapsed (the gated session
+                # treats elapsed >= timeout as expired), so restoration
+                # is unproven.
+                timed_out = True
+                if failure is None:
+                    failure = TimeoutError(
+                        "gated run exceeded its deadline; world restoration unproven")
         with self._mutex:
             try:
                 if clock_fault:

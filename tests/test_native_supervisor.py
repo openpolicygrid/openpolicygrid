@@ -6,6 +6,7 @@ quarantine, and reset logic only; they are not host evidence.
 
 import json
 import os
+from fractions import Fraction
 import tempfile
 import threading
 import unittest
@@ -1293,8 +1294,8 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def fail_second_fsync(parent):
             # Reset fsyncs: quarantine marker (1), init advance (2),
-            # quarantined state (3), idle state (4), marker unlink
-            # (5), commit record (6).
+            # quarantined state (3), idle state (4), commit (5),
+            # marker unlink (6), seal (7).
             calls["count"] += 1
             if calls["count"] == 2:
                 raise SupervisorError("directory fsync failed (injected)")
@@ -1322,7 +1323,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def fail_fourth_fsync(parent):
             # Reset fsyncs: marker (1), init advance (2), quarantined
-            # state (3), idle state (4), commit (5), unlink (6).
+            # state (3), idle state (4), commit (5), unlink (6), seal (7).
             calls["count"] += 1
             if calls["count"] == 4:
                 raise SupervisorError("directory fsync failed (injected)")
@@ -1351,7 +1352,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def fail_sixth_fsync(parent):
             # Reset fsyncs: marker (1), init advance (2), quarantined
-            # state (3), idle state (4), commit (5), unlink (6).
+            # state (3), idle state (4), commit (5), unlink (6), seal (7).
             calls["count"] += 1
             if calls["count"] == 6:
                 raise SupervisorError("directory fsync failed (injected)")
@@ -1500,14 +1501,16 @@ class NativeSupervisorTest(unittest.TestCase):
         # Failing the directory fsync at each reset step in turn:
         # every prefix that reports failure must leave the world
         # quarantined (never claimable after a failed reset). The
-        # commit step (5) is the exception that proves the rule:
-        # its one-shot fsync failure is confirmed durable by a
-        # second fsync, so that reset reports success and claims
-        # reopen consistently. A healthy reset afterwards works
-        # in every case.
+        # commit step (5) and the seal step (7) are the exceptions
+        # that prove the rule: a one-shot fsync failure there is
+        # confirmed by a second fsync (the commit record / seal
+        # rename is already visible and bound to this attempt),
+        # so those resets report success and claims reopen
+        # consistently. A healthy reset afterwards works in
+        # every case.
         restarted = self._corrupt_init_with_idle_state()
         real_fsync_dir = NativeSupervisor._fsync_dir
-        for fail_at in range(1, 7):
+        for fail_at in range(1, 8):
             with self.subTest(fail_at=fail_at):
                 calls = {"count": 0}
 
@@ -1520,7 +1523,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                        staticmethod(fail_nth_fsync)):
-                    if fail_at == 5:
+                    if fail_at in (5, 7):
                         status = restarted.operator_reset(
                             "init marker corrupt; reinspected")
                         self.assertEqual(status["state"], "idle")
@@ -1529,7 +1532,7 @@ class NativeSupervisorTest(unittest.TestCase):
                             restarted.operator_reset(
                                 "init marker corrupt; reinspected")
                 fresh = self.supervisor()
-                if fail_at == 5:
+                if fail_at in (5, 7):
                     self.assertEqual(fresh.status()["state"], "idle")
                 else:
                     self.assertEqual(fresh.status()["state"], "quarantined")
@@ -1555,7 +1558,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def fail_idle_fsync(parent):
             # Reset fsyncs: marker (1), init advance (2), quarantined
-            # state (3), idle state (4), commit (5), unlink (6).
+            # state (3), idle state (4), commit (5), unlink (6), seal (7).
             fsyncs["count"] += 1
             if fsyncs["count"] == 4:
                 raise SupervisorError("directory fsync failed (injected)")
@@ -1835,6 +1838,429 @@ class NativeSupervisorTest(unittest.TestCase):
         with self.assertRaises(QuarantinedError):
             fresh.acquire_lease(horizon_ticks=4)
         fresh.operator_reset("faults cleared; reinspected")
+        self.clean_run(fresh)
+
+    def test_reset_keyboard_interrupt_at_verification_denies(self):
+        # KeyboardInterrupt during the verification read after the
+        # marker unlink is fsynced: the commit record is still
+        # unsealed, restore runs before the flock is released, and
+        # a fresh supervisor denies claims. The interrupt itself
+        # propagates; it is never converted into a silent success.
+        restarted = self._corrupt_init_with_idle_state()
+        from pathlib import Path
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_read_text = Path.read_text
+        fsyncs = {"count": 0}
+        fired = {"count": 0}
+
+        def arm_after_unlink_fsync(parent):
+            # Reset fsyncs: marker (1), init (2), quarantined
+            # state (3), idle state (4), commit (5), unlink (6).
+            fsyncs["count"] += 1
+            return real_fsync_dir(parent)
+
+        def interrupt_verification_read(path, *args, **kwargs):
+            if fsyncs["count"] >= 6 and str(path) == self.state_path \
+                    and not fired["count"]:
+                fired["count"] += 1
+                raise KeyboardInterrupt
+            return real_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                               staticmethod(arm_after_unlink_fsync)), \
+                mock.patch.object(Path, "read_text",
+                                  interrupt_verification_read):
+            with self.assertRaises(KeyboardInterrupt):
+                restarted.operator_reset("init marker corrupt; reinspected")
+        self.assertEqual(fired["count"], 1)
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        fresh.operator_reset("interrupt investigated; reinspected")
+        self.clean_run(fresh)
+
+    def test_reset_keyboard_interrupt_during_restore_still_denies(self):
+        # A KeyboardInterrupt striking one restore avenue (the
+        # marker rewrite after an unlink fsync failure) must not
+        # skip the remaining avenues: denial still lands, the
+        # original reset failure propagates, and claims stay
+        # denied.
+        restarted = self._corrupt_init_with_idle_state()
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_write = NativeSupervisor._write_json_atomic
+        fsyncs = {"count": 0}
+        writes = {"count": 0}
+
+        def fail_unlink_fsync(parent):
+            fsyncs["count"] += 1
+            if fsyncs["count"] == 6:
+                raise SupervisorError("directory fsync failed (injected)")
+            return real_fsync_dir(parent)
+
+        def interrupt_first_restore_write(path, payload):
+            # Reset writes: marker (1), init (2), quarantined
+            # state (3), idle state (4), commit (5); restore
+            # writes follow.
+            writes["count"] += 1
+            if writes["count"] == 6:
+                raise KeyboardInterrupt
+            return real_write(path, payload)
+
+        with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                               staticmethod(fail_unlink_fsync)), \
+                mock.patch.object(NativeSupervisor, "_write_json_atomic",
+                                  staticmethod(interrupt_first_restore_write)):
+            with self.assertRaises(SupervisorError):
+                restarted.operator_reset("init marker corrupt; reinspected")
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        fresh.operator_reset("faults cleared; reinspected")
+        self.clean_run(fresh)
+
+    def test_reset_unlink_fsync_failure_with_restore_frozen_denies(self):
+        # The marker unlink succeeds, its fsync fails, and the
+        # filesystem then rejects every restore write and unlink
+        # until the reset returns. Claims still deny in the same
+        # boot: the commit record was never sealed, because the
+        # seal happens only after the unlink fsync succeeds. No
+        # restore mutation is load-bearing for this denial.
+        restarted = self._corrupt_init_with_idle_state()
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_write = NativeSupervisor._write_json_atomic
+        real_unlink = os.unlink
+        fsyncs = {"count": 0}
+        frozen = {"on": False}
+        record_paths = {self.commit_record_path, self.state_path,
+                        self.init_marker_path, self.quarantine_marker_path}
+
+        def fail_unlink_fsync_and_freeze(parent):
+            fsyncs["count"] += 1
+            if fsyncs["count"] == 6:
+                frozen["on"] = True
+                raise SupervisorError("directory fsync failed (injected)")
+            return real_fsync_dir(parent)
+
+        def frozen_write(path, payload):
+            if frozen["on"]:
+                raise OSError("filesystem frozen (injected)")
+            return real_write(path, payload)
+
+        def frozen_unlink(path):
+            if frozen["on"] and str(path) in record_paths:
+                raise OSError("filesystem frozen (injected)")
+            return real_unlink(path)
+
+        with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                               staticmethod(fail_unlink_fsync_and_freeze)), \
+                mock.patch.object(NativeSupervisor, "_write_json_atomic",
+                                  staticmethod(frozen_write)), \
+                mock.patch("os.unlink", frozen_unlink):
+            with self.assertRaises(SupervisorError):
+                restarted.operator_reset("init marker corrupt; reinspected")
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        self.assertFalse(os.path.exists(self.quarantine_marker_path))
+        with open(self.commit_record_path, encoding="utf-8") as stream:
+            self.assertIs(json.load(stream)["sealed"], False)
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        fresh.operator_reset("filesystem writable again; reinspected")
+        self.clean_run(fresh)
+
+    def test_post_seal_interrupt_rolls_back_or_commit_stands(self):
+        # KeyboardInterrupt after the seal has landed (during the
+        # post-seal verification read): with storage writable,
+        # restore rolls the commit back, the interrupt
+        # propagates, and claims deny. With storage rejecting
+        # every restore mutation, rollback is impossible, so the
+        # commit stands and reset reports success — it never
+        # raises over a grantable record.
+        from pathlib import Path
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_read_text = Path.read_text
+        real_write = NativeSupervisor._write_json_atomic
+        real_unlink = os.unlink
+        record_paths = {self.commit_record_path, self.state_path,
+                        self.init_marker_path, self.quarantine_marker_path}
+
+        for frozen in (False, True):
+            with self.subTest(frozen=frozen):
+                restarted = self._corrupt_init_with_idle_state()
+                fsyncs = {"count": 0}
+                fired = {"count": 0}
+
+                def arm_after_seal_fsync(parent):
+                    fsyncs["count"] += 1
+                    return real_fsync_dir(parent)
+
+                def interrupt_post_seal_read(path, *args, **kwargs):
+                    if fsyncs["count"] >= 7 \
+                            and str(path) == self.state_path \
+                            and not fired["count"]:
+                        fired["count"] += 1
+                        raise KeyboardInterrupt
+                    return real_read_text(path, *args, **kwargs)
+
+                def maybe_frozen_write(path, payload):
+                    if frozen and fsyncs["count"] >= 7:
+                        raise OSError("filesystem frozen (injected)")
+                    return real_write(path, payload)
+
+                def maybe_frozen_unlink(path):
+                    if frozen and fsyncs["count"] >= 7 \
+                            and str(path) in record_paths:
+                        raise OSError("filesystem frozen (injected)")
+                    return real_unlink(path)
+
+                with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                                       staticmethod(arm_after_seal_fsync)), \
+                        mock.patch.object(Path, "read_text",
+                                          interrupt_post_seal_read), \
+                        mock.patch.object(NativeSupervisor,
+                                          "_write_json_atomic",
+                                          staticmethod(maybe_frozen_write)), \
+                        mock.patch("os.unlink", maybe_frozen_unlink):
+                    if frozen:
+                        status = restarted.operator_reset(
+                            "init marker corrupt; reinspected")
+                        self.assertEqual(status["state"], "idle")
+                    else:
+                        with self.assertRaises(KeyboardInterrupt):
+                            restarted.operator_reset(
+                                "init marker corrupt; reinspected")
+                self.assertEqual(fired["count"], 1)
+                fresh = self.supervisor()
+                if frozen:
+                    self.assertEqual(fresh.status()["state"], "idle")
+                    self.clean_run(fresh)
+                else:
+                    self.assertEqual(fresh.status()["state"], "quarantined")
+                    with self.assertRaises(QuarantinedError):
+                        fresh.acquire_lease(horizon_ticks=4)
+                    fresh.operator_reset("interrupt investigated; reinspected")
+                    self.clean_run(fresh)
+
+    def test_seal_fsync_failure_commits_same_boot(self):
+        # The seal rename is visible but its directory fsync (and
+        # the confirming fsync) fail: the reset commits in the
+        # same boot and reports success consistently. After a
+        # crash the unsealed record may resurrect, which denies
+        # claims — the safe direction.
+        restarted = self._corrupt_init_with_idle_state()
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        calls = {"count": 0}
+
+        def fail_from_seal_fsync(parent):
+            calls["count"] += 1
+            if calls["count"] >= 7:
+                raise SupervisorError("directory fsync failed (injected)")
+            return real_fsync_dir(parent)
+
+        with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                               staticmethod(fail_from_seal_fsync)):
+            status = restarted.operator_reset(
+                "init marker corrupt; reinspected")
+        self.assertEqual(status["state"], "idle")
+        with open(self.commit_record_path, encoding="utf-8") as stream:
+            self.assertIs(json.load(stream)["sealed"], True)
+        self.clean_run(restarted)
+
+    def test_unsealed_commit_record_denies_claims(self):
+        # A commit record that agrees on generation and nonce but
+        # was never sealed is a reset that never reached its
+        # commit point: claims deny until operator reset seals a
+        # new attempt.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        with open(self.commit_record_path, encoding="utf-8") as stream:
+            commit_record = json.load(stream)
+        commit_record["sealed"] = False
+        with open(self.commit_record_path, "w", encoding="utf-8") as stream:
+            json.dump(commit_record, stream)
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        fresh.operator_reset("unsealed commit investigated; reinspected")
+        with open(self.commit_record_path, encoding="utf-8") as stream:
+            self.assertIs(json.load(stream)["sealed"], True)
+        self.clean_run(fresh)
+
+    def test_restore_never_unlinks_last_evidence_record(self):
+        # Only the commit record remains. The first reset write
+        # and every restore write fail: restore must not unlink
+        # the sole commit record (it already denies claims by
+        # itself), and a fresh supervisor must never
+        # fresh-initialize over it.
+        supervisor = self.supervisor()
+        os.unlink(self.init_marker_path)
+        os.unlink(self.state_path)
+        restarted = self.supervisor()
+        self.assertEqual(restarted.status()["state"], "quarantined")
+
+        def fail_every_write(path, payload):
+            raise OSError("write failed (injected)")
+
+        with mock.patch.object(NativeSupervisor, "_write_json_atomic",
+                               staticmethod(fail_every_write)):
+            with self.assertRaises(SupervisorError):
+                restarted.operator_reset("sole commit record; reinspected")
+        self.assertTrue(os.path.exists(self.commit_record_path))
+        with open(self.commit_record_path, encoding="utf-8") as stream:
+            self.assertEqual(json.load(stream)["generation"], 0)
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        fresh.operator_reset("fault cleared; reinspected")
+        self.clean_run(fresh)
+
+    def test_size_zero_or_partial_lock_file_refuses_fresh_init(self):
+        # A lock file left size-zero (holder interrupted between
+        # creating it and writing its record) or partial is
+        # prior-use evidence by existence: the constructor must
+        # refuse fresh initialization, never grant a lease, and
+        # operator reset is the path back to idle.
+        from opg.native_supervisor import _HostLock
+        for payload in (b"", b"{partial"):
+            with self.subTest(payload=payload):
+                with tempfile.TemporaryDirectory() as tmp:
+                    lock_path = os.path.join(tmp, "native.lock")
+                    with open(lock_path, "wb") as stream:
+                        stream.write(payload)
+                    world = FakeWorld()
+                    supervisor = NativeSupervisor(
+                        lock_path,
+                        inspect_handles=world.inspect_handles,
+                        inspect_tick_owners=world.inspect_tick_owners,
+                        inspect_settings=world.inspect_settings,
+                        inspect_frame=world.inspect_frame,
+                        clock=FakeClock())
+                    self.assertEqual(supervisor.status()["state"],
+                                     "quarantined")
+                    with self.assertRaises(QuarantinedError):
+                        supervisor.acquire_lease(horizon_ticks=4)
+                    supervisor.operator_reset(
+                        "stale lock file investigated; reinspected")
+                    with supervisor.acquire_lease(horizon_ticks=4) as lease:
+                        result = lease.run(world.make_runner(),
+                                           timeout_seconds=30)
+                    self.assertEqual(result["cleanup_status"], "complete")
+        # The racing variant: the lock file appears (size zero)
+        # after the constructor's first evidence check but before
+        # its flock acquisition. The O_EXCL creation check still
+        # sees it as prior evidence.
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = os.path.join(tmp, "native.lock")
+            world = FakeWorld()
+            real_acquire = _HostLock.acquire
+
+            def competitor_creates_then_acquire(lock):
+                with open(lock_path, "wb"):
+                    pass  # competitor created it, died mid-record
+                return real_acquire(lock)
+
+            with mock.patch.object(_HostLock, "acquire",
+                                   competitor_creates_then_acquire):
+                supervisor = NativeSupervisor(
+                    lock_path,
+                    inspect_handles=world.inspect_handles,
+                    inspect_tick_owners=world.inspect_tick_owners,
+                    inspect_settings=world.inspect_settings,
+                    inspect_frame=world.inspect_frame,
+                    clock=FakeClock())
+            self.assertEqual(supervisor.status()["state"], "quarantined")
+            with self.assertRaises(QuarantinedError):
+                supervisor.acquire_lease(horizon_ticks=4)
+
+    def test_lying_fraction_subclass_timeout_cannot_strand_lease(self):
+        # A Fraction subclass whose __le__ returns False for zero
+        # and raises RuntimeError at the deadline comparison is
+        # snapshotted to an exact built-in Fraction before any
+        # comparison: the run times out honestly, quarantines,
+        # and releases the flock instead of stranding persisted
+        # "running" state.
+        class ErrorDeadline(Fraction):
+            def __le__(self, other):
+                if other == 0:
+                    return False
+                raise RuntimeError("comparison failed")
+
+        canonical = NativeSupervisor._validate_timeout(
+            ErrorDeadline(1), None)
+        self.assertIs(type(canonical), Fraction)
+        self.assertEqual(canonical, Fraction(1))
+
+        readings = iter([0, 2])
+        supervisor = self.supervisor(clock=lambda: next(readings))
+        lease = supervisor.acquire_lease(horizon_ticks=4)
+        with self.assertRaises(TimeoutError):
+            lease.run(self.world.make_runner(),
+                      timeout_seconds=ErrorDeadline(1))
+        self.assertEqual(self.world.runner_calls, 1)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        self.assertIn("timed out", supervisor.status()["detail"])
+        self.assertFalse(supervisor.status()["lock_held"])
+
+        # A subclass lying about a negative value is refused at
+        # validation on its canonical value, returning to idle.
+        class NegativeLiar(Fraction):
+            def __le__(self, other):
+                return False
+
+        supervisor2 = self.supervisor()
+        supervisor2.operator_reset("deadline breach investigated; reinspected")
+        lease2 = supervisor2.acquire_lease(horizon_ticks=4)
+        with self.assertRaises(ValueError):
+            lease2.run(self.world.make_runner(),
+                       timeout_seconds=NegativeLiar(-5))
+        self.assertEqual(supervisor2.status()["state"], "idle")
+        self.assertFalse(supervisor2.status()["lock_held"])
+        self.assertEqual(self.world.runner_calls, 1)
+
+        # A subclass whose numerator property raises is still
+        # snapshotted from its stored exact parts.
+        class NumeratorLiar(Fraction):
+            @property
+            def numerator(self):
+                raise RuntimeError("numerator liar")
+
+        readings = iter([0, 2])
+        supervisor3 = self.supervisor(clock=lambda: next(readings))
+        lease3 = supervisor3.acquire_lease(horizon_ticks=4)
+        with self.assertRaises(TimeoutError):
+            lease3.run(self.world.make_runner(),
+                       timeout_seconds=NumeratorLiar(1))
+        self.assertEqual(supervisor3.status()["state"], "quarantined")
+        self.assertFalse(supervisor3.status()["lock_held"])
+
+    def test_malformed_record_generation_enters_reset_scan(self):
+        # A malformed state record (invalid state value) carrying
+        # generation 9 still contributes 9 to the reset scan: the
+        # attempt commits generation 10, never 1. The same holds
+        # for a malformed init marker carrying generation 20.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        with open(self.state_path, "w", encoding="utf-8") as stream:
+            json.dump({"schema": "opg.native-supervisor-state.v1",
+                       "state": "invalid", "generation": 9,
+                       "attempt": "malformed", "detail": "bad"}, stream)
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        fresh.operator_reset("malformed state investigated; reinspected")
+        with open(self.commit_record_path, encoding="utf-8") as stream:
+            self.assertEqual(json.load(stream)["generation"], 10)
+        self.clean_run(fresh)
+        with open(self.init_marker_path, "w", encoding="utf-8") as stream:
+            json.dump({"schema": "wrong", "generation": 20}, stream)
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        fresh.operator_reset("malformed init investigated; reinspected")
+        with open(self.commit_record_path, encoding="utf-8") as stream:
+            self.assertEqual(json.load(stream)["generation"], 21)
         self.clean_run(fresh)
 
     def test_startup_recovery_rereads_state_under_lock(self):
