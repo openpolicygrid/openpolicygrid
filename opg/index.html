@@ -252,7 +252,14 @@ function addCandidate(seq,tick,frame,gen){
  const list=episode.candidates;
  const existing=list.find(c=>c.seq===seq);
  if(existing){existing.tick=tick;existing.frame=frame;}
- else list.push({seq,tick,frame,gen});
+ // The candidate records its body-delivery sequence on
+ // the unified event counter, like a stop's receipt
+ // sequence: whether a room applied before its ending
+ // stop was delivered is a delivery-order fact replay
+ // must reconstruct, and the request sequence alone
+ // cannot order a snapshot body against a stop
+ // receipt.
+ else list.push({seq,tick,frame,gen,receiptSeq:nextReceiptSeq()});
  list.sort((a,b)=>a.seq-b.seq);
  const runs=[];
  for(const c of list){
@@ -470,9 +477,10 @@ function adjudicate(ep){
  // Generation-bearing rooms are the candidate rooms
  // that actually became the live generation in the
  // chain: a room whose predecessor was confirmed when
- // it started and which replay leaves live, or which
- // generation evidence shows applied before its ending
- // stop was delivered. Each such room advances the
+ // it started and which replay leaves live, or whose
+ // snapshot and predecessor confirmation both
+ // delivered before its ending stop did (see
+ // appliedEvidence). Each such room advances the
  // generation the next room recovers into; a room that
  // ended before it could apply (its snapshot delivered
  // after its ending stop) advances nothing, so the
@@ -597,17 +605,47 @@ function adjudicate(ep){
  const predConfirmed=(predKey,predStopSet,predConfirmSeq)=>
   predConfirmSeq!==Infinity
   ||lossConfirmsFor(predKey,predStopSet,lossLatestSeq);
- // Whether generation evidence shows a room that
- // replay ends without leaving live actually applied
- // before its ending stop was delivered: a request
- // issued in the room's generation (or later) before
- // that delivery proves the generation had advanced
- // to this room while it could still apply. Without
- // such evidence the room ended before it applied
- // and advances no generation.
- const appliedEvidence=(startSeq,gen,endStop)=>{
+ // Whether a room that replay ends without leaving
+ // live actually applied before its ending stop was
+ // delivered. Application is a delivery-order fact:
+ // the room went Live when its snapshot body had
+ // delivered and its predecessor's confirmation had
+ // been delivered, so it applied exactly when both
+ // deliveries precede the ending stop's delivery —
+ // whether or not any request happened to be issued
+ // while it was live. A room whose snapshot body
+ // delivered after its ending stop never applied
+ // and advances no generation. Evidence recorded
+ // without delivery sequences (synthetic sets) falls
+ // back to generation tags: a request issued in the
+ // room's generation (or later) before the ending
+ // delivery proves the generation had advanced to
+ // this room while it could still apply.
+ const appliedEvidence=(startSeq,gen,endStop,predConfirmSeq,predStopSet)=>{
+  const cand=sortedCandidates.find(c2=>c2.seq===startSeq);
+  const endReceipt=endStop.receiptSeq;
+  if(cand&&cand.receiptSeq!==undefined&&endReceipt!==undefined){
+   if(cand.receiptSeq>=endReceipt)return false;
+   // The predecessor confirmation's delivery: its
+   // receipt sequence directly, or the receipt of
+   // the stop whose request sequence is the recorded
+   // threshold (an implied room's confirmation).
+   let confReceipt=predConfirmSeq;
+   if(confReceipt!==Infinity){
+    const confStop=stops.find(t=>t.receiptSeq===confReceipt)
+     ??stops.find(t=>t.seq===confReceipt);
+    if(confStop)confReceipt=confStop.receiptSeq??confReceipt;
+    return confReceipt<endReceipt;
+   }
+   // Loss-confirmed predecessor: the loss receipt
+   // for its stop set must precede the ending
+   // delivery.
+   return stops.some(t=>t.loss&&predStopSet
+    &&predStopSet.has(stopToken(t))
+    &&(t.receiptSeq??Infinity)<endReceipt);
+  }
   if(gen===undefined)return false;
-  const bound=endStop.receiptSeq??Infinity;
+  const bound=endReceipt??Infinity;
   for(const t of stops)if(t.seq>startSeq&&t.seq<bound
    &&t.gen!==undefined&&t.gen>=gen)return true;
   for(const c2 of sortedCandidates)if(c2.seq>startSeq&&c2.seq<bound
@@ -1178,7 +1216,7 @@ function adjudicate(ep){
    if(live&&live.startSeq===roomStartSeq)RGen=live.gen;
    else{RGen=roomGenFor(roomStartSeq);
     if(predConfirmed(predKey,predStopSet,predConfirmSeq)
-     &&appliedEvidence(roomStartSeq,RGen,s))genBearing++;}}
+     &&appliedEvidence(roomStartSeq,RGen,s,predConfirmSeq,predStopSet))genBearing++;}}
   // The ending room's own loss stop joins its stop set as a
   // repeat report when another report ended the room first at
   // or above the loss tick, so the room's loss confirmation
