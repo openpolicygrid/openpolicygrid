@@ -92,8 +92,9 @@ def verify(manifest, rows, report, *, expected_manifest_sha256,
     # digest from the manifest or report under test -- copying the
     # expected report digest from the report under review would let a
     # consistently recomputed replacement pass (anchor substitution;
-    # see test_anchor_substitution_boundary). Callers pass the digests
-    # retained at the original report's issuance.
+    # see test_anchor_substitution_boundary). Callers pass the manifest
+    # digest retained from before results (at freeze) and the report
+    # digest retained at the original report's issuance.
     return cohort.verify_report(
         manifest, rows, report,
         expected_manifest_sha256=expected_manifest_sha256,
@@ -1213,6 +1214,27 @@ class Round4Regressions(unittest.TestCase):
         self.assertIn("operator-procedure failure", doc)
         self.assertIn("attests only consistency with the anchors", doc)
         self.assertNotIn("the supplied expected digests matched", doc)
+        # Digest recording times are distinct (Sol r7): the manifest
+        # digest is recorded before results (at freeze) and the report
+        # digest at the original report's issuance; both are retained
+        # outside the artifact under review. Neither text may conflate
+        # the two times (both at issuance, or either before results).
+        self.assertIn("manifest digest recorded independently\n"
+                      "before results (at freeze", doc)
+        self.assertIn("report\ndigest recorded independently at the "
+                      "original report's issuance", doc)
+        self.assertIn("Both\ndigests must be retained outside the "
+                      "artifact under review", doc)
+        self.assertIn("manifest digest's independent\n"
+                      "    recording before results", source)
+        self.assertIn("report digest's independent\n"
+                      "    recording at the original report's issuance",
+                      source)
+        for text in (source, doc):
+            self.assertNotIn("digests recorded independently when the",
+                             text)
+            self.assertNotIn("either expected digest was", text)
+            self.assertNotIn("issuance digests", text)
         # Emitted fields: the subgroup label is the timing-neutral one
         # and no emitted field presents declaration timing as verified.
         report = analyze(self.manifest, [encounter(
@@ -1359,8 +1381,8 @@ class Round5Regressions(unittest.TestCase):
 
     def test_anchor_substitution_boundary(self):
         # Sol r6 item 3: pin the exact guarantee boundary. Verification
-        # depends on an independently retained digest from the original
-        # report's issuance. Anchored to that retained digest, a
+        # depends on an independently retained report digest from the
+        # original report's issuance. Anchored to that retained digest, a
         # consistently recomputed replacement is refused; anchored to
         # a digest copied from the report under review, the same
         # replacement passes -- anchor substitution is an
@@ -1369,8 +1391,9 @@ class Round5Regressions(unittest.TestCase):
         # not the anchor's provenance.
         manifest = manifest_for([recording("r1")], [pair("r1")])
         original = analyze(manifest, self.rows)
-        # Digests retained independently at issuance, outside any
-        # report under review.
+        # Anchors retained independently, outside any report under
+        # review: the manifest digest from before results (at freeze)
+        # and the report digest from the original report's issuance.
         retained_manifest = manifest["manifest_sha256"]
         retained_report = original["report_sha256"]
         changed = [encounter("r1", "e0", outcome(True), outcome(False))]

@@ -284,11 +284,14 @@ re-hashed partition or pairing, altered encounter rows, or a
 substituted seed all fail verification against the original report's
 bound digests and the originally recorded manifest digest.
 
-Verification depends on an **independently retained digest**: the
-`expected_report_sha256` (and `expected_manifest_sha256`) supplied to
-`verify_report` must be the digests recorded independently when the
-original report was issued and retained outside the report under
-review. The analysis output attests only consistency with the anchors
+Verification depends on **independently retained digests**, recorded
+at different times: the `expected_manifest_sha256` supplied to
+`verify_report` must be the manifest digest recorded independently
+before results (at freeze, under the operator's pre-results recording
+obligation), and the `expected_report_sha256` must be the report
+digest recorded independently at the original report's issuance. Both
+digests must be retained outside the artifact under review. The
+analysis output attests only consistency with the anchors
 supplied at analysis time — `manifest_digest_anchor` states that the
 supplied expected manifest digest matched, and `encounter_binding`
 states which encounter snapshot was bound — it does not attest the
@@ -301,8 +304,9 @@ verification, because the verifier can only check consistency with
 the anchor it is supplied. That anchor substitution is an
 operator-procedure failure, not something the tool can detect:
 digest equality is checked, recording provenance is procedural, and
-independent retention of the issuance digests is an operator
-obligation the code cannot establish.
+independent retention of both digests — the manifest digest from
+before results and the report digest from the original report's
+issuance — is an operator obligation the code cannot establish.
 
 ## Verification
 

@@ -1289,9 +1289,10 @@ def verify_report(manifest, encounters, report, *,
     checks; unchanged encounters reproduce the original report exactly.
     Comparison is canonical-JSON and type-sensitive, so a report
     ``true`` replaced by ``1`` fails. Digest equality is all this
-    establishes about provenance: whether either expected digest was
-    recorded independently before results is an operator obligation the
-    code cannot establish. Manifest, encounters, and report are
+    establishes about provenance: the manifest digest's independent
+    recording before results and the report digest's independent
+    recording at the original report's issuance are operator
+    obligations the code cannot establish. Manifest, encounters, and report are
     snapshotted through a canonical plain-JSON round-trip at entry, so
     verification binds the report to exactly the plain-JSON inputs its
     digests name."""
