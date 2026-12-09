@@ -1485,6 +1485,24 @@ class NativeSupervisor:
         # is not durable, whatever interrupted it.
         box = cls._active_durability_box() or {}
         sink = cls._active_ambiguity_sink()
+        # Share a denial fsync's box into the decision's
+        # outcome before the fsync runs, exactly like the
+        # grant fsync box: ``durable`` is recorded into
+        # the box on the fsync's own line, so the
+        # completion fact lives in shared state the
+        # moment it is established, independent of the
+        # helper return and the caller's merge that an
+        # interrupt can preempt. A grant fsync's box is
+        # never shared this way: it is already recorded
+        # as the grant box, and its completion proves
+        # the opposite durable state.
+        if sink is not None \
+                and sink.get("grant_fsync_box") is not box \
+                and (getattr(cls._mutation_side_local,
+                             "side", None) == "denial"
+                     or box.get("denial_confirmed_visible")
+                     or cls._box_landed(box)):
+            sink["denial_fsync_box"] = box
         try:
             dir_fd = os.open(parent, os.O_RDONLY)
             try:
@@ -1502,6 +1520,19 @@ class NativeSupervisor:
                 for _ in range(3):
                     try:
                         os.fsync(dir_fd); box["durable"] = True
+                        # A completed denial fsync records
+                        # its proof in shared state here, at
+                        # the fsync itself — never in a
+                        # helper return or a caller merge an
+                        # interrupt can preempt (see
+                        # _record_denial_fsync_completion).
+                        # The retry loop re-runs this
+                        # recording when an interrupt
+                        # preempts it, and the shared box
+                        # above carries the completion fact
+                        # even when every retry then fails.
+                        cls._record_denial_fsync_completion(
+                            sink, box)
                         # A completed fsync is the one event
                         # that resolves ambiguity: it proves
                         # the directory state durable, so any
@@ -1600,6 +1631,15 @@ class NativeSupervisor:
                                 "denial_unknown_dirs",
                                 set()).add(dir_identity)
                             sink["denial_unknown"] = True
+                    if box.get("durable"):
+                        # A fsync completed but its shared
+                        # recording was preempted and every
+                        # confirming retry then failed: the
+                        # box still proves completion, so
+                        # record the denial proof now,
+                        # before the interrupt propagates.
+                        cls._record_denial_fsync_completion(
+                            sink, box)
                     raise interrupt
             finally:
                 os.close(dir_fd)
@@ -1959,6 +1999,106 @@ class NativeSupervisor:
         return bool(sink.get("grant_overwrite_landed")) \
             or cls._GRANT_AVENUES <= sink.get(
                 "grant_avenues", set())
+
+    @classmethod
+    def _record_denial_fsync_completion(cls, sink, box):
+        """Record a completed denial fsync in shared state.
+
+        Called from _fsync_dir at the fsync itself, on
+        every completing attempt and once more before an
+        interrupt propagates when the box proves a
+        completion its recording was preempted from. The
+        proof is recorded only when this fsync covered
+        denial: a denial mutation landed in this box
+        (the fsync is that mutation's own, running
+        synchronously after its landing, so the state
+        it persisted denies), or the caller verified
+        visible denial before this fsync and flagged
+        the box ``denial_confirmed_visible`` (the
+        confirming fsyncs). A fsync covering neither —
+        a grant fsync, or a confirming fsync over a
+        state no denial mutation landed in — proves
+        nothing about denial and records nothing: the
+        fallback classification by re-read governs it.
+
+        The recording is one update: denial durable,
+        the covered mutations and generation, and the
+        grant proofs the persisted denial supersedes
+        swap in together, so no interrupt point exists
+        between "fsync completed" and "proof recorded"
+        inside the recording itself. A later grant
+        fsync completing over a verified trio
+        supersedes this proof (see _denial_fsync_proven);
+        a grant rewrite merely landing visibly does
+        not — replay follows this fsync until a grant
+        fsync completes.
+        """
+        if sink is None or box is None:
+            return
+        if sink.get("grant_fsync_box") is box:
+            return
+        covered = sorted(
+            f"{op}:{name}"
+            for (op, name, _attempt), state
+            in box.get("mutations", {}).items()
+            if state == "landed")
+        if not covered and not box.get(
+                "denial_confirmed_visible"):
+            return
+        sink.update({
+            "denial_landed": True,
+            "denial_fsync_completed": True,
+            "denial_fsync_generation": sink.get(
+                "generation"),
+            "denial_fsync_covered": covered
+            or ["confirmed_visible"],
+            "denial_fsync_box": box,
+            "denial_durable": True,
+            "denial_classification_pending": False,
+            "grant_overwrite_verified": False,
+            "grant_avenues": set(),
+            "grant_overwrite_landed": False,
+            "grant_fsync_completed": False,
+            "grant_fsync_box": {},
+        })
+
+    @classmethod
+    def _denial_fsync_proven(cls, sink):
+        """Whether shared state proves a denial fsync completed.
+
+        True when a denial fsync completed over landed
+        denial (see _record_denial_fsync_completion)
+        and no grant fsync has since completed over a
+        verified trio to supersede it. The proof is
+        consulted independently of any helper return
+        or caller merge: the recorded fields, and —
+        when an interrupt preempted even the recording
+        — the shared denial fsync box itself, whose
+        ``durable`` was set on the fsync's own line.
+        A completed grant fsync supersedes: its box
+        is shared into the outcome before it runs and
+        cleared by every denial landing, so a durable
+        grant box (or the recorded grant completion,
+        likewise cleared by denial landings and by
+        the denial recording itself) proves the grant
+        fsync completed after the last denial landing
+        this proof could cover.
+        """
+        if sink is None:
+            return False
+        grant_box = sink.get("grant_fsync_box") or {}
+        if sink.get("grant_fsync_completed") \
+                or grant_box.get("durable"):
+            return False
+        if sink.get("denial_durable"):
+            return True
+        if sink.get("denial_fsync_completed") \
+                and sink.get("denial_fsync_covered"):
+            return True
+        box = sink.get("denial_fsync_box") or {}
+        return bool(box.get("durable") and (
+            cls._box_landed(box)
+            or box.get("denial_confirmed_visible")))
 
     @classmethod
     def _active_ambiguity_sink(cls):
@@ -2662,7 +2802,8 @@ class NativeSupervisor:
         the denial unproven, exactly like a reported
         fsync failure.
         """
-        box = {"landed": False, "durable": False}
+        box = {"landed": False, "durable": False,
+               "denial_confirmed_visible": True}
         type(self)._durability_box_local.box = box
         try:
             self._fsync_dir(self._state_path.parent)
@@ -2913,6 +3054,22 @@ class NativeSupervisor:
             # loops finished: an exit before any avenue's
             # write was attempted never reports the
             # rollback as completed.
+            # A completed denial fsync recorded its
+            # proof in the decision's shared outcome at
+            # the fsync itself, independent of the
+            # per-avenue merges above: an interrupt
+            # preempting a merge (or a guard assignment
+            # after an interrupted helper return) loses
+            # the local fold, never the proof. Fold the
+            # shared proof back into the restore outcome
+            # here; the decision consults the shared
+            # outcome directly as well, so an interrupt
+            # preempting even this fold cannot lose it.
+            sink = type(self)._active_ambiguity_sink()
+            if sink is not None and type(self) \
+                    ._denial_fsync_proven(sink):
+                restored = True
+                durable_denial = True
             if restore_box is not None:
                 restore_box.update({
                     "restored": restored,
@@ -3381,8 +3538,21 @@ class NativeSupervisor:
             # state, and a retry after an interrupt
             # re-runs it instead of standing on the seal.
             if outcome_box is not None:
+                # Never erase an earlier denial fsync's
+                # proof: a rollback fsync that completed
+                # recorded it in shared state at the
+                # fsync itself, and this fallback's
+                # fsyncs failing afterwards cannot
+                # unpersist the denial that fsync made
+                # durable. Only a grant fsync completing
+                # over a verified trio supersedes it
+                # (see _denial_fsync_proven).
                 outcome_box["denial_fsync_completed"] = bool(
-                    denial_box["durable"])
+                    denial_box["durable"]
+                    or outcome_box.get(
+                        "denial_fsync_completed")
+                    or type(self)._denial_fsync_proven(
+                        outcome_box))
                 if denial_box["durable"] and landed:
                     outcome_box["denial_durable"] = True
                 elif denial_box["durable"] \
@@ -3391,6 +3561,19 @@ class NativeSupervisor:
                         "denial_classification_pending"] = True
                 if denial_box.get("unknown"):
                     outcome_box["denial_unknown"] = True
+                if type(self)._denial_fsync_proven(
+                        outcome_box):
+                    # A completed denial fsync (this
+                    # fallback's own, or an earlier
+                    # rollback fsync whose proof survives
+                    # only in shared state) persisted
+                    # denial and no grant fsync has
+                    # superseded it: record the durable
+                    # denial the classification below
+                    # must respect. A later grant fsync
+                    # completing over a verified trio
+                    # clears it again.
+                    outcome_box["denial_durable"] = True
         denial_ambiguous = bool(denial_box.get("unknown")) \
             or denial_unknown
         # Verification, with bounded retries for transient
@@ -3692,13 +3875,16 @@ class NativeSupervisor:
             generation, attempt, target_state, target_detail,
             outcome_box)
 
-    @staticmethod
-    def _classification_unresolved(outcome_box):
+    @classmethod
+    def _classification_unresolved(cls, outcome_box):
         """True while durable-state classification is open.
 
         A pending classification (a completed fsync over
         an outstanding denial whose re-read classification
-        was interrupted) or a proven durable denial both
+        was interrupted), a proven durable denial, or a
+        completed denial fsync proven from shared state
+        (recorded at the fsync itself, so no interrupt
+        at a return or merge boundary can lose it) all
         block recording a commit: the durable state may
         deny, and committed=True must never coexist with
         either flag. An uncertain grant mutation is
@@ -3712,7 +3898,8 @@ class NativeSupervisor:
         """
         return bool(outcome_box and (
             outcome_box.get("denial_classification_pending")
-            or outcome_box.get("denial_durable")))
+            or outcome_box.get("denial_durable")
+            or cls._denial_fsync_proven(outcome_box)))
 
     @classmethod
     def _commit_recorded(cls, outcome_box):
@@ -3773,7 +3960,15 @@ class NativeSupervisor:
                 denial_unknown=bool(
                     outcome_box.get("denial_unknown")))
         if outcome_box is not None \
-                and outcome_box.get("denial_durable"):
+                and (outcome_box.get("denial_durable")
+                     or type(self)._denial_fsync_proven(
+                         outcome_box)):
+            # A completed denial fsync proven from
+            # shared state refuses recording exactly
+            # like the recorded durable flag: the
+            # fsync persisted denial, and no grant
+            # fsync completing over a verified trio
+            # has superseded it.
             self._reassert_denial_visibly(generation, attempt)
             self._state = "quarantined"
             self._detail = ("operator reset could not durably clear "
@@ -4033,6 +4228,7 @@ class NativeSupervisor:
                         # completed fsync and its record.
                         sink["grant_fsync_completed"] = True
                         sink["denial_durable"] = False
+                        sink["denial_fsync_completed"] = False
                         sink[
                             "denial_classification_pending"] = False
                     type(self)._durability_box_local.box = None
@@ -4048,8 +4244,13 @@ class NativeSupervisor:
                 # completed fsync now proves that denial
                 # durable, and the caller raises over it
                 # consistently; an uncompleted one retries
-                # the mutations.
-                box = {"landed": False, "durable": False}
+                # the mutations. The re-read just verified
+                # visible denial, so the box carries that
+                # confirmation into the fsync: its
+                # completion records durable denial in
+                # shared state at the fsync itself.
+                box = {"landed": False, "durable": False,
+                       "denial_confirmed_visible": True}
                 type(self)._durability_box_local.box = box
                 try:
                     self._fsync_dir(self._state_path.parent)
@@ -4223,6 +4424,8 @@ class NativeSupervisor:
                         outcome_box["grant_fsync_completed"] = True
                         outcome_box["denial_durable"] = False
                         outcome_box[
+                            "denial_fsync_completed"] = False
+                        outcome_box[
                             "denial_classification_pending"] = False
                     type(self)._durability_box_local.box = None
                 # Without a completed fsync, the commit may
@@ -4284,8 +4487,14 @@ class NativeSupervisor:
                 # proves nothing and retries, exactly like a
                 # reported fsync failure, while an interrupt
                 # at or after completion proves durable denial
-                # like a clean return.
-                box = {"landed": False, "durable": False}
+                # like a clean return. The re-read just
+                # verified visible denial, so the box carries
+                # that confirmation into the fsync: its
+                # completion records durable denial in shared
+                # state at the fsync itself, before the
+                # outcome assignments below can be preempted.
+                box = {"landed": False, "durable": False,
+                       "denial_confirmed_visible": True}
                 type(self)._durability_box_local.box = box
                 try:
                     self._fsync_dir(self._state_path.parent)
@@ -4478,6 +4687,8 @@ class NativeSupervisor:
                         outcome_box["grant_fsync_completed"] = True
                         outcome_box["denial_durable"] = False
                         outcome_box[
+                            "denial_fsync_completed"] = False
+                        outcome_box[
                             "denial_classification_pending"] = False
                         self._generation = generation
                         self._attempt = attempt
@@ -4528,6 +4739,7 @@ class NativeSupervisor:
         outcome_box.setdefault("grant_avenues", set())
         outcome_box.setdefault("grant_overwrite_landed", False)
         outcome_box.setdefault("grant_fsync_completed", False)
+        outcome_box.setdefault("denial_fsync_completed", False)
         outcome_box.setdefault("grant_mutation_uncertain", False)
         outcome_box["denial_unknown"] = bool(
             outcome_box.get("denial_unknown")
@@ -4572,6 +4784,18 @@ class NativeSupervisor:
         except BaseException:
             _restored = restore_box["restored"]
             durable_denial = restore_box["durable_denial"]
+        # A completed rollback fsync recorded its
+        # proof in this shared outcome at the fsync
+        # itself, so the decision consults it
+        # directly: an interrupt preempting the
+        # restore caller's tuple merge, its guard
+        # assignment, or its outcome fold loses only
+        # the local fold, never the proof. The
+        # caller merge remains as belt-and-braces;
+        # the decision never depends on it.
+        if type(self)._denial_fsync_proven(outcome_box):
+            durable_denial = True
+            outcome_box["denial_durable"] = True
         if restore_box["denial_unknown"]:
             # Fold restore's ambiguity into shared state:
             # retries of this decision re-read it from the

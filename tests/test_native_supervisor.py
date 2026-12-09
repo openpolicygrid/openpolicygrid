@@ -6063,6 +6063,406 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(supervisor.status()["state"], "idle")
         self.clean_run(supervisor)
 
+    def test_completed_rollback_fsync_survives_merge_interrupts(self):
+        # Sol r26 defect: the marker rollback fsync
+        # completes (denial is the durable state), later
+        # denial mutations are rejected, the grant rewrite
+        # lands visibly, and every later directory fsync
+        # fails EIO. The helper's durability proof reaches
+        # the reset decision only through the caller's
+        # tuple merge, so an interrupt at the merge, at
+        # the caller's guard assignment after an
+        # interrupted helper return, or at the helper's
+        # recovery fold plus the guard assignment loses
+        # the completed fsync: the decision commits and
+        # live claims grant while reboot replay of the
+        # last durable snapshot quarantines. The completed
+        # denial fsync must be on record independently of
+        # the helper's return and the caller's merge, so
+        # every interrupt point fails closed: reset
+        # raises, live claims deny, and replay denies.
+        import linecache
+        import stat
+        import sys
+        from pathlib import Path
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        real_fsync = os.fsync
+        real_read_text = Path.read_text
+        real_write = NativeSupervisor._write_json_atomic
+        real_box_landed = NativeSupervisor._box_landed.__func__
+
+        for case in ("merge", "guard_line", "fold_then_guard"):
+            with self.subTest(case=case):
+                restarted = self._corrupt_init_with_idle_state()
+                real_unlink_record = restarted._unlink_record
+                real_avenue = restarted._rollback_write_avenue
+                durable = {"snapshot": self._durable_snapshot(
+                    record_paths)}
+                syncs = {"count": 0}
+                fired = {"verification": False, "marker_fsync": False,
+                         "merge": False, "helper": False,
+                         "write_interrupt": False, "box_fold": False,
+                         "outer_fold": False, "guard": False}
+
+                def injected_fsync(fd):
+                    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                        return real_fsync(fd)
+                    syncs["count"] += 1
+                    if syncs["count"] > 8:
+                        raise OSError(
+                            "directory fsync EIO (injected)")
+                    result = real_fsync(fd)
+                    durable["snapshot"] = self._durable_snapshot(
+                        record_paths)
+                    if syncs["count"] == 8:
+                        fired["marker_fsync"] = True
+                    return result
+
+                def interrupt_verification_read(path, *args,
+                                                **kwargs):
+                    if syncs["count"] >= 7 \
+                            and str(path) == self.state_path \
+                            and not fired["verification"]:
+                        fired["verification"] = True
+                        raise KeyboardInterrupt
+                    return real_read_text(path, *args, **kwargs)
+
+                def denial_write_rejected(path, payload):
+                    side = getattr(
+                        NativeSupervisor._mutation_side_local,
+                        "side", None)
+                    if fired["marker_fsync"] and side == "denial":
+                        raise OSError(
+                            "denial mutation rejected (injected)")
+                    return real_write(path, payload)
+
+                def denial_unlink_rejected(path):
+                    side = getattr(
+                        NativeSupervisor._mutation_side_local,
+                        "side", None)
+                    if fired["marker_fsync"] and side == "denial":
+                        raise OSError(
+                            "denial unlink rejected (injected)")
+                    return real_unlink_record(path)
+
+                def avenue_return_interrupted(path, write):
+                    result = real_avenue(path, write)
+                    if not fired["helper"]:
+                        fired["helper"] = True
+                        raise KeyboardInterrupt(
+                            "interrupt at helper return (injected)")
+                    return result
+
+                real_marker_write = \
+                    restarted._write_quarantine_marker
+
+                def marker_write_then_interrupt(*args, **kwargs):
+                    result = real_marker_write(*args, **kwargs)
+                    if syncs["count"] >= 7 \
+                            and not fired["write_interrupt"]:
+                        fired["write_interrupt"] = True
+                        raise KeyboardInterrupt(
+                            "interrupt after marker fsync "
+                            "(injected)")
+                    return result
+
+                def box_landed_interrupted(cls, box):
+                    if fired["write_interrupt"] \
+                            and not fired["box_fold"]:
+                        fired["box_fold"] = True
+                        raise KeyboardInterrupt(
+                            "interrupt at recovery fold (injected)")
+                    return real_box_landed(cls, box)
+
+                def tracer(frame, event, arg):
+                    name = frame.f_code.co_name
+                    if name not in ("_restore_quarantine_visibility",
+                                    "_rollback_write_avenue"):
+                        return None
+                    if event == "line":
+                        text = linecache.getline(
+                            frame.f_code.co_filename,
+                            frame.f_lineno).strip()
+                        if case == "merge" \
+                                and name == \
+                                "_restore_quarantine_visibility" \
+                                and text.startswith(
+                                    "restored, durable_denial,") \
+                                and fired["marker_fsync"] \
+                                and not fired["merge"]:
+                            fired["merge"] = True
+                            raise KeyboardInterrupt(
+                                "interrupt at tuple merge "
+                                "(injected)")
+                        if case == "fold_then_guard" \
+                                and name == "_rollback_write_avenue" \
+                                and text == 'if box.get("durable"):' \
+                                and fired["box_fold"] \
+                                and not fired["outer_fold"]:
+                            fired["outer_fold"] = True
+                            raise KeyboardInterrupt(
+                                "interrupt at outer fold "
+                                "(injected)")
+                        if case in ("guard_line", "fold_then_guard") \
+                                and name == \
+                                "_restore_quarantine_visibility" \
+                                and text == "denial_unknown = True" \
+                                and (fired["helper"]
+                                     or fired["outer_fold"]) \
+                                and not fired["guard"]:
+                            fired["guard"] = True
+                            raise KeyboardInterrupt(
+                                "interrupt at guard assignment "
+                                "(injected)")
+                    return tracer
+
+                class RearmingBoxLocal:
+                    # Raising inside a trace function disables
+                    # tracing, so after the outer-fold interrupt
+                    # the avenue's finally (box cleared here)
+                    # re-arms tracing on the live frames before
+                    # the caller's guard line executes.
+                    def __init__(self):
+                        self._box = None
+
+                    @property
+                    def box(self):
+                        return self._box
+
+                    @box.setter
+                    def box(self, value):
+                        self._box = value
+                        if value is None and fired["outer_fold"] \
+                                and not fired["guard"]:
+                            frame = sys._getframe(1)
+                            while frame is not None:
+                                if frame.f_code.co_name in (
+                                        "_restore_quarantine_"
+                                        "visibility",
+                                        "_rollback_write_avenue"):
+                                    frame.f_trace = tracer
+                                frame = frame.f_back
+                            sys.settrace(tracer)
+
+                real_decide = restarted._decide_reset_failure_inner
+                decision_seen = {}
+
+                def decide_spy(outcome_box):
+                    result = real_decide(outcome_box)
+                    decision_seen["result"] = result
+                    decision_seen["box"] = {
+                        k: v for k, v in outcome_box.items()
+                        if k != "denial_unknown_dirs"}
+                    return result
+
+                patches = [
+                    mock.patch.object(
+                        restarted, "_decide_reset_failure_inner",
+                        decide_spy),
+                    mock.patch("os.fsync", injected_fsync),
+                    mock.patch.object(
+                        Path, "read_text",
+                        interrupt_verification_read),
+                    mock.patch.object(
+                        NativeSupervisor, "_write_json_atomic",
+                        staticmethod(denial_write_rejected)),
+                    mock.patch.object(
+                        restarted, "_unlink_record",
+                        denial_unlink_rejected),
+                ]
+                if case == "guard_line":
+                    patches.append(mock.patch.object(
+                        restarted, "_rollback_write_avenue",
+                        avenue_return_interrupted))
+                if case == "fold_then_guard":
+                    patches.append(mock.patch.object(
+                        restarted, "_write_quarantine_marker",
+                        marker_write_then_interrupt))
+                    patches.append(mock.patch.object(
+                        NativeSupervisor, "_box_landed",
+                        classmethod(box_landed_interrupted)))
+                    patches.append(mock.patch.object(
+                        NativeSupervisor, "_durability_box_local",
+                        RearmingBoxLocal()))
+                for patcher in patches:
+                    patcher.start()
+                try:
+                    sys.settrace(tracer)
+                    try:
+                        with self.assertRaises(KeyboardInterrupt):
+                            restarted.operator_reset(
+                                "init marker corrupt; reinspected")
+                    finally:
+                        sys.settrace(None)
+                finally:
+                    for patcher in reversed(patches):
+                        patcher.stop()
+                self.assertTrue(fired["verification"])
+                self.assertTrue(fired["marker_fsync"])
+                if case == "merge":
+                    self.assertTrue(fired["merge"])
+                elif case == "guard_line":
+                    self.assertTrue(fired["helper"])
+                    self.assertTrue(fired["guard"])
+                else:
+                    self.assertTrue(fired["write_interrupt"])
+                    self.assertTrue(fired["box_fold"])
+                    self.assertTrue(fired["outer_fold"])
+                    self.assertTrue(fired["guard"])
+                fresh = self.supervisor()
+                self.assertEqual(fresh.status()["state"],
+                                 "quarantined")
+                with self.assertRaises(QuarantinedError):
+                    fresh.acquire_lease(horizon_ticks=4)
+                self.assertFalse(self._replay_grants(
+                    durable["snapshot"], record_paths))
+                fresh.operator_reset(
+                    "interrupt investigated; reinspected")
+                self.clean_run(fresh)
+
+    def test_denial_fsync_proof_superseded_only_by_grant_fsync(self):
+        # Controls for the shared denial-fsync proof
+        # (Sol r26 fix): a completed denial fsync
+        # governs the fallback decision until a grant
+        # fsync completes over a verified trio. With
+        # the grant fsync completing, the commit stands
+        # and replay grants; with every later fsync
+        # failing EIO, the denial stands even though
+        # the grant rewrite landed visibly and the
+        # proof survives only in the shared fsync box
+        # (its recording preempted) — replay of the
+        # last durable snapshot denies, and live
+        # claims must agree.
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        for case in ("grant_supersedes", "denial_stands"):
+            with self.subTest(case=case):
+                supervisor = self.supervisor()
+                self.clean_run(supervisor)
+                attempt = "a" * 32
+                # Denial persisted durably: marker write
+                # plus its directory fsync complete.
+                supervisor._write_quarantine_marker(
+                    "operator reset could not durably clear "
+                    "quarantine evidence; world remains "
+                    "quarantined",
+                    generation=1, attempt=attempt)
+                durable = {"snapshot": self._durable_snapshot(
+                    record_paths)}
+                # Grant rewrite lands visibly, fsyncs
+                # deferred: replay still follows the
+                # denial fsync until a grant fsync
+                # completes.
+                deferred = NativeSupervisor._dir_fsync_deferred
+                deferred.depth = getattr(deferred, "depth", 0) + 1
+                try:
+                    supervisor._write_init_marker(
+                        1, attempt=attempt)
+                    supervisor._write_state_record(
+                        "idle", "", generation=1, attempt=attempt)
+                    supervisor._write_commit_record(
+                        1, attempt=attempt, sealed=True)
+                    os.unlink(self.quarantine_marker_path)
+                finally:
+                    deferred.depth -= 1
+                outcome = {
+                    "state": "landed", "generation": 1,
+                    "attempt": attempt, "committed_generation": 0,
+                    "committed_attempt": supervisor._attempt,
+                    "target_state": "idle", "target_detail": "",
+                    "denial_landed": True, "denial_unknown": False,
+                    "denial_unknown_dirs": set(),
+                    "denial_classification_pending": False,
+                    "grant_avenues": {"init", "state", "commit",
+                                      "marker_absent"},
+                    "grant_overwrite_landed": True,
+                    "grant_overwrite_verified": False,
+                    "grant_fsync_completed": False,
+                    "grant_fsync_box": {},
+                    "committed": False}
+                if case == "grant_supersedes":
+                    outcome.update({
+                        "denial_fsync_completed": True,
+                        "denial_fsync_generation": 1,
+                        "denial_fsync_covered": [
+                            "write:quarantine"],
+                        "denial_durable": True})
+                else:
+                    # Recording preempted: only the shared
+                    # fsync box carries the completion.
+                    outcome.update({
+                        "denial_fsync_completed": False,
+                        "denial_durable": False,
+                        "denial_fsync_box": {
+                            "durable": True,
+                            "mutations": {
+                                ("write", "quarantine",
+                                 attempt): "landed"}}})
+
+                def tracking_fsync(parent):
+                    result = real_fsync_dir(parent)
+                    durable["snapshot"] = self._durable_snapshot(
+                        record_paths)
+                    return result
+
+                def eio_fsync(parent):
+                    raise SupervisorError(
+                        "directory fsync EIO (injected)")
+
+                def grant_only_fsync(parent):
+                    # Fallback denial fsyncs fail EIO; only
+                    # the grant fsync over the verified
+                    # trio (its box shared into the
+                    # outcome before it runs) completes.
+                    if outcome.get("grant_fsync_box") is \
+                            NativeSupervisor \
+                            ._active_durability_box() \
+                            and outcome.get("grant_fsync_box"):
+                        return tracking_fsync(parent)
+                    return eio_fsync(parent)
+
+                sink_local = NativeSupervisor._ambiguity_sink_local
+                sink_local.box = outcome
+                try:
+                    with mock.patch.object(
+                            NativeSupervisor, "_fsync_dir",
+                            staticmethod(
+                                grant_only_fsync
+                                if case == "grant_supersedes"
+                                else eio_fsync)):
+                        result = supervisor \
+                            ._fail_closed_after_unproven_commit(
+                                1, attempt, "idle", "", outcome)
+                finally:
+                    sink_local.box = None
+                fresh = self.supervisor()
+                if case == "grant_supersedes":
+                    self.assertTrue(result)
+                    self.assertTrue(outcome["committed"])
+                    self.assertFalse(outcome["denial_durable"])
+                    self.assertEqual(
+                        fresh.status()["state"], "idle")
+                    self.assertTrue(self._replay_grants(
+                        durable["snapshot"], record_paths))
+                    self.clean_run(fresh)
+                else:
+                    self.assertFalse(result)
+                    self.assertFalse(outcome["committed"])
+                    self.assertTrue(outcome["denial_durable"])
+                    self.assertEqual(
+                        fresh.status()["state"], "quarantined")
+                    with self.assertRaises(QuarantinedError):
+                        fresh.acquire_lease(horizon_ticks=4)
+                    self.assertFalse(self._replay_grants(
+                        durable["snapshot"], record_paths))
+                    fresh.operator_reset(
+                        "fsync failure investigated; reinspected")
+                    self.clean_run(fresh)
+
     def _grant_proven_by_landings_outcome(self, supervisor):
         # Records for Sol r19's probes, on a real
         # supervisor: the attempt trio (init, idle state,

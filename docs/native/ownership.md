@@ -696,7 +696,28 @@ Transitions to quarantine:
   any stale denial flag in the same step, so an
   interrupt between the completed fsync and the
   commit recording cannot report failure over the
-  durable grant trio. An unreadable
+  durable grant trio. A denial fsync's completion
+  is recorded the same way, symmetrically: when a
+  directory fsync completes over denial — a denial
+  mutation landed in its durability box, or the
+  caller verified visible denial before a confirming
+  fsync — the shared outcome records the completed
+  denial fsync, the mutations it covered, and
+  durable denial at the fsync itself, before any
+  helper return or caller merge. The reset decision
+  and the fail-closed fallback consult that shared
+  proof directly, so an interrupt preempting the
+  rollback caller's tuple merge, its guard
+  assignment after an interrupted helper return, or
+  the helper's recovery fold cannot lose a
+  completed rollback fsync: the durable denial
+  governs unless a later grant fsync completes over
+  a verified trio and supersedes it. A grant
+  rewrite merely landing visibly after the denial
+  fsync does not supersede it, and a later fsync
+  failing never erases the recorded proof — replay
+  follows the completed denial fsync until a grant
+  fsync completes. An unreadable
   verification with attempt-wide denial outstanding fails
   closed the same way — the fsync may have persisted that
   denial, and no commit is recorded on a guess. The sync
