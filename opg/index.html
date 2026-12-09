@@ -470,6 +470,33 @@ function adjudicate(ep){
  // never receipt-tick arithmetic that could lower the reference.
  const bindsPredecessor=(s,confirmSeq,boundary,key,predStopSet,latestSeq)=>s.tick===null&&s.is503
   &&confirmSeq===Infinity&&!lossConfirmsFor(key,predStopSet,latestSeq)&&s.seq>boundary;
+ // The one tickless receipt a predecessor spend consumes: the
+ // earliest by receipt sequence (ties by request sequence)
+ // among unused tickless 503s requested past the predecessor's
+ // boundary. Every predecessor binding — confirmFor's spend,
+ // the candidate loop's bind, and the binds in advanceBefore
+ // and the final sweep — selects through this helper, so the
+ // receipt that satisfies the predecessor is always the
+ // earliest one delivered, never the earliest one requested:
+ // binding in request order would spend a late-delivered
+ // receipt on the predecessor and leave an early-delivered
+ // one to confirm the ending room at a receipt sequence
+ // before the predecessor was actually confirmed, letting a
+ // buffered candidate recover ahead of the ending room's
+ // true confirmation. `include` admits one already-used stop
+ // (confirmFor's ending stop, marked used by endRoom before
+ // confirmFor runs) into the pool.
+ const earliestTicklessReceipt=(boundary,include=null)=>{
+  let best=null;
+  for(const t of stops){
+   if(!t.is503||t.tick!==null||t.seq<=boundary)continue;
+   if(used.has(t.seq)&&t!==include)continue;
+   if(!best||(t.receiptSeq??Infinity)<(best.receiptSeq??Infinity)
+    ||((t.receiptSeq??Infinity)===(best.receiptSeq??Infinity)
+     &&t.seq<best.seq))best=t;
+  }
+  return best;
+ };
  // The 503 receipt confirming a room's stop: the ending stop's own
  // receipt when it is a 503, else a 503 issued for that room (at or
  // after its first snapshot) reporting the same final tick, else a
@@ -607,13 +634,7 @@ function adjudicate(ep){
    &&t.tick<finalReference&&t.seq<nextStartSeq)nextStartSeq=t.seq;
   let predSpent=null;
   if(predUnconfirmed){
-   for(const t of stops){
-    if(!t.is503||t.tick!==null||t.seq<=predBoundary)continue;
-    if(used.has(t.seq)&&t!==s)continue; // spent on an earlier room
-    if(!predSpent||(t.receiptSeq??Infinity)<(predSpent.receiptSeq??Infinity)
-     ||((t.receiptSeq??Infinity)===(predSpent.receiptSeq??Infinity)
-      &&t.seq<predSpent.seq))predSpent=t;
-   }
+   predSpent=earliestTicklessReceipt(predBoundary,s);
    if(predSpent)used.add(predSpent.seq);
   }
   let best=Infinity;
@@ -685,8 +706,20 @@ function adjudicate(ep){
   for(const s of [...stops].sort((a,b)=>a.seq-b.seq)){
    if(used.has(s.seq)||s.seq>=c.seq)continue;
    if(live){
-    if(bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq))
-     live.confirmSeq=s.receiptSeq??Infinity;
+    // Predecessor binding spends the earliest-delivered
+    // eligible receipt (see earliestTicklessReceipt), which
+    // may be a later request than this stop; this stop then
+    // faces a confirmed predecessor and is judged on its
+    // own merits below — ending the live room when it
+    // qualifies, else confirming the predecessor
+    // monotonically like any other non-ending receipt.
+    let bound=false;
+    if(bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq)){
+     const spent=earliestTicklessReceipt(live.predBoundary);
+     live.confirmSeq=spent.receiptSeq??Infinity;used.add(spent.seq);
+     bound=spent===s;
+    }
+    if(bound){}
     else if(qualifies(s,live.startTick,liveStartR,live.startSeq)
      &&!(s.loss&&s.roomStart!==live.startSeq))
      endRoom(s,s.tick??ticklessReference(live.startSeq,live.startTick,s.seq),live.startSeq,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq);
@@ -830,9 +863,20 @@ function adjudicate(ep){
      if(s.loss&&s.roomStart!==c.seq)continue;
      // A tickless 503 that binds to the still-unconfirmed
      // predecessor room confirms that room at its implied tick
-     // instead of ending this candidate's room.
+     // instead of ending this candidate's room. The spend
+     // consumes the earliest-delivered eligible receipt, not
+     // necessarily this stop: stops are scanned in request
+     // order, but receipts arrive in delivery order, so when
+     // a later request's receipt arrived first that receipt
+     // satisfies the predecessor and this stop — now facing a
+     // confirmed predecessor — ends this candidate's room,
+     // confirming it at the next receipt sequence instead of
+     // the earlier one the predecessor actually consumed.
      if(bindsPredecessor(s,RConfirmSeq,RBoundary,roomKey(),RStopSet,c.seq)){
-      RConfirmSeq=s.receiptSeq??Infinity;used.add(s.seq);continue;}
+      const spent=earliestTicklessReceipt(RBoundary);
+      RConfirmSeq=spent.receiptSeq??Infinity;used.add(spent.seq);
+      if(spent===s)continue;
+      end=s;break;}
      end=s;break;
     }
     if(end){
@@ -866,9 +910,18 @@ function adjudicate(ep){
  }
  for(const s of stops){
   if(used.has(s.seq))continue;
-  if(live&&bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq))
-   live.confirmSeq=s.receiptSeq??Infinity;
-  else if(live&&qualifies(s,live.startTick,liveStartR,live.startSeq)
+  // Same earliest-delivered predecessor spend as the
+  // candidate loop: when a later request's receipt arrived
+  // first, that receipt satisfies the predecessor and this
+  // stop is judged against the confirmed predecessor below.
+  let sweepBound=false;
+  if(live&&bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq)){
+   const spent=earliestTicklessReceipt(live.predBoundary);
+   live.confirmSeq=spent.receiptSeq??Infinity;used.add(spent.seq);
+   sweepBound=spent===s;
+  }
+  if(sweepBound){}
+  else if(live&&qualifies(s,live.startTick,live.startR,live.startSeq)
    &&!(s.loss&&s.roomStart!==live.startSeq))
    endRoom(s,s.tick??live.latestTick,live.startSeq,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq);
   else if(live){
