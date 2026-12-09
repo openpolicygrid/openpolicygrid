@@ -353,11 +353,12 @@ async function assertFreshRoomRecovery(script) {
   }
 
   // Termination evidence alone does not let a same-room continuation snapshot
-  // resurrect the page; a stop response confirms the old room is gone, and
-  // the next live snapshot is a fresh room.
+  // resurrect the page. Even after a 503 confirms the stop, an equal or
+  // continuing tick cannot distinguish a fresh room from the ended one, so
+  // the latch holds; only a tick restart recovers without a reload.
   {
     const {roomElements, advance} = await runRoomScenario(script,
-      [live(5), {status: 200, body: ended('graceful_stop').body}, live(6), stopped, live(7)]);
+      [live(5), {status: 200, body: ended('graceful_stop').body}, live(6), stopped, live(7), live(2)]);
     await advance();
     assert.equal(roomElements.status.textContent, clean);
     await advance(); // tick 6 continuation claim: latch holds
@@ -365,7 +366,67 @@ async function assertFreshRoomRecovery(script) {
     assert.ok(rolesDisabled(roomElements));
     await advance(); // 503 confirms the stop; evidence still shown
     assert.equal(roomElements.status.textContent, clean);
-    await advance(); // live snapshot after confirmed stop: fresh room
+    await advance(); // tick 7 is beyond the ended room's last tick: ambiguous, latch holds
+    assert.equal(roomElements.status.textContent, clean);
+    assert.ok(rolesDisabled(roomElements));
+    await advance(); // tick restart below the ended tick: fresh room
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // Evidence end without stop confirmation: a regressed tick alone does not
+  // clear the latch (5 -> end(5) -> 4).
+  {
+    const {roomElements, advance} = await runRoomScenario(script,
+      [live(5), {status: 200, body: ended('graceful_stop').body}, live(4), stopped, live(4)]);
+    await advance();
+    assert.equal(roomElements.status.textContent, clean);
+    await advance(); // tick 4 before any 503 or loss: latch holds
+    assert.equal(roomElements.status.textContent, clean);
+    assert.ok(rolesDisabled(roomElements));
+    await advance(); // 503 confirms the stop
+    assert.equal(roomElements.status.textContent, clean);
+    await advance(); // same tick 4 now proves a restart
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // Staging end at tick 0: a tick-0 snapshot does not revive the staging
+  // room before stop confirmation (0 -> end(0) -> 0).
+  {
+    const stagingEnd = {status: 200, body: {termination: {termination_schema: 1,
+      kind: 'opg_paired_trial_termination', stage: 'staging', last_tick: 0,
+      trace_sha256: 'a'.repeat(64), reason: 'graceful_stop'}}};
+    const {roomElements, advance} = await runRoomScenario(script,
+      [live(0), stagingEnd, live(0), stopped, live(0)]);
+    await advance();
+    assert.equal(roomElements.status.textContent,
+      'Ended · Room stopped cleanly before the trial started.');
+    assert.ok(rolesDisabled(roomElements));
+    await advance(); // tick 0 before confirmation: latch holds
+    assert.equal(roomElements.status.textContent,
+      'Ended · Room stopped cleanly before the trial started.');
+    assert.ok(rolesDisabled(roomElements));
+    await advance(); // 503 confirms the stop
+    await advance(); // fresh staging room at tick 0 recovers
+    assert.equal(roomElements.status.textContent, waiting0);
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // Listener loss after the latch permits recovery only on a tick restart;
+  // a continuation snapshot after a transient failure holds the latch.
+  {
+    const {roomElements, advance} = await runRoomScenario(script,
+      [live(5), {status: 200, body: ended('graceful_stop').body}, {throw: true}, live(6), live(2)]);
+    await advance();
+    assert.equal(roomElements.status.textContent, clean);
+    await advance(); // listener loss: evidence survives
+    assert.equal(roomElements.status.textContent, clean);
+    assert.ok(rolesDisabled(roomElements));
+    await advance(); // continuation tick after transient failure: latch holds
+    assert.equal(roomElements.status.textContent, clean);
+    assert.ok(rolesDisabled(roomElements));
+    await advance(); // tick restart after loss: fresh room
     assert.match(roomElements.status.textContent, /^Live/);
     assert.ok(rolesEnabled(roomElements));
   }
@@ -387,6 +448,101 @@ async function assertFreshRoomRecovery(script) {
   }
 }
 
+async function assertLatchRaces(script) {
+  // Concurrent paths: a snapshot response selected before the room stopped
+  // can be delivered after another poll reports 503. Pre-end responses must
+  // never clear the latch or re-enable roles.
+  const worldAt = tick => ({tick, actors: [], road: {crossing_x: 0, half_width: 4, crossing_half_width: 1.6}});
+  const stopped = 'Ended · Room stopped. Trial outcome unconfirmed.';
+  const rolesEnabled = room => room.car.disabled === false && room.walker.disabled === false;
+  const rolesDisabled = room => room.car.disabled === true && room.walker.disabled === true;
+  const makeRoom = fetchImpl => {
+    const roomElements = Object.fromEntries(Object.entries(elements).map(([id, element]) => [id, {...element}]));
+    const roomDocument = {...document, getElementById: id => roomElements[id],
+      querySelector: selector => roomElements[selector.slice(1)],
+      querySelectorAll: () => Object.values(touch).map(button => makeButton(button.dataset.key)),
+    };
+    let tickRoom, slotRoom, clock = 0;
+    const ctx = vm.createContext({
+      ...context, document: roomDocument, performance: {now: () => clock}, TypeError,
+      addEventListener() {},
+      setInterval(fn, ms) {if (ms === 50) tickRoom = fn; else if (ms === 1000) slotRoom = fn;},
+      fetch: fetchImpl,
+    });
+    vm.runInContext(script, ctx);
+    return {ctx, roomElements,
+      tick: () => {clock += 100; return tickRoom();},
+      slots: () => slotRoom()};
+  };
+
+  // Delayed /world: the tick-5 snapshot resolves after /status reported 503.
+  {
+    let worldCalls = 0, resolveWorld, stopped503 = false;
+    const {roomElements, tick, slots} = makeRoom(async path => {
+      if (path === '/status') return stopped503
+        ? {ok: false, status: 503, json: async () => ({state: 'stopped'})}
+        : {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      if (worldCalls === 1) return {ok: true, status: 200, json: async () => worldAt(5)};
+      if (worldCalls === 2) return new Promise(resolve => {
+        resolveWorld = () => resolve({ok: true, status: 200, json: async () => worldAt(5)});
+      });
+      return {ok: true, status: 200, json: async () => worldAt(0)};
+    });
+    await sleep(0);
+    assert.match(roomElements.status.textContent, /^Live/);
+    const pending = tick(); // /world request in flight, response held
+    stopped503 = true;
+    await slots(); // /status 503 sets the latch first
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    resolveWorld(); // pre-end snapshot arrives late
+    await pending;
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    await tick(); // post-latch snapshot at tick 0: fresh room recovers
+    assert.equal(roomElements.status.textContent, 'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // Delayed /observation with ego null: roles must stay disabled and the
+  // banner consistent while the latch holds.
+  {
+    let worldTick = 5, resolveObservation, stopped503 = false;
+    const {ctx, roomElements, tick, slots} = makeRoom(async path => {
+      if (path === '/status') return stopped503
+        ? {ok: false, status: 503, json: async () => ({state: 'stopped'})}
+        : {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+      if (path === '/observation') return new Promise(resolve => {
+        resolveObservation = () => resolve({ok: true, status: 200,
+          json: async () => ({tick: 4, ego: null, nearby: []})});
+      });
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      return {ok: true, status: 200, json: async () => worldAt(worldTick)};
+    });
+    await sleep(0);
+    assert.match(roomElements.status.textContent, /^Live/);
+    vm.runInContext("session={role:'car',token:'old',trialAt:0};syncButtons()", ctx);
+    const pending = tick(); // /observation in flight
+    stopped503 = true;
+    await slots(); // 503 sets the latch; session is dropped
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    resolveObservation(); // delayed ego-null observation arrives late
+    await pending;
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    await tick(); // spectator snapshot at the ended tick: ambiguous, holds
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    worldTick = 1;
+    await tick(); // tick restart after confirmed stop: fresh room
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+  }
+}
+
 (async () => {
   const html = await (await fetch(base)).text();
   for(const anchor of ['<button id="car">','<output id="status"','<div id="keys">','function draw(','async function tick(']){
@@ -397,6 +553,7 @@ async function assertFreshRoomRecovery(script) {
   await assertGeneratedPlayback();
   await assertEndedStates(script);
   await assertFreshRoomRecovery(script);
+  await assertLatchRaces(script);
   vm.runInContext(script, context);
   assert.match(html,/<button id="leave" aria-describedby="seat-release-help" disabled>Leave seat<\/button>/);
   assert.match(html,/<p id="seat-release-help">Once tick 1 has run in a strict trial, leaving your seat or switching roles interrupts the trial\. An interrupted trial is ineligible for comparison\.<\/p>/);

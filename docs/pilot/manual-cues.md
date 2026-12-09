@@ -64,7 +64,14 @@ said or did before receiving help.
   supplies that evidence to the page with scripted responses. After the
   room ends, start a fresh room at the same address and check that the
   page returns to Waiting or Live and the role buttons work again
-  without reloading.
+  without reloading once the new room's tick restarts below the ended
+  room's last tick. Snapshots carry no room identity, so a fresh room
+  already at or beyond the ended tick cannot be told apart from the
+  ended room; the page stays Ended and needs a reload in that case.
+  Record which case occurred. A snapshot response that was already in
+  flight when the room stopped must never revive the page: if the
+  status returns to Live or the role buttons re-enable after an Ended
+  status without a tick restart, record it as a failure.
 
 The default paired browser test uses a non-strict room. For the scripted strict
 exit check, start a fresh server with `--paired-start --strict-paired-continuity`
