@@ -162,7 +162,20 @@ said or did before receiving help.
   confirms that implied room, never the predecessor: a
   room ending at tick 6 followed by an implied stop at
   tick 8 and a tick-9 snapshot recovers on the receipt
-  requested after the tick-8 stop. Once
+  requested after the tick-8 stop. The same close applies
+  when the later room ran past the implied room only by
+  its corrected final tick, and it is the first later room
+  past the final tick that closes it, even when a room in
+  between recovered below it: implied rooms ending at
+  ticks 6 and 4 before a room ending at tick 3 with a
+  corrected final at tick 8 leave both implied rooms
+  closed at the tick-3 room's first snapshot, so its
+  receipt confirms it and the next snapshot recovers. A
+  receipt requested after the next room's first snapshot
+  belongs to that next room even when it was requested
+  before the room before it ended, and two receipts
+  requested after that snapshot end the two rooms in
+  delivery order, never request order. Once
   that implied room is confirmed — including by a loss whose
   record migrated with its boundary when a delayed report
   joined it, or by a loss contradicted by the recovery
