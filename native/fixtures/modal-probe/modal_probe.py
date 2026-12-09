@@ -659,7 +659,19 @@ def _launcher_ok(path, tree_root):
     text the shell never runs as commands — a multiline
     NOTE='...' assignment whose interior line looks like an
     exec invocation does not certify. An unterminated quote
-    or expansion at EOF fails the whole launcher closed."""
+    or expansion at EOF fails the whole launcher closed.
+
+    Fix round 16 (Sol r16 defects 1-3): comment detection
+    tracks word-start state, so an escaped space keeps the
+    following `#` inside the word (`NOTE=prefix\\ #'` opens
+    a quote, not a comment); a newline inside $() is a
+    command separator, not a space (`$(dirname` newline
+    `"$0")` runs dirname with no operand and does not
+    resolve, while a backslash-continued or operator-
+    continued substitution still does); and an unquoted
+    heredoc operator (`<<`, `<<-`, `<<<`) fails the whole
+    launcher closed — heredoc bodies are not modeled, and
+    body lines must never be scanned as commands."""
     import os
     import re
     import shutil
@@ -1162,6 +1174,26 @@ def _launcher_ok(path, tree_root):
             if brace_level:
                 index += 1
                 continue
+            if char == "\n":
+                # A newline separates commands (fix round 16,
+                # Sol r16 defect 2): inside $() the shell
+                # runs `dirname` and `"$0"` as two commands,
+                # so the substitution interior must split
+                # here instead of joining into one command.
+                # A newline right after a pipe or conditional
+                # operator is a continuation the shell
+                # ignores, not a separator.
+                if operators and operators[-1] in (
+                        "|", "&&", "||") \
+                        and not code[start:index].strip():
+                    index += 1
+                    start = index
+                    continue
+                segments.append(code[start:index])
+                operators.append(";")
+                index += 1
+                start = index
+                continue
             if char == ";":
                 segments.append(code[start:index])
                 operators.append(";")
@@ -1216,9 +1248,16 @@ def _launcher_ok(path, tree_root):
         # tree root. The spelling is returned; existence is
         # proven by walking it. `pwd -P` returns the
         # physical directory.
+        # The operand sits on cd's own line and a newline
+        # separates commands like `;` does (fix round 16,
+        # Sol r16 defect 2): `cd` newline `"$X" && pwd` runs
+        # cd with no operand, so it must not match, while
+        # `cd "$X"` newline `pwd` and `cd "$X" &&` newline
+        # `pwd` are the shell's cd-then-pwd.
         cd_match = re.match(
-            r"^\s*cd\s+(?:--\s+)?(.+?)\s*(?:&&|;)\s*pwd"
-            r"(?:\s+(-P|-L))?\s*$", inner, re.DOTALL)
+            r"^\s*cd[ \t]+(?:--[ \t]+)?([^\n]+?)[ \t]*"
+            r"(?:&&|;|\n)[ \t\n]*pwd"
+            r"(?:[ \t]+(-P|-L))?[ \t\n]*$", inner)
         if cd_match is not None:
             operand = _resolve_value(cd_match.group(1), resolved)
             if operand is None:
@@ -1242,7 +1281,16 @@ def _launcher_ok(path, tree_root):
             if cd_match.group(2) == "-P":
                 return logical_walked
             return logical
-        words = _words(inner)
+        # The dirname form is a single command (fix round
+        # 16, Sol r16 defect 2): a newline inside the
+        # substitution separates commands, so
+        # `dirname` newline `"$0"` is two commands and
+        # dirname runs with no operand.
+        commands = [segment for segment, _before, _after
+                    in _split_ops(inner) if segment.strip()]
+        if len(commands) != 1:
+            return None
+        words = _words(commands[0])
         if not words or words[0][0] != "dirname":
             return None
         operands = words[1:]
@@ -1469,11 +1517,15 @@ def _launcher_ok(path, tree_root):
             return False
 
     def _scan_line(text):
-        # (code, incomplete, quote, backtick_open): strip a
-        # trailing comment and report whether the text ends
-        # inside an open quote, $()/${} expansion, or
-        # backtick substitution (fix round 15, Sol r15
-        # defects 1-2). The scan mirrors _split_ops: quote
+        # (code, incomplete, quote, backtick_open, heredoc):
+        # strip a trailing comment and report whether the
+        # text ends inside an open quote, $()/${} expansion,
+        # or backtick substitution (fix round 15, Sol r15
+        # defects 1-2), and whether an unquoted heredoc
+        # operator appears (fix round 16, Sol r16 defect 3 —
+        # heredoc bodies are not modeled, so the launcher
+        # fails closed instead of scanning body lines as
+        # commands). The scan mirrors _split_ops: quote
         # state is restored when a command substitution
         # closes, a backslash escapes the next character
         # outside single quotes, and a `#` at the start of
@@ -1483,94 +1535,130 @@ def _launcher_ok(path, tree_root):
         # the value). A `#` inside an open quote is literal
         # text, and a quote character inside a comment
         # opens nothing.
+        #
+        # Word-start state is tracked, not inferred from
+        # the previous character (fix round 16, Sol r16
+        # defect 1): in `NOTE=prefix\ #'` the backslash
+        # makes the space part of the assignment word, so
+        # the `#` opens a quote; a previous-character check
+        # sees the space, strips the quote as a comment,
+        # and exposes the quoted body as a command.
         quote = None
         stack = []  # [paren level, quote to restore]
         brace_level = 0
+        word_start = True
         index = 0
         while index < len(text):
             char = text[index]
             if quote == "'":
                 if char == "'":
                     quote = None
+                    word_start = False
                 index += 1
                 continue
             if char == "\\":
+                word_start = False
                 index += 2
                 continue
             if quote == '"':
                 if char == '"':
                     quote = None
+                    word_start = False
                     index += 1
                     continue
                 if char == "`":
                     _inner, end = _backtick_span(text, index)
                     if end is None:
-                        return text, True, quote, True
+                        return text, True, quote, True, False
+                    word_start = False
                     index = end
                     continue
                 if char == "$" and index + 1 < len(text) \
                         and text[index + 1] == "(":
                     stack.append([1, '"'])
                     quote = None
+                    word_start = True
                     index += 2
                     continue
                 if char == "$" and index + 1 < len(text) \
                         and text[index + 1] == "{":
                     brace_level += 1
+                    word_start = False
                     index += 2
                     continue
                 if char == "}" and brace_level:
                     brace_level -= 1
+                    word_start = False
                 index += 1
                 continue
             if char == "'":
                 quote = "'"
+                word_start = False
                 index += 1
                 continue
             if char == '"':
                 quote = '"'
+                word_start = False
                 index += 1
                 continue
             if char == "`":
                 _inner, end = _backtick_span(text, index)
                 if end is None:
-                    return text, True, quote, True
+                    return text, True, quote, True, False
+                word_start = False
                 index = end
                 continue
             if char == "$" and index + 1 < len(text) \
                     and text[index + 1] == "(":
                 stack.append([1, None])
+                word_start = True
                 index += 2
                 continue
             if char == "$" and index + 1 < len(text) \
                     and text[index + 1] == "{":
                 brace_level += 1
+                word_start = False
                 index += 2
                 continue
             if char == "}" and brace_level:
                 brace_level -= 1
+                word_start = False
                 index += 1
                 continue
-            if char == "#" and (
-                    index == 0
-                    or text[index - 1] in " \t;&|(\n"):
+            if char == "<" and index + 1 < len(text) \
+                    and text[index + 1] == "<" \
+                    and not brace_level:
+                return text, True, quote, False, True
+            if char == "#" and word_start and not brace_level:
                 return (text[:index],
                         bool(stack) or brace_level > 0,
-                        None, False)
+                        None, False, False)
             if stack:
                 if char == "(":
                     stack[-1][0] += 1
+                    word_start = True
                 elif char == ")":
                     stack[-1][0] -= 1
                     if stack[-1][0] == 0:
                         quote = stack.pop()[1]
+                        word_start = False
+                    else:
+                        word_start = True
+                elif char in " \t\n;&|<>":
+                    word_start = True
+                else:
+                    word_start = False
                 index += 1
                 continue
+            if char in " \t\n;&|()<>":
+                word_start = True
+            else:
+                word_start = False
             index += 1
         return (text,
                 quote is not None or bool(stack)
                 or brace_level > 0,
-                quote, False)
+                quote, False, False)
 
     resolved = {}
 
@@ -1623,17 +1711,27 @@ def _launcher_ok(path, tree_root):
                 pending = None
             else:
                 tainted = line_tainted
-            code, incomplete, quote, backtick_open = \
-                _scan_line(text)
+            code, incomplete, quote, backtick_open, \
+                heredoc = _scan_line(text)
+            if heredoc:
+                return logical, True
             trailing = len(code) - len(code.rstrip("\\"))
-            if trailing % 2 == 1 and quote != "'":
+            if trailing % 2 == 1 and quote != "'" \
+                    and not backtick_open:
                 pending = code[:-1]
                 joiner = ""
                 continue
             if incomplete:
+                # The newline stays in the joined text (fix
+                # round 16, Sol r16 defect 2): inside $() it
+                # separates commands, and _split_ops splits
+                # there; joining with a space would merge
+                # `dirname` and `"$0"` into one command the
+                # shell never runs. A backslash before the
+                # newline inside backticks is literal text,
+                # not a continuation, so it is kept too.
                 pending = code
-                joiner = "\n" if (quote is not None
-                                   or backtick_open) else " "
+                joiner = "\n"
                 continue
             segments = _split_ops(code)
             if len(segments) > 1 \
@@ -1645,9 +1743,9 @@ def _launcher_ok(path, tree_root):
             logical.append((code, tainted))
             tainted = False
         if pending is not None:
-            _code, incomplete, _quote, _backtick = \
-                _scan_line(pending)
-            if incomplete:
+            _code, incomplete, _quote, _backtick, \
+                heredoc = _scan_line(pending)
+            if incomplete or heredoc:
                 return logical, True
             logical.append((pending, tainted))
         return logical, False
@@ -6674,17 +6772,120 @@ def _offline_checks():
                                       b"\"$@\"\n" + b"#" * 64)),
                               _chmod(os.path.join(
                                   r, "CarlaUE4.sh"), 0o755))))
-        check("inventory: multiline substitution launcher passes",
-              mutate_tree("multiline-subst-launcher-tree",
+        # Fix round 16 (Sol r16 defects 1-3): an escaped
+        # space keeps the following `#` inside the word, so
+        # `NOTE=prefix\ #'` opens a quote whose body is not
+        # a command; a newline inside $() separates
+        # commands, so an uncontinued `dirname` newline
+        # `"$0"` does not resolve while a backslash- or
+        # operator-continued substitution does; and an
+        # unquoted heredoc operator fails the launcher
+        # closed, so a heredoc body cannot supply the
+        # apparent invocation. A `<<` inside quotes or a
+        # comment is text, not an operator.
+        check("inventory: escaped space before hash assignment fails",
+              _launcher_tree("escaped-hash-launcher-tree",
+                             b"#!/bin/sh\nNOTE=prefix\\ #'\n"
+                             b"exec ./CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\n"
+                             b"' # '\n" + b"#" * 64))
+        check("inventory: escaped space assignment passes",
+              mutate_tree("escaped-space-ok-launcher-tree",
                           lambda r: (
                               _replace(os.path.join(
                                   r, "CarlaUE4.sh"),
                                   _write_bytes(
-                                      b"#!/bin/sh\nROOT=$(dirname\n"
+                                      b"#!/bin/sh\n"
+                                      b"NOTE=prefix\\ value\n"
+                                      b"exec ./CarlaUE4/Binaries/"
+                                      b"Linux/"
+                                      b"CarlaUE4-Linux-Shipping "
+                                      b"\"$@\"\n" + b"#" * 64)),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: multiline dirname without continuation fails",
+              _launcher_tree("multiline-dirname-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname\n"
+                             b"\"$0\")\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\" "
+                             b"\"$@\"\n" + b"#" * 64))
+        check("inventory: continued substitution launcher passes",
+              mutate_tree("continued-subst-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\n"
+                                      b"ROOT=$(dirname \\\n"
                                       b"\"$0\")\n"
                                       b"exec \"$ROOT/CarlaUE4/"
                                       b"Binaries/Linux/"
                                       b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n" + b"#" * 64)),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: substitution trailing newline passes",
+              mutate_tree("subst-trailing-newline-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\n"
+                                      b"ROOT=$(dirname \"$0\"\n"
+                                      b")\n"
+                                      b"exec \"$ROOT/CarlaUE4/"
+                                      b"Binaries/Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n" + b"#" * 64)),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: cd newline pwd substitution passes",
+              mutate_tree("cd-newline-pwd-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\n"
+                                      b"ROOT=$(cd \"$(dirname "
+                                      b"\"$0\")\"\npwd)\n"
+                                      b"exec \"$ROOT/CarlaUE4/"
+                                      b"Binaries/Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n" + b"#" * 64)),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: cd split from operand fails",
+              _launcher_tree("cd-split-operand-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(cd\n"
+                             b"\"$(dirname \"$0\")\" && pwd)\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\" "
+                             b"\"$@\"\n" + b"#" * 64))
+        check("inventory: heredoc body invocation fails",
+              _launcher_tree("heredoc-body-launcher-tree",
+                             b"#!/bin/sh\n: <<'EOF'\n"
+                             b"exec ./CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\n"
+                             b"EOF\n" + b"#" * 64))
+        check("inventory: herestring launcher fails",
+              _launcher_tree("herestring-launcher-tree",
+                             b"#!/bin/sh\ncat <<<\"x\"\n"
+                             b"exec ./CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping \"$@\"\n"
+                             + b"#" * 64))
+        check("inventory: quoted heredoc marker passes",
+              mutate_tree("quoted-heredoc-ok-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\n"
+                                      b"NOTE=\"<<EOF\"\n"
+                                      b"# <<EOF\n"
+                                      b"exec ./CarlaUE4/Binaries/"
+                                      b"Linux/"
+                                      b"CarlaUE4-Linux-Shipping "
                                       b"\"$@\"\n" + b"#" * 64)),
                               _chmod(os.path.join(
                                   r, "CarlaUE4.sh"), 0o755))))
