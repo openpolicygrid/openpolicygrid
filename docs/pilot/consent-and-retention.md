@@ -401,7 +401,14 @@ form — the acting reader fsyncs the evidence and its directory
 itself and re-validates — because a renamed receipt is visible
 before its directory entry is durable, and a writer whose
 rename directory sync failed leaves the receipt in place
-unconfirmed rather than unlinking it. A validated
+unconfirmed rather than unlinking it. Confirmation is per
+seat, including at state load: a seat's revoked flag is
+derived on load only from that seat's own sync-confirmed
+evidence, consulted seat by seat — one seat's confirmation
+never marks another seat revoked, and a seat whose evidence
+is visible but unconfirmed loads as not revoked (pending:
+gates refuse on it, and no load or persist records it as a
+revocation) until its own confirmation syncs succeed. A validated
 witness and receipt alone (marker file deleted afterwards) are
 durable, because the witness carries the full record and is
 created only after the marker entry is durable, so marker
@@ -1035,6 +1042,13 @@ production room machinery. No human data is involved.
     durable (release refuses, nothing is destroyed or
     persisted as revoked), while a validated witness and receipt alone
     after marker deletion are durable and cannot be un-revoked.
+    Two-seat load confirmation is exercised directly: with the
+    car seat's evidence confirming and the walker seat's
+    evidence visible-durable but its confirmation syncs
+    failing, load marks only the car seat revoked, consults
+    confirmation for both seats, persists no walker
+    revocation, and loads the walker seat revoked once its
+    syncs heal.
     Repeat withdrawal is crash-monotonic: a later-day retry
     killed at the witness step leaves durable evidence intact
     (marker and witness bytes unchanged, still durable), a

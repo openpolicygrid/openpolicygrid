@@ -2464,11 +2464,18 @@ class ConsentFixture:
         # still revokes the seat on every load. A pending marker
         # (visible, witness absent) refuses gates via
         # ``_revocation_state`` but is never persisted as a
-        # revocation by an independent reader.
-        if self._revocation_durable(session_id):
-            for role in SEATS:
-                if self._role_revocation_durable(session_id, role):
-                    self.records[session_id]["seats"][role]["revoked"] = True
+        # revocation by an independent reader. Round 15: the
+        # derivation is per seat and sync-confirmed — each
+        # seat's revoked flag is set only when THAT seat's own
+        # evidence confirms (``_role_revocation_durable_confirmed``).
+        # A session-level ``any`` gate must never authorize
+        # marking another seat revoked from visibility alone: a
+        # seat whose receipt is visible but whose confirmation
+        # syncs fail loads as not revoked (pending), even when
+        # the other seat confirms.
+        for role in SEATS:
+            if self._role_revocation_durable_confirmed(session_id, role):
+                self.records[session_id]["seats"][role]["revoked"] = True
         recording = self._recording_dir(session_id)
         sources = tuple(recording / name for name in
                         ("trace.jsonl", "ticket.json", "receipt.json", "termination.json"))
@@ -8041,6 +8048,78 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertEqual(report, b"ok",
                          f"child inherited the commit guard: {report!r}")
         self.assertTrue(self.fx._revocation_durable(SESSION_ID))
+
+    def test_two_seat_load_confirms_revocation_per_role(self):
+        # Round 15: load derives each seat's revoked flag from
+        # THAT seat's sync-confirmed evidence only. A session
+        # whose car evidence confirms while its walker evidence
+        # is visible-durable but unconfirmable (confirmation
+        # syncs failing) must load car revoked and walker NOT
+        # revoked (pending: gates refuse, nothing persisted as
+        # a walker revocation), with confirmation consulted for
+        # both roles — never a session-level ``any`` gate plus
+        # a visibility-only per-seat marking.
+        self.complete_trial()
+        self.consent_both_b()
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               real_handoff_builder()), "derived_built")
+        # Land validated evidence for both seats without the
+        # flock-held publication (withdrawal killed after its
+        # evidence landed, before its state replacement).
+        self.fx._record_revocation_marker(SESSION_ID, "car")
+        self.fx._record_revocation_marker(SESSION_ID, "walker")
+        state_path = self.root / "pilot" / "state" / f"{SESSION_ID}.json"
+        persisted = json.loads(state_path.read_text())
+        self.assertFalse(persisted["seats"]["car"]["revoked"])
+        self.assertFalse(persisted["seats"]["walker"]["revoked"])
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "walker"),
+                        "walker evidence not visible-durable")
+        real_fsync_in_place = ConsentFixture._fsync_file_in_place
+        real_confirmed = ConsentFixture._role_revocation_durable_confirmed
+        consulted = []
+
+        def spy_confirmed(fixture, session_id, role):
+            consulted.append(role)
+            return real_confirmed(fixture, session_id, role)
+
+        def fail_walker_sync(path):
+            if "revoked-walker" in Path(path).name:
+                raise OSError("injected walker evidence sync failure")
+            return real_fsync_in_place(path)
+
+        with mock.patch.object(ConsentFixture, "_fsync_file_in_place",
+                               staticmethod(fail_walker_sync)), \
+                mock.patch.object(ConsentFixture,
+                                  "_role_revocation_durable_confirmed",
+                                  spy_confirmed):
+            fresh = ConsentFixture(self.root / "pilot")
+            seats = fresh.records[SESSION_ID]["seats"]
+            self.assertTrue(seats["car"]["revoked"],
+                            "confirmed car evidence did not load revoked")
+            self.assertFalse(
+                seats["walker"]["revoked"],
+                "walker loaded revoked from visible-but-unconfirmed "
+                "evidence")
+            self.assertIn("car", consulted,
+                          "load never consulted car confirmation")
+            self.assertIn("walker", consulted,
+                          "load never consulted walker confirmation")
+            # Pending walker evidence still refuses gates, and a
+            # persist under the failing syncs records no walker
+            # revocation.
+            self.assertEqual(fresh.release(SESSION_ID, "named-investigator",
+                                           ["investigator-1"]),
+                             "refused_revoked")
+            fresh._persist_all()
+            persisted = json.loads(state_path.read_text())
+            self.assertFalse(
+                persisted["seats"]["walker"]["revoked"],
+                "unconfirmed walker revocation persisted on load")
+        # Once the syncs heal, the same evidence confirms and
+        # the seat loads revoked.
+        healed = ConsentFixture(self.root / "pilot")
+        self.assertTrue(healed.records[SESSION_ID]["seats"]["walker"]["revoked"],
+                        "healed walker evidence did not load revoked")
 
     def test_legacy_confirmed_without_finalized_voids_on_load(self):
         # Round 12: a legacy release record with confirmed:true
