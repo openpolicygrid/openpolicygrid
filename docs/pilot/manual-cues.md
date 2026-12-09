@@ -138,7 +138,12 @@ said or did before receiving help.
   tickless 503 requested after an implied room's stop but
   before a later room's stop confirms the implied room, never
   the later room, so the later room stays Ended until its own
-  confirmation whichever response is delivered first. Once
+  confirmation whichever response is delivered first. When
+  two tickless 503s compete, the earliest delivered receipt
+  confirms the predecessor and the next receipt confirms the
+  room it ends, never the reverse: a snapshot requested
+  before that second receipt stays Ended even when the
+  earlier-delivered receipt was requested after it. Once
   that implied room is confirmed — including by a loss whose
   record migrated with its boundary when a delayed report
   joined it — a tickless 503 requested after the later
