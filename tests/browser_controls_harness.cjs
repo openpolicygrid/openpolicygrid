@@ -5457,6 +5457,100 @@ async function assertLatchRaces(script) {
     assert.equal(vm.runInContext('lastLiveTick', r.ctx), 5);
   }
 
+  // Sol r30 defect 1: a candidate room's corrected-final
+  // 503 must not admit a snapshot issued before the
+  // receipt was delivered. C recovers at tick 3 and ends
+  // on a termination at tick 3; C's corrected-final 503
+  // (final tick 8) is issued, then D's tick-2 snapshot is
+  // issued, then the 503 is delivered. D was issued
+  // before the confirmation existed, so D holds Ended;
+  // only a snapshot issued after the delivery recovers.
+  // Pre-fix the corrected-final branch recorded the
+  // stop's request sequence as the threshold and D went
+  // Live. (The request-sequence threshold remains for
+  // implied stops under the XYS rule; C is a candidate
+  // room, so its confirmation is its receipt sequence.)
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(3); // C recovers Live
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.issue('C-term').answer(term(3)); // C ends, unconfirmed
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    const corrected = r.issue('C-corrected'); // issued before D
+    const d = r.world(); // D issued before the receipt arrives
+    await corrected.answer(s503(8)); // C's corrected final tick 8
+    await d.answer(2); // D predates the confirmation: holds Ended
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(2); // issued after the receipt: recovers
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r30 defect 2: a late first snapshot must not
+  // invalidate an in-flight poll for the same recovered
+  // room. Snapshots at ticks 3 and 5 are issued in that
+  // order; tick 5 is delivered first and recovers, a
+  // poll is issued for the recovered room, then the
+  // tick-3 body arrives and moves the room's start back
+  // to the earlier snapshot. The room is the same room,
+  // so the poll's connection failure still latches
+  // Ended. Pre-fix replay bumped the room generation on
+  // the start revision and the loss gate dropped the
+  // poll as an older room's, leaving the page Live.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const w3 = r.world(), w5 = r.world();
+    await w5.answer(5); // later snapshot delivered first: recovers
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const poll = r.issue('room-poll'); // issued for the recovered room
+    await w3.answer(3); // late first snapshot: start moves back
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    assert.equal(vm.runInContext('lastLiveTick', r.ctx), 5);
+    await poll.lose(); // same-room failure latches Ended
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+  }
+
+  // Sol r30 defect 3: a stale snapshot body must not
+  // lower the room's last live tick. After the tick-5
+  // and tick-3 bodies settle (same order as defect 2), a
+  // new poll fails: the loss records tick 5, the room's
+  // latest tick, and a fresh tick-4 snapshot is then a
+  // replacement room, not a same-room continuation.
+  // Pre-fix the late tick-3 body overwrote lastLiveTick
+  // even though replay retained tick 5, the loss
+  // recorded tick 3, and tick 4 took the continuation
+  // path, preserving the old room identity.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const w3 = r.world(), w5 = r.world();
+    await w5.answer(5);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    await w3.answer(3); // stale body: tick stays 5
+    assert.equal(vm.runInContext('lastLiveTick', r.ctx), 5);
+    const oldStart = vm.runInContext('recovery.seq', r.ctx);
+    await r.issue('room-poll').lose(); // loss records tick 5
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext(
+      'episode.stops.find(s => s.loss).tick', r.ctx), 5);
+    const w4 = r.world();
+    const w4Seq = vm.runInContext('requestSeq', r.ctx);
+    await w4.answer(4); // replacement room, not continuation
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    assert.equal(vm.runInContext('recovery.seq', r.ctx), w4Seq);
+    assert.notEqual(vm.runInContext('recovery.seq', r.ctx), oldStart);
+    assert.equal(vm.runInContext('lastLiveTick', r.ctx), 4);
+  }
+
   // Sol r24 helper-level gap (loss-only rival overlap): an
   // orphan loss record captured against the unsplit room
   // carries {term:6, loss:11}; the predecessor room holds

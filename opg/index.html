@@ -1249,13 +1249,30 @@ function adjudicate(ep){
      // reference (a loss stop records only the last displayed
      // tick): it consumes that room, raises the reference to its
      // final tick, and advances the boundary, instead of ending
-     // the candidate's room. Its 503 receipt confirms that room
-     // monotonically, so a fresh snapshot issued after the
-     // confirmation recovers. A reference set by an implied stop
-     // does not qualify: a higher stop there is a conflicting
-     // report that stays available to end the candidate's room.
+     // the candidate's room. A corrected-final 503 issued
+     // for this room confirms it at the receipt's delivery
+     // sequence, so only a fresh snapshot issued after the
+     // receipt arrived recovers: a candidate room's own
+     // confirmation is its receipt, never the stop's
+     // request sequence — the request-sequence threshold
+     // belongs to implied stops, whose tick evidence
+     // qualifies a candidate issued after the stop was
+     // requested. A delayed stop issued for an earlier
+     // room's generation is that room's report re-attributed
+     // here only to raise the reference; it confirms
+     // nothing about this room, whose confirmation stays
+     // with its own ending evidence, so its threshold
+     // remains its request sequence and a candidate
+     // issued after it was requested is judged on that
+     // evidence once every outstanding poll settles. A
+     // reference set by an implied stop does not qualify:
+     // a higher stop there is a conflicting report that
+     // stays available to end the candidate's room.
+     const roomGen=stops.find(t=>RStopSet.has(stopToken(t)))?.gen;
      used.add(s.seq);R=s.tick;RBoundary=s.seq;RStopSet.add(stopToken(s));
-     RConfirmSeq=Math.min(RConfirmSeq,s.is503?s.seq:Infinity);
+     RConfirmSeq=Math.min(RConfirmSeq,s.is503
+      ?(roomGen!==undefined&&s.gen!==roomGen?s.seq:s.receiptSeq??Infinity)
+      :Infinity);
      if(s.msg)endMsg=s.msg;
     }
     else if(s.tick>ep.baseRef){
@@ -1384,9 +1401,18 @@ function adjudicate(ep){
     // candidate snapshot predates the room's final tick,
     // so the room keeps its identity and any confirmation
     // already spent on it, and the candidate is retried
-    // below the corrected reference.
+    // below the corrected reference. The confirmation
+    // threshold follows the room the reference belongs
+    // to, as in advanceBefore: a candidate room's own
+    // corrected final confirms at its receipt sequence,
+    // an implied room's — or a delayed earlier-room
+    // report re-attributed here — at its request
+    // sequence.
+    const roomGen=stops.find(t=>RStopSet.has(stopToken(t)))?.gen;
     R=implied.tick;RBoundary=implied.seq;RStopSet.add(stopToken(implied));
-    RConfirmSeq=Math.min(RConfirmSeq,implied.is503?implied.seq:Infinity);
+    RConfirmSeq=Math.min(RConfirmSeq,implied.is503
+     ?(RFromRoomEnd&&!(roomGen!==undefined&&implied.gen!==roomGen)
+      ?implied.receiptSeq??Infinity:implied.seq):Infinity);
    }
    else if(implied.tick!==R){pushEarlier(roomKey(),RStopSet,RBoundary,RConfirmSeq,R);R=implied.tick;RPredKey=roomKey();RBoundary=implied.seq;RPredStopSet=new Set(RStopSet);RStopSet=new Set([stopToken(implied)]);RFromRoomEnd=false;RRoomStart=null;RConfirmSeq=implied.is503?implied.seq:Infinity;}
    else{RConfirmSeq=Math.min(RConfirmSeq,implied.is503?implied.seq:Infinity);RStopSet.add(stopToken(implied));}
@@ -1647,11 +1673,31 @@ function applyChain(fromSnapshot,arrivingSeq=-1){
    const held=ep.candidates.find(c=>c.seq===out.live.latestSeq);
    if(held?.frame){draw(held.frame);observeTick(out.live.latestTick);}
   }else if(out.live.startSeq!==recovery?.seq){
-   roomGeneration++;
-   recovery={seq:out.live.startSeq,tick:out.live.startTick,latchSeq:ep.startSeq,
-    reference:ep.baseRef,generation:roomGeneration,latestTick:out.live.latestTick};
-   ep.recoveryHighWater=requestSeq;
-   ep.continuationTick=null;ep.continuationSeq=null;ep.continuationCandidate=null;
+   if(recovery&&out.live.startSeq<recovery.seq
+      &&out.live.latestSeq>=recovery.seq){
+    // The room's first snapshot was delivered after its
+    // continuation snapshot, so replay moves the room's
+    // start back to that earlier snapshot: the same
+    // room, with its start boundary revised, not a new
+    // room. The generation follows the room, never the
+    // start revision, so a poll issued for the room
+    // before the late body arrived still belongs to it
+    // and its failure still latches Ended; in-flight
+    // records bound to the old start sequence follow
+    // the revision, and continuation state is the
+    // room's own and stays.
+    const oldSeq=recovery.seq;
+    recovery={...recovery,seq:out.live.startSeq,tick:out.live.startTick,
+     latestTick:out.live.latestTick};
+    for(const f of inFlight.values())
+     if(f.roomStart===oldSeq)f.roomStart=out.live.startSeq;
+   }else{
+    roomGeneration++;
+    recovery={seq:out.live.startSeq,tick:out.live.startTick,latchSeq:ep.startSeq,
+     reference:ep.baseRef,generation:roomGeneration,latestTick:out.live.latestTick};
+    ep.recoveryHighWater=requestSeq;
+    ep.continuationTick=null;ep.continuationSeq=null;ep.continuationCandidate=null;
+   }
   }else{
    recovery.latestTick=out.live.latestTick;
    if(fromSnapshot&&arrivingSeq===out.live.latestSeq
@@ -1825,7 +1871,16 @@ function noteLiveSnapshot(path,httpStatus,data,seq){
   }
   addCandidate(seq,data.tick,frame);
   applyChain(true,seq);
-  if(!roomEnded)lastLiveTick=data.tick;
+  // The last live tick is the live room's latest tick
+  // as adjudicated, never the arriving body's tick: a
+  // stale snapshot body delivered after the room's
+  // later snapshot is room evidence for replay, but it
+  // must not lower the tick the page last showed live
+  // — a loss records the room's latest tick, and the
+  // continuation threshold is judged against it.
+  // Recovery into a new room resets the tick through
+  // applyChain's own assignment, which this preserves.
+  if(!roomEnded)lastLiveTick=recovery?recovery.latestTick:data.tick;
   return;
  }
  bodyCounter++;
