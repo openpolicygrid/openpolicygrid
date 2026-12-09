@@ -134,7 +134,13 @@ must be quoted narrowly:
   acquisition created the file (`O_EXCL`) may treat the directory as
   fresh, so a competitor that created the file, died mid-record, and
   released the flock between a newcomer's evidence check and its lock
-  acquisition still counts as prior use.
+  acquisition still counts as prior use. The hold is
+  registered before the holder record is written and the
+  record write is guarded by a `BaseException` cleanup, so an
+  interrupt at the holder-record fsync releases the flock and
+  closes the descriptor instead of stranding a lock the
+  supervisor reports as not held; `held` always reflects the
+  true flock state.
 - **Release is ownership-checked.** Each acquisition returns an opaque
   token and only the lease holding the current token can release the
   flock. Closing a refused or superseded lease after a newer lease was
@@ -216,13 +222,19 @@ Transitions to quarantine:
   validation), so at magnitudes past 2**53 a one-second backward
   step or deadline breach cannot be rounded into an elapsed time
   of zero, and equality at the exact deadline breaches. A
-  `Fraction` timeout is snapshotted to an exact built-in
-  `Fraction` from its stored numerator and denominator before any
-  comparison, so a `Fraction` subclass whose comparisons lie
-  about zero or raise at the deadline comparison is canonicalized
-  into honest exact arithmetic and can neither pass validation
-  dishonestly nor strand the lease; the deadline comparison
-  itself is additionally guarded so any comparison exception
+  `Fraction` timeout must be an exact `Fraction` and is
+  snapshotted into a new built-in `Fraction` from its numerator
+  and denominator before any comparison. A `Fraction` subclass
+  is refused outright at validation — its comparisons and its
+  backing storage are caller-controlled (even `Fraction`'s own
+  getters resolve the backing attribute dynamically, so an
+  overridden backing attribute can misreport the stored
+  value), and no snapshot read through it can be trusted. The
+  snapshot never aliases the caller's object, so mutating the
+  caller's `Fraction` after validation — for example rewriting
+  its numerator inside the runner — cannot move a deadline
+  that was already validated; the deadline comparison itself
+  is additionally guarded so any comparison exception
   quarantines and releases like a clock fault. The flock is
   released on every clock-fault path.
 - **Verification failure.** Snapshotted settings subset not restored,
@@ -323,11 +335,37 @@ Transitions to quarantine:
   commit unlink if claims would still be grantable). Restore
   never writes a commit record and never rewrites the init
   marker onto the committed generation and nonce, so it cannot
-  manufacture the missing evidence for a claimable trio. An
-  interruption after the seal rename has landed rolls back
-  when restore can land; when storage rejects every restore
-  mutation, the commit stands and reset reports success —
-  reset never raises over a grantable record. A failed reset
+  manufacture the missing evidence for a claimable trio. After
+  the commit point the outcome is decided by durable state,
+  not by fallible verification reads. An interrupt delivered
+  from the seal rename itself is classified by a confirmation
+  re-read (sealed for this attempt: landed; unsealed or stale:
+  not landed; reads failing: unconfirmable). A post-seal
+  failure — a verification read returning EIO through the
+  final in-lock re-read, an interrupt in that re-read, or a
+  seal whose effect is unconfirmable — rolls back only when
+  the rollback denial is proven durable: a restore avenue
+  completed with its directory fsync (or a confirming fsync
+  after a re-read shows landed, readable denial), so
+  replaying the last durable directory state still denies.
+  When rollback durability cannot be proven — storage
+  rejecting every restore mutation, or restore renames and
+  unlinks landing visibly while every restore directory fsync
+  fails — the sealed commit is the durable outcome: the
+  commit stands, its sealed visibility is re-asserted over
+  any visible-but-undurable rollback, and reset reports
+  success. Post-commit reporting is likewise best-effort: an
+  interrupt in the status re-read after unlock reports the
+  committed outcome instead of raising over the sealed
+  record. Reset therefore raises exactly when claims deny —
+  live and after reboot replay — and reports success exactly
+  when the sealed commit may grant; reset never raises over
+  a grantable record. A denied claim's quarantine persistence
+  carries the scanned generation into its rewrites, so it can
+  never erase a malformed record's generation and let a later
+  reset reuse it: a malformed generation-9 state refused at
+  claim time still forces the next reset to generation 10. A
+  failed reset
   never reopens claims — in particular, repairing a corrupt
   initialization marker cannot combine with a stale idle state
   file into a claimable world before the reset completes
@@ -374,10 +412,11 @@ path back to idle.
    unsealed while the marker is still asserted, unlink the
    quarantine marker and fsync, verify the attempt trio by
    re-read under the flock, and seal the commit record as the
-   commit point. A reset that fails partway — including at the
-   marker unlink's fsync with every restore write and unlink
-   also failing, or an interrupt during verification — leaves
-   the world quarantined rather than briefly claimable, because
+   commit point. A reset that fails before the seal lands —
+   including at the marker unlink's fsync with every restore
+   write and unlink also failing, or an interrupt during
+   pre-seal verification — leaves the world quarantined rather
+   than briefly claimable, because
    claims require a sealed commit record agreeing with the state
    and init records on generation and attempt nonce with no
    marker present, the unsealed record denies on its own, and
@@ -409,7 +448,7 @@ retries the episode automatically.
 
 ## 6. Verification status
 
-Verified with fakes (`tests/test_native_supervisor.py`, 105 tests):
+Verified with fakes (`tests/test_native_supervisor.py`, 113 tests):
 simultaneous claim with exactly one winner and no concurrent episodes;
 live lock never stolen; foreign tick owners and incompatible substepping
 refused before mutation; handle drift refused; foreign frame increment
@@ -453,13 +492,28 @@ read or during a restore avenue still denies claims, an unlink
 fsync failure with every restore write and unlink frozen denies
 through the unsealed commit record, a seal fsync failure commits
 consistently in the same boot, a post-seal interrupt rolls back
-or the commit stands (never a raise over a grantable record),
-restore never unlinks the last evidence record, a size-zero or
+only when the rollback denial is proven durable and otherwise
+the commit stands — including transient EIO through the final
+verification read with restore frozen, restore directory fsyncs
+failing after a successful seal fsync (reboot replay of the
+last durable directory state grants consistently with the
+reported success, and denies when the rollback fsyncs succeed),
+an interrupt delivered from the seal rename itself, and an
+interrupt in the post-unlock status read — across an adversarial
+matrix of post-seal interrupt points and restore storage modes
+asserting reset outcome matches grant outcome live and after
+reboot replay (never a raise over a grantable record), restore
+never unlinks the last evidence record, a size-zero or
 partial lock file (including one raced into existence between
 the evidence check and lock acquisition) refuses fresh
-initialization, a lying or raising `Fraction` subclass timeout
-is canonicalized and cannot strand the lease, and a malformed
-record carrying generation 9 forces the next reset past 9;
+initialization, a `KeyboardInterrupt` at the holder-record
+fsync releases the flock for a rival kernel flock, a lying or
+raising `Fraction` subclass timeout is refused outright and
+cannot strand the lease while an exact `Fraction` mutated
+inside the runner cannot move its validated deadline, and a
+malformed record carrying generation 9 forces the next reset
+past 9 even when a denied claim's quarantine persistence
+rewrites it first;
 startup recovery re-reads under the lock and adopts a rival's
 completed cleanup instead of overwriting it, while a still-interrupted
 lease quarantines; quarantine persists across supervisor instances;

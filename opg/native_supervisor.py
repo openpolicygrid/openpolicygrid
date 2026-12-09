@@ -85,7 +85,26 @@ Ownership model, stated plainly:
   remaining record already denies claims, and a record-free
   directory would read as fresh. Restore never writes a commit
   record, so it can never manufacture the missing commit
-  evidence that claims require. The lock file itself is
+  evidence that claims require. After the commit point the
+  outcome is decided by durable state, not by fallible
+  verification reads: a post-seal failure rolls back only
+  when the rollback denial is proven durable (an avenue
+  completed with its directory fsync, so replaying the last
+  durable directory state still denies); when rollback
+  durability cannot be proven — restore mutations rejected,
+  or every restore directory fsync failing — the sealed
+  commit stands, its visibility is re-asserted, and reset
+  reports success, as it does when a post-commit status
+  re-read is interrupted. Reset raises exactly when claims
+  deny, live and after reboot replay, and never raises over
+  a grantable record. A denied claim's quarantine persistence
+  likewise carries the scanned generation into its rewrites,
+  so it can never erase a malformed record's generation and
+  let a later reset reuse it. The host lock's hold is
+  registered before the holder record is written and guarded
+  by a BaseException cleanup, so an interrupt at the
+  holder-record fsync releases the flock instead of stranding
+  a lock reported as not held. The lock file itself is
   prior-use evidence by existence: a lock file present before
   initialization — even size-zero or partial, as a holder
   interrupted mid-write leaves it — refuses fresh
@@ -94,11 +113,13 @@ Ownership model, stated plainly:
   validated like the gated session's and compared exactly
   (integer readings and integer timeouts are never rounded
   through float; elapsed arithmetic is exact rational
-  arithmetic; a Fraction timeout is snapshotted to an exact
-  built-in Fraction from its stored numerator and denominator
-  before any comparison, so a Fraction subclass with lying or
-  raising comparisons can neither pass validation dishonestly
-  nor strand the lease at the deadline comparison): a
+  arithmetic; a Fraction timeout must be an exact Fraction
+  and is snapshotted into a new built-in Fraction from its
+  numerator and denominator before any comparison — a
+  Fraction subclass, whose comparisons or backing storage can
+  lie or raise, is refused outright, and the snapshot never
+  aliases the caller's object, so mutating the caller's
+  Fraction after validation cannot move the deadline): a
   non-finite start reading refuses before invocation, and a
   backward or non-finite elapsed reading quarantines as a clock
   fault, distinct from a deadline timeout. A supervisor that starts and finds a previous lease
@@ -388,6 +409,25 @@ class _HostLock:
         except OSError as exc:
             os.close(fd)
             raise SupervisorError(f"host lock could not be acquired: {exc}") from exc
+        except BaseException:
+            # An interrupt delivered from the flock call itself must
+            # not strand the descriptor: closing it releases the
+            # flock if the call took effect.
+            try:
+                os.close(fd)
+            except BaseException:
+                pass
+            raise
+        # The flock is held from here. Register the hold before any
+        # fallible step, so ``held`` reports the true flock state
+        # even while the holder record is being written, and guard
+        # the record write with a BaseException cleanup: a
+        # KeyboardInterrupt at the holder-record fsync must release
+        # the flock and close the descriptor, never strand a lock
+        # the supervisor reports as not held.
+        self._fd = fd
+        self._token = object()
+        self._file_preexisted = preexisted
         # Informational only: who holds the lock. This record is never used
         # as ownership proof and grants no clock authority. If recording
         # it fails, the flock must not leak: closing the descriptor
@@ -403,13 +443,32 @@ class _HostLock:
             os.ftruncate(fd, len(record))
             os.fsync(fd)
         except OSError as exc:
-            os.close(fd)
+            self._abandon_hold(fd)
             raise SupervisorError(
                 f"host lock holder record could not be written: {exc}") from exc
-        self._fd = fd
-        self._token = object()
-        self._file_preexisted = preexisted
+        except BaseException:
+            self._abandon_hold(fd)
+            raise
         return self._token
+
+    def _abandon_hold(self, fd):
+        """Release a just-acquired flock after a holder-record failure.
+
+        Clears the registered hold first so ``held`` is truthful
+        throughout, then unlocks and closes best-effort: closing
+        the descriptor releases the flock even if the explicit
+        unlock is interrupted.
+        """
+        self._fd = None
+        self._token = None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except BaseException:
+            pass
+        try:
+            os.close(fd)
+        except BaseException:
+            pass
 
     def release(self, token=None):
         """Release the flock only for its current owner.
@@ -1013,10 +1072,30 @@ class NativeSupervisor:
         remains as evidence. After the avenues run, restore
         re-reads the record and retries the marker and commit
         unlink once if claims would still be grantable.
+
+        Returns ``(restored, durable_denial)``: ``restored`` when
+        some avenue visibly landed, ``durable_denial`` when the
+        denial is proven to survive a crash — an avenue completed
+        with its directory fsync (a write that returns normally,
+        or a durable unlink), or a confirming directory fsync
+        after a re-read shows landed, readable denial. A visible avenue whose
+        directory fsync failed is NOT durable denial: replaying
+        the last durable directory state could resurrect a
+        sealed grantable trio, so callers deciding a post-seal
+        reset outcome must treat it as no rollback at all.
         """
         self._state = "quarantined"
         self._detail = detail
         restored = False
+        durable_denial = False
+        # Whether a denial avenue visibly landed (its rename or
+        # unlink took effect), durable or not. A confirming
+        # fsync may only promote landed denial to durable
+        # denial; denial that merely reads as quarantined
+        # because records are unreadable is not landed denial,
+        # and fsyncing then would make a possibly sealed grant
+        # durable instead.
+        landed_visible = False
         for write in (
                 lambda: self._write_quarantine_marker(
                     detail, generation=attempt_generation, attempt=attempt),
@@ -1027,7 +1106,19 @@ class NativeSupervisor:
                     attempt_generation, attempt=committed_attempt)):
             try:
                 write()
+                # A write that returns normally fsynced its file
+                # and directory: this denial avenue survives a
+                # crash, and no later avenue removes the marker
+                # or otherwise undoes it durably.
                 restored = True
+                durable_denial = True
+                landed_visible = True
+            except SupervisorError:
+                # The write's rename landed and its directory
+                # fsync failed: denial is visible but not yet
+                # durable.
+                restored = True
+                landed_visible = True
             except BaseException:
                 pass
         candidates = [self._commit_record_path, self._state_path]
@@ -1048,16 +1139,20 @@ class NativeSupervisor:
                 continue
             if landed:
                 restored = True
+                landed_visible = True
                 if durable:
+                    durable_denial = True
                     break
         # Verify denial from the record itself; if claims would
         # still be grantable (for example a sealed commit landed
         # before the failure and every avenue above was
-        # interrupted), retry the two strongest avenues once.
+        # interrupted), retry the two strongest avenues once. An
+        # interrupted verification read proves nothing either
+        # way, so it also triggers the retry.
         try:
             visible_state, _ = self._load_state()
         except BaseException:
-            visible_state = "quarantined"
+            visible_state = None
         self._state = "quarantined"
         self._detail = detail
         if visible_state != "quarantined":
@@ -1065,18 +1160,193 @@ class NativeSupervisor:
                 self._write_quarantine_marker(
                     detail, generation=attempt_generation, attempt=attempt)
                 restored = True
+                durable_denial = True
+                landed_visible = True
+            except SupervisorError:
+                restored = True
+                landed_visible = True
             except BaseException:
                 pass
             try:
                 if self._evidence_record_count() > 1:
-                    landed, _ = self._unlink_record(
+                    landed, durable = self._unlink_record(
                         self._commit_record_path)
                     restored = restored or landed
+                    landed_visible = landed_visible or landed
+                    durable_denial = durable_denial or durable
             except BaseException:
                 pass
             self._state = "quarantined"
             self._detail = detail
-        return restored
+            try:
+                visible_state, _ = self._load_state()
+            except BaseException:
+                visible_state = None
+            self._state = "quarantined"
+            self._detail = detail
+        if visible_state == "quarantined" and landed_visible \
+                and not durable_denial \
+                and not self._records_unreadable:
+            # Landed denial is visible and readable but no
+            # avenue proved durability. One confirming directory
+            # fsync makes the visible directory state — renames
+            # whose file contents were fsynced before landing,
+            # and unlinks — durable. Only landed, readable
+            # denial may be fsynced this way: denial that reads
+            # as quarantined merely because a record is
+            # unreadable proves nothing about the visible
+            # directory state, and fsyncing then could make a
+            # sealed grant durable instead.
+            try:
+                self._fsync_dir(self._state_path.parent)
+                durable_denial = True
+            except BaseException:
+                pass
+        return restored, durable_denial
+
+    def _confirm_seal(self, generation, attempt):
+        """Classify the seal rename from the commit record.
+
+        Returns "landed" when a sealed commit record bound to
+        this attempt is visible, "not_landed" when the visible
+        record definitively is not this attempt's seal (unsealed
+        attempt record, or a stale record from another attempt —
+        both deny claims, durably), and "unknown" when reads
+        fail or return anything else. Bounded retries ride out a
+        single interrupted read; persistent read failure stays
+        "unknown" and the caller decides by rollback durability,
+        never by guessing.
+        """
+        for _ in range(3):
+            try:
+                status, seen_generation, seen_attempt, sealed = \
+                    self._read_commit_record()
+            except BaseException:
+                continue
+            if status == "ok" and seen_generation == generation \
+                    and seen_attempt == attempt:
+                return "landed" if sealed else "not_landed"
+            if status == "ok":
+                return "not_landed"
+        return "unknown"
+
+    def _seal_commit_record(self, generation, attempt):
+        """Seal the commit record; classify the outcome.
+
+        Returns ``(seal_state, durable, error)``. ``seal_state``
+        is "landed" when the seal rename is confirmed visible
+        (the write returned normally, or a confirmation re-read
+        shows this attempt's sealed record), "not_landed" when
+        the seal definitively did not take effect and the
+        unsealed record still denies, and "unknown" when the
+        rename's effect cannot be confirmed because reads fail.
+        A landed seal is the reset's commit point: from there
+        the outcome is decided by durable state, not by fallible
+        verification reads.
+        """
+        try:
+            self._write_commit_record(generation, attempt=attempt,
+                                      sealed=True)
+            return "landed", True, None
+        except BaseException as exc:
+            confirmed = self._confirm_seal(generation, attempt)
+            if confirmed == "landed":
+                # The seal rename is visible while its directory
+                # fsync failed (or an interrupt was delivered
+                # from the rename). Attempt one confirming
+                # fsync; the commit stands in this boot either
+                # way — after a crash the unsealed record may
+                # resurrect, which denies claims, never grants
+                # them.
+                try:
+                    self._fsync_dir(self._state_path.parent)
+                    return "landed", True, None
+                except BaseException:
+                    return "landed", False, None
+            return confirmed, False, exc
+
+    def _reassert_sealed_commit(self, generation, attempt,
+                                target_state, target_detail):
+        """Best-effort: make the committed sealed trio visible again.
+
+        Used when a post-seal rollback could not be made
+        durable, so the commit stands as the reset outcome: a
+        rollback that landed visibly but whose directory fsyncs
+        failed must not leave live claims denying over a reset
+        reported successful. Rewriting the attempt trio and
+        unlinking the marker re-asserts the commit; every step
+        is best-effort because the outcome is already decided —
+        no failure here may convert the committed reset back
+        into a raise.
+
+        Returns True when the commit stands (the sealed trio
+        is visible, or visibility cannot be confirmed because
+        reads fail). Returns False only when a readable re-read
+        shows denial and a directory fsync succeeds, proving
+        the denial durable after all — for example the seal
+        never landed and the fsynced unsealed record is the
+        visible denial — in which case the caller raises
+        instead, keeping reset outcome and grant outcome in
+        agreement.
+        """
+        for write in (
+                lambda: self._write_init_marker(
+                    generation, attempt=attempt),
+                lambda: self._write_state_record(
+                    target_state, target_detail,
+                    generation=generation, attempt=attempt),
+                lambda: self._write_commit_record(
+                    generation, attempt=attempt, sealed=True)):
+            try:
+                write()
+            except BaseException:
+                pass
+        for _ in range(2):
+            try:
+                os.unlink(self._quarantine_marker_path)
+                break
+            except FileNotFoundError:
+                break
+            except BaseException:
+                pass
+        fsync_ok = False
+        try:
+            self._fsync_dir(self._state_path.parent)
+            fsync_ok = True
+        except BaseException:
+            pass
+        self._generation = generation
+        self._attempt = attempt
+        self._max_generation = max(self._max_generation, generation)
+        self._state = target_state
+        self._detail = target_detail
+        try:
+            visible_state, _ = self._load_state()
+        except BaseException:
+            return True
+        if visible_state == target_state \
+                and self._generation == generation \
+                and self._attempt == attempt \
+                and not self._records_unreadable:
+            self._state = target_state
+            self._detail = target_detail
+            return True
+        if visible_state == "quarantined" \
+                and not self._records_unreadable:
+            if not fsync_ok:
+                try:
+                    self._fsync_dir(self._state_path.parent)
+                    fsync_ok = True
+                except BaseException:
+                    pass
+            if fsync_ok:
+                return False
+        self._generation = generation
+        self._attempt = attempt
+        self._max_generation = max(self._max_generation, generation)
+        self._state = target_state
+        self._detail = target_detail
+        return True
 
     def _persist_state_inner(self, *, clear_quarantine=False,
                              repair_init=False, initialize=False):
@@ -1140,7 +1410,12 @@ class NativeSupervisor:
             #      direction; reboot denial after a seal fsync
             #      failure is bounded by storage behavior, never a
             #      grant). A seal write that fails before its
-            #      rename leaves the unsealed record denying.
+            #      rename leaves the unsealed record denying. An
+            #      interrupt delivered from the rename itself is
+            #      classified by a confirmation re-read; when
+            #      reads also fail, the outcome is decided by
+            #      rollback durability (below), never by guessing
+            #      whether the rename landed.
             #   9. re-read under the flock and require the sealed
             #      committed idle record before reporting success.
             # Any failure before the seal is confirmed visible —
@@ -1154,11 +1429,23 @@ class NativeSupervisor:
             # the denial attempt. Claims require the flock, which
             # reset holds throughout, so the criterion is the
             # record visible when the flock is released: after any
-            # reset failure it must deny claims. The one exception
-            # is an interruption after the seal rename has landed
-            # whose rollback storage rejects entirely: the commit
-            # then stands and reset reports success — reset never
-            # raises over a grantable record.
+            # reset failure it must deny claims.
+            # After the commit point the outcome is decided by
+            # durable state, not by fallible verification reads:
+            # a post-seal failure (a verification read returning
+            # EIO, an interrupt in the final re-read) rolls back
+            # only when the rollback denial is proven durable —
+            # an avenue completed with its directory fsync, so
+            # replaying the last durable directory state still
+            # denies. When rollback durability cannot be proven
+            # (storage rejecting restore mutations, or every
+            # restore directory fsync failing), the sealed commit
+            # is the durable outcome: the commit stands, its
+            # visibility is re-asserted, and reset reports
+            # success. Reset therefore raises exactly when
+            # claims deny — live and after reboot replay — and
+            # reports success exactly when the sealed commit may
+            # grant; it never raises over a grantable record.
             if self._records_unreadable:
                 raise SupervisorError(
                     "operator reset refused: supervisor records are "
@@ -1172,6 +1459,11 @@ class NativeSupervisor:
             attempt = uuid.uuid4().hex
             detail = ("operator reset in progress; reset did not "
                       "complete durably")
+            # "pre_seal" until the seal is attempted; then the
+            # _seal_commit_record classification ("landed",
+            # "not_landed", "unknown") decides whether a failure
+            # is a pre-commit rollback or a post-commit outcome.
+            seal_state = "pre_seal"
             try:
                 self._write_quarantine_marker(
                     detail, generation=new_generation, attempt=attempt)
@@ -1239,29 +1531,28 @@ class NativeSupervisor:
                 # Seal: the commit point. Only now — after the
                 # marker unlink is fsynced and the trio verified —
                 # may the commit record become claimable.
-                try:
-                    self._write_commit_record(new_generation, attempt=attempt,
-                                              sealed=True)
-                except (SupervisorError, OSError):
-                    # The seal rename may be visible while its
-                    # directory fsync failed. A seal confirmed
-                    # visible by re-read commits the reset in this
-                    # boot: attempt one confirming fsync, and
-                    # commit either way — after a crash the
-                    # unsealed record may resurrect, which denies
-                    # claims, never grants them. A seal that is
-                    # not visible propagates and restore re-denies.
-                    commit_status, commit_generation, commit_attempt, \
-                        commit_sealed = self._read_commit_record()
-                    if commit_status != "ok" \
-                            or commit_generation != new_generation \
-                            or commit_attempt != attempt \
-                            or not commit_sealed:
-                        raise
-                    try:
-                        self._fsync_dir(self._state_path.parent)
-                    except SupervisorError:
-                        pass
+                seal_state, _seal_durable, seal_error = \
+                    self._seal_commit_record(new_generation, attempt)
+                if seal_state == "not_landed":
+                    # The seal definitively did not take effect:
+                    # the unsealed record denies durably, so the
+                    # failure propagates through the pre-commit
+                    # rollback path.
+                    raise seal_error
+                if seal_state == "unknown":
+                    # The seal rename's effect cannot be
+                    # confirmed because reads fail. Propagate the
+                    # seal failure itself into the post-seal
+                    # outcome rule below, which decides by
+                    # rollback durability.
+                    raise seal_error
+                # The seal landed. From here the outcome is
+                # decided by durable state: the verification
+                # re-read may confirm the commit, but its failure
+                # — EIO, or an interrupt in the read — must not
+                # by itself convert the commit into a raise. A
+                # verification failure goes to the post-seal
+                # outcome rule in the handler below.
                 state, _ = self._load_state()
                 if state != self._state \
                         or self._generation != new_generation \
@@ -1275,29 +1566,58 @@ class NativeSupervisor:
                 self._attempt = committed_attempt
                 self._max_generation = max(self._max_generation,
                                            new_generation)
-                self._restore_quarantine_visibility(
-                    "operator reset could not durably clear quarantine "
-                    "evidence; world remains quarantined",
-                    new_generation, attempt, committed_attempt)
-                # Reset never raises over a grantable record. A
-                # sealed, agreeing attempt trio can only be
-                # visible if the seal rename already landed; if
-                # restore could not re-deny it (storage rejecting
-                # every restore mutation), the commit stands and
-                # reset reports success consistently. In every
-                # other case the record denies and the original
-                # failure propagates.
-                try:
-                    visible_state, _ = self._load_state()
-                except BaseException:
-                    visible_state = "quarantined"
-                if visible_state == target_state \
-                        and self._generation == new_generation \
-                        and self._attempt == attempt \
-                        and not self._records_unreadable:
-                    self._state = target_state
-                    self._detail = target_detail
-                    return
+                _restored, durable_denial = \
+                    self._restore_quarantine_visibility(
+                        "operator reset could not durably clear "
+                        "quarantine evidence; world remains "
+                        "quarantined",
+                        new_generation, attempt, committed_attempt)
+                if seal_state in ("landed", "unknown") \
+                        and not durable_denial:
+                    # Post-seal outcome rule: the rollback denial
+                    # is not proven durable — storage rejected
+                    # the restore mutations, or every restore
+                    # directory fsync failed, so replaying the
+                    # last durable directory state could
+                    # resurrect the sealed trio. The sealed
+                    # commit is then the durable outcome: it
+                    # stands, its visibility is re-asserted over
+                    # any visible-but-undurable rollback, and
+                    # reset reports success. Raising here would
+                    # raise over a record claims may grant. The
+                    # re-assertion returns False only when it
+                    # proves denial durable after all (a
+                    # readable denial plus a successful
+                    # directory fsync), in which case the
+                    # failure propagates consistently below.
+                    if self._reassert_sealed_commit(
+                            new_generation, attempt,
+                            target_state, target_detail):
+                        return
+                if seal_state in ("pre_seal", "not_landed") \
+                        and not durable_denial:
+                    # Pre-commit safety net: a sealed, agreeing
+                    # attempt trio can only be visible if a seal
+                    # rename landed despite the classification;
+                    # if restore could not re-deny it durably,
+                    # the commit stands rather than raising over
+                    # a grantable record. An unreadable re-read
+                    # proves nothing, but pre-seal the durable
+                    # record (marker asserted, or the fsynced
+                    # unsealed commit) already denies, so the
+                    # failure propagates.
+                    try:
+                        visible_state, _ = self._load_state()
+                    except BaseException:
+                        visible_state = None
+                    if visible_state == target_state \
+                            and self._generation == new_generation \
+                            and self._attempt == attempt \
+                            and not self._records_unreadable:
+                        if self._reassert_sealed_commit(
+                                new_generation, attempt,
+                                target_state, target_detail):
+                            return
                 self._state = "quarantined"
                 self._detail = ("operator reset could not durably clear "
                                 "quarantine evidence; world remains "
@@ -1314,13 +1634,27 @@ class NativeSupervisor:
             self._write_commit_record(self._generation, sealed=True)
             self._write_state_record(self._state, self._detail)
             return
+        # Carry the scanned generation into every rewrite: a
+        # malformed record's parseable generation (for example a
+        # malformed state at generation 9 beside a valid
+        # generation-0 commit) entered _max_generation at load,
+        # and rewriting the state at the committed generation
+        # during quarantine persistence would erase it, letting
+        # the next reset reuse generation 1 instead of advancing
+        # past 9. A claim-path rewrite therefore never decreases
+        # the generation any record carries. In a grantable trio
+        # the scan maximum equals the committed generation, so
+        # leased/running/idle transitions are unaffected.
+        generation = max(self._generation, self._max_generation)
         if repair_init or not self._init_marker_path.exists():
             # repair_init is operator-reset only: a corrupt init marker
             # otherwise reports quarantined forever with no repair path.
-            self._write_init_marker(self._generation)
+            self._write_init_marker(generation)
         if self._state == "quarantined":
-            self._write_quarantine_marker(self._detail)
-        self._write_state_record(self._state, self._detail)
+            self._write_quarantine_marker(self._detail,
+                                          generation=generation)
+        self._write_state_record(self._state, self._detail,
+                                 generation=generation)
 
     def _transition(self, state, detail, *, clear_quarantine=False,
                     repair_init=False):
@@ -1525,8 +1859,22 @@ class NativeSupervisor:
             except BaseException:
                 self._lock.release(token)
                 raise
-            self._lock.release(token)
-            return self.status()
+            # The reset committed under the flock. Post-commit
+            # reporting is best-effort: an interrupt or read
+            # failure in the status re-read after unlock must
+            # not convert a committed reset into a raise over a
+            # grantable record. Release and status failures are
+            # absorbed and the committed outcome is reported
+            # from the supervisor's in-memory state.
+            try:
+                self._lock.release(token)
+            except BaseException:
+                pass
+            try:
+                return self.status()
+            except BaseException:
+                return {"state": self._state, "detail": self._detail,
+                        "lock_held": self._lock.held}
 
     # -- run execution (called by Lease) --------------------------------------
 
@@ -1604,32 +1952,47 @@ class NativeSupervisor:
 
     @staticmethod
     def _canonical_fraction(value):
-        """Snapshot a Fraction as an exact built-in Fraction.
+        """Snapshot an exact Fraction as a new built-in Fraction.
 
-        A Fraction subclass can override comparisons (or the
-        numerator/denominator properties) to lie or raise, so
-        the stored exact parts are read through Fraction's own
-        property getters — bypassing any subclass override —
-        validated as exact ints, and rebuilt as a built-in
-        Fraction before any comparison touches the value. Every
-        later comparison is then total exact rational arithmetic
-        that cannot raise or lie.
+        Only an exact ``Fraction`` (``type(value) is Fraction``)
+        is accepted. A subclass is refused outright: even
+        Fraction's own property getters resolve the backing
+        ``_numerator`` attribute dynamically, so a subclass
+        overriding that attribute can make the base getter
+        return a value the stored slots do not hold — no read
+        through caller-controlled storage can be trusted. For
+        an exact Fraction the numerator and denominator are
+        read once, validated as exact ints, and rebuilt into a
+        NEW Fraction: the snapshot never aliases the caller's
+        object, so mutating the caller's Fraction afterwards
+        (for example rewriting its numerator inside the runner)
+        cannot move a deadline that was already validated.
+        Every later comparison is then total exact rational
+        arithmetic on supervisor-owned ints that cannot raise
+        or lie.
         """
-        if type(value) is Fraction:
-            return value
-        if not isinstance(value, Fraction):
-            raise ValueError("value is not a Fraction")
+        if type(value) is not Fraction:
+            raise ValueError("value is not an exact Fraction")
         try:
-            numerator = Fraction.numerator.fget(value)
-            denominator = Fraction.denominator.fget(value)
+            numerator = value.numerator
+            denominator = value.denominator
         except Exception as exc:
             raise ValueError(
                 "Fraction timeout could not be snapshotted exactly") from exc
         if type(numerator) is not int or type(denominator) is not int \
-                or denominator <= 0:
+                or denominator == 0:
             raise ValueError(
                 "Fraction timeout could not be snapshotted exactly")
-        return Fraction(numerator, denominator)
+        try:
+            snapshot = Fraction(numerator, denominator)
+        except (ValueError, ZeroDivisionError, TypeError) as exc:
+            raise ValueError(
+                "Fraction timeout could not be snapshotted exactly") from exc
+        if snapshot is value or snapshot.numerator * denominator \
+                != numerator * snapshot.denominator:
+            raise ValueError(
+                "Fraction timeout could not be snapshotted exactly")
+        return snapshot
 
     @staticmethod
     def _validate_timeout(timeout_seconds, bound_timeout):
@@ -1640,12 +2003,14 @@ class NativeSupervisor:
         a deadline such as 2**53 + 3 is never rounded up to
         2**53 + 4 before comparison, and equality at the exact
         deadline breaches. A float timeout becomes Fraction(float),
-        which is exact for binary floats. A Fraction timeout is
-        snapshotted to an exact built-in Fraction (see
-        _canonical_fraction) before any comparison, so a subclass
-        whose __le__ lies about zero or raises at the deadline
-        comparison is canonicalized into honest exact arithmetic.
-        When the grant bound a plan timeout, a run-time timeout
+        which is exact for binary floats. A Fraction timeout
+        must be an exact Fraction and is snapshotted to a new
+        built-in Fraction (see _canonical_fraction) before any
+        comparison: a subclass — whose comparisons or backing
+        storage can lie or raise — is refused outright, and the
+        snapshot never aliases the caller's object, so a
+        deadline cannot move after validation. When the grant
+        bound a plan timeout, a run-time timeout
         may not exceed it — the plan timeout fixed at grant time
         cannot be extended at run time — and that comparison is
         exact too.
