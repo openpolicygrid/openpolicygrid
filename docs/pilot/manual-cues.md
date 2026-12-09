@@ -143,12 +143,35 @@ said or did before receiving help.
   confirms the predecessor and the next receipt confirms the
   room it ends, never the reverse: a snapshot requested
   before that second receipt stays Ended even when the
-  earlier-delivered receipt was requested after it. Once
+  earlier-delivered receipt was requested after it. The
+  earliest receipt governs even when it was requested after
+  the candidate snapshot it precedes in delivery: a receipt
+  requested before a room's first snapshot but delivered
+  after that room's own receipt confirms the predecessor,
+  never the room, so the room stays unconfirmed until its
+  own later receipt. Binding spends on the earliest
+  unconfirmed room in the whole chain, not only the
+  immediate predecessor: with two implied rooms ending at
+  ticks 6 and 5 before a tick-3 snapshot, three receipts
+  confirm the tick-6 room, then the tick-5 room, then the
+  tick-3 room, so a snapshot requested at the third
+  receipt's sequence stays Ended and the next recovers —
+  and the same holds when the earliest unconfirmed room
+  is the base room itself. A receipt requested after an
+  implied room that ran past its predecessor's final tick
+  confirms that implied room, never the predecessor: a
+  room ending at tick 6 followed by an implied stop at
+  tick 8 and a tick-9 snapshot recovers on the receipt
+  requested after the tick-8 stop. Once
   that implied room is confirmed — including by a loss whose
   record migrated with its boundary when a delayed report
-  joined it — a tickless 503 requested after the later
-  room's stop instead confirms the later room, and the next
-  snapshot recovers. Each room keeps its own confirmation
+  joined it, or by a loss contradicted by the recovery
+  room's continuation snapshot — a tickless 503 requested
+  after the later room's stop instead confirms the later
+  room, and the next snapshot recovers: when the recovery
+  room continues past the failed poll before its receipt
+  arrives, the receipt ends the recovery room rather than
+  being spent on the loss-confirmed predecessor. Each room keeps its own confirmation
   across successive rooms: a tickless 503 requested after
   the next room's first snapshot belongs to that next room
   and is never spent confirming the room before it, so
