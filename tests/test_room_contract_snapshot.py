@@ -133,8 +133,18 @@ def build_fixture(live):
                     "method": "POST",
                     "path": "/join",
                     "auth": (
-                        "none, plus an optional single-use seat invite "
-                        "header when the room is configured with seat invites"
+                        "none by default; invite gating is an optional "
+                        "room configuration, and when it is enabled "
+                        "admission requires exactly one "
+                        "X-OPG-Seat-Invite header carrying the valid, "
+                        "unspent single-use invite for the requested "
+                        "role (missing, duplicate, malformed, mismatched, "
+                        "or already-consumed invites are denied with 403; "
+                        "a successful admission consumes that role's invite)"
+                    ),
+                    "seat_invite_verification": (
+                        "verified by source inspection of opg/server.py "
+                        "and opg/seat_invites.py; not live-exercised in T05"
                     ),
                     "request": {
                         "role": "one of discovery.roles",
@@ -172,9 +182,16 @@ def build_fixture(live):
                     "nearby_radius_m": 22,
                     "nearby_excludes_actor_id": True,
                     "optional_fields": [
-                        "observation_receipt (only when decision receipts "
-                        "are enabled and the room is not staging)"
+                        "observation_receipt (only on an ego-present "
+                        "observation, only when decision receipts are "
+                        "enabled, and only when staging is complete: "
+                        "the room is not staging)"
                     ],
+                    "observation_receipt_verification": (
+                        "verified by source inspection of opg/server.py "
+                        "and opg/observation_receipts.py; not "
+                        "live-exercised in T05"
+                    ),
                 },
                 "command_acceptance": {
                     "method": "POST",
@@ -346,8 +363,40 @@ class FixtureSnapshotTest(unittest.TestCase):
             elif isinstance(value, list):
                 for item in value:
                     walk(item)
+        # The raw live discovery document itself must contain no
+        # forbidden key: walking only the scrubbed fixture could never
+        # fail, because scrub() already removed such keys. This is what
+        # enforces the fixture's claim that a forbidden key appearing in
+        # live discovery fails the snapshot test.
+        walk(self.live)
+        self.assertEqual(canonical(scrub(self.live)), canonical(self.live))
         walk(self.fixture)
         self.assertTrue(self.fixture["source"]["scrubbed"])
+
+    def test_optional_path_claims_are_conditional_and_source_verified(self):
+        phases = self.fixture["contract"]["phases"]
+        admission = phases["seat_admission"]
+        # Invite gating is an optional configuration; the header itself
+        # is required, not optional, whenever that configuration is on.
+        self.assertIn("optional room configuration", admission["auth"])
+        self.assertIn("requires exactly one X-OPG-Seat-Invite header",
+                      admission["auth"])
+        self.assertIn("valid, unspent single-use invite", admission["auth"])
+        self.assertNotIn("optional single-use seat invite header",
+                         admission["auth"])
+        self.assertIn("verified by source inspection",
+                      admission["seat_invite_verification"])
+        self.assertIn("not live-exercised",
+                      admission["seat_invite_verification"])
+        observation = phases["observation"]
+        receipt_claim = observation["optional_fields"][0]
+        self.assertIn("ego-present", receipt_claim)
+        self.assertIn("decision receipts are enabled", receipt_claim)
+        self.assertIn("staging is complete", receipt_claim)
+        self.assertIn("verified by source inspection",
+                      observation["observation_receipt_verification"])
+        self.assertIn("not live-exercised",
+                      observation["observation_receipt_verification"])
 
     def test_frozen_timing_roles_and_scope(self):
         discovery = self.fixture["discovery"]

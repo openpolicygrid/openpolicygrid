@@ -87,8 +87,9 @@
         "method": "GET",
         "nearby_excludes_actor_id": true,
         "nearby_radius_m": 22,
+        "observation_receipt_verification": "verified by source inspection of opg/server.py and opg/observation_receipts.py; not live-exercised in T05",
         "optional_fields": [
-          "observation_receipt (only when decision receipts are enabled and the room is not staging)"
+          "observation_receipt (only on an ego-present observation, only when decision receipts are enabled, and only when staging is complete: the room is not staging)"
         ],
         "path": "/observation",
         "response_fields": [
@@ -126,7 +127,7 @@
           "command acceptance",
           "observed application"
         ],
-        "auth": "none, plus an optional single-use seat invite header when the room is configured with seat invites",
+        "auth": "none by default; invite gating is an optional room configuration, and when it is enabled admission requires exactly one X-OPG-Seat-Invite header carrying the valid, unspent single-use invite for the requested role (missing, duplicate, malformed, mismatched, or already-consumed invites are denied with 403; a successful admission consumes that role's invite)",
         "lease_refreshed_by": [
           "observation",
           "accepted action",
@@ -144,6 +145,7 @@
           "actor",
           "token"
         ],
+        "seat_invite_verification": "verified by source inspection of opg/server.py and opg/seat_invites.py; not live-exercised in T05",
         "status": 201,
         "token_use": "Authorization: Bearer <token> for actor operations"
       }
