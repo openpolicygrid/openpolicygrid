@@ -51,23 +51,39 @@ Ownership is established by inspection, not by assertion:
   supervisor: no claim is made that every world setting was restored,
   only that the snapshotted clock-related subset matches its pre-run
   values.
+- The expected native tick count is **bound at lease grant time** from
+  a validated episode plan (or its horizon): plan horizon plus the one
+  priming tick the gated episode executes first. It is persisted with
+  the leased state. No run-time declaration can shrink it — a
+  supplied count that differs from the bound count (zero, short, or
+  long) refuses the run before mutation, and an omitted count simply
+  uses the bound value. The expected count never comes from the
+  runner's own result: runner-supplied evidence cannot certify itself.
 - During the run, the gated engine enforces unit frame increments and
   tick/snapshot agreement per tick. The supervisor additionally hands
   the runner a `FrameGuard` that the runner **must call once per native
-  tick**. The caller declares the native tick count up front
-  (`expected_ticks`, including any priming tick) as a lease parameter;
-  after the run the supervisor requires the guard's observation count
-  to equal that declared count and the total frame advance to match it
-  (or an explicit `expected_frame_advance`). The expected count never
-  comes from the runner's own result — runner-supplied evidence cannot
-  certify itself. A runner that never calls the guard, calls it fewer
-  times than the declared ticks, or advances the frame by a different
-  count quarantines the world.
+  tick** with the tick/snapshot frame pair observed at the runner
+  boundary. Guard failures **latch**: the first mismatched, duplicate,
+  non-unit, or malformed observation records a permanent failure that
+  later observations and post-run verification cannot clear, so a
+  runner that catches the guard's exception and returns normally
+  still quarantines the world. After the run the supervisor requires
+  the guard's observation count and the total frame advance to equal
+  the grant-bound count exactly. A runner that never calls the guard,
+  calls it fewer times than the bound ticks, or advances the frame by
+  a different count quarantines the world.
 - After the run, cleanup is *verified*, not assumed: the snapshotted
   clock-related settings subset must equal its pre-run values, handles
-  must be unchanged, no foreign tick owners may be reported, and the
-  frame pair must be consistent with the exact expected advance and a
-  complete per-tick guard record. Only then is the world released.
+  must be unchanged, no foreign tick owners may be reported, the
+  frame pair must be consistent with the exact bound advance and a
+  complete per-tick guard record, and the runner must confirm
+  teardown — a success result must carry `cleanup_status ==
+  "complete"`, and a runner-reported teardown failure
+  (`EpisodeCleanupError`) quarantines regardless of inspections,
+  because matching settings, handles, and frames cannot prove owned
+  actors were destroyed. Only then is the world released. A runner
+  failure whose cleanup *is* verified and which reports no teardown
+  error returns the world to idle and propagates the failure.
 
 Sole tick ownership is never inferred from a token, a lock record, or a
 port number. The runner's loopback-only contract (`127.0.0.1`, see
@@ -151,22 +167,34 @@ Transitions to quarantine:
   so a late result is not trusted either. No automatic retry follows.
 - **Verification failure.** Snapshotted settings subset not restored,
   handles changed, foreign tick owners reported, tick/snapshot
-  mismatch, a frame advance that does not match the declared tick
-  count, or an incomplete per-tick guard record (guard never called,
-  or called fewer times than the declared ticks). This covers
-  uncertain teardown: a runner failure whose cleanup cannot be
-  verified quarantines; a runner failure whose cleanup *is* verified
-  against the snapshot returns the world to idle and propagates the
-  failure.
+  mismatch, a frame advance or guard record that does not match the
+  grant-bound tick count, a latched guard failure, an unconfirmed
+  cleanup status, or a runner-reported teardown failure
+  (`EpisodeCleanupError`) — the last quarantines even when every
+  inspection matches, because inspections cannot prove actor
+  destruction. This covers uncertain teardown: a runner failure whose
+  cleanup cannot be verified quarantines; a runner failure whose
+  cleanup *is* verified against the snapshot and which reports no
+  teardown error returns the world to idle and propagates the failure.
 - **Crash or hard kill.** A supervisor that starts and finds a persisted
   leased/running/cleaned state with the host lock free knows the
   previous holder died mid-lease; it quarantines the world instead of
-  assuming restoration. If the lock is held, a cooperating lease is
-  legitimately in progress and the newcomer is simply refused.
+  assuming restoration. Recovery re-reads the state **under the host
+  lock** before acting, so a rival that completed a verified cleanup
+  between the newcomer's first read and its lock acquisition keeps
+  its idle result — startup recovery never overwrites a completed
+  cleanup with quarantine. If the lock is held, a cooperating lease
+  is legitimately in progress and the newcomer is simply refused.
 - **Unreadable or missing evidence.** A corrupt state file or marker
   fails closed into quarantine, as does a state file missing after
   initialization or present without an initialization marker. Deleting
   files is never a path back to idle.
+- **Persistence failure.** Every state transition is fsynced (file
+  and directory). A failed fsync is never treated as durable: the
+  transition raises, the lock is released, and the persisted record
+  still shows an interrupted lease or quarantine, so the next claim
+  fails closed. A reset whose evidence-clearing cannot be made
+  durable restores the quarantine marker and fails.
 
 Pre-mutation refusals (foreign tick owners, incompatible substepping,
 frame-pair mismatch, handle or settings drift before the run) are not
@@ -197,7 +225,11 @@ path back to idle.
    incompatible, the reset is refused and the world stays quarantined.
 3. On success the state returns to idle with the reset note recorded,
    the quarantine marker is cleared (the only path that clears it),
-   and the next lease proceeds through the normal inspection path.
+   and corrupt evidence is **repaired**: the initialization marker is
+   rewritten and the state file replaced, so a completed reset
+   actually re-enables claims instead of leaving a corrupt marker
+   reporting quarantined forever. The next lease proceeds through
+   the normal inspection path.
 
 Reset destroys nothing and changes no settings; it records that a human
 reinspected the world and that machine inspection agrees the world is
@@ -218,22 +250,33 @@ retries the episode automatically.
 
 ## 6. Verification status
 
-Verified with fakes (`tests/test_native_supervisor.py`, 36 tests):
+Verified with fakes (`tests/test_native_supervisor.py`, 49 tests):
 simultaneous claim with exactly one winner and no concurrent episodes;
 live lock never stolen; foreign tick owners and incompatible substepping
 refused before mutation; handle drift refused; foreign frame increment
 and frame-advance mismatch quarantine; untouched guard, incomplete
-guard record, and declared-tick-count mismatch quarantine; timeout and
-late return quarantine with subsequent claims denied and no retry;
-uncertain teardown quarantines; runner failure with verified cleanup
-returns to idle; operator reset re-enables leasing and refuses while
-foreign owners remain; interrupted-lease and corrupt-state startup
-quarantine; quarantine persists across supervisor instances; deleting
-the state file (after quarantine or after clean idle), deleting the
-quarantine marker, replacing the state file with a forged idle record,
-and corrupting either marker all fail closed with claims denied until
-operator reset; a fresh directory initializes with markers first and a
-state file without an initialization marker is rejected.
+guard record, and grant-bound tick-count mismatch quarantine; zero,
+short, and long run-time tick declarations refused before mutation
+while an omitted count uses the grant-bound value and releases the
+lease; a caught duplicate-frame guard mismatch latches and
+quarantines; timeout and late return quarantine with subsequent
+claims denied and no retry; uncertain teardown quarantines;
+`EpisodeCleanupError` after a full bound run quarantines despite
+matching inspections, and an unconfirmed cleanup status quarantines;
+runner failure with verified cleanup returns to idle; operator reset
+re-enables leasing, refuses while foreign owners remain, and repairs
+a corrupt initialization marker so claims succeed again; directory
+fsync failures fail closed (transition raises, next claim quarantines;
+a reset that cannot durably clear evidence keeps quarantine);
+startup recovery re-reads under the lock and adopts a rival's
+completed cleanup instead of overwriting it, while a still-interrupted
+lease quarantines; quarantine persists across supervisor instances;
+deleting the state file (after quarantine or after clean idle),
+deleting the quarantine marker, replacing the state file with a
+forged idle record, and corrupting either marker all fail closed with
+claims denied until operator reset; a fresh directory initializes
+with markers first and a state file without an initialization marker
+is rejected.
 
 **NOT RUN — host evidence pending.** The following require an
 owner-approved dedicated GPU host (T02) and are T24 qualification work,
