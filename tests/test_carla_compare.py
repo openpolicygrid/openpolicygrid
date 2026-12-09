@@ -88,6 +88,45 @@ class CompareTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.compare()
 
+    def test_legacy_v1_sessions_compare_through_cli(self):
+        # Fix round 10 (Sol r10 residual b): the compare CLI
+        # loaded the plan through load_plan(), normalizing
+        # stored yaw -10.0 to 350.0 before check_episode
+        # computed accepted digests, so legacy-bound sessions
+        # the direct API compares exited 2 from disk.
+        from opg.carla_plan import legacy_plan_digest
+
+        stored = deepcopy(PLAN)
+        stored["adapter_config"]["car"]["yaw"] = -10.0
+        legacy = legacy_plan_digest(stored)
+        sessions = []
+        for session in (self.left, self.right):
+            bound = deepcopy(session)
+            bound["plan_sha256"] = legacy
+            bound["episode"]["plan_sha256"] = legacy
+            sessions.append(bound)
+        # Direct API accepts the legacy-bound pair.
+        result = compare_sessions(stored, *sessions, role="car",
+                                  position_tolerance=0, yaw_tolerance=0,
+                                  speed_tolerance=0)
+        self.assertEqual(result["status"], "comparable")
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / name for name in ("plan", "baseline", "candidate")]
+            for path, value in zip(paths, (stored, *sessions)):
+                path.write_text(json.dumps(value), encoding="utf-8")
+            cmd = [sys.executable, "-m", "opg.carla_compare", *(str(p) for p in paths),
+                   "--role", "car", "--start-position-tolerance", "0",
+                   "--start-yaw-tolerance", "0", "--start-speed-tolerance", "0"]
+            process = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            self.assertEqual(json.loads(process.stdout)["status"], "comparable")
+            # An unrelated digest still refuses through the CLI.
+            sessions[1]["episode"]["plan_sha256"] = "d" * 64
+            paths[2].write_text(json.dumps(sessions[1]), encoding="utf-8")
+            process = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            self.assertEqual(process.returncode, 2)
+            self.assertFalse(process.stdout)
+
     def test_cli_complete_and_not_comparable(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = [Path(directory) / name for name in ("private-plan", "private-baseline", "private-candidate")]
