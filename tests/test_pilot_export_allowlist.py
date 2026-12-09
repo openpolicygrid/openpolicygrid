@@ -2259,6 +2259,20 @@ class ConsentFixture:
         itself (lstat signature, link target included),
         so replacing an entry — even with a symlink to
         the same inode — changes the signature and fails.
+
+        Round 19 (Sol r18): a single ordered presence scan
+        has a scan-order window — a marker restored while
+        the scan checks the witness, after the marker's
+        own check already passed, confirmed with the
+        marker present and unheld. Presence verification
+        therefore closes with two consecutive identical
+        presence scans (the second in reverse order, so
+        the first-checked name is re-checked last) and a
+        closing directory listing as the literal last
+        observation: an appearance or disappearance at
+        any point during the closing verification —
+        including mid-scan — breaks the identical scans
+        or the listing and fails confirmation.
         """
         marker, witness, receipt = self._evidence_paths(session_id, role)
         held = {}
@@ -2293,17 +2307,42 @@ class ConsentFixture:
                 # descriptor signature must match stage 1:
                 # a name that appeared, disappeared, or was
                 # replaced — by hardlink, recreation, or
-                # symlink — fails confirmation.
-                for path in (marker, witness, receipt):
-                    signature = self._evidence_entry_signature(path)
-                    if path in presence:
-                        if signature != presence[path]:
-                            return False
-                    elif signature is not None:
-                        return False
+                # symlink — fails confirmation. Round 19:
+                # one ordered scan is not enough — a marker
+                # restored while the scan checks the
+                # witness lands after the marker's own
+                # check and slips through. Verification
+                # therefore requires two consecutive
+                # identical presence scans, the second in
+                # reverse order so the first-checked name
+                # is re-checked last, and closes with a
+                # directory listing as the literal last
+                # observation: any appearance or
+                # disappearance during the closing
+                # verification breaks the identical scans
+                # or the listing and fails confirmation.
                 for path, fd in held.items():
                     if (self._evidence_signature(os.fstat(fd))
                             != fd_signatures[path]):
+                        return False
+
+                def scan(order):
+                    return {path: self._evidence_entry_signature(path)
+                            for path in order}
+
+                def matches(signatures):
+                    return all(signatures[path] == presence.get(path)
+                               for path in (marker, witness, receipt))
+
+                first = scan((marker, witness, receipt))
+                if not matches(first):
+                    return False
+                second = scan((receipt, witness, marker))
+                if second != first or not matches(second):
+                    return False
+                listed = set(os.listdir(self._state_dir()))
+                for path in (marker, witness, receipt):
+                    if (path.name in listed) != (path in presence):
                         return False
                 return True
 
@@ -2326,7 +2365,9 @@ class ConsentFixture:
             # Stage 5: re-verify content, then presence and
             # identity as the final word. A presence change
             # here — including a name removed after the
-            # content re-validation — fails confirmation.
+            # content re-validation, or a marker appearing
+            # mid-scan during the closing verification —
+            # fails confirmation.
             if not self._role_revocation_durable(session_id, role):
                 return False
             if not presence_unchanged():
@@ -2713,6 +2754,33 @@ class ConsentFixture:
     def _raw_backup_dir(self, session_id):
         return self.root / "backups" / session_id / "raw"
 
+    # Round 19 positive backup-ownership proof (Sol r18
+    # defect 1): a start attempt creates the raw backup
+    # destination exclusively and records this owner marker
+    # inside it. Abort discard may remove the backup only
+    # while the marker still proves this attempt created
+    # the destination; a destination another writer
+    # created — or substituted afterwards — carries no
+    # matching marker and is preserved.
+    _BACKUP_OWNER_MARKER = ".opg-attempt-owner"
+
+    def _write_backup_owner_marker(self, backup, token):
+        fd = os.open(backup / self._BACKUP_OWNER_MARKER,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, token.encode())
+        finally:
+            os.close(fd)
+
+    def _backup_owned_by_attempt(self, backup, token):
+        if token is None:
+            return False
+        try:
+            return ((backup / self._BACKUP_OWNER_MARKER).read_bytes()
+                    == token.encode())
+        except OSError:
+            return False
+
     def _derived_backup_dir(self, session_id):
         return self.root / "backups" / session_id / "derived"
 
@@ -2805,7 +2873,10 @@ class ConsentFixture:
         canonical recording (or raw-backup) directory of
         this session, and the backup target is removed only
         when the caller proves this attempt created it
-        (``attempt_backup``). Backups of completed sessions,
+        (``attempt_backup``) — round 19: positive proof via
+        exclusive destination creation plus a matching
+        owner marker, never an ``exists()`` pre-check.
+        Backups of completed sessions,
         completed recordings, and other sessions' data are
         retained data under §5's pending-evidence deletion
         ban and are never touched here.
@@ -2938,29 +3009,16 @@ class ConsentFixture:
             if self._revoked_for_trial(record, session_id):
                 self._abort_attempt_capture(session_id, inv, raw_active, None)
                 return "refused_revoked"
-            # Only a backup copy this attempt creates is part
-            # of its uncommitted capture; a pre-existing
-            # backup is retained data the abort path must
-            # never remove (round 17 scoped exception).
-            attempt_backup = None if backup.exists() else backup
-            try:
-                shutil.copytree(raw_active, backup)
-            except (OSError, shutil.Error) as copy_error:
-                # Round 18: a backup-copy failure routes
-                # through the same scoped abort — current
-                # capture discarded, bindings cleared, prior
-                # backup never overwritten. A FileExistsError
-                # proves the destination existed at copy
-                # entry, so that tree is not this attempt's
-                # copy and is preserved; any other failure
-                # may have left this attempt's partial copy,
-                # which the abort discards. Evidence present
-                # at the failure refuses as revoked; without
-                # evidence the failure itself is reported
-                # and completion fails closed — ``completed``
-                # is never marked on a failed backup.
-                discard_backup = (None if isinstance(copy_error, FileExistsError)
-                                  else attempt_backup)
+
+            def fail_backup(copy_error, discard_backup):
+                # Round 18 abort routing, shared by every
+                # backup failure below: current capture
+                # discarded, bindings cleared. Evidence
+                # present at the failure refuses as revoked;
+                # without evidence the failure itself is
+                # reported and completion fails closed —
+                # ``completed`` is never marked on a failed
+                # backup.
                 revoked = self._revoked_for_trial(record, session_id)
                 cleanup_error = None
                 try:
@@ -2975,6 +3033,47 @@ class ConsentFixture:
                         raise cleanup_error from copy_error
                     raise copy_error from cleanup_error
                 raise copy_error
+
+            # Round 19 positive ownership proof (Sol r18
+            # defect 1): only a backup destination this
+            # attempt provably created is part of its
+            # uncommitted capture. The round-18
+            # ``exists()`` pre-check proved nothing: another
+            # writer could create the destination after the
+            # check, and a copy failure before destination
+            # creation (a source-scan PermissionError) then
+            # discarded that writer's backup. The attempt
+            # therefore creates the destination exclusively
+            # — ``mkdir`` fails when the destination exists,
+            # whoever created it and whenever — and records
+            # an owner marker inside it. Abort discard
+            # removes the backup only while that marker
+            # still proves this attempt's creation; a
+            # destination created by another writer, or
+            # substituted for this attempt's afterwards,
+            # carries no matching marker and is preserved
+            # whatever the copy failure. A partial copy
+            # inside an attempt-created destination may be
+            # discarded; files another writer later writes
+            # inside it are within the operator trust
+            # boundary (cooperating writers never write
+            # into another attempt's backup).
+            owner_token = None
+            try:
+                backup.mkdir(parents=False, exist_ok=False)
+            except OSError as copy_error:
+                return fail_backup(copy_error, None)
+            owner_token = hashlib.sha256(
+                f"{session_id}|{os.getpid()}|{time.time_ns()}|{id(self)}"
+                .encode()).hexdigest()
+            try:
+                self._write_backup_owner_marker(backup, owner_token)
+                shutil.copytree(raw_active, backup, dirs_exist_ok=True)
+            except (OSError, shutil.Error) as copy_error:
+                discard_backup = (
+                    backup if self._backup_owned_by_attempt(
+                        backup, owner_token) else None)
+                return fail_backup(copy_error, discard_backup)
             inv["raw_active"], inv["raw_backup"] = raw_active, backup
             # Round 17 completion gate: a marker can land
             # after the post-runner check — at backup-copy
@@ -2988,9 +3087,29 @@ class ConsentFixture:
             # attempt set is cleared, and ``completed`` stays
             # false — no completion side effects survive.
             if self._revoked_for_trial(record, session_id):
+                discard_backup = (
+                    backup if self._backup_owned_by_attempt(
+                        backup, owner_token) else None)
                 self._abort_attempt_capture(
-                    session_id, inv, raw_active, attempt_backup)
+                    session_id, inv, raw_active, discard_backup)
                 return "refused_revoked"
+            # The owner marker is attempt scaffolding, not
+            # capture data: remove it before completion so
+            # the retained backup is exactly the recording
+            # copy. Ownership lost at this point — the
+            # destination was substituted after the copy —
+            # fails closed through the same abort routing,
+            # preserving the substitute.
+            try:
+                if not self._backup_owned_by_attempt(backup, owner_token):
+                    raise OSError(
+                        "raw backup ownership lost before completion")
+                (backup / self._BACKUP_OWNER_MARKER).unlink()
+            except OSError as copy_error:
+                discard_backup = (
+                    backup if self._backup_owned_by_attempt(
+                        backup, owner_token) else None)
+                return fail_backup(copy_error, discard_backup)
             record["completed"] = True
             return "trial_completed"
 
@@ -8866,22 +8985,26 @@ class ConsentDryRunTest(unittest.TestCase):
         # The copy failure must route through the scoped
         # abort: refused_revoked, current capture removed,
         # bindings cleared, prior backup preserved.
+        # Round 19: the attempt creates the destination
+        # exclusively, so the marker now lands at the
+        # exclusive-creation entry, where the pre-existing
+        # destination refuses creation.
         self.consent_both_a()
-        _backup, sentinel = self._plant_prior_backup()
+        backup, sentinel = self._plant_prior_backup()
         prior_bytes = sentinel.read_bytes()
-        real_copytree = shutil.copytree
+        real_mkdir = Path.mkdir
         planted = []
 
-        def copytree_with_marker(src, dst, *args, **kwargs):
-            if not planted:
+        def mkdir_with_marker(path_self, *args, **kwargs):
+            if path_self == backup and not planted:
                 planted.append(True)
                 self._plant_pending_marker(SESSION_ID, "car")
-            return real_copytree(src, dst, *args, **kwargs)
+            return real_mkdir(path_self, *args, **kwargs)
 
         def runner(path):
             return capture_inputs(path)
 
-        with mock.patch.object(shutil, "copytree", copytree_with_marker):
+        with mock.patch.object(Path, "mkdir", mkdir_with_marker):
             self.assertEqual(self.fx.start_trial(SESSION_ID, runner),
                              "refused_revoked")
         self.assertTrue(planted, "copy-entry marker injection not exercised")
@@ -8978,6 +9101,245 @@ class ConsentDryRunTest(unittest.TestCase):
         reloaded = ConsentFixture(self.root / "pilot")
         self.assertFalse(reloaded.records[SESSION_ID]["completed"])
         self.assertIsNone(reloaded.inventory[SESSION_ID]["raw_active"])
+
+    def test_source_scan_failure_preserves_other_writers_backup(self):
+        # Round 19 (Sol r18 defect 1): another writer
+        # creates the backup destination (sentinel bytes)
+        # after the attempt's ownership check, and the copy
+        # then fails in its source scan, before destination
+        # creation. This attempt never created the backup,
+        # so the sentinel must survive on both paths:
+        # evidence present refuses as revoked, no evidence
+        # raises the copy failure — neither discards the
+        # other writer's backup.
+        for with_marker in (False, True):
+            session_id = ("opg-pilot-" + ("a" if with_marker else "b") * 32)
+            self.fx.create_session(session_id)
+            for role in SEATS:
+                self.fx.record_consent_a(session_id, role, True)
+            backup = self.root / "pilot" / "backups" / session_id / "raw"
+            sentinel = backup / "trace.jsonl"
+            real_mkdir = Path.mkdir
+            planted = []
+
+            def create_other_writers_backup():
+                os.makedirs(backup, exist_ok=True)
+                if not sentinel.exists():
+                    sentinel.write_bytes(b"other-writer-bytes")
+                if with_marker and not planted:
+                    planted.append(True)
+                    self._plant_pending_marker(session_id, "car")
+
+            def mkdir_other_writer_wins(path_self, *args, **kwargs):
+                if path_self == backup:
+                    create_other_writers_backup()
+                return real_mkdir(path_self, *args, **kwargs)
+
+            def copytree_source_scan_fails(src, dst, *args, **kwargs):
+                create_other_writers_backup()
+                raise PermissionError("source scan refused")
+
+            def runner(path):
+                return capture_inputs(path)
+
+            with mock.patch.object(Path, "mkdir",
+                                   mkdir_other_writer_wins), \
+                    mock.patch.object(shutil, "copytree",
+                                      copytree_source_scan_fails):
+                if with_marker:
+                    self.assertEqual(
+                        self.fx.start_trial(session_id, runner),
+                        "refused_revoked")
+                else:
+                    with self.assertRaises((FileExistsError,
+                                            PermissionError)):
+                        self.fx.start_trial(session_id, runner)
+            self.assertEqual(
+                sentinel.read_bytes(), b"other-writer-bytes",
+                "source-scan failure discarded another "
+                "writer's backup")
+            self.assertFalse(
+                (self.root / "pilot" / session_id / "recording").exists(),
+                "aborted capture left its recording behind")
+            self.assertFalse(self.fx.records[session_id]["completed"])
+            self._assert_attempt_bindings_cleared(session_id)
+
+    def test_replaced_backup_destination_preserved_on_copy_failure(self):
+        # Round 19 (Sol r18 defect 1, substitution arm):
+        # the destination this attempt created is removed
+        # and replaced by another writer's tree during the
+        # copy, which then fails. The replacement carries
+        # no owner marker for this attempt, so abort
+        # discard preserves it and removes only the
+        # current capture.
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        sentinel = backup / "trace.jsonl"
+
+        def copytree_replacing_destination(src, dst, *args, **kwargs):
+            if Path(dst).exists():
+                shutil.rmtree(dst)
+            os.makedirs(dst)
+            sentinel.write_bytes(b"replacement-bytes")
+            raise PermissionError("copy refused after replacement")
+
+        def runner(path):
+            return capture_inputs(path)
+
+        with mock.patch.object(shutil, "copytree",
+                               copytree_replacing_destination):
+            with self.assertRaises(PermissionError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertEqual(sentinel.read_bytes(), b"replacement-bytes",
+                         "abort discarded a substituted backup "
+                         "destination")
+        self.assertFalse(
+            (self.root / "pilot" / SESSION_ID / "recording").exists(),
+            "aborted capture left its recording behind")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_attempt_created_backup_partial_discarded_on_copy_failure(self):
+        # Round 19 variant: the attempt's exclusive
+        # creation succeeded, so a partial copy inside its
+        # own destination may be discarded on copy
+        # failure — including a file another writer wrote
+        # into the attempt-created destination during the
+        # copy, which is within the operator trust
+        # boundary (cooperating writers never write into
+        # another attempt's backup).
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+
+        def copytree_partial_then_fails(src, dst, *args, **kwargs):
+            os.makedirs(dst, exist_ok=True)
+            (Path(dst) / "trace.jsonl").write_bytes(b"partial-bytes")
+            (Path(dst) / "other-writer.txt").write_bytes(b"foreign")
+            raise PermissionError("copy refused mid-copy")
+
+        def runner(path):
+            return capture_inputs(path)
+
+        with mock.patch.object(shutil, "copytree",
+                               copytree_partial_then_fails):
+            with self.assertRaises(PermissionError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertFalse(backup.exists(),
+                         "attempt-created partial backup survived "
+                         "its own abort")
+        self.assertFalse(
+            (self.root / "pilot" / SESSION_ID / "recording").exists(),
+            "aborted capture left its recording behind")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_marker_appearing_during_final_scan_fails_confirmation(self):
+        # Round 19 (Sol r18 defect 2): valid witness and
+        # receipt, marker absent. After the directory
+        # sync, the final presence scan checks the marker
+        # first; the canonical marker bytes are restored
+        # while the scan checks the witness. The marker
+        # appeared before verification finished, so
+        # confirmation must fail — the closing scans and
+        # directory listing catch the appearance.
+        self.complete_trial()
+        self.fx._record_revocation_marker(SESSION_ID, "car")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        state_dir = self.root / "pilot" / "state"
+        marker = state_dir / f"{SESSION_ID}.revoked-car"
+        witness = state_dir / f"{SESSION_ID}.revoked-car.durable"
+        day = json.loads(witness.read_text())["day"]
+        marker.unlink()
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"),
+                        "witness and receipt alone should be durable")
+        real_fsync_dir = ConsentFixture._fsync_dir
+        real_signature = ConsentFixture._evidence_entry_signature
+        armed = []
+        restored = []
+
+        def arming_fsync_dir(path):
+            result = real_fsync_dir(path)
+            if Path(path) == state_dir:
+                armed.append(True)
+            return result
+
+        def restore_marker_during_witness_check(path):
+            signature = real_signature(path)
+            if armed and Path(path) == witness and not restored:
+                restored.append(True)
+                _write_private(
+                    marker,
+                    ConsentFixture._marker_payload_bytes(
+                        SESSION_ID, "car", day))
+            return signature
+
+        with mock.patch.object(ConsentFixture, "_fsync_dir",
+                               staticmethod(arming_fsync_dir)), \
+                mock.patch.object(
+                    ConsentFixture, "_evidence_entry_signature",
+                    staticmethod(restore_marker_during_witness_check)):
+            self.assertFalse(
+                self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+                "marker appearing during the final presence "
+                "scan still confirmed")
+        self.assertTrue(armed, "directory sync arming not exercised")
+        self.assertTrue(restored, "marker restoration not exercised")
+        self.assertTrue(marker.exists())
+        self.assertTrue(
+            self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+            "fresh confirmation covering the marker did not confirm")
+
+    def test_witness_removed_during_final_scan_fails_confirmation(self):
+        # Round 19 (Sol r18 defect 2, disappearance arm):
+        # the witness is removed during the final
+        # verification, after the entry scan and the
+        # witness's own held-descriptor check have passed
+        # (injected at the receipt's descriptor check, the
+        # last check of the old single-scan order).
+        # Confirmation must fail — the closing presence
+        # scans and directory listing observe the
+        # disappearance.
+        self.complete_trial()
+        self.fx._record_revocation_marker(SESSION_ID, "car")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        state_dir = self.root / "pilot" / "state"
+        witness = state_dir / f"{SESSION_ID}.revoked-car.durable"
+        receipt = state_dir / f"{SESSION_ID}.revoked-car.durable.synced"
+        receipt_ino = receipt.stat().st_ino
+        real_fsync_dir = ConsentFixture._fsync_dir
+        real_signature = ConsentFixture._evidence_signature
+        armed = []
+        removed = []
+
+        def arming_fsync_dir(path):
+            result = real_fsync_dir(path)
+            if Path(path) == state_dir:
+                armed.append(True)
+            return result
+
+        def remove_witness_at_receipt_fd_check(stat_result):
+            signature = real_signature(stat_result)
+            if armed and stat_result.st_ino == receipt_ino \
+                    and not removed:
+                removed.append(True)
+                witness.unlink()
+            return signature
+
+        with mock.patch.object(ConsentFixture, "_fsync_dir",
+                               staticmethod(arming_fsync_dir)), \
+                mock.patch.object(
+                    ConsentFixture, "_evidence_signature",
+                    staticmethod(remove_witness_at_receipt_fd_check)):
+            self.assertFalse(
+                self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+                "witness removed during the final presence "
+                "scan still confirmed")
+        self.assertTrue(armed, "directory sync arming not exercised")
+        self.assertTrue(removed, "witness removal not exercised")
+        self.assertFalse(witness.exists())
+        self.assertFalse(
+            self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+            "confirmation without the witness confirmed")
 
     def test_marker_removed_after_first_validation_fails_confirmation(self):
         # Round 18 (Sol r17 defect 3): the marker is
@@ -9528,6 +9890,13 @@ class DocumentTieInTest(unittest.TestCase):
                        "presence set",
                        "regular files by lstat",
                        "directory entry itself",
+                       "positive ownership proof",
+                       "owner marker",
+                       "source scan",
+                       "two consecutive identical",
+                       "directory listing",
+                       "literal last observation",
+                       "reverse order",
                        "backup destination is never",
                        "byte-identical rebuild leaves"):
             self.assertIn(needle, text)

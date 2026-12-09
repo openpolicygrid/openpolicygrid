@@ -165,7 +165,23 @@ not marked completed and the failure is reported. The
 attempt's bindings are cleared even when abort cleanup
 itself fails, and the failed removal is reported, so
 persisted state never retains pointers to removed trees or
-half-cleared bindings.
+half-cleared bindings. Discarding the backup requires
+positive ownership proof: the attempt creates the backup
+destination exclusively (creation fails when the
+destination already exists, whoever created it and
+whenever) and records an attempt owner marker inside it,
+and abort cleanup removes the backup only while that
+marker proves this attempt created the destination. A
+destination created by another writer — including one
+created after the attempt's ownership check, when the
+copy then fails in its source scan before destination
+creation — is preserved whatever the copy failure, as is
+a destination substituted for the attempt's afterwards.
+A partial copy inside an attempt-created destination may
+be discarded; files another writer later writes inside
+an attempt-created destination are within the operator
+trust boundary, since cooperating writers never write
+into another attempt's backup.
 
 ## 4. Opaque session IDs and artifact naming
 
@@ -383,7 +399,14 @@ records the presence set before any content validation
 runs, so a marker removed immediately after a content
 validation is still held and its disappearance fails
 confirmation; any presence change, appearance or
-disappearance, by the final verification fails. Evidence
+disappearance, by the final verification fails. The
+final verification closes with two consecutive identical
+presence scans — the second in reverse order, so the
+first-checked name is re-checked last — and a closing
+directory listing as the literal last observation, so a
+marker appearing (or a witness disappearing) during the
+final scan itself, after its own check already passed,
+still fails confirmation. Evidence
 paths must be regular files by lstat: a symlink at an
 evidence path fails confirmation as pending, and the
 comparison binds the directory entry itself through its
