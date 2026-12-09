@@ -20,9 +20,12 @@ for T25–T28 native claims.
   reproducible with it. It is test tooling, not runtime code; every
   registered function in it is either pin-gated fail-closed (tarball
   SHA-256 before extraction, successful extraction before install,
-  wheel SHA-256 before install, successful install/non-root setup
-  before launch; no size-trust cache, no PyPI fallback) or
-  fatal-returning (see the probe integrity note in §6). If the principal
+  wheel SHA-256 before install, successful install and fail-closed
+  non-root setup before launch, and a completion marker — written
+  only after extraction plus inventory, carrying the tarball hash —
+  as the sole proof that the Volume-cached tree is complete; no
+  size-trust cache, no PyPI fallback) or fatal-returning (see the
+  probe integrity note in §6). If the principal
   declines the exception, the probe moves out of the card diff and this
   receipt stands as the evidence record.
 - Fix-round runs (Sol r1 ACCEPT-WITH-FIXES, 2026-12-09): exact-transform
@@ -309,7 +312,7 @@ Against the road-3 mid-block config (`be8b87ac…`):
 | --- | --- | --- | --- |
 | Q1 | Operator authorization + exclusive ownership | **PARTIAL** | Owner designated Modal as test host 2026-12-09; single client per ephemeral container. Not a dedicated host; shared tenancy. |
 | Q2 | OS/arch + GPU/driver | **PASS (container)** | Ubuntu 22.04 userland x86_64 (gVisor kernel); Tesla T4 15 GB ≥ 8 GB floor; driver 620.70.06. RTX 2070-class equivalence still unverified. |
-| Q3 | Server package pinned | **PASS** | Tarball SHA-256 `09e3ebb2…`, 8,346,095,504 B, official URL HEAD-verified; replay verifies the hash before extraction and fails on mismatch; extraction failure is fatal before install/launch (fix round 3). |
+| Q3 | Server package pinned | **PASS** | Tarball SHA-256 `09e3ebb2…`, 8,346,095,504 B, official URL HEAD-verified; replay verifies the hash before extraction and fails on mismatch; extraction failure is fatal before install/launch (fix round 3); the Volume-cached tree is trusted only when its completion marker records this hash after a successful extraction and inventory — a markerless tree (e.g. a partial extraction persisted by Modal background commits) is deleted and re-extracted (fix round 4). |
 | Q4 | Client pinned | **PASS** | cp311 wheel SHA-256 `ace47247…` verified before install (missing/mismatched wheel is fatal, no fallback; install failure is fatal before launch); Python 3.11.17. |
 | Q5 | Server starts loopback-only | **PARTIAL** | Starts headless, ports 2000/2001 LISTEN; off-container connection attempts from a separate container refused/no-route (§2). Server binds 0.0.0.0 in-container; loopback enforcement remains a dedicated-host duty. |
 | Q6 | Crossing surveyed + config | **PASS** | §4: unsignalized mid-block crossing (road 3; nearest light 34.22 m), config SHA-256 `be8b87ac…`, exact-transform clearance + 120-tick sustained support + both traversals. Derived-stripe substitution flagged for owner approval (no crosswalk polygons exist on Town01). |
@@ -320,21 +323,35 @@ Against the road-3 mid-block config (`be8b87ac…`):
 | Q11 | Guarded session path | **NOT RUN** | `carla-plan` exit 0 and `carla-prepare --inspect-local` recorded; `carla-run --execute` and episode-check not run. |
 | Q12 | Receipt issued | **THIS DOCUMENT** | Modal qualifies as a test host; dedicated-host qualification remains open (below). |
 
-Probe integrity note (T21 fix rounds 2–3, Sol r2–r3): Modal registers
+Probe integrity note (T21 fix rounds 2–4, Sol r2–r4): Modal registers
 every `@app.function` in `native/fixtures/modal-probe/modal_probe.py`
 as directly invocable (`modal run modal_probe.py::<name>`, `.remote()`,
 `.spawn()`) whether or not a `@app.local_entrypoint` wrapper exists, so
 removing wrappers in fix round 2 did not by itself retire anything
-(Sol r3). The exact registered surface after fix round 3 (code-only;
-no Modal run, spend unchanged at $1.07 metered / $0.00 billed):
+(Sol r3). The exact registered surface after fix round 4 (code-only;
+no Modal run, spend unchanged at $1.07 metered / $0.00 billed).
+Fix round 4 (Sol r4) closed two holes in the round-3 gates: the
+non-root setup shell joined its steps with semicolons and returned
+the final `id` status, so a failed mkdir/chown/chmod could still
+pass the launch gate — it is now a single `&&` chain
+(`_nonroot_setup_cmd`) whose any-step failure exits nonzero; and
+`stage0` trusted `CarlaUE4.sh` alone as proof of a complete Volume
+extraction, although Modal background commits can persist a partial
+tree — completeness is now proven only by the
+`.opg-extraction-complete` marker (pinned tarball SHA-256, written
+via tmp+rename after extraction and inventory succeed), and a
+markerless or mismatched tree is deleted and re-extracted. Both
+fixes carry offline mock checks in the probe
+(`python3 modal_probe.py --offline-check`, 15/15 pass, no Modal
+calls).
 
 | Registered name | Kind | Callable behavior |
 | --- | --- | --- |
 | `stage0_main` | local entrypoint | Live; calls `stage0.remote()`. |
-| `stage0` | function (CPU) | Live fetch: tarball SHA-256 verified before extraction (cached and post-download paths); extraction failure is fatal before inventory or volume commit of a partial tree; no install, no launch. |
+| `stage0` | function (CPU) | Live fetch: tarball SHA-256 verified before extraction (cached and post-download paths); extraction onto the Volume is trusted only via the completion marker written after extraction and inventory (pinned wheel hash included) succeed — Modal background commits can persist partial writes, so a markerless/mismatched tree is deleted and re-extracted rather than inventoried, and extraction or inventory failure is fatal with no marker written (fix round 4); no install, no launch. |
 | `survey5_main` | local entrypoint | Live; calls `survey5.remote()`. |
-| `survey5` | function (T4 GPU) | Live final runner: tarball hash, then successful extraction, then wheel hash, then successful install, then successful non-root setup — each fatal on failure — before any server launch. |
-| `fix_round`, `survey2`, `survey3`, `survey4` | functions (T4 GPU) | Superseded intermediate runners with no local wrappers, but still directly callable and executable; each carries the same fail-closed gate chain as `survey5` (extraction/install/non-root exit gates added in fix round 3). |
+| `survey5` | function (T4 GPU) | Live final runner: tarball hash, then successful extraction, then wheel hash, then successful install, then successful non-root setup — each fatal on failure — before any server launch. The non-root setup is a single `&&` chain (fix round 4), so any useradd/mkdir/chown/chmod failure exits nonzero and blocks launch; the earlier semicolon form could return the final `id` status and pass despite a failed permission step. |
+| `fix_round`, `survey2`, `survey3`, `survey4` | functions (T4 GPU) | Superseded intermediate runners with no local wrappers, but still directly callable and executable; each carries the same fail-closed gate chain as `survey5` (extraction/install/non-root exit gates added in fix round 3; non-root setup made a fail-closed `&&` chain in fix round 4). |
 | `stage1` | function (T4 GPU) | Directly callable but returns a retired fatal immediately (fix round 2); body retained unreachable for the record. Its original path recorded a failed wheel verification without gating execution and extracted the tarball unverified. |
 | `prep_permissions` | function (CPU) | Directly callable but returns a retired fatal before any mutation (fix round 3); it previously chowned/chmodded the cached CARLA tree and committed the volume without pin checks. Body retained unreachable for the record. |
 | `vol_ls` | function (CPU) | Returns a retired fatal (fix round 3); was a read-only volume inventory with no artifact use. `stage0` reports volume state. |
@@ -345,8 +362,13 @@ Every registered function is therefore either pin-gated fail-closed
 entrypoints delegating to `stage0`/`survey5`) or fatal-returning
 (`stage1`, `prep_permissions`, `vol_ls`, `off_container_probe`).
 Successful extraction is a launch prerequisite in every runner that
-extracts; `stage1`'s extraction/launch code sits unreachable behind
-its fatal. Q5 remains **PARTIAL**, Q9 remains **NEEDS_REVIEW**
+extracts, and non-root setup success now means every setup step
+succeeded (fix round 4). The GPU runners extract fresh to
+container-local disk on each run and gate on the extraction exit
+status directly; only `stage0`'s Volume-cached tree persists across
+containers, and it is trusted solely through the completion marker
+described above. `stage1`'s extraction/launch code sits unreachable
+behind its fatal. Q5 remains **PARTIAL**, Q9 remains **NEEDS_REVIEW**
 pending owner approval of the derived mid-block stripe substitution
 (§4), and Q10/Q11 remain **NOT RUN**.
 
@@ -379,4 +401,4 @@ Nothing here unlocks native outcome runs.
 
 ## 8. Handoff
 
-`T21 | base eef1df4 | branch work/T21-card | changed docs/native/map-survey.md, native/fixtures/anchor-schema.json, native/fixtures/modal-probe/modal_probe.py (scope exception recorded in header, principal approval requested) | test_carla_plan.py: 3 pass / 0 fail / 0 skip; live chain: preflight offline_valid, live needs_review (2 dispositions recorded), carla-plan exit 0, carla-prepare --inspect-local needs_review | artifact: Town01 road-3 unsignalized mid-block crossing survey (exact-transform clearance, 120-tick sustained support, stripe-contained traversals) + Modal test-host evidence, fix-round spend $0.41 metered / $0.00 billed (round total $1.07 / $0.00) | not tested: Q10 acceptance trials, Q11 guarded execute path, carla.command batch execution, contact completeness, dedicated-host properties | decision requested: derived-stripe substitution acceptance (§4) and probe scope exception (header); dedicated-host designation still required for T24 qualification.`
+`T21 | base eef1df4 | branch work/T21-card | changed docs/native/map-survey.md, native/fixtures/anchor-schema.json, native/fixtures/modal-probe/modal_probe.py (scope exception recorded in header, principal approval requested) | test_carla_plan.py: 3 pass / 0 fail / 0 skip; live chain: preflight offline_valid, live needs_review (2 dispositions recorded), carla-plan exit 0, carla-prepare --inspect-local needs_review | artifact: Town01 road-3 unsignalized mid-block crossing survey (exact-transform clearance, 120-tick sustained support, stripe-contained traversals) + Modal test-host evidence, fix-round spend $0.41 metered / $0.00 billed (round total $1.07 / $0.00); fix rounds 3–4 code-only (extraction/install/non-root gates, retired legacy functions, fail-closed non-root `&&` chain, extraction completion marker; offline mock checks 15/15) | not tested: Q10 acceptance trials, Q11 guarded execute path, carla.command batch execution, contact completeness, dedicated-host properties | decision requested: derived-stripe substitution acceptance (§4) and probe scope exception (header); dedicated-host designation still required for T24 qualification.`
