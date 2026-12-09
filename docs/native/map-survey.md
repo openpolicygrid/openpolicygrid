@@ -28,7 +28,10 @@ for T25–T28 native claims.
   before inventory on every run, so a failed inventory leaves no
   marker, fix round 5; the inventory rejects symlinked or
   zero-byte launcher/binary/map artifacts, and the marker is
-  invalidated before any re-extraction deletion, fix round 6);
+  invalidated before any re-extraction deletion, fix round 6;
+  the inventory validates artifact structure (complete x86-64
+  ELF, shebang + execute bits, package magic, Engine/VERSION,
+  single-link), fix round 7);
   no size-trust cache, no PyPI fallback) or
   fatal-returning (see the
   probe integrity note in §6). If the principal
@@ -397,11 +400,55 @@ launcher/binary/maps failing, a non-ELF or undersized binary
 failing, the exact round-6 repro tree losing its marker, and
 source order keeping marker invalidation before the
 re-extraction `rm -rf`.
+Fix round 7 (Muse red-team pass ahead of Sol r7; Sol remains
+acceptance authority) closed the plausible-size remainder of
+that defect class: the round-6 floors accepted truncated or
+garbage artifacts (ELF magic plus padding, zero-filled maps, a
+non-shebang non-executable launcher, the first 2 MiB of a real
+ELF, a wrong-architecture ELF), never checked `Engine/`,
+`VERSION`, or execute bits, and could not see hardlinks. No
+per-file SHA-256 or exact size for the server binary, maps, or
+launcher is recorded in this repo (only the tarball and wheel
+pins), so instead of inventing pins the inventory now validates
+structure: the binary must parse as a complete 64-bit x86-64
+ELF (program headers and every segment's file extent within
+EOF, section header table within EOF when present), the
+launcher must carry a shebang, launcher and binary must be
+executable, each `.umap` must carry the UE4 package magic,
+`Engine/` and `VERSION` must be present, and checked artifacts
+must be single-link (`st_nlink == 1`, rejecting hardlinks to
+external files); floors rose toward the documented real sizes
+(binary ≥ 8 MiB, each map ≥ 1 MiB). A truncated extraction
+cannot satisfy the ELF segment bounds, which is the
+partial-extraction failure the inventory exists to detect; the
+tarball SHA-256 pin remains the content guarantee, and exact
+per-file hashes/sizes remain unpinned until recorded from a
+verified tree. The same round fixed a non-UTF8 marker wedging
+`stage0` (bytes read; unreadable marker = incomplete),
+inventory filesystem errors raising instead of failing closed,
+tarball hash gates substring-matching `sha256sum` stdout
+without an exit-code check (now exit 0 plus exact first-field
+match at `stage0` and every runner), a present-but-broken
+Modal SDK crashing `--offline-check` (any `ImportError` caught;
+SDK construction deferred), plan digests differing across
+equivalent yaws (yaw canonicalized modulo 360), the preflight
+CLI accepting inputs the plan contract rejects (bounded
+duplicate-rejecting load; extra fields and `.`/`..` map names
+rejected in `validate_config`), and `OverflowError` escaping
+live preflight inspection (now a structured failed/needs-review
+report). Offline checks: `python3 modal_probe.py
+--offline-check`, 60/60 pass; `tests.test_carla_plan` +
+`tests.test_carla_preflight`, 14 tests OK. No Modal runs were
+spent on this round; whether the Modal Volume filesystem
+preserves execute bits and link counts for a genuine extracted
+tree is unverified offline and is the one stage0 behavior a
+future Modal run should confirm (the inventory fails closed if
+it does not).
 
 | Registered name | Kind | Callable behavior |
 | --- | --- | --- |
 | `stage0_main` | local entrypoint | Live; calls `stage0.remote()`. |
-| `stage0` | function (CPU) | Live fetch: tarball SHA-256 verified before extraction (cached and post-download paths); extraction onto the Volume is trusted only via the completion marker written after extraction and inventory succeed — Modal background commits can persist partial writes, so a markerless/mismatched tree is deleted and re-extracted rather than inventoried, and extraction or inventory failure is fatal with no marker written (fix round 4). Any pre-existing marker is invalidated before inventory on every run (cached tree included), the inventory checks the launcher, a non-empty server binary, the pinned wheel hash, and a non-empty `Maps` containing `Town01.umap`/`Town02.umap`, and the marker is rewritten only after that inventory passes, so a failed inventory leaves no marker (fix round 5); each inventoried artifact must be a regular in-tree file by `lstat` at or above a minimum plausible size (ELF magic on the binary), rejecting symlinked or zero-byte launcher/binary/maps, and re-extraction invalidates the marker before `rm -rf`, aborting if invalidation fails (fix round 6); no install, no launch. |
+| `stage0` | function (CPU) | Live fetch: tarball SHA-256 verified before extraction (cached and post-download paths); extraction onto the Volume is trusted only via the completion marker written after extraction and inventory succeed — Modal background commits can persist partial writes, so a markerless/mismatched tree is deleted and re-extracted rather than inventoried, and extraction or inventory failure is fatal with no marker written (fix round 4). Any pre-existing marker is invalidated before inventory on every run (cached tree included), the inventory checks the launcher, a non-empty server binary, the pinned wheel hash, and a non-empty `Maps` containing `Town01.umap`/`Town02.umap`, and the marker is rewritten only after that inventory passes, so a failed inventory leaves no marker (fix round 5); each inventoried artifact must be a regular in-tree file by `lstat` at or above a minimum plausible size (ELF magic on the binary), rejecting symlinked or zero-byte launcher/binary/maps, and re-extraction invalidates the marker before `rm -rf`, aborting if invalidation fails (fix round 6); the inventory validates structure (complete x86-64 ELF parse, launcher shebang + execute bits, `.umap` package magic, `Engine/` + `VERSION` present, single-link artifacts), a non-UTF8 marker reads as incomplete, inventory filesystem errors fail closed, and tarball hash gates require exit 0 plus an exact first-field match (fix round 7); no install, no launch. |
 | `survey5_main` | local entrypoint | Live; calls `survey5.remote()`. |
 | `survey5` | function (T4 GPU) | Live final runner: tarball hash, then successful extraction, then wheel hash, then successful install, then successful non-root setup — each fatal on failure — before any server launch. The non-root setup is a single `&&` chain (fix round 4), so any useradd/mkdir/chown/chmod failure exits nonzero and blocks launch; the earlier semicolon form could return the final `id` status and pass despite a failed permission step. |
 | `fix_round`, `survey2`, `survey3`, `survey4` | functions (T4 GPU) | Superseded intermediate runners with no local wrappers, but still directly callable and executable; each carries the same fail-closed gate chain as `survey5` (extraction/install/non-root exit gates added in fix round 3; non-root setup made a fail-closed `&&` chain in fix round 4). |

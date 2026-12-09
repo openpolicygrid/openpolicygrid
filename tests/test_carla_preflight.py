@@ -9,7 +9,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
-from opg.carla_preflight import COLLISION_SENSOR, preflight
+from opg.carla_preflight import COLLISION_SENSOR, inspect_bound_world, preflight, validate_config
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = {
@@ -153,6 +153,82 @@ class PreflightTest(unittest.TestCase):
             self.assertEqual(preflight(CONFIG, host=host, carla_module=api.module())["status"], "failed")
         self.assertEqual(run_fake(api, {})["status"], "failed")
         self.assertEqual(api.calls, [])
+
+    def test_config_rejects_extra_fields_and_dot_map_names(self):
+        # Fix round 7 (D-6): preflight must match the plan contract.
+        for mutate in (
+            lambda c: c.update(unexpected={"x": 1}),
+            lambda c: c["road"].update(extra=5),
+            lambda c: c["car"].update(extra=True),
+            lambda c: c["walker"].update(extra=True),
+            lambda c: c.update(map=".."),
+            lambda c: c.update(map="."),
+            lambda c: c.update(map="M" * 121),
+        ):
+            config = copy.deepcopy(CONFIG)
+            mutate(config)
+            with self.subTest(config=config):
+                self.assertEqual(preflight(config)["status"], "failed")
+        config = copy.deepcopy(CONFIG)
+        config["car"]["yaw"] = 360
+        self.assertEqual(validate_config(config)["car"]["yaw"], 0.0)
+
+    def test_live_inspection_overflow_is_structured_not_raised(self):
+        # Fix round 7 (D-7): huge-int coordinates from a live world
+        # must yield a structured report, never an OverflowError.
+        api = ReadOnlyAPI()
+        api.polygons = [NS(x=10**400, y=0, z=0), NS(x=1, y=0, z=0),
+                        NS(x=1, y=1, z=0), NS(x=10**400, y=0, z=0)]
+        report = run_fake(api)
+        self.assertEqual(by_name(report, "crosswalk_metadata")["status"], "needs_review")
+
+        class HugeZAPI(ReadOnlyAPI):
+            def waypoint(self, location, *, project_to_road, lane_type):
+                answer = None if location.y < -3 else NS(transform=NS(
+                    rotation=NS(yaw=0), location=NS(z=10**400)))
+                return self.call("waypoint", answer, vars(location), project_to_road, lane_type)
+
+        report = run_fake(HugeZAPI())
+        self.assertIn(report["status"], ("failed", "needs_review"))
+        report = inspect_bound_world(
+            CONFIG, carla_module=api.module(),
+            client=NS(get_client_version=lambda: "0.9.16",
+                      get_server_version=lambda: "0.9.16"),
+            world=NS(get_map=lambda: NS(
+                name="TestTown",
+                get_waypoint=lambda loc, project_to_road, lane_type: NS(
+                    transform=NS(rotation=NS(yaw=10**400), location=NS(z=0))),
+                get_crosswalks=lambda: []),
+                get_blueprint_library=lambda: NS(find=lambda key: NS(id=key))))
+        self.assertIn(report["status"], ("failed", "needs_review", "live_checks_passed"))
+
+    def test_cli_rejects_duplicate_keys_extra_fields_and_oversize(self):
+        # Fix round 7 (D-6): the CLI load is bounded and rejects
+        # duplicate keys, matching carla_plan.
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "config.json"
+            command = [sys.executable, "-m", "opg.carla_preflight", str(path)]
+            body = json.dumps(CONFIG)
+            path.write_text('{"map": "Other", ' + body[1:], encoding="utf-8")
+            done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 2)
+            self.assertEqual(json.loads(done.stdout)["status"], "failed")
+            config = copy.deepcopy(CONFIG)
+            config["map"] = ".."
+            path.write_text(json.dumps(config), encoding="utf-8")
+            done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 2)
+            config = copy.deepcopy(CONFIG)
+            config["unexpected"] = 1
+            path.write_text(json.dumps(config), encoding="utf-8")
+            done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 2)
+            path.write_text('{"map": NaN}', encoding="utf-8")
+            done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 2)
+            path.write_text(body + " " * 40000, encoding="utf-8")
+            done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 2)
 
     def test_cli_offline_with_real_process_and_failure_exit(self):
         with tempfile.TemporaryDirectory() as td:
