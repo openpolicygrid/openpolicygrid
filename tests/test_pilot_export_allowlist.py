@@ -14,6 +14,7 @@ import contextlib
 import fcntl
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -407,11 +408,17 @@ def _clear_pending_lock_open(key):
 
 
 def _iter_open_fds():
-    """Fd numbers currently open in this process (best effort)."""
+    """Fd numbers currently open in this process (best effort).
+
+    Round 13: the fallback range starts at 0, not 3. With
+    stdin (or stdout/stderr) closed, a lock open can return
+    fd 0, 1, or 2, and the pending sweep must see those
+    numbers too.
+    """
     try:
         return [int(name) for name in os.listdir("/proc/self/fd")]
     except (OSError, ValueError):
-        return list(range(3, 1024))
+        return list(range(0, 1024))
 
 
 def _sweep_pending_lock_fds(closed_fds):
@@ -424,6 +431,13 @@ def _sweep_pending_lock_fds(closed_fds):
     child closes it so it can never strand the lock after the
     parent dies. Fds the child opens after the reset are
     unaffected (the pending records are cleared by the reset).
+    Round 13: matching descriptors are closed at EVERY
+    number, including 0-2 — with stdin closed the lock open
+    returns fd 0, and skipping the standard descriptors
+    stranded the lock exactly like an untracked duplicate.
+    Only fds whose inode matches a pending lock inode are
+    closed, so a genuine stdin/stdout/stderr (never a lock
+    directory inode) is untouched.
     """
     if not _PENDING_LOCK_OPENS:
         return
@@ -438,7 +452,7 @@ def _sweep_pending_lock_fds(closed_fds):
     if not targets:
         return
     for fd in _iter_open_fds():
-        if fd < 3 or fd in closed_fds:
+        if fd in closed_fds:
             continue
         try:
             info = os.fstat(fd)
@@ -843,6 +857,46 @@ _BUILD_REGISTRY_LOCK = threading.Lock()
 # still lands while a publisher holds the consent flock.
 _REVOCATION_LOCK_REGISTRY = {}
 _REVOCATION_LOCK_REGISTRY_LOCK = threading.Lock()
+
+# Round 13 reentrancy exclusion: the revocation flock is
+# reentrant per thread (registry RLock), so a same-thread
+# nested retry could complete between an outer retry's final
+# validation and its truncating open, and the outer truncation
+# then downgraded the nested writer's durable evidence. The
+# truncation/rename commit section therefore runs under this
+# thread-local guard: final re-validation and the destructive
+# step are one guarded section, and a reentrant marker write
+# arriving inside it is refused (fail closed) instead of
+# completing evidence the outer writer would tear. A nested
+# retry that completes BEFORE the guarded section is caught
+# by the guarded re-validation (durable -> re-sync only; a
+# different evidence day -> the decision restarts), so no
+# truncation ever proceeds on a validation that predates
+# another completed retry.
+_REVOCATION_COMMIT_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def _revocation_commit_guard():
+    """Exclude same-thread reentrant marker writes during commit."""
+    if getattr(_REVOCATION_COMMIT_LOCAL, "active", False):
+        raise RuntimeError(
+            "reentrant revocation write during marker commit")
+    _REVOCATION_COMMIT_LOCAL.active = True
+    try:
+        yield
+    finally:
+        _REVOCATION_COMMIT_LOCAL.active = False
+
+
+def _revocation_commit_active():
+    return bool(getattr(_REVOCATION_COMMIT_LOCAL, "active", False))
+
+
+# Unique receipt temp names (round 13): a nested writer in
+# the same thread must never share the outer writer's temp
+# path, so each receipt publication takes a fresh suffix.
+_RECEIPT_TEMP_COUNTER = itertools.count()
 
 # Live-fixture registry for fork reset: a child forked inside
 # ``_locked()`` inherits the parent's depth, RLock count, and flock
@@ -1454,6 +1508,9 @@ class ConsentFixture:
         completed: a complete witness whose fsync failed has no
         receipt and stays pending, and a retry must re-sync
         before any destructive action may rely on durability.
+        Round 13: the receipt reaches its path only by rename
+        after its own content fsync succeeded, so a receipt
+        whose sync failed is never visible to any reader.
         """
         witness_sha256 = hashlib.sha256(
             cls._witness_payload_bytes(session_id, role, day)).hexdigest()
@@ -1481,7 +1538,12 @@ class ConsentFixture:
         lands while a publisher holds the consent flock and no
         lock inversion is introduced. Reentrant within one
         process via the registry (a nested same-thread call
-        re-validates before truncating instead of deadlocking).
+        re-validates before truncating instead of deadlocking),
+        except inside a marker commit section (round 13): a
+        reentrant call arriving while the outer writer is
+        between its final re-validation and its truncation or
+        receipt rename is refused, so the outer truncation can
+        never tear evidence a nested retry just completed.
         """
         _ensure_fork_fresh()
         root_key = str(self.root)
@@ -1496,6 +1558,18 @@ class ConsentFixture:
         entry_pid = os.getpid()
         with entry["rlock"]:
             if entry["depth"] > 0:
+                if _revocation_commit_active():
+                    # Round 13: reentrancy is excluded from the
+                    # truncation path. The outer writer is in
+                    # its guarded commit section; a nested
+                    # retry completing here would be torn by
+                    # the outer truncation, downgrading durable
+                    # evidence. Refuse (fail closed) — the
+                    # outer writer finishes the evidence and
+                    # the nested caller may retry.
+                    raise RuntimeError(
+                        "reentrant revocation write during "
+                        "marker commit")
                 entry["depth"] += 1
                 try:
                     yield
@@ -1558,8 +1632,11 @@ class ConsentFixture:
         durable — is a durability witness (``<marker>.durable``)
         written, file-fsynced, and directory-fsynced, and only
         after the witness sync succeeds is a sync receipt
-        (``<marker>.durable.synced``, round 12) written and
-        synced the same way. A fsync failure at any step raises
+        (``<marker>.durable.synced``, round 12) written to a
+        temporary file, fsynced, and renamed into place only
+        after its content sync succeeded (round 13), followed
+        by a directory fsync for the rename. A fsync failure
+        at any step raises
         and the withdrawal fails closed (the operator retries;
         the retry re-syncs). Recorded as the very first step of
         withdrawal — before the consent flock is taken and before
@@ -1569,23 +1646,34 @@ class ConsentFixture:
         IDs are never recycled. The guarantee is bounded by
         storage honoring fsync.
 
-        Repeat withdrawal is crash-monotonic (rounds 11-12): a
+        Repeat withdrawal is crash-monotonic (rounds 11-13): a
         retry never downgrades durable evidence, including
         under overlapping cooperating retries. The whole
         decision+write serializes under the revocation flock
         (``_revocation_locked``) and re-validates the evidence
         state after acquiring it, before any truncation, so a
         retry never truncates evidence another writer just
-        made durable. If the existing evidence already
-        validates as durable, the retry only re-syncs it in
-        place. Otherwise the retry preserves the validated
+        made durable. Each truncation (and the receipt
+        rename) runs in a guarded commit section whose
+        re-validation immediately precedes the destructive
+        step and which refuses same-thread reentrant retries
+        (round 13): a nested retry completing before the
+        section is caught by its re-validation (durable
+        evidence is only re-synced; a drifted evidence day
+        restarts the decision), and one arriving inside the
+        section fails closed instead of completing evidence
+        the outer writer would tear — no truncation proceeds
+        on a validation that predates another completed
+        retry. If the existing evidence already validates as
+        durable, the retry only re-syncs it in place.
+        Otherwise the retry preserves the validated
         receipt's day (or witness's, or a complete marker's)
         instead of stamping a new day, and rewrites only bytes
         that actually differ — a byte-identical file is fsynced
         in place, never truncated — so a crash anywhere in the
         retry leaves evidence at least as strong as it found
         it: durable stays durable, and pending stays pending
-        until the witness fsync and its receipt land.
+        until the witness fsync and its renamed receipt land.
         """
         if role not in SEATS:
             raise ValueError(f"withdrawal role must be one of {SEATS}")
@@ -1608,6 +1696,156 @@ class ConsentFixture:
                     pass
                 raise
 
+    def _evidence_day(self, session_id, role):
+        """The day the current validated evidence records imply.
+
+        The validated receipt's day wins, then the witness's,
+        then a complete marker's (round 11 day preservation);
+        None when no record validates.
+        """
+        receipt_record = self._read_receipt_record(
+            session_id, role,
+            self._revocation_receipt_path(session_id, role))
+        if receipt_record is not None:
+            return receipt_record["day"]
+        path = self._revocation_marker_path(session_id, role)
+        witness_record = self._read_witness_record(
+            session_id, role, path.with_name(path.name + ".durable"))
+        if witness_record is not None:
+            return witness_record["day"]
+        marker_record = self._read_marker_record(session_id, role, path)
+        if marker_record is not None:
+            return marker_record["day"]
+        return None
+
+    def _write_evidence_file(self, session_id, role, path, payload, day):
+        """Write one marker/witness file monotonically.
+
+        Returns ``"durable"`` when guarded re-validation finds
+        the evidence already durable (the caller re-syncs and
+        stops), ``"restart"`` when the evidence day drifted
+        under this writer (another retry completed first; the
+        caller restarts its decision), else ``"written"``.
+
+        A byte-identical file is fsynced in place, never
+        truncated (round 11). Otherwise the final
+        re-validation and the truncating open run as one
+        guarded commit section (round 13): reentrant
+        same-thread retries are refused inside it, and a
+        retry that completed before it is caught by the
+        re-validation — durable evidence is never truncated,
+        and a drifted day restarts the decision instead of
+        tearing the other writer's records. No truncation
+        proceeds on a validation that predates another
+        completed retry.
+        """
+        try:
+            existing = path.read_bytes()
+        except OSError:
+            existing = None
+        if existing == payload:
+            self._fsync_file_in_place(path)
+            return "written"
+        with _revocation_commit_guard():
+            if self._role_revocation_durable(session_id, role):
+                return "durable"
+            implied = self._evidence_day(session_id, role)
+            if implied is not None and implied != day:
+                return "restart"
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            try:
+                self._write_file_fsync(fd, payload)
+            finally:
+                os.close(fd)
+        return "written"
+
+    def _write_receipt_file(self, session_id, role, receipt, payload, day):
+        """Publish the sync receipt atomically with its sync.
+
+        Round 13: the receipt is written to a temporary file,
+        fsynced, and renamed into place only after its
+        content sync (and a directory fsync) succeeded, then
+        the directory is fsynced again for the rename. A
+        receipt whose sync failed therefore never becomes
+        visible at the receipt path: no reader can classify
+        an unsynced receipt as durable or take destructive
+        action on it, and a storage crash cannot resurrect
+        durability the writer never completed. The rename
+        runs inside the same guarded commit section as the
+        truncations (re-validation first, reentrancy
+        refused). Returns ``"durable"`` / ``"restart"`` /
+        ``"written"`` like ``_write_evidence_file``. A
+        byte-identical receipt already in place is fsynced
+        in place (its rename already happened after a
+        successful content sync).
+        """
+        try:
+            existing = receipt.read_bytes()
+        except OSError:
+            existing = None
+        if existing == payload:
+            self._fsync_file_in_place(receipt)
+            self._fsync_dir(self._state_dir())
+            return "written"
+        state_dir = self._state_dir()
+        # Sweep stale receipt temps from dead writers (this
+        # writer holds the revocation flock, so no live
+        # cooperating writer owns them); temps from this
+        # process may be an outer writer's in-progress file
+        # and are left alone.
+        own_prefix = f".{receipt.name}.tmp-{os.getpid()}-"
+        try:
+            for stale in state_dir.glob(f".{receipt.name}.tmp-*"):
+                if not stale.name.startswith(own_prefix):
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        temp = state_dir / (
+            f".{receipt.name}.tmp-{os.getpid()}-"
+            f"{threading.get_ident()}-{next(_RECEIPT_TEMP_COUNTER)}")
+        fd = os.open(temp, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        try:
+            self._write_file_fsync(fd, payload)
+        finally:
+            os.close(fd)
+        # Content sync completed above; make the temp entry
+        # durable, then rename into visibility.
+        self._fsync_dir(state_dir)
+        with _revocation_commit_guard():
+            if self._role_revocation_durable(session_id, role):
+                try:
+                    temp.unlink()
+                except OSError:
+                    pass
+                return "durable"
+            implied = self._evidence_day(session_id, role)
+            if implied is not None and implied != day:
+                try:
+                    temp.unlink()
+                except OSError:
+                    pass
+                return "restart"
+            os.replace(temp, receipt)
+        try:
+            self._fsync_dir(state_dir)
+        except BaseException:
+            # The rename's directory entry is not durable:
+            # withdraw the receipt's visibility best-effort
+            # so readers stay pending, then fail closed.
+            try:
+                os.unlink(receipt)
+            except OSError:
+                pass
+            try:
+                self._fsync_dir(state_dir)
+            except OSError:
+                pass
+            raise
+        return "written"
+
     def _record_revocation_marker_locked(self, session_id, role):
         """Marker decision+write; caller holds the revocation flock."""
         state_dir = self._state_dir()
@@ -1615,107 +1853,69 @@ class ConsentFixture:
         path = self._revocation_marker_path(session_id, role)
         witness = path.with_name(path.name + ".durable")
         receipt = self._revocation_receipt_path(session_id, role)
-        # Re-validate after acquiring the flock, before any
-        # truncation (round 12): evidence another writer just
-        # made durable is only re-synced, never rewritten.
+        # The decision restarts whenever a guarded write
+        # reports the evidence day drifted (round 13): a
+        # retry that completed first is adopted, never torn.
+        for _attempt in range(5):
+            # Re-validate after acquiring the flock, before
+            # any truncation (round 12): evidence another
+            # writer just made durable is only re-synced,
+            # never rewritten.
+            if self._role_revocation_durable(session_id, role):
+                self._sync_revocation_evidence(session_id, role)
+                return
+            implied = self._evidence_day(session_id, role)
+            day = implied if implied is not None else self.day
+            result = self._write_evidence_file(
+                session_id, role, path,
+                self._marker_payload_bytes(session_id, role, day), day)
+            if result == "durable":
+                self._sync_revocation_evidence(session_id, role)
+                return
+            if result == "restart":
+                continue
+            # Marker entry durable only after this succeeds.
+            self._fsync_dir(state_dir)
+            # Durability witness: created strictly after the
+            # marker's directory fsync completed, so a
+            # validated witness proves the marker entry
+            # already survived to durable storage. The
+            # witness record binds the exact marker bytes
+            # (round 10, ``_witness_payload_bytes``); readers
+            # validate it — an empty, torn, or mismatched
+            # witness proves nothing.
+            result = self._write_evidence_file(
+                session_id, role, witness,
+                self._witness_payload_bytes(session_id, role, day), day)
+            if result == "durable":
+                self._sync_revocation_evidence(session_id, role)
+                return
+            if result == "restart":
+                continue
+            self._fsync_dir(state_dir)
+            # Sync receipt (rounds 12-13): published only
+            # after the witness file fsync and directory
+            # fsync above both succeeded, via rename after
+            # its own content sync, so its validated
+            # presence is explicit evidence both syncs
+            # completed. A witness whose fsync failed has no
+            # receipt and stays pending; a receipt whose
+            # sync failed never becomes visible.
+            result = self._write_receipt_file(
+                session_id, role, receipt,
+                self._receipt_payload_bytes(session_id, role, day), day)
+            if result == "durable":
+                self._sync_revocation_evidence(session_id, role)
+                return
+            if result == "restart":
+                continue
+            return
         if self._role_revocation_durable(session_id, role):
             self._sync_revocation_evidence(session_id, role)
             return
-        receipt_record = self._read_receipt_record(session_id, role, receipt)
-        witness_record = self._read_witness_record(session_id, role, witness)
-        marker_record = self._read_marker_record(session_id, role, path)
-        if receipt_record is not None:
-            day = receipt_record["day"]
-        elif witness_record is not None:
-            day = witness_record["day"]
-        elif marker_record is not None:
-            day = marker_record["day"]
-        else:
-            day = self.day
-        payload = self._marker_payload_bytes(session_id, role, day)
-        try:
-            existing_marker = path.read_bytes()
-        except OSError:
-            existing_marker = None
-        if existing_marker == payload:
-            # Byte-identical marker: fsync in place, never
-            # truncate — truncation would tear validated content
-            # and open a downgrade window.
-            self._fsync_file_in_place(path)
-        else:
-            if self._role_revocation_durable(session_id, role):
-                self._sync_revocation_evidence(session_id, role)
-                return
-            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
-            try:
-                # A reentrant cooperating writer may have
-                # completed a pair between the re-validation
-                # and this open: switch to its witness's day
-                # instead of tearing its evidence.
-                witness_record = self._read_witness_record(
-                    session_id, role, witness)
-                if (witness_record is not None
-                        and witness_record["day"] != day):
-                    day = witness_record["day"]
-                    payload = self._marker_payload_bytes(
-                        session_id, role, day)
-                self._write_file_fsync(fd, payload)
-            finally:
-                os.close(fd)
-        # Marker entry durable only after this succeeds.
-        self._fsync_dir(state_dir)
-        # Durability witness: created strictly after the marker's
-        # directory fsync completed, so a validated witness proves
-        # the marker entry already survived to durable storage.
-        # The witness record binds the exact marker bytes (round
-        # 10, ``_witness_payload_bytes``); readers validate it —
-        # an empty, torn, or mismatched witness proves nothing.
-        # A byte-identical witness is likewise fsynced in place,
-        # never truncated (round 11 monotonicity).
-        witness_payload = self._witness_payload_bytes(
-            session_id, role, day)
-        try:
-            existing_witness = witness.read_bytes()
-        except OSError:
-            existing_witness = None
-        if existing_witness == witness_payload:
-            self._fsync_file_in_place(witness)
-        else:
-            if self._role_revocation_durable(session_id, role):
-                self._sync_revocation_evidence(session_id, role)
-                return
-            fd = os.open(witness, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
-            try:
-                self._write_file_fsync(fd, witness_payload)
-            finally:
-                os.close(fd)
-        self._fsync_dir(state_dir)
-        # Sync receipt (round 12): written only after the
-        # witness file fsync and directory fsync above both
-        # succeeded, so its validated presence is explicit
-        # evidence the witness sync completed. A witness whose
-        # fsync failed has no receipt and stays pending; the
-        # retry above re-syncs the witness before any receipt
-        # is written, so durability is never claimed on an
-        # unsynced witness.
-        receipt_payload = self._receipt_payload_bytes(
-            session_id, role, day)
-        try:
-            existing_receipt = receipt.read_bytes()
-        except OSError:
-            existing_receipt = None
-        if existing_receipt == receipt_payload:
-            self._fsync_file_in_place(receipt)
-        else:
-            if self._role_revocation_durable(session_id, role):
-                self._sync_revocation_evidence(session_id, role)
-                return
-            fd = os.open(receipt, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
-            try:
-                self._write_file_fsync(fd, receipt_payload)
-            finally:
-                os.close(fd)
-        self._fsync_dir(state_dir)
+        raise OSError(
+            "revocation evidence kept changing under retry; "
+            "withdrawal fails closed")
 
     def _read_marker_record(self, session_id, role, path=None):
         """The validated marker record at ``path``, or None.
@@ -1824,11 +2024,13 @@ class ConsentFixture:
         Durable requires a *validated* witness (round 10) AND
         a validated sync receipt (round 12): the witness
         record's checksum must bind the marker content it
-        attests, and the receipt — written only after the
-        witness fsync succeeded — must bind the witness's
+        attests, and the receipt — published by rename only
+        after the witness fsync and its own content fsync
+        succeeded (round 13) — must bind the witness's
         actual bytes. A complete witness whose fsync failed
-        has no receipt and is pending, never durable, so a
-        retry must re-sync before durability is claimed. When
+        has no receipt and is pending, never durable, and a
+        receipt whose sync failed never became visible, so
+        a retry must re-sync before durability is claimed. When
         the marker file is present, its record must be
         complete and its actual bytes must hash to the
         witness's attested ``marker_sha256`` — an empty, torn,
@@ -1900,11 +2102,13 @@ class ConsentFixture:
         marker's directory fsync completed, with a present
         marker's bytes hashing to the attested digest, and a
         validated receipt binding the witness's actual bytes,
-        written only after the witness fsync succeeded
+        renamed into place only after the witness fsync and
+        the receipt's own content fsync succeeded
         (``_role_revocation_durable``). An empty, torn, or
         mismatched witness or receipt — including a complete
-        witness whose fsync failed, which has no receipt — is
-        pending at most, never durable. Destructive actions
+        witness whose fsync failed, which has no receipt, and
+        a receipt whose sync failed, which never became
+        visible — is pending at most, never durable. Destructive actions
         re-read the evidence under the consent flock before
         acting, and withdrawal additionally publishes
         durability under the flock (see ``withdraw``), which is
@@ -7152,6 +7356,128 @@ class ConsentDryRunTest(unittest.TestCase):
     def test_fork_between_open_and_registration_preload(self):
         self._fork_in_open_window("preload")
 
+    def _fork_in_open_window_fd0(self, mode):
+        # Round 13 fork-with-low-fd harness: like
+        # _fork_in_open_window, but the owner closes stdin
+        # first so the lock open returns fd 0. The
+        # grandchild's pending sweep must close the matching
+        # duplicate at descriptor 0 (not skip 0-2), or its
+        # acquisition stays blocked after the owner dies
+        # holding the lock. Modes: consent, build, preload,
+        # withdrawal (the revocation flock).
+        self.complete_trial()
+        if mode == "build":
+            lock_dir = self.root / "pilot" / ".pilot-build.lock.d"
+        elif mode == "withdrawal":
+            lock_dir = self.root / "pilot" / "state"
+        else:
+            lock_dir = self.root / "pilot"
+        ready_r, ready_w = os.pipe()
+        locked_r, locked_w = os.pipe()
+        status_r, status_w = os.pipe()
+        child = os.fork()
+        if child == 0:
+            try:
+                fx2 = ConsentFixture(self.root / "pilot") \
+                    if mode == "preload" else None
+                # Stdin closed: the next lock open returns
+                # fd 0, the case the round-12 sweep skipped.
+                os.close(0)
+                real_open = os.open
+                state = {"forked": False}
+
+                def forking_open(path, flags, *args, **kwargs):
+                    fd = real_open(path, flags, *args, **kwargs)
+                    if (not state["forked"] and flags & os.O_DIRECTORY
+                            and Path(path) == lock_dir):
+                        if fd != 0:
+                            os._exit(3)  # fd-0 window not reached
+                        state["forked"] = True
+                        grandchild = os.fork()
+                        if grandchild == 0:
+                            try:
+                                os.close(ready_r)
+                                os.close(locked_w)
+                                os.close(status_r)
+                                os.write(ready_w, b"ready\n")
+                                os.read(locked_r, 7)
+                                if mode == "build":
+                                    with self.fx._build_locked():
+                                        os.write(status_w, b"acquired\n")
+                                elif mode == "withdrawal":
+                                    with self.fx._revocation_locked():
+                                        os.write(status_w, b"acquired\n")
+                                elif mode == "preload":
+                                    with fx2._locked():
+                                        os.write(status_w, b"acquired\n")
+                                else:
+                                    with self.fx._locked():
+                                        os.write(status_w, b"acquired\n")
+                            finally:
+                                os._exit(0)
+                        os.close(ready_w)
+                        os.close(locked_r)
+                        os.close(status_w)
+                        os.close(status_r)
+                    return fd
+
+                owner_pid = os.getpid()
+                real_load_all = ConsentFixture._load_all
+
+                def dying_load(self_):
+                    if os.getpid() != owner_pid:
+                        return real_load_all(self_)
+                    os.read(ready_r, 6)
+                    os.write(locked_w, b"locked\n")
+                    os._exit(0)  # die holding the preload flock
+
+                with mock.patch.object(os, "open", forking_open):
+                    if mode == "build":
+                        with self.fx._build_locked():
+                            os.read(ready_r, 6)
+                            os.write(locked_w, b"locked\n")
+                            os._exit(0)  # die holding the build flock
+                    elif mode == "withdrawal":
+                        with self.fx._revocation_locked():
+                            os.read(ready_r, 6)
+                            os.write(locked_w, b"locked\n")
+                            os._exit(0)  # die holding the revocation flock
+                    elif mode == "preload":
+                        with mock.patch.object(ConsentFixture, "_load_all",
+                                               dying_load):
+                            fx2._preload()
+                        os._exit(1)  # preload returned: window missed
+                    else:
+                        with self.fx._locked():
+                            os.read(ready_r, 6)
+                            os.write(locked_w, b"locked\n")
+                            os._exit(0)  # die holding the consent flock
+            finally:
+                os._exit(1)
+        for fd in (ready_r, ready_w, locked_r, locked_w, status_w):
+            os.close(fd)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0,
+                         f"fd-0 fork owner failed ({mode})")
+        ready, _, _ = select.select([status_r], [], [], 15)
+        self.assertTrue(
+            ready,
+            f"grandchild blocked on the fd-0 flock duplicate "
+            f"forked between open and registration ({mode})")
+        self.assertEqual(os.read(status_r, 64), b"acquired\n")
+        os.close(status_r)
+
+    def test_fork_fd0_between_open_and_registration_consent(self):
+        self._fork_in_open_window_fd0("consent")
+
+    def test_fork_fd0_between_open_and_registration_build(self):
+        self._fork_in_open_window_fd0("build")
+
+    def test_fork_fd0_between_open_and_registration_preload(self):
+        self._fork_in_open_window_fd0("preload")
+
+    def test_fork_fd0_between_open_and_registration_withdrawal(self):
+        self._fork_in_open_window_fd0("withdrawal")
+
     def test_overlapping_withdrawal_retry_revalidates_under_flock(self):
         # Round 12: overlapping cooperating retries serialize
         # under the revocation flock. Writer A pauses at its
@@ -7325,6 +7651,163 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
         self.assertTrue(receipt.exists())
 
+    def test_reentrant_retry_inside_commit_refused_no_downgrade(self):
+        # Round 13: a same-thread nested retry arriving
+        # between the outer writer's final validation and
+        # its truncating open must not complete durable
+        # evidence the outer truncation then tears. The
+        # nested retry is refused inside the guarded commit
+        # section; the outer writer is stopped immediately
+        # after its truncation (forked child, no repair) and
+        # the evidence is still pending — it never passed
+        # through durable, so nothing was downgraded — and a
+        # healthy retry then lands durability.
+        self.complete_trial()
+        state_dir = self.root / "pilot" / "state"
+        marker = state_dir / f"{SESSION_ID}.revoked-car"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_bytes(b"")  # torn pending evidence
+        outer = ConsentFixture(self.root / "pilot")
+        outer.day = 1
+        nested = ConsentFixture(self.root / "pilot")
+        nested.day = 2
+        status_r, status_w = os.pipe()
+        child = os.fork()
+        if child == 0:
+            try:
+                os.close(status_r)
+                real_open = os.open
+                state = {"intercepted": False}
+
+                def reenter_before_truncate(path, flags, *args, **kwargs):
+                    if (Path(path) == marker and flags & os.O_TRUNC
+                            and not state["intercepted"]):
+                        state["intercepted"] = True
+                        try:
+                            nested._record_revocation_marker(
+                                SESSION_ID, "car")
+                            os.write(status_w, b"completed\n")
+                        except RuntimeError:
+                            os.write(status_w, b"refused\n")
+                        fd = real_open(path, flags, *args, **kwargs)
+                        os.close(fd)
+                        os._exit(0)  # stopped after truncation
+                    return real_open(path, flags, *args, **kwargs)
+
+                with mock.patch.object(os, "open", reenter_before_truncate):
+                    outer._record_revocation_marker(SESSION_ID, "car")
+            finally:
+                os._exit(1)
+        os.close(status_w)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0)
+        self.assertEqual(os.read(status_r, 64), b"refused\n",
+                         "nested retry completed inside the commit section")
+        os.close(status_r)
+        self.assertEqual(marker.read_bytes(), b"")
+        self.assertEqual(self.fx._revocation_state(SESSION_ID), "pending",
+                         "stopped outer writer downgraded durable evidence")
+        self.assertFalse(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        outer._record_revocation_marker(SESSION_ID, "car")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        self.assertEqual(self.fx._read_marker_record(SESSION_ID, "car")["day"], 1)
+
+    def test_reentrant_retry_before_commit_is_revalidated(self):
+        # Round 13: a nested retry that completes BEFORE the
+        # outer writer's commit section is caught by the
+        # guarded re-validation: the outer writer adopts the
+        # nested writer's day and truncates nothing, so the
+        # durable evidence the nested retry landed survives
+        # the outer writer untouched.
+        self.complete_trial()
+        state_dir = self.root / "pilot" / "state"
+        marker = state_dir / f"{SESSION_ID}.revoked-car"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_bytes(b"")
+        outer = ConsentFixture(self.root / "pilot")
+        outer.day = 1
+        nested = ConsentFixture(self.root / "pilot")
+        nested.day = 2
+        real_open = os.open
+        trunc_opens = []
+        nested_truncs = []
+        done = []
+
+        def counting_open(path, flags, *args, **kwargs):
+            if Path(path) == marker and flags & os.O_TRUNC:
+                trunc_opens.append(True)
+            return real_open(path, flags, *args, **kwargs)
+
+        real_evidence_day = ConsentFixture._evidence_day
+
+        def hooking_evidence_day(self_, sid, role):
+            if not done:
+                done.append(True)
+                nested._record_revocation_marker(sid, role)
+                nested_truncs.append(len(trunc_opens))
+                self.assertTrue(
+                    self.fx._role_revocation_durable(sid, role),
+                    "nested retry did not land durable evidence")
+            return real_evidence_day(self_, sid, role)
+
+        with mock.patch.object(os, "open", counting_open), \
+                mock.patch.object(ConsentFixture, "_evidence_day",
+                                  hooking_evidence_day):
+            outer._record_revocation_marker(SESSION_ID, "car")
+        self.assertTrue(done, "nested retry never ran")
+        self.assertEqual(len(trunc_opens), nested_truncs[0],
+                         "outer writer truncated evidence after the "
+                         "nested retry made it durable")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        self.assertEqual(self.fx._read_marker_record(SESSION_ID, "car")["day"], 2,
+                         "outer writer overwrote the nested writer's day")
+
+    def test_receipt_sync_failure_never_visible_to_readers(self):
+        # Round 13: receipt bytes whose sync fails must not
+        # authorize destructive recovery. The receipt is
+        # renamed into place only after its content sync
+        # succeeds, so a failed receipt sync leaves no
+        # receipt at the receipt path: an independent reader
+        # classifies the evidence pending, destroys nothing,
+        # and only a healthy retry's renamed receipt makes
+        # it durable.
+        self.complete_trial()
+        self.consent_both_b()
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               real_handoff_builder()), "derived_built")
+        state_dir = self.root / "pilot" / "state"
+        receipt = state_dir / f"{SESSION_ID}.revoked-car.durable.synced"
+        session_dir = self.root / "pilot" / SESSION_ID
+        real_fsync = os.fsync
+
+        def fail_receipt_sync(fd):
+            if ".durable.synced" in os.readlink(f"/proc/self/fd/{fd}"):
+                raise OSError("injected receipt sync failure")
+            return real_fsync(fd)
+
+        with mock.patch.object(os, "fsync", fail_receipt_sync):
+            with self.assertRaises(OSError):
+                self.fx.withdraw(SESSION_ID, "car")
+            self.assertFalse(receipt.exists(),
+                             "unsynced receipt became visible at its path")
+            self.assertTrue(
+                list(state_dir.glob(f".{receipt.name}.tmp-*")),
+                "receipt temp missing; sync failure not exercised")
+            self.assertFalse(self.fx._role_revocation_durable(SESSION_ID, "car"),
+                             "receipt with failed sync classified durable")
+            self.assertEqual(self.fx._revocation_state(SESSION_ID), "pending")
+            reader = ConsentFixture(self.root / "pilot")
+            self.assertEqual(reader.release(SESSION_ID, "named-investigator",
+                                            ["investigator-1"]),
+                             "refused_revoked")
+            self.assertTrue((session_dir / "derived").exists(),
+                            "reader destroyed copies on an unsynced receipt")
+            self.assertEqual(reader._revocation_state(SESSION_ID), "pending",
+                             "reader classified unsynced receipt durable")
+        self.assertEqual(self.fx.withdraw(SESSION_ID, "car")["status"],
+                         "active_deleted")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        self.assertTrue(receipt.exists())
+
     def test_legacy_confirmed_without_finalized_voids_on_load(self):
         # Round 12: a legacy release record with confirmed:true
         # and no finalized field never proved its
@@ -7491,6 +7974,11 @@ class DocumentTieInTest(unittest.TestCase):
                        "overlapping cooperating retries",
                        "missing `finalized` field",
                        "undo_restoring_<copy>",
+                       "descriptors 0-2",
+                       "renamed into place only after its content sync",
+                       "never becomes visible",
+                       "guarded commit section",
+                       "reentrant",
                        "byte-identical rebuild leaves"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)

@@ -263,7 +263,12 @@ flight is recorded with the inode it names, and the child's
 fork reset sweeps its fd table and closes every fd referencing
 a pending lock inode, so a fork after the kernel opens the fd
 but before Python registers it inherits a duplicate the reset
-still closes. A fork anywhere inside that window therefore
+still closes. The sweep closes matching descriptors at every
+number, including descriptors 0-2: with stdin closed the lock
+open returns fd 0, and skipping the standard descriptors
+would strand the lock exactly like an untracked duplicate
+(only fds referencing a pending lock inode are closed, so a
+genuine stdin, stdout, or stderr is never touched). A fork anywhere inside that window therefore
 inherits a tracked duplicate, which the child's reset closes;
 no untracked locked duplicate can strand the lock after the
 parent dies and block the child's own acquisition. Fork safety does not depend on hook ordering: every entry
@@ -315,8 +320,12 @@ record (session, role, day, checksum) is created and written,
 the marker file is fsynced, and its directory is fsynced; only
 after that directory fsync succeeds is a durability witness
 written and fsynced the same way, and only after the witness
-fsync succeeds is a sync receipt written and fsynced the same
-way. The witness is itself a complete record carrying the
+fsync succeeds is a sync receipt written to a temporary file,
+fsynced, and renamed into place only after its content sync
+succeeded, followed by a directory fsync for the rename — so
+a receipt whose sync failed never becomes visible to any
+reader, and no reader can classify an unsynced receipt as
+durable. The witness is itself a complete record carrying the
 session, role, and day plus the SHA-256 of the exact marker
 bytes it attests and a checksum over all of them; the receipt
 carries the session, role, and day plus the SHA-256 of the
@@ -330,15 +339,26 @@ overlapping cooperating retries: the retry decision and write
 serialize under the revocation flock and re-validate the
 evidence state after acquiring it, before any truncation, so a
 retry never truncates evidence another writer just made
-durable. If the existing evidence already validates as
-durable, the retry only re-syncs it in place; otherwise it
-preserves the validated receipt's day (or witness's, or a
-complete marker's) instead of stamping a new day, and rewrites
-only bytes that actually differ — a byte-identical marker,
-witness, or receipt is fsynced in place, never truncated — so
-a crash anywhere in the retry leaves evidence at least as
-strong as it found it: durable stays durable, and pending
-stays pending until the witness fsync and its receipt land. Reader contract: a visible marker is not yet
+durable. Each truncation and the receipt rename runs in a
+guarded commit section whose re-validation immediately
+precedes the destructive step and which refuses reentrant
+same-thread retries: a nested retry that completed before
+the section is caught by its re-validation (durable evidence
+is only re-synced, and a drifted evidence day restarts the
+decision instead of tearing the other writer's records),
+and a reentrant retry arriving inside the section fails
+closed rather than completing evidence the outer writer
+would tear — no truncation proceeds on a validation that
+predates another completed retry. If the existing evidence
+already validates as durable, the retry only re-syncs it in
+place; otherwise it preserves the validated receipt's day
+(or witness's, or a complete marker's) instead of stamping
+a new day, and rewrites only bytes that actually differ — a
+byte-identical marker, witness, or receipt is fsynced in
+place, never truncated — so a crash anywhere in the retry
+leaves evidence at least as strong as it found it: durable
+stays durable, and pending stays pending until the witness
+fsync and its renamed receipt land. Reader contract: a visible marker is not yet
 durability, and a witness file's mere existence is not
 durability either — the witness is read and validated. A marker
 whose writer's directory fsync is pending or failed (no
@@ -351,11 +371,13 @@ still lose the marker entry. *Durable* means a validated
 witness plus its sync receipt: a complete witness record whose
 checksum binds the marker content it attests, with a present
 marker's actual bytes hashing to the attested digest, and a
-validated receipt binding the witness's actual bytes, written
-only after the witness fsync succeeded — an empty, torn, or
-mismatched witness or receipt is pending at most, never
-durable, and a complete witness whose fsync failed (no
-receipt) stays pending until a retry re-syncs it. A validated
+validated receipt binding the witness's actual bytes, renamed
+into place only after the witness fsync and the receipt's
+own content fsync succeeded — an empty, torn, or mismatched
+witness or receipt is pending at most, never durable, a
+complete witness whose fsync failed (no receipt) stays
+pending until a retry re-syncs it, and a receipt whose sync
+failed never became visible at all. A validated
 witness and receipt alone (marker file deleted afterwards) are
 durable, because the witness carries the full record and is
 created only after the marker entry is durable, so marker
@@ -694,11 +716,18 @@ deletion status.
   and written, file fsynced, directory fsynced, then the
   durability witness (a complete record binding the exact
   marker bytes by digest and checksum) written and fsynced the
-  same way (durable only after the marker's directory fsync
-  succeeds and the witness validates; a fsync failure fails
-  the withdrawal closed for retry, and the guarantee is
-  bounded by storage honoring fsync and by the crash/tear,
-  cooperating-process threat model in §5) — before the consent
+  same way, then the sync receipt (a complete record binding
+  the exact witness bytes by digest and checksum) written to
+  a temporary file, fsynced, and renamed into place only
+  after its content sync succeeded, followed by a directory
+  fsync for the rename (durable only after the marker's
+  directory fsync succeeds, the witness validates, and the
+  synced receipt is in place; a fsync failure at any step —
+  including the receipt's, whose unsynced bytes never become
+  visible — fails the withdrawal closed for retry, and the
+  guarantee is bounded by storage honoring fsync and by the
+  crash/tear, cooperating-process threat model in §5) —
+  before the consent
   state replacement and before any file is deleted, so
   a crash before the state temp write, after it but before
   replacement, or after replacement all leave the durable
@@ -922,7 +951,12 @@ production room machinery. No human data is involved.
    child acquires its own flock once the parent dies. It also
    holds for a fork between the open and the registration
    itself: the pending-open sweep closes the untracked
-   duplicate by inode on all three paths.
+   duplicate by inode on all three paths. It also holds when
+   stdin is closed and the lock open returns fd 0: the sweep
+   closes the matching duplicate at descriptor 0 on the
+   consent, build, preload, and withdrawal paths, so the
+   child still acquires once the parent dies holding the
+   lock.
    Fork safety does not depend on hook ordering:
    a child entering routing, the build lock, the consent lock, or
    state load before this module's at-fork handler runs (stale
@@ -985,11 +1019,22 @@ production room machinery. No human data is involved.
     evidence without truncating it, and a first writer stopped
     immediately after truncation still leaves the evidence
     durable once the second completes — never a
-    durable-to-pending downgrade. A witness whose file fsync
-    fails stays pending with no sync receipt, the retry fails
-    closed without deleting copies while the fsync keeps
-    failing, and durability lands only after a healthy retry
-    re-syncs the witness and writes its receipt.
+    durable-to-pending downgrade. A reentrant same-thread
+    retry nested inside the outer writer's commit section is
+    refused instead of completing evidence the outer
+    truncation would tear, and a nested retry completing
+    just before the commit section is caught by its
+    re-validation, so stopping the outer writer after its
+    truncation still never downgrades durable evidence. A
+    witness whose file fsync fails stays pending with no
+    sync receipt, the retry fails closed without deleting
+    copies while the fsync keeps failing, and durability
+    lands only after a healthy retry re-syncs the witness
+    and writes its receipt. A receipt whose own sync fails
+    never becomes visible: the withdrawal raises, an
+    independent reader classifies the evidence pending and
+    destroys nothing, and only a healthy retry's renamed
+    receipt makes it durable.
     Release ordering is exercised at both sides of the commit
     point: marker and witness landing after the unconfirmed
     persist void the release at its final revocation re-read
