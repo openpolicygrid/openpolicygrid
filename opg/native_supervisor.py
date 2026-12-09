@@ -2535,7 +2535,16 @@ class NativeSupervisor:
         raises. A verification read that fails (EIO, an
         interrupt, unreadable records) never records a
         commit once a denial mutation has landed: unreadable
-        verification fails closed with denial standing. If
+        verification fails closed with denial standing. The
+        one exception is landing proof: when every grant
+        avenue landed after the last denial landing (or a
+        re-read verified the trio and no denial has landed
+        since), no denial mutation landed in this fallback,
+        and the confirming fsync completed, that fsync
+        persisted the grant trio — the classification
+        resolves as a grant despite the failed reads, and
+        ``denial_durable`` is never recorded over a grant
+        the fsync just persisted. If
         denial cannot land at all (storage rejecting every
         mutation), the visible sealed trio still grants
         live and the earlier durable seal grants on replay,
@@ -2682,7 +2691,9 @@ class NativeSupervisor:
             break
         if denial_box["durable"] and (
                 landed or denial_outstanding
-                or classification_pending_entry):
+                or classification_pending_entry
+                or (outcome_box is not None
+                    and outcome_box.get("denial_durable"))):
             # A confirming fsync completed over a landed
             # denial mutation. Classify by the durable
             # state the fsync persisted, re-read above —
@@ -2696,14 +2707,51 @@ class NativeSupervisor:
             # persisted denial: the reset fails, and a
             # failed verification read must never convert
             # that into a recorded commit. Unreadable
-            # verification cannot distinguish the two, so
-            # it fails closed with denial standing.
+            # verification cannot distinguish the two by
+            # re-read, so it fails closed with denial
+            # standing — unless landing proof settles it:
+            # when every grant avenue landed after the
+            # last denial landing (or a re-read verified
+            # the trio and no denial has landed since),
+            # and no denial mutation landed in this
+            # fallback, the completed fsync persisted the
+            # grant trio, not a denial. Recording durable
+            # denial then would report the opposite of
+            # the durable outcome, so the classification
+            # resolves as a grant even though the
+            # verification reads fail. A denial proven
+            # durable by an earlier invocation is likewise
+            # reclassified here: this fsync may have
+            # superseded it with the landed trio.
             if grant_verified:
                 if outcome_box is not None:
                     outcome_box["grant_overwrite_verified"] = True
                     outcome_box["denial_durable"] = False
                     outcome_box[
                         "denial_classification_pending"] = False
+                return self._record_commit_stands(
+                    generation, attempt, target_state,
+                    target_detail, outcome_box)
+            if verified is None and not landed \
+                    and outcome_box is not None \
+                    and (outcome_box.get(
+                            "grant_overwrite_landed")
+                         or outcome_box.get(
+                            "grant_overwrite_verified")):
+                # Landing-proof grant classification: the
+                # grant side visibly overwrote the denial
+                # (complete avenues, or a verified trio no
+                # denial landing has since cleared), this
+                # fallback landed no denial mutation, and
+                # the confirming fsync completed — so the
+                # durable state the fsync persisted is the
+                # grant. ``denial_durable`` may only be
+                # recorded when a denial actually landed
+                # and persisted, or when grant proof is
+                # incomplete; here it is complete.
+                outcome_box["denial_durable"] = False
+                outcome_box[
+                    "denial_classification_pending"] = False
                 return self._record_commit_stands(
                     generation, attempt, target_state,
                     target_detail, outcome_box)
@@ -2741,17 +2789,31 @@ class NativeSupervisor:
             # seal unconfirmed, the unreadable record may
             # be the unsealed denial, and recording a
             # commit would report success over it; fail
-            # closed instead. A classification pending
-            # from an earlier invocation likewise blocks
-            # standing on the seal: its completed fsync
+            # closed instead. An unresolved classification
+            # likewise blocks standing on the seal: a
+            # pending classification's completed fsync
             # may have persisted denial, and unreadable
-            # verification cannot classify it away.
+            # verification cannot classify it away; a
+            # denial already proven durable governs
+            # replay outright, and no fsync completed
+            # here to supersede it.
             if outcome_box is not None \
                     and outcome_box.get("state") == "landed" \
-                    and not classification_pending_entry:
+                    and not self._classification_unresolved(
+                        outcome_box):
                 return self._record_commit_stands(
                     generation, attempt, target_state,
                     target_detail, outcome_box)
+            # Standing on the seal is refused — the seal
+            # is unconfirmed, or the classification is
+            # unresolved (a pending classification, or
+            # denial proven durable with grant avenues
+            # since landed visibly). Re-assert denial
+            # visibly so live claims deny in agreement
+            # with the durable state replay follows,
+            # instead of granting over a visible trio
+            # whose durability was never proven.
+            self._reassert_denial_visibly(generation, attempt)
             self._state = "quarantined"
             self._detail = (
                 "operator reset could not durably clear "
@@ -2808,10 +2870,29 @@ class NativeSupervisor:
             if trio == "clean_failure" \
                     and not denial_ambiguous \
                     and not denial_unknown \
-                    and not classification_pending_entry:
+                    and not self._classification_unresolved(
+                        outcome_box):
                 return self._record_commit_stands(
                     generation, attempt, target_state,
                     target_detail, outcome_box)
+            if outcome_box is not None \
+                    and outcome_box.get("denial_durable") \
+                    and not outcome_box.get(
+                        "denial_classification_pending"):
+                # Denial was already proven durable and
+                # the trio fsyncs cleanly failed, so the
+                # durable denial still governs replay
+                # while the trio may stand visibly. The
+                # classification is resolved — no
+                # ambiguity is recorded — so re-assert
+                # denial visibly to keep live claims in
+                # agreement with replay, and fail.
+                self._reassert_denial_visibly(generation, attempt)
+                self._state = "quarantined"
+                self._detail = ("operator reset could not durably clear "
+                                "quarantine evidence; world remains "
+                                "quarantined")
+                return False
             # Ambiguity is outstanding: record it in shared
             # state before returning, so a retry of this
             # same reset carries it forward instead of
@@ -2871,19 +2952,42 @@ class NativeSupervisor:
                     and not cls._classification_unresolved(
                         outcome_box))
 
+    @classmethod
+    def _decision_commit_recorded(cls, outcome_box):
+        """True only for a recorded commit decision that is recorded.
+
+        A ``decision="commit"`` entry is accepted as a
+        commit outcome only while the commit itself is
+        recorded with classification closed; a decision
+        entry beside an unresolved classification (or
+        with no commit recorded) is stale and must be
+        re-decided, never accepted on its own.
+        """
+        return bool(outcome_box
+                    and outcome_box.get("decision") == "commit"
+                    and cls._commit_recorded(outcome_box))
+
     def _record_commit_stands(self, generation, attempt,
                               target_state, target_detail,
                               outcome_box):
         """Record the sealed commit as the reset outcome.
 
         Choke point for every commit recording in the
-        decision: while a denial classification is
-        pending, recording is refused and the fallback
+        decision: recording is refused while the
+        durable-state classification is unresolved.
+        While a classification is pending, the fallback
         classification runs instead (its confirming
-        fsync plus re-read decides grant vs denial).
-        Callers that already resolved the classification
+        fsync plus re-read decides grant vs denial);
+        callers that already resolved the classification
         clear the pending flag first, so delegation
-        cannot loop.
+        cannot loop. While denial stands proven durable
+        with no classification pending, the durable
+        state denies and no completed fsync has
+        superseded it, so recording is refused
+        outright: denial is re-asserted visibly so live
+        claims agree with replay, and the reset fails.
+        ``committed=True`` must never coexist with
+        either unresolved flag.
         """
         if outcome_box is not None \
                 and outcome_box.get(
@@ -2893,6 +2997,14 @@ class NativeSupervisor:
                 target_detail, outcome_box,
                 denial_unknown=bool(
                     outcome_box.get("denial_unknown")))
+        if outcome_box is not None \
+                and outcome_box.get("denial_durable"):
+            self._reassert_denial_visibly(generation, attempt)
+            self._state = "quarantined"
+            self._detail = ("operator reset could not durably clear "
+                            "quarantine evidence; world remains "
+                            "quarantined")
+            return False
         self._generation = generation
         self._attempt = attempt
         self._max_generation = max(self._max_generation, generation)
@@ -3362,13 +3474,23 @@ class NativeSupervisor:
                     generation, attempt, target_state, target_detail,
                     outcome_box, denial_unknown=carried)
                 if result and outcome_box is not None \
-                        and outcome_box.get(
-                            "denial_classification_pending"):
-                    # A success return beside a pending
-                    # classification is never a recorded
-                    # commit: clear the recording and let
-                    # the fallback classification decide.
+                        and not self._commit_recorded(outcome_box):
+                    # A success return is a commit only
+                    # when the commit is recorded with
+                    # classification closed. Beside a
+                    # pending classification it is never a
+                    # recorded commit: clear the recording
+                    # and let the fallback classification
+                    # decide. Beside a denial already
+                    # proven durable (no classification
+                    # pending) the durable state denies,
+                    # so the success cannot stand: clear
+                    # the recording and fail.
                     outcome_box["committed"] = False
+                    if outcome_box.get("denial_durable") \
+                            and not outcome_box.get(
+                                "denial_classification_pending"):
+                        return False
                     return self._fail_closed_after_unproven_commit(
                         generation, attempt, target_state,
                         target_detail, outcome_box,
@@ -3501,7 +3623,13 @@ class NativeSupervisor:
                     new_generation, attempt,
                     target_state, target_detail, outcome_box,
                     denial_unknown=bool(
-                        outcome_box.get("denial_unknown"))):
+                        outcome_box.get("denial_unknown"))) \
+                    and self._commit_recorded(outcome_box):
+                # A commit decision is recorded only for
+                # a commit recorded with classification
+                # closed; a success return without that
+                # recording falls through to the raise
+                # decision instead of being accepted.
                 outcome_box["decision"] = "commit"
                 return True
         if seal_state in ("pre_seal", "not_landed") \
@@ -3533,7 +3661,8 @@ class NativeSupervisor:
                         new_generation, attempt,
                         target_state, target_detail, outcome_box,
                         denial_unknown=bool(
-                            outcome_box.get("denial_unknown"))):
+                            outcome_box.get("denial_unknown"))) \
+                        and self._commit_recorded(outcome_box):
                     outcome_box["decision"] = "commit"
                     return True
         self._state = "quarantined"
@@ -3795,7 +3924,15 @@ class NativeSupervisor:
                 # any return boundary above the caller — this
                 # function's, _persist_state's, _transition's —
                 # still reports the committed reset instead of
-                # raising over the grantable record.
+                # raising over the grantable record. The
+                # recording is refused beside an unresolved
+                # denial classification (committed=True must
+                # never coexist with one): that case enters
+                # the durable-state decision below instead.
+                if self._classification_unresolved(outcome_box):
+                    raise SupervisorError(
+                        "operator reset commit verified beside an "
+                        "unresolved denial classification")
                 if outcome_box is not None:
                     outcome_box["committed"] = True
             except BaseException:
@@ -3932,19 +4069,19 @@ class NativeSupervisor:
                     outcome_box["committed"] = False
                     outcome_box.pop("decision", None)
                 if self._commit_recorded(outcome_box) \
-                        or outcome_box.get("decision") == "commit":
+                        or self._decision_commit_recorded(outcome_box):
                     return True
                 if self._decide_reset_failure(outcome_box):
                     return True
                 return False
             except BaseException:
                 if self._commit_recorded(outcome_box) \
-                        or outcome_box.get("decision") == "commit":
+                        or self._decision_commit_recorded(outcome_box):
                     return True
                 if outcome_box.get("decision") == "raise":
                     return False
         return bool(self._commit_recorded(outcome_box)
-                    or outcome_box.get("decision") == "commit")
+                    or self._decision_commit_recorded(outcome_box))
 
     def _reset_finally_guard(self, outcome_box, token, token_box,
                              result):
@@ -3974,7 +4111,7 @@ class NativeSupervisor:
             released = self._release_lock_retry(held_token)
         released = released and not self._lock.held
         if self._commit_recorded(outcome_box) \
-                or outcome_box.get("decision") == "commit":
+                or self._decision_commit_recorded(outcome_box):
             if not released:
                 # The reset committed but the flock could
                 # not be verifiably released: surface the
@@ -4279,7 +4416,7 @@ class NativeSupervisor:
                 try:
                     committed = bool(
                         self._commit_recorded(outcome_box)
-                        or outcome_box.get("decision") == "commit")
+                        or self._decision_commit_recorded(outcome_box))
                     if not committed:
                         held_token = _box_token(token_box)
                         if held_token is not None:
@@ -4323,8 +4460,8 @@ class NativeSupervisor:
                     try:
                         committed = bool(
                             self._commit_recorded(outcome_box)
-                            or outcome_box.get("decision")
-                            == "commit")
+                            or self._decision_commit_recorded(
+                                outcome_box))
                     except BaseException:
                         continue
                     if committed:
@@ -4432,7 +4569,7 @@ class NativeSupervisor:
               # is an incomplete release, never a success.
               released = released and not self._lock.held
               if self._commit_recorded(outcome_box) \
-                      or outcome_box.get("decision") == "commit":
+                      or self._decision_commit_recorded(outcome_box):
                   if not released:
                       # Committed, but the flock could not
                       # be verifiably released: surface the
@@ -4482,7 +4619,7 @@ class NativeSupervisor:
                   # the flock and report the recorded
                   # committed outcome.
                   if self._commit_recorded(outcome_box) \
-                          or outcome_box.get("decision") == "commit":
+                          or self._decision_commit_recorded(outcome_box):
                       held_token = _box_token(token_box)
                       released = held_token is None or \
                           self._release_lock_retry(held_token)

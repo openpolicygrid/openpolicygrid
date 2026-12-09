@@ -4246,6 +4246,218 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(supervisor.status()["state"], "idle")
         self.clean_run(supervisor)
 
+    def _grant_proven_by_landings_outcome(self, supervisor):
+        # Records for Sol r19's probes, on a real
+        # supervisor: the attempt trio (init, idle state,
+        # sealed commit at generation 1) is visible and
+        # the quarantine marker is absent — every grant
+        # avenue landed after the rollback denial — while
+        # the outcome box records that denial landing.
+        attempt = "a" * 32
+        supervisor._write_init_marker(1, attempt=attempt)
+        supervisor._write_state_record(
+            "idle", "", generation=1, attempt=attempt)
+        supervisor._write_commit_record(
+            1, attempt=attempt, sealed=True)
+        if os.path.exists(self.quarantine_marker_path):
+            os.unlink(self.quarantine_marker_path)
+        outcome = {
+            "state": "landed", "generation": 1,
+            "attempt": attempt, "committed_generation": 0,
+            "committed_attempt": supervisor._attempt,
+            "target_state": "idle", "target_detail": "",
+            "denial_landed": True, "denial_unknown": False,
+            "denial_unknown_dirs": set(),
+            "denial_fsync_completed": True,
+            "denial_classification_pending": True,
+            "denial_durable": False,
+            "grant_avenues": {"init", "state", "commit",
+                              "marker_absent"},
+            "grant_overwrite_landed": True,
+            "grant_overwrite_verified": False,
+            "committed": False}
+        return attempt, outcome
+
+    def test_pending_classification_grant_proven_by_landings(self):
+        # Sol r19 defect 1: classification pending, all
+        # four grant avenues proven landed, both fallback
+        # denial mutations rejected, the confirming fsync
+        # completes over the grant, and verification reads
+        # fail. The completed sync persisted the grant, so
+        # the classification must resolve as a grant: the
+        # commit stands and denial_durable is never
+        # recorded over the grant the fsync persisted.
+        import errno
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._grant_proven_by_landings_outcome(
+            supervisor)
+        real_unlink = os.unlink
+
+        def commit_unlink_eio(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    supervisor, "_write_quarantine_marker",
+                    side_effect=OSError("marker write rejected")), \
+                    mock.patch.object(
+                        os, "unlink", commit_unlink_eio), \
+                    mock.patch.object(
+                        supervisor, "_load_state",
+                        side_effect=OSError("read EIO (injected)")):
+                result = supervisor._fail_closed_after_unproven_commit(
+                    1, attempt, "idle", "", outcome)
+        finally:
+            sink_local.box = None
+        self.assertTrue(result)
+        self.assertTrue(outcome["committed"])
+        self.assertFalse(outcome["denial_durable"])
+        self.assertFalse(outcome["denial_classification_pending"])
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.clean_run(supervisor)
+
+    def test_proven_durable_denial_blocks_commit_recording(self):
+        # Sol r19 defect 2: a retry enters the fallback
+        # with denial already proven durable and no
+        # classification pending; denial mutations and
+        # fsyncs fail cleanly and verification is
+        # unreadable. Standing on the landed seal must
+        # not record a commit beside the proven denial:
+        # the fallback fails, committed stays False, and
+        # _record_commit_stands refuses outright.
+        import errno
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._grant_proven_by_landings_outcome(
+            supervisor)
+        outcome["denial_classification_pending"] = False
+        outcome["denial_durable"] = True
+        outcome["denial_fsync_completed"] = False
+        real_unlink = os.unlink
+
+        def commit_unlink_eio(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    supervisor, "_write_quarantine_marker",
+                    side_effect=OSError("marker write rejected")), \
+                    mock.patch.object(
+                        os, "unlink", commit_unlink_eio), \
+                    mock.patch.object(
+                        NativeSupervisor, "_fsync_dir",
+                        side_effect=OSError("sync failed cleanly")), \
+                    mock.patch.object(
+                        supervisor, "_load_state",
+                        side_effect=OSError("read EIO (injected)")):
+                result = supervisor._fail_closed_after_unproven_commit(
+                    1, attempt, "idle", "", outcome)
+        finally:
+            sink_local.box = None
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
+        self.assertTrue(outcome["denial_durable"])
+        # The choke point itself refuses while denial
+        # stands proven durable, and re-asserts denial
+        # visibly so live claims agree with replay.
+        sink_local.box = outcome
+        try:
+            self.assertFalse(supervisor._record_commit_stands(
+                1, attempt, "idle", "", outcome))
+        finally:
+            sink_local.box = None
+        self.assertFalse(outcome["committed"])
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease(horizon_ticks=4)
+        supervisor.operator_reset(
+            "proven denial investigated; reinspected")
+        self.clean_run(supervisor)
+
+    def test_reassert_recorded_rejects_success_beside_proven_denial(self):
+        # Sol r19 defect 2, post-check: a re-assertion
+        # success return beside a denial already proven
+        # durable (no classification pending) is never a
+        # recorded commit. The recording is cleared and
+        # the re-assertion reports failure.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._pending_classification_outcome(
+            supervisor)
+        outcome["denial_classification_pending"] = False
+        outcome["denial_durable"] = True
+
+        def fake_reassert(generation, attempt_, target_state,
+                          target_detail, outcome_box=None,
+                          denial_unknown=False):
+            outcome_box["committed"] = True
+            return True
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    supervisor, "_reassert_sealed_commit",
+                    fake_reassert):
+                result = supervisor._reassert_recorded(
+                    1, attempt, "idle", "", outcome,
+                    denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
+        self.assertTrue(outcome["denial_durable"])
+
+    def test_commit_decision_requires_recorded_commit(self):
+        # Sol r19 defect 2, decision acceptance: neither
+        # the failure decision nor the wrapper accepts
+        # decision="commit" beside an unresolved
+        # classification. A stale commit decision with
+        # denial proven durable is cleared and re-decided
+        # to raise, even when re-assertion reports
+        # success without a recorded commit.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._pending_classification_outcome(
+            supervisor)
+        outcome["denial_classification_pending"] = False
+        outcome["denial_durable"] = True
+        outcome["committed"] = True
+        outcome["decision"] = "commit"
+
+        def fake_restore(detail, generation, attempt_,
+                         committed_attempt, restore_box):
+            restore_box["completed"] = True
+            return False, False
+
+        def fake_reassert_recorded(generation, attempt_,
+                                   target_state, target_detail,
+                                   outcome_box=None,
+                                   denial_unknown=False):
+            outcome_box["committed"] = True
+            return True
+
+        with mock.patch.object(
+                supervisor, "_restore_quarantine_visibility",
+                fake_restore), \
+                mock.patch.object(
+                    supervisor, "_reassert_recorded",
+                    fake_reassert_recorded):
+            result = supervisor._run_reset_decision(outcome)
+        self.assertFalse(result)
+        self.assertEqual(outcome["decision"], "raise")
+        self.assertFalse(
+            NativeSupervisor._decision_commit_recorded(outcome))
+
     def test_directory_identity_failure_preserves_ambiguity(self):
         # Sol r17B probe b: ambiguity is keyed by directory
         # identity, but when fstat fails the identity is
