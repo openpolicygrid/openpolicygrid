@@ -120,7 +120,13 @@ let lastLiveTick=null, endedLastTick=null;
 // request sequence, so once adjudication has advanced past that
 // room's stop the receipt is spent and confirms no later room,
 // whether its headers or its body arrived before or after the
-// replacement room recovered. An implied room's ticked stop
+// replacement room recovered. Attribution is by issue order: a
+// tickless receipt confirms the earliest room in the chain whose
+// stop is still unconfirmed and whose boundary precedes the
+// receipt, at that room's implied tick, and only once every
+// earlier room is confirmed may it end a candidate room, so an
+// implied room's own tickless 503 is never charged to its
+// replacement. An implied room's ticked stop
 // evidence qualifies by its tick, so a candidate issued after that
 // stop was requested recovers without waiting for its header
 // receipt; an implied stop that changes the reference advances
@@ -136,7 +142,11 @@ let lastLiveTick=null, endedLastTick=null;
 // deferred, and when the outstanding request settles the held
 // snapshot is re-adjudicated at once, so a pre-confirmation
 // snapshot never enables roles even transiently and a benign
-// poll never leaves an eligible snapshot held. Stop evidence issued before a candidate is attributed in
+// poll never leaves an eligible snapshot held. The same
+// deferral gates a 503-based recovery: while a poll for a room
+// recovered within the episode is outstanding, no recovery
+// evidence — including an older room's delayed 503 — enables
+// roles until that poll settles. Stop evidence issued before a candidate is attributed in
 // request order: a single such stop is the predecessor room's
 // confirmation, but two or more are successive rooms' stops, and
 // while any of their bodies is pending its final tick may yet
@@ -264,6 +274,22 @@ function adjudicate(ep){
  const qualifies=(s,startTick,startR,startSeq)=>s.tick!==null
   ?s.tick>=startTick
   :s.seq>startSeq&&ticklessEndsRooms(s);
+ // Whether an uncontradicted connection failure already confirms
+ // the predecessor stop for a room whose latest snapshot is
+ // latestSeq: the loss gate in applyChain, restated for binding.
+ const lossConfirms=latestSeq=>ep.lossConfirmed&&bodyCounter>ep.lossBodyCounter
+  &&latestSeq>=(ep.lossContradictedSeq??Infinity);
+ // A tickless 503 binds to the earliest room in the chain whose
+ // stop is still unconfirmed and whose start boundary precedes
+ // the receipt's request sequence: it confirms that room at its
+ // implied tick and is spent, so it is never charged to a later
+ // candidate room as that room's stop. Only once every earlier
+ // room is confirmed — by 503 receipt or by an uncontradicted
+ // loss — may a tickless stop end the candidate room it was
+ // issued after. Attribution follows this issue-order binding,
+ // never receipt-tick arithmetic that could lower the reference.
+ const bindsPredecessor=(s,confirmSeq,boundary,latestSeq)=>s.tick===null&&s.is503
+  &&confirmSeq===Infinity&&!lossConfirms(latestSeq)&&s.seq>boundary;
  // The 503 receipt confirming a room's stop: the ending stop's own
  // receipt when it is a 503, else a 503 issued for that room (at or
  // after its first snapshot) reporting the same final tick, else a
@@ -314,7 +340,9 @@ function adjudicate(ep){
   for(const s of [...stops].sort((a,b)=>a.seq-b.seq)){
    if(used.has(s.seq)||s.seq>=c.seq)continue;
    if(live){
-    if(qualifies(s,live.startTick,liveStartR,live.startSeq))
+    if(bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.latestSeq))
+     live.confirmSeq=s.receiptSeq??Infinity;
+    else if(qualifies(s,live.startTick,liveStartR,live.startSeq))
      endRoom(s,s.tick??ticklessReference(live.startSeq,live.startTick,s.seq),live.startSeq);
     else{
      // A 503 that does not end the live room (the first tickless
@@ -386,8 +414,13 @@ function adjudicate(ep){
    }else if(s.tick<c.tick){
     used.add(s.seq);
     if(s.tick<ep.baseRef){
-     if(s.tick!==R){R=s.tick;RBoundary=s.seq;RFromRoomEnd=false;}
-     RConfirmSeq=s.is503?s.seq:Infinity;}
+     // A repeat reporting the current reference tick keeps the
+     // earliest confirmation: only a stop that changes the
+     // reference starts a new implied room needing its own
+     // confirmation, so a same-tick repeat never erases a
+     // confirmation an earlier receipt already granted.
+     if(s.tick!==R){R=s.tick;RBoundary=s.seq;RFromRoomEnd=false;RConfirmSeq=s.is503?s.seq:Infinity;}
+     else RConfirmSeq=Math.min(RConfirmSeq,s.is503?s.seq:Infinity);}
    }
   }
  };
@@ -406,7 +439,13 @@ function adjudicate(ep){
    if(c.tick===0||c.tick<R){
     let end=null;
     for(const s of stops){
-     if(!used.has(s.seq)&&qualifies(s,c.tick,R,c.seq)){end=s;break;}
+     if(used.has(s.seq)||!qualifies(s,c.tick,R,c.seq))continue;
+     // A tickless 503 that binds to the still-unconfirmed
+     // predecessor room confirms that room at its implied tick
+     // instead of ending this candidate's room.
+     if(bindsPredecessor(s,RConfirmSeq,RBoundary,c.seq)){
+      RConfirmSeq=s.receiptSeq??Infinity;used.add(s.seq);continue;}
+     end=s;break;
     }
     if(end){
      // A tickless stop's final tick is unknown; the reference is the
@@ -428,14 +467,16 @@ function adjudicate(ep){
     &&s.tick<ep.baseRef&&s.seq<c.seq);
    if(!implied)break;
    used.add(implied.seq);
-   if(implied.tick!==R){R=implied.tick;RBoundary=implied.seq;RFromRoomEnd=false;}
-   RConfirmSeq=implied.is503?implied.seq:Infinity;
+   if(implied.tick!==R){R=implied.tick;RBoundary=implied.seq;RFromRoomEnd=false;RConfirmSeq=implied.is503?implied.seq:Infinity;}
+   else RConfirmSeq=Math.min(RConfirmSeq,implied.is503?implied.seq:Infinity);
    if(implied.msg)endMsg=implied.msg;
   }
  }
  for(const s of stops){
   if(used.has(s.seq))continue;
-  if(live&&qualifies(s,live.startTick,liveStartR,live.startSeq))
+  if(live&&bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.latestSeq))
+   live.confirmSeq=s.receiptSeq??Infinity;
+  else if(live&&qualifies(s,live.startTick,liveStartR,live.startSeq))
    endRoom(s,s.tick??live.latestTick,live.startSeq);
   else if(live){
    // Same predecessor scoping as in advanceBefore: only a receipt
@@ -443,8 +484,9 @@ function adjudicate(ep){
    if(live.confirmSeq===Infinity&&s.is503&&s.seq>live.predBoundary)live.confirmSeq=s.receiptSeq??Infinity;
   }
   else if(s.tick!==null&&s.tick<ep.baseRef){
-   if(s.tick!==R){R=s.tick;RBoundary=s.seq;RFromRoomEnd=false;}
-   RConfirmSeq=s.is503?s.seq:Infinity;if(s.msg)endMsg=s.msg;}
+   if(s.tick!==R){R=s.tick;RBoundary=s.seq;RFromRoomEnd=false;RConfirmSeq=s.is503?s.seq:Infinity;}
+   else RConfirmSeq=Math.min(RConfirmSeq,s.is503?s.seq:Infinity);
+   if(s.msg)endMsg=s.msg;}
   used.add(s.seq);
  }
  return {R,live,liveStartR,endMsg};
@@ -510,6 +552,17 @@ function applyChain(fromSnapshot,arrivingSeq=-1){
  // re-adjudicates the held snapshot at once, so a benign poll never
  // leaves an eligible snapshot held.
  const pollOutstanding=out.live&&latchedPollOutstanding(out.live.latestSeq);
+ // A recovery-to-Live transition is also gated on the active
+ // generation: while a poll issued for a room recovered within
+ // this episode (a generation past the base room's) is still in
+ // flight, its reply may yet deliver that room's stop, so an
+ // older generation's 503 — or any other recovery evidence —
+ // must not enable roles until the poll settles; settle
+ // re-adjudicates the held snapshot at once. Polls for the base
+ // room itself do not gate recovery past it: their evidence is
+ // adjudicated in the chain like any other stop.
+ const activePollOutstanding=out.live&&[...inFlight].some(([seq,gen])=>
+  gen>ep.baseGen&&seq!==out.live.latestSeq);
  // Stop evidence issued before the candidate is attributed in
  // request order against the predecessor room: a single such stop
  // is that room's confirmation, but two or more stops are
@@ -543,7 +596,7 @@ function applyChain(fromSnapshot,arrivingSeq=-1){
   stopEvidencePending=items.length>=2&&items.some(item=>item.pending);
  }
  const confirmed=out.live&&!stopEvidencePending&&(out.live.confirmSeq!==Infinity
-  ?out.live.latestSeq>out.live.confirmSeq
+  ?out.live.latestSeq>out.live.confirmSeq&&(!roomEnded||!activePollOutstanding)
   :ep.lossConfirmed&&bodyCounter>ep.lossBodyCounter
    &&out.live.latestSeq>=ep.lossContradictedSeq&&!pollOutstanding);
  if(out.live&&confirmed){

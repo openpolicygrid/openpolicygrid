@@ -131,6 +131,13 @@ said or did before receiving help.
   that room, an earlier room's completed tickless 503 does not
   confirm it, so a tick-3 snapshot stays Ended until that room's
   own 503, and the snapshot after that confirmation recovers.
+  That room's own tickless 503 confirms it at its implied tick —
+  the reference stays at tick 4 rather than dropping to the
+  candidate's tick — so the fresh tick-3 snapshot recovers in
+  every delivery order. Likewise, while a recovered room's own
+  poll is still outstanding, an older room's delayed 503 does
+  not enable the role buttons; the held snapshot is judged
+  again when that poll settles.
   When
   two stops at tick 4 were both requested before a candidate
   snapshot, their tick evidence alone implies two rooms ending at
