@@ -33,6 +33,7 @@ import math
 import os
 import random
 import re
+import struct
 import sys
 import sysconfig
 import types
@@ -883,6 +884,40 @@ def _genuine_stdlib_class(cls):
     return obj is cls
 
 
+_STDLIB_SET_CACHE = {"count": -1, "ids": frozenset()}
+
+
+def _is_stdlib_owned_set(value):
+    """True when ``value`` is an exact ``set`` stored as a
+    member of a genuine stdlib module's dict (for example
+    ``html._invalid_charrefs``, reached through a cloned
+    stdlib function's policy-local globals). Such a set
+    is interpreter runtime state under the same trust
+    boundary as stdlib dicts reached from genuine stdlib
+    globals: it binds by type, because its content and
+    pop order are the interpreter build's, shared by
+    every arm in the process, and mutating it is stdlib
+    monkeypatching. A policy-created set is never a
+    stdlib module member without monkeypatching a stdlib
+    module dict, so policy sets still refuse when their
+    pop order cannot be certified. Membership is by
+    object identity over stored pairs; the id set is
+    cached and rebuilt when the loaded-module count
+    changes."""
+    modules = list(dict.items(sys.modules))
+    if _STDLIB_SET_CACHE["count"] != len(modules):
+        ids = set()
+        for _, module in modules:
+            if not _genuine_stdlib_module(module):
+                continue
+            for _, member in dict.items(_MODULE_DICT_GET(module)):
+                if type(member) is set:
+                    ids.add(id(member))
+        _STDLIB_SET_CACHE["count"] = len(modules)
+        _STDLIB_SET_CACHE["ids"] = frozenset(ids)
+    return id(value) in _STDLIB_SET_CACHE["ids"]
+
+
 def _code_names(code):
     """Global/attribute names referenced by a code object and
     every nested code object in its constants (iterative).
@@ -950,8 +985,14 @@ def _new_identity_state():
 
 
 def _float_token(number):
-    return number if math.isfinite(number) \
-        else {"nonfinite": float.__repr__(number)}
+    # Exact IEEE-754 bit pattern, never the float value:
+    # ``-0.0 == 0.0`` is True, so a value token let a
+    # temporary sign-of-zero swap compare equal in the
+    # live fingerprint (and a float-subclass token built
+    # by adding ``0.0`` erased the sign outright), while
+    # ``math.copysign`` distinguishes the two (Sol r12).
+    # Bit patterns also distinguish NaN payloads.
+    return {"f64": struct.pack(">d", number).hex()}
 
 
 def _scalar_token(value):
@@ -1022,56 +1063,51 @@ def _raw_instance_dict(value):
     return None, False
 
 
-def _declared_slots(class_dict):
-    """Slot names declared by one class dict, read raw."""
-    slots = _proxy_get(class_dict, "__slots__", _MISSING)
-    if slots is _MISSING:
-        return ()
-    if type(slots) is str:
-        return (slots,)
-    if _is_instance_of(slots, tuple):
-        names = [tuple.__getitem__(slots, index)
-                 for index in range(tuple.__len__(slots))]
-    elif _is_instance_of(slots, list):
-        names = [list.__getitem__(slots, index)
-                 for index in range(list.__len__(slots))]
-    elif _is_instance_of(slots, dict):
-        names = list(dict.keys(slots))
-    else:
-        raise _IdentityRefusal("unreadable __slots__ declaration")
-    if not all(type(name) is str for name in names):
-        raise _IdentityRefusal("non-string slot name")
-    return tuple(names)
-
-
 def _raw_slots(value):
     """``(qualified_name, value_or_None, is_set)`` per slot,
-    read through the declaring class's genuine member
-    descriptor, never through attribute lookup (a subclass
-    property shadowing the slot name is not invoked)."""
+    discovered from the member descriptors stored in each
+    MRO class dict and read through those genuine
+    descriptors, never through attribute lookup (a subclass
+    property shadowing the slot name is not invoked).
+
+    Discovery reads the descriptors themselves, not the
+    ``__slots__`` attribute: reassigning ``Cls.__slots__``
+    after class creation leaves the live ``rate``
+    descriptor in the class dict, and a declaration-driven
+    scan skipped the slot entirely (Sol r12). A member
+    descriptor counts as a slot of the class whose dict
+    stores it only when its ``__objclass__`` is that
+    class, so a foreign descriptor copied into a class
+    dict is not read here (it binds through the type
+    form). Private slots appear under their mangled
+    descriptor name, which is the name policy code uses
+    through the descriptor."""
     found = []
     for klass in _mro_of(type(value)):
-        class_dict = _class_dict(klass)
-        for name in _declared_slots(class_dict):
+        for name, entry in dict.items(
+                _proxy_underlying_dict(_class_dict(klass))):
+            if type(name) is not str:
+                continue
+            if type(entry) is not types.MemberDescriptorType:
+                continue
+            if entry.__objclass__ is not klass:
+                continue
             if name in ("__dict__", "__weakref__"):
                 continue
-            entry = _proxy_get(class_dict, name)
-            if entry is None and name.startswith("__") \
-                    and not name.endswith("__"):
-                # Private slot names are stored name-mangled.
-                mangled = (f"_{_TYPE_NAME_GET(klass).lstrip('_')}"
-                           f"__{name[2:]}")
-                entry = _proxy_get(class_dict, mangled)
-            if type(entry) is not types.MemberDescriptorType:
-                raise _IdentityRefusal(
-                    f"slot {name} on {_qualname(value)} has no "
-                    "member descriptor")
             qualified = f"{_TYPE_QUALNAME_GET(klass)}.{name}"
             try:
                 found.append((qualified, entry.__get__(value), True))
             except AttributeError:
                 found.append((qualified, None, False))
             except Exception as exc:
+                if _genuine_stdlib_class(klass):
+                    # A C member descriptor whose read fails
+                    # for a non-unset reason binds through
+                    # the descriptor path's error token
+                    # instead; refusing here would reject
+                    # genuine stdlib objects whose state the
+                    # descriptor path already binds soundly.
+                    continue
                 raise _IdentityRefusal(
                     f"unreadable slot {name} on "
                     f"{_qualname(value)}") from exc
@@ -1284,71 +1320,117 @@ def _object_children(value, mode):
     return ("frame", children, meta)
 
 
-def _classify_builtins(globals_dict):
-    """Classify a globals mapping's ``__builtins__`` entry
-    without executing policy code, as ``(kind, value)``:
-    ``("genuine", genuine builtins module)`` when the entry
-    is absent (the interpreter inserts the genuine module
-    on first execution) or is the genuine module/its dict
-    captured at import; ``("dict", entry)`` for an exact
-    ``dict``; ``("module", entry)`` for a policy module
-    whose dict is an exact ``dict``. A dict-subclass or
-    non-mapping entry raises ``_IdentityRefusal``: name
-    resolution through it can invoke ``__missing__`` or
-    other lookup behavior that stored pairs do not
-    determine, so the identity refuses instead of binding
-    a guess (Sol r11)."""
-    entry = _MISSING
-    for key, value in dict.items(globals_dict):
-        if type(key) is str and key == "__builtins__":
-            entry = value
-            break
-    if entry is _MISSING or entry is _GENUINE_BUILTINS_DICT:
-        return ("genuine", _GENUINE_BUILTINS_MODULE)
-    if entry is _GENUINE_BUILTINS_MODULE \
-            and _MODULE_DICT_GET(entry) is _GENUINE_BUILTINS_DICT:
-        return ("genuine", _GENUINE_BUILTINS_MODULE)
-    if type(entry) is dict:
-        return ("dict", entry)
+def _builtins_entry_dict(entry, role):
+    """The exact dict a builtins entry (globals entry or a
+    function's captured builtins) resolves names through,
+    or ``_IdentityRefusal``. A module resolves through its
+    dict; an exact dict through itself; anything else can
+    invoke lookup behavior stored pairs do not determine."""
     if _is_instance_of(entry, types.ModuleType):
-        if type(_MODULE_DICT_GET(entry)) is not dict:
+        module_dict = _MODULE_DICT_GET(entry)
+        if type(module_dict) is not dict:
             raise _IdentityRefusal(
-                "builtins module dict is not an exact dict; "
-                "name resolution cannot be bound without "
-                "executing lookup behavior")
-        return ("module", entry)
+                f"{role} builtins module dict is not an exact "
+                "dict; name resolution cannot be bound "
+                "without executing lookup behavior")
+        return module_dict
+    if type(entry) is dict:
+        return entry
     raise _IdentityRefusal(
-        "__builtins__ entry is neither the genuine builtins, "
+        f"{role} builtins is neither the genuine builtins, "
         "an exact dict, nor a module with an exact dict; "
         "name resolution cannot be bound without executing "
         "lookup behavior")
 
 
+def _classify_builtins(globals_dict, fn=None):
+    """Classify the builtins a function actually resolves
+    names through, without executing policy code, as
+    ``(kind, value)``: ``("genuine", genuine builtins
+    module)``, ``("dict", entry)`` for an exact ``dict``,
+    or ``("module", entry)`` for a policy module whose
+    dict is an exact ``dict``.
+
+    The resolution source at execution is the function's
+    **captured** builtins (``fn.__builtins__``, fixed at
+    function creation), not whatever the globals mapping's
+    ``__builtins__`` entry holds now: replacing the entry
+    after creation left execution resolving through the
+    captured dict while the gate hashed the replacement
+    (Sol r12). When the captured dict and the globals
+    entry's dict are not the identical object, bare-name
+    resolution (captured) and dynamic ``globals()``
+    access (entry) diverge, so the identity refuses
+    instead of binding one and executing the other. An
+    absent entry classifies as the genuine builtins (the
+    interpreter inserts the genuine module on first
+    execution, and function creation captures the genuine
+    dict), matching the captured dict."""
+    entry = _MISSING
+    for key, value in dict.items(globals_dict):
+        if type(key) is str and key == "__builtins__":
+            entry = value
+            break
+    if entry is _MISSING:
+        entry_dict = _GENUINE_BUILTINS_DICT
+    else:
+        entry_dict = _builtins_entry_dict(entry, "globals")
+    if fn is not None:
+        captured_dict = _builtins_entry_dict(
+            fn.__builtins__, "captured")
+        if captured_dict is not entry_dict:
+            raise _IdentityRefusal(
+                "captured builtins diverge from the globals "
+                "__builtins__ entry; name resolution cannot "
+                "be bound to one source")
+    if entry_dict is _GENUINE_BUILTINS_DICT:
+        return ("genuine", _GENUINE_BUILTINS_MODULE)
+    if _is_instance_of(entry, types.ModuleType):
+        return ("module", entry)
+    return ("dict", entry)
+
+
 def _builtins_children(globals_dict, referenced, stored_keys,
-                       full_globals, child_mode):
+                       full_globals, child_mode, fn=None):
     """Child specs + meta binding name resolution through
-    ``__builtins__``. A referenced name absent from the
-    globals mapping resolves through builtins at runtime,
-    so resolution must be part of identity: a custom
+    the function's captured builtins (``_classify_builtins``
+    refuses when the captured dict and the globals entry
+    diverge). A referenced name absent from the globals
+    mapping resolves through builtins at runtime, so
+    resolution must be part of identity: a custom
     ``__builtins__`` dict supplying ``RATE`` admitted
     different rates under one identity (Sol r11). For the
     genuine builtins, each referenced name the globals do
     not store binds its genuine builtins value (scanned
-    from stored pairs, exact ``str`` keys only); code
-    reaching the globals mapping dynamically binds the
-    genuine builtins module node instead, whose members
-    bind in full. A custom exact dict or module binds as
-    a node, so every stored pair — referenced or not —
-    binds. Returns ``(children, meta)``."""
-    kind, entry = _classify_builtins(globals_dict)
+    from stored pairs, exact ``str`` keys only) in
+    **canonical sorted-name order**: binding in dict
+    insertion order made removing and reinserting the
+    identical ``abs`` object change the identity of the
+    same walker (Sol r12). Code reaching the globals
+    mapping dynamically binds the genuine builtins module
+    node instead, whose members bind in full. A custom
+    exact dict binds as a node; a custom module binds as
+    a node in ``builtins`` mode, so metadata names bare
+    resolution can return (``__doc__``) bind as ordinary
+    members. Returns ``(children, meta)``."""
+    kind, entry = _classify_builtins(globals_dict, fn)
     children = []
     names = []
     if kind == "genuine" and not full_globals:
-        for key, value in dict.items(_GENUINE_BUILTINS_DICT):
-            if type(key) is str and key in referenced \
-                    and key not in stored_keys:
-                names.append(key)
-                children.append(("value", value, child_mode))
+        selected = [(key, value)
+                    for key, value
+                    in dict.items(_GENUINE_BUILTINS_DICT)
+                    if type(key) is str and key in referenced
+                    and key not in stored_keys]
+        for key, value in sorted(selected, key=lambda pair: pair[0]):
+            names.append(key)
+            children.append(("value", value, child_mode))
+    elif kind == "module" or full_globals:
+        # A module node bound as the resolution source:
+        # ``builtins`` mode binds metadata members too,
+        # because bare-name resolution can return any of
+        # them (Sol r12).
+        children.append(("value", entry, "builtins"))
     else:
         children.append(("value", entry, child_mode))
     return children, {"builtins_kind": kind,
@@ -1375,6 +1457,17 @@ def _make_frame(value, mode):
                         "name; derivation would execute key "
                         "callbacks")
         children = [("value", const, mode) for const in value.co_consts]
+        # Every behavior-bearing code field binds: bytecode,
+        # constants (children), names, variable layout,
+        # argument counts, flags, the zero-cost exception
+        # table (handler ranges/targets/depths — changing
+        # exception handling while preserving bytecode
+        # preserved identity without it, Sol r12B), the
+        # line table (traceback line numbers are
+        # observable behavior), stack size, and local
+        # count. Filename, name, qualified name, and first
+        # line number are labels a spoof can copy and stay
+        # excluded.
         meta = {"bytecode": value.co_code.hex(),
                 "names": list(value.co_names),
                 "varnames": list(value.co_varnames),
@@ -1383,7 +1476,11 @@ def _make_frame(value, mode):
                 "argcount": value.co_argcount,
                 "posonlyargcount": value.co_posonlyargcount,
                 "kwonlyargcount": value.co_kwonlyargcount,
-                "flags": value.co_flags}
+                "flags": value.co_flags,
+                "exceptiontable": value.co_exceptiontable.hex(),
+                "linetable": value.co_linetable.hex(),
+                "stacksize": value.co_stacksize,
+                "nlocals": value.co_nlocals}
         return ("frame", children, meta)
     if type(value) is types.FunctionType:
         genuine = _is_stdlib_function(value)
@@ -1454,7 +1551,7 @@ def _make_frame(value, mode):
         # do not store resolves there at runtime.
         builtins_children, builtins_meta = _builtins_children(
             globals_dict, referenced, stored_keys, full_globals,
-            child_mode)
+            child_mode, fn=value)
         children += builtins_children
         full_pairs = 0
         if full_globals:
@@ -1538,9 +1635,36 @@ def _make_frame(value, mode):
         return ("frame", [("value", underlying, mode)],
                 {"mappingproxy": True})
     if type(value) is memoryview:
-        return ("token", {"memoryview": {
-            "format": value.format,
-            "bytes": value.tobytes().hex()}})
+        # A memoryview's behavior is more than its bytes:
+        # ``readonly`` decides whether writes through the
+        # view succeed, and shape/strides/itemsize decide
+        # indexing. Binding format+bytes alone let a
+        # writable view and a read-only view over equal
+        # bytes share an identity (Sol r12B). The
+        # underlying buffer object binds as a child node,
+        # so aliasing between the view and a separately
+        # reachable buffer object binds too. Attribute
+        # reads on an exact memoryview are C getsets over
+        # the stored view; a released view refuses.
+        try:
+            meta = {"format": value.format,
+                    "readonly": value.readonly,
+                    "itemsize": value.itemsize,
+                    "ndim": value.ndim,
+                    "shape": list(value.shape)
+                    if value.shape is not None else None,
+                    "strides": list(value.strides)
+                    if value.strides is not None else None,
+                    "suboffsets": list(value.suboffsets)
+                    if value.suboffsets is not None else None,
+                    "bytes": value.tobytes().hex()}
+            buffer_obj = value.obj
+        except ValueError as exc:
+            raise _IdentityRefusal(
+                "released memoryview; view state cannot "
+                "be bound") from exc
+        return ("frame", [("value", buffer_obj, mode)],
+                {"memoryview": meta})
     if _genuine_stdlib_class(type(value)) \
             and _TYPE_MODULE_GET(type(value)) == "_decimal" \
             and _TYPE_QUALNAME_GET(type(value)) == "Decimal":
@@ -1562,6 +1686,24 @@ def _make_frame(value, mode):
         # without executing key callbacks); genuine
         # stdlib module dicts keep the trust-boundary
         # filter.
+        # Metadata members: ``__doc__`` is content a walker
+        # can read (attribute or bare-name resolution) and
+        # binds as an ordinary member. In ``builtins`` mode
+        # — this module is a function's resolution source —
+        # every metadata name binds, because bare-name
+        # resolution can return any of them: filtering
+        # ``__doc__`` let two custom builtins modules
+        # supplying different ``__doc__`` rates share an
+        # identity (Sol r12). Outside builtins mode the
+        # remaining metadata names are location/loader
+        # labels (``__file__``, ``__spec__``, ``__loader__``,
+        # ``__cached__``, ``__package__``, ``__path__``,
+        # ``__builtins__``), excluded like module/qualname
+        # label strings; a function's own bare-name reads
+        # of them resolve through its stored globals pairs,
+        # which bind directly.
+        excluded = frozenset() if mode == "builtins" \
+            else _MODULE_METADATA - {"__doc__"}
         member_pairs = []
         for key, member_value in dict.items(module_dict):
             if type(key) is not str:
@@ -1571,7 +1713,7 @@ def _make_frame(value, mode):
                     "policy module dict holds a non-exact-str "
                     "key; attribute reachability cannot be "
                     "determined without executing key callbacks")
-            if key not in _MODULE_METADATA:
+            if key not in excluded:
                 member_pairs.append((key, member_value))
         member_keys = [key for key, _ in member_pairs]
         children = [("value", _dict_get(module_dict, "__name__"),
@@ -1661,8 +1803,40 @@ def _make_frame(value, mode):
                                     "state_meta": state_meta})
     if _is_instance_of(value, (set, frozenset)):
         is_set = _is_instance_of(value, set)
+        if is_set and mode == "stdlib" and type(value) is set:
+            return ("token", {"runtime_state": "builtins.set"})
         iterator = set.__iter__(value) if is_set \
             else frozenset.__iter__(value)
+        elements = [("value", item, mode) for item in iterator]
+        if is_set and len(elements) >= 2:
+            # ``set.pop()`` order is observable behavior
+            # the members and iteration permutation do not
+            # determine: ``{1, 2}`` after popping and
+            # reinserting ``1`` still iterates ``[1, 2]``
+            # but pops ``2`` next. The pop sequence is a
+            # rotation of iteration order set by the
+            # table's internal finger, which no
+            # non-mutating read exposes — ``set.copy()``
+            # resets it (verified: the copy pops
+            # ``[1, 2]`` where the original pops
+            # ``[2, 1]``), so the pop order of a mutable
+            # set with two or more elements cannot be
+            # certified without mutating the policy's set.
+            # The identity refuses instead of binding an
+            # uncertified order (Sol r12). Empty and
+            # singleton sets pop deterministically and
+            # bind normally; frozensets have no ``pop``
+            # and bind normally. A set owned by a genuine
+            # stdlib module (``html._invalid_charrefs``
+            # reached through cloned stdlib globals) is
+            # interpreter runtime state under the stdlib
+            # trust boundary and binds by type.
+            if _is_stdlib_owned_set(value):
+                return ("token", {"runtime_state": "builtins.set"})
+            raise _IdentityRefusal(
+                "mutable set with two or more elements: "
+                "pop order cannot be certified without "
+                "mutating the set")
         children = []
         type_child = type(value) is not (set if is_set else frozenset)
         state_children = []
@@ -1672,7 +1846,6 @@ def _make_frame(value, mode):
             state_children, state_meta = \
                 _container_state_children(value)
             children += state_children
-        elements = [("value", item, mode) for item in iterator]
         children += elements
         return ("frame", children, {"type_child": type_child,
                                     "is_set": is_set,
@@ -1680,7 +1853,15 @@ def _make_frame(value, mode):
                                     "state_meta": state_meta,
                                     "n_items": len(elements)})
     if _is_instance_of(value, array.array):
-        payload = {"typecode": value.typecode,
+        # Payload reads go through base-class descriptors
+        # directly: ``value.typecode`` dispatched to a
+        # subclass ``typecode`` property during derivation
+        # (Sol r12). The genuine getset reads the stored
+        # typecode; ``array.array.tobytes`` is the base
+        # method descriptor on the stored buffer.
+        typecode_get = _proxy_get(
+            _class_dict(array.array), "typecode").__get__
+        payload = {"typecode": typecode_get(value),
                    "bytes": array.array.tobytes(value).hex()}
         if type(value) is array.array:
             return ("token", {"array": payload})
@@ -1690,7 +1871,14 @@ def _make_frame(value, mode):
                 {"subclass_kind": "array_subclass", "payload": payload,
                  "state_meta": state_meta})
     if _is_instance_of(value, bytearray):
-        payload = bytes(value).hex()
+        # ``bytes(value)`` dispatched to a subclass
+        # ``__bytes__`` override (148 calls during one
+        # gate derivation, Sol r12). A base-class slice
+        # read returns an exact ``bytearray`` copy of the
+        # stored bytes without dispatching to any
+        # override.
+        payload = memoryview(
+            bytearray.__getitem__(value, slice(None))).tobytes().hex()
         if type(value) is bytearray:
             return ("token", {"bytearray": payload})
         state_children, state_meta = _container_state_children(value)
@@ -1708,13 +1896,21 @@ def _make_frame(value, mode):
                 else {"bigint": int.__repr__(exact)}
         elif _is_instance_of(value, float):
             kind = "float_subclass"
-            payload = _float_token(float.__add__(value, 0.0))
+            # ``float.__float__`` returns an exact float
+            # with the stored bit pattern; adding ``0.0``
+            # erased the sign of ``-0.0`` (Sol r12).
+            payload = _float_token(float.__float__(value))
         elif _is_instance_of(value, str):
             kind = "str_subclass"
             payload = str.encode(value, "utf-8", "surrogatepass") \
                 .decode("utf-8", "surrogatepass")
         elif _is_instance_of(value, bytes):
-            kind, payload = "bytes_subclass", bytes(value).hex()
+            # Base-class slice read, as for bytearray:
+            # ``bytes(value)`` can dispatch to a subclass
+            # ``__bytes__`` override (Sol r12).
+            kind = "bytes_subclass"
+            payload = bytes.hex(
+                bytes.__getitem__(value, slice(None)))
         else:
             real_get = complex.__dict__["real"].__get__
             imag_get = complex.__dict__["imag"].__get__
@@ -1809,6 +2005,9 @@ def _combine_frame(value, meta, results):
         # otherwise), so a proxy over an aliased dict and
         # a proxy over an equal copy differ (Sol r11).
         return {"mappingproxy": {"backing": digests[0]}}
+    if type(value) is memoryview:
+        return {"memoryview": {**meta["memoryview"],
+                               "obj": digests[0]}}
     if _is_instance_of(value, dict):
         offset = (1 if meta["type_child"] else 0) \
             + meta.get("n_state", 0)
@@ -1950,10 +2149,15 @@ def _canonical_value(value, _state=None, _mode="normal",
     order and each ref's alias target bind together; a
     mapping proxy binds its wrapped dict as a node, so
     ``[D, proxy(D)]`` differs from ``[D, proxy(D.copy())]``;
-    set/frozenset members traverse in canonical
-    structural order with ordinals assigned in that
-    order and the iteration permutation binds separately,
-    so ``{1, 9}`` differs from ``{9, 1}``; container
+    frozenset (and empty/singleton set) members traverse
+    in canonical structural order with ordinals assigned
+    in that order and the iteration permutation binds
+    separately, so ``frozenset([1, 9])`` differs from
+    ``frozenset([9, 1])``; a mutable set with two or
+    more elements refuses, because its ``pop()`` order
+    cannot be certified without mutating it
+    (``set.copy()`` resets the pop finger, Sol r12);
+    container
     subclass instances bind raw instance state with the
     type form; and exact scalars take ordinals as
     well, so ``[x, x]`` differs from ``[x, y]`` for
@@ -2125,12 +2329,16 @@ def _canonical_value(value, _state=None, _mode="normal",
 
 
 def _code_digest(code, _state=None):
-    """Digest of a code object: bytecode, constants, and names.
+    """Digest of a code object: bytecode, constants, names,
+    exception table, line table, and layout.
 
     Module and qualified-name strings are deliberately excluded:
     they are labels a spoof can copy. What binds is what the
     code does — its bytecode, constants (nested code objects
-    recursively), referenced names, and variable layout.
+    recursively), referenced names, variable layout, argument
+    counts, flags, the zero-cost exception table (handler
+    ranges, targets, and depths), the line table (traceback
+    line numbers), stack size, and local count.
     """
     return _canonical_value(code, _state)["code"]
 
@@ -2368,7 +2576,26 @@ def _fingerprint_value(value, seen, cache, mode="normal"):
             "self": _fingerprint_value(value.__self__, seen, cache,
                                        mode)}}
     if type(value) is types.BuiltinFunctionType:
-        return {"builtin": f"{value.__module__}.{value.__qualname__}"}
+        # Mirror canonical identity: a bound builtin's
+        # receiver is behavior (``{"speed": 0.25}.get``
+        # versus ``{"speed": 0.75}.get``). Binding the
+        # name alone let a between-invocation receiver
+        # swap pass the live check unchanged (Sol r12).
+        name = f"{value.__module__}.{value.__qualname__}"
+        self_obj = value.__self__
+        if _is_instance_of(self_obj, types.ModuleType):
+            return {"builtin": name}
+        if _is_instance_of(self_obj, type):
+            return {"builtin": name,
+                    "self_type": _qualname(self_obj)}
+        return {"builtin": name,
+                "self": _fingerprint_value(self_obj, seen, cache,
+                                           mode)}
+    if type(value) is types.MethodWrapperType:
+        return {"method_wrapper": {
+            "name": value.__name__,
+            "self": _fingerprint_value(value.__self__, seen, cache,
+                                       mode)}}
     if _is_instance_of(value, types.ModuleType):
         if _cached_genuine(cache, "stdlib_module", value,
                            _genuine_stdlib_module):
@@ -2378,6 +2605,12 @@ def _fingerprint_value(value, seen, cache, mode="normal"):
         if ref is not None:
             return ref
         module_dict = _MODULE_DICT_GET(value)
+        # Mirror canonical identity: ``__doc__`` binds as
+        # an ordinary member, and in ``builtins`` mode
+        # every metadata name binds because bare-name
+        # resolution can return any of them (Sol r12).
+        excluded = frozenset() if mode == "builtins" \
+            else _MODULE_METADATA - {"__doc__"}
         members = []
         for key, member in dict.items(module_dict):
             if type(key) is not str:
@@ -2385,7 +2618,7 @@ def _fingerprint_value(value, seen, cache, mode="normal"):
                     "policy module dict holds a non-exact-str "
                     "key; attribute reachability cannot be "
                     "determined without executing key callbacks")
-            if key not in _MODULE_METADATA:
+            if key not in excluded:
                 members.append(
                     [key, _fingerprint_value(member, seen, cache)])
         name = _dict_get(module_dict, "__name__")
@@ -2428,6 +2661,33 @@ def _fingerprint_value(value, seen, cache, mode="normal"):
         underlying = _proxy_underlying_dict(value)
         return {"mappingproxy": {"backing": _fingerprint_value(
             underlying, seen, cache, mode)}}
+    if type(value) is memoryview:
+        ref = _fp_ref(seen, value)
+        if ref is not None:
+            return ref
+        # Mirror canonical identity: format, readonly,
+        # shape/strides/suboffsets, itemsize, content
+        # bytes, and the underlying buffer object as a
+        # node (Sol r12B).
+        try:
+            meta = {"format": value.format,
+                    "readonly": value.readonly,
+                    "itemsize": value.itemsize,
+                    "ndim": value.ndim,
+                    "shape": list(value.shape)
+                    if value.shape is not None else None,
+                    "strides": list(value.strides)
+                    if value.strides is not None else None,
+                    "suboffsets": list(value.suboffsets)
+                    if value.suboffsets is not None else None,
+                    "bytes": value.tobytes().hex()}
+            buffer_obj = value.obj
+        except ValueError as exc:
+            raise _IdentityRefusal(
+                "released memoryview; view state cannot "
+                "be bound") from exc
+        return {"memoryview": {**meta, "obj": _fingerprint_value(
+            buffer_obj, seen, cache, mode)}}
     if _is_instance_of(value, dict):
         ref = _fp_ref(seen, value)
         if ref is not None:
@@ -2459,13 +2719,29 @@ def _fingerprint_value(value, seen, cache, mode="normal"):
                          for index in range(length)]
         return {"list" if is_list else "tuple": body}
     if _is_instance_of(value, (set, frozenset)):
+        is_set = _is_instance_of(value, set)
+        if is_set and mode == "stdlib" and type(value) is set:
+            return {"runtime_state": "builtins.set"}
         ref = _fp_ref(seen, value)
         if ref is not None:
             return ref
-        is_set = _is_instance_of(value, set)
         iterator = set.__iter__(value) if is_set \
             else frozenset.__iter__(value)
         elements = list(iterator)
+        if is_set and len(elements) >= 2:
+            # Mirror canonical identity: ``pop()`` order
+            # of a mutable set with two or more elements
+            # cannot be certified without mutating the
+            # set (``set.copy()`` resets the pop finger),
+            # so the fingerprint refuses (Sol r12); a
+            # stdlib-owned set binds by type under the
+            # stdlib trust boundary.
+            if _is_stdlib_owned_set(value):
+                return {"runtime_state": "builtins.set"}
+            raise _IdentityRefusal(
+                "mutable set with two or more elements: "
+                "pop order cannot be certified without "
+                "mutating the set")
         # Canonical member order first (structural digest,
         # stable by iteration position): ref ordinals are
         # assigned in canonical order, never in iteration
@@ -2607,14 +2883,20 @@ def _fingerprint_function(fn, seen, cache):
     # access); a custom exact dict or module binds as a
     # node.
     builtins_kind, builtins_entry = _classify_builtins(
-        fn.__globals__)
+        fn.__globals__, fn)
     if builtins_kind == "genuine" and not full_globals:
-        builtins_names = []
-        for key, value in dict.items(_GENUINE_BUILTINS_DICT):
-            if type(key) is str and key in referenced \
-                    and key not in stored_keys:
-                builtins_names.append([key, _fingerprint_value(
-                    value, seen, cache, child_mode)])
+        # Canonical sorted-name order, mirroring identity:
+        # genuine-builtins insertion order is not behavior
+        # for referenced-name resolution (Sol r12).
+        selected = [(key, value)
+                    for key, value
+                    in dict.items(_GENUINE_BUILTINS_DICT)
+                    if type(key) is str and key in referenced
+                    and key not in stored_keys]
+        builtins_names = [[key, _fingerprint_value(
+            value, seen, cache, child_mode)]
+            for key, value
+            in sorted(selected, key=lambda pair: pair[0])]
         builtins_fp = {"kind": "genuine",
                        "names": builtins_names}
     elif builtins_kind == "genuine":
@@ -2624,7 +2906,9 @@ def _fingerprint_function(fn, seen, cache):
     else:
         builtins_fp = {"kind": builtins_kind,
                        "node": _fingerprint_value(
-                           builtins_entry, seen, cache, child_mode)}
+                           builtins_entry, seen, cache,
+                           "builtins" if builtins_kind == "module"
+                           else child_mode)}
     globals_full = None
     if full_globals:
         full_pairs = []
@@ -5549,12 +5833,13 @@ class IdentityTest(unittest.TestCase):
         # left the fingerprint equal. Members now traverse
         # in canonical order with ordinals assigned in
         # that order, and the iteration permutation binds
-        # separately.
+        # separately. Exercised with frozensets: a mutable
+        # set with two or more elements now refuses
+        # outright, because its pop() order cannot be
+        # certified without mutating it (Sol r12, covered
+        # by test_set_pop_order_refuses).
         def make_set(order):
-            values = set()
-            for item in order:
-                values.add(item)
-            return values
+            return frozenset(order)
 
         forward = make_set([1, 9])
         reversed_order = make_set([9, 1])
@@ -5564,9 +5849,6 @@ class IdentityTest(unittest.TestCase):
                             _canonical_value(reversed_order))
         self.assertEqual(_canonical_value(forward),
                          _canonical_value(forward))
-        self.assertNotEqual(
-            _canonical_value(frozenset(forward)),
-            _canonical_value(frozenset(reversed_order)))
 
         def set_policy(values):
             namespace = {"G": values}
@@ -5626,10 +5908,7 @@ class IdentityTest(unittest.TestCase):
             tok_a, tok_b = Tok(7), Tok(7)
 
             def tied_set(first, second):
-                values = set()
-                values.add(first)
-                values.add(second)
-                return values
+                return frozenset([first, second])
 
             tied_forward = tied_set(tok_a, tok_b)
             tied_reversed = tied_set(tok_b, tok_a)
@@ -6020,6 +6299,641 @@ class IdentityTest(unittest.TestCase):
                                             slow.factory)
         self.assertIsNotNone(fingerprint)
         self.assertEqual(calls["eq"], 0)
+
+    def test_captured_builtins_divergence_refuses(self):
+        # Sol r12 counterexample: two callables captured
+        # builtins dicts holding RATE 0.25 and 0.75, then
+        # both globals __builtins__ entries were replaced
+        # with {"RATE": 0.25}. Execution resolves through
+        # the captured dict; the gate hashed the
+        # replacement. Captured/entry divergence now
+        # refuses both identity paths.
+        def captured_policy(rate):
+            # The live callable is built first, capturing
+            # its builtins dict; the globals entry is then
+            # replaced. Execution keeps resolving RATE
+            # through the captured dict.
+            act_globals = {"__builtins__": {"RATE": rate}}
+            exec("def act(obs):\n"
+                 " return {'dx':0,'dy':1,"
+                 "'speed': RATE if obs.tick == 13 else .5}",
+                 act_globals)
+            act = act_globals["act"]
+            act_globals["__builtins__"] = {"RATE": 0.25}
+            namespace = {"ACT": act}
+            exec("def factory(ctx):\n return ACT", namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        pair = [captured_policy(0.25), captured_policy(0.75)]
+        for policy in pair:
+            self.assertIsNone(_function_digest(policy.factory))
+            self.assertIsNone(_identity_fingerprint(
+                policy.factory, policy.factory))
+        identities = [_executed_counterpart_identity(policy,
+                                                     "walker")
+                      for policy in pair]
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, pair[0], key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[1], key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertIsNone(verdict["contrast"])
+
+    def test_builtins_module_doc_name_binds(self):
+        # Sol r12 counterexample: custom builtins modules
+        # supplied __doc__ as 0.25 and 0.75 and the walker
+        # read bare __doc__; both identity paths filtered
+        # the entry as module metadata. A module bound as
+        # the resolution source now binds metadata names
+        # as ordinary members.
+        def doc_policy(rate):
+            module = types.ModuleType("policy_builtins")
+            module.__dict__["__doc__"] = rate
+            namespace = {"__builtins__": module}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': __doc__ if obs.tick == 13 else .5}",
+                 namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        pair = [doc_policy(0.25), doc_policy(0.75)]
+        identities = [_executed_counterpart_identity(policy,
+                                                     "walker")
+                      for policy in pair]
+        self.assertNotEqual(identities[0], identities[1])
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, pair[0], key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[1], key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "counterpart_identity_mismatch:candidate")
+        genuine = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[0], key=key))
+        self.assertEqual(evaluate_pair(baseline, genuine)["status"],
+                         "evaluable")
+
+    def test_genuine_builtins_reorder_stays_evaluable(self):
+        # Sol r12 counterexample: removing and reinserting
+        # the identical abs object after max changed both
+        # identities, because selected genuine-builtins
+        # names bound in dict insertion order. Selected
+        # names now bind in canonical sorted order.
+        namespace = {}
+        exec("def factory(ctx):\n"
+             " return lambda obs: {'dx':0,'dy':1,"
+             "'speed': max(abs(-0.25), 0.1)"
+             " if obs.tick == 13 else .5}", namespace)
+        policy = LocalPolicy("same", namespace["factory"])
+        declared = _executed_counterpart_identity(policy, "walker")
+        before_fp = _identity_fingerprint(policy.factory,
+                                          policy.factory)
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=declared)
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, policy, key=key))
+        saved_items = list(dict.items(_GENUINE_BUILTINS_DICT))
+        try:
+            abs_obj = _GENUINE_BUILTINS_DICT.pop("abs")
+            _GENUINE_BUILTINS_DICT["abs"] = abs_obj
+            self.assertEqual(
+                _executed_counterpart_identity(policy, "walker"),
+                declared)
+            self.assertEqual(
+                _identity_fingerprint(policy.factory,
+                                      policy.factory),
+                before_fp)
+            candidate = arm_from_execution(
+                "candidate", FAST_IDENTITY, key,
+                execute_arm(scenario, FAST_CAR, policy, key=key))
+        finally:
+            _GENUINE_BUILTINS_DICT.clear()
+            _GENUINE_BUILTINS_DICT.update(saved_items)
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(evaluate_pair(baseline, candidate)["status"],
+                         "evaluable")
+
+    def test_set_pop_order_refuses(self):
+        # Sol r12 counterexample: {1, 2} and {1, 2} after
+        # popping and reinserting 1 iterate identically
+        # but pop differently. set.copy() resets the pop
+        # finger (verified empirically), so pop order
+        # cannot be certified without mutating the set;
+        # mutable sets with two or more elements refuse.
+        plain = {1, 2}
+        popped = {1, 2}
+        self.assertEqual(popped.pop(), 1)
+        popped.add(1)
+        self.assertEqual(list(plain), [1, 2])
+        self.assertEqual(list(popped), [1, 2])
+        for values in (plain, popped):
+            with self.assertRaises(_IdentityRefusal):
+                _canonical_value(values)
+        # Derivation left both sets unmutated: the pop
+        # sequences still differ exactly as built.
+        self.assertEqual(plain.pop(), 1)
+        self.assertEqual(popped.pop(), 2)
+
+        def pop_policy(values):
+            namespace = {"G": values}
+            exec("def factory(ctx):\n"
+                 " def act(obs):\n"
+                 "  speed = .5\n"
+                 "  if obs.tick == 13:\n"
+                 "   speed = 0.25 if G.pop() == 1 else 0.75\n"
+                 "  return {'dx':0,'dy':1,'speed':speed}\n"
+                 " return act", namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        plain = {1, 2}
+        popped = {1, 2}
+        popped.pop()
+        popped.add(1)
+        pair = [pop_policy(plain), pop_policy(popped)]
+        for policy in pair:
+            self.assertIsNone(_identity_fingerprint(
+                policy.factory, policy.factory))
+        identities = [_executed_counterpart_identity(policy,
+                                                     "walker")
+                      for policy in pair]
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, pair[0], key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[1], key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertIsNone(verdict["contrast"])
+
+        # Empty and singleton sets pop deterministically
+        # and still bind and distinguish.
+        self.assertNotEqual(_canonical_value({1}),
+                            _canonical_value({2}))
+        self.assertEqual(_canonical_value(set()),
+                         _canonical_value(set()))
+
+    def test_slots_reassignment_still_binds(self):
+        # Sol r12 counterexample: reassigning
+        # SlotList.__slots__ = () after class creation
+        # hid the live rate descriptor from the
+        # declaration-driven slot scan. Slots are now
+        # discovered from member descriptors in the class
+        # dicts.
+        class SlotList(list):
+            __slots__ = ("rate",)
+
+        SlotList.__slots__ = ()
+
+        def slot_policy(rate):
+            values = SlotList([1])
+            values.rate = rate
+            namespace = {"G": values}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': G.rate if obs.tick == 13 else .5}",
+                 namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        pair = [slot_policy(0.25), slot_policy(0.75)]
+        identities = [_executed_counterpart_identity(policy,
+                                                     "walker")
+                      for policy in pair]
+        self.assertNotEqual(identities[0], identities[1])
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, pair[0], key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[1], key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "counterpart_identity_mismatch:candidate")
+        genuine = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[0], key=key))
+        self.assertEqual(evaluate_pair(baseline, genuine)["status"],
+                         "evaluable")
+
+    def test_subclass_payload_reads_are_callback_free(self):
+        # Sol r12 counterexample: bytes(value) on a
+        # bytearray subclass dispatched to its __bytes__
+        # override (148 calls in one gate derivation) and
+        # both payloads matched; a bytes subclass override
+        # and an array subclass typecode property also
+        # ran. Payloads now read through base-class
+        # descriptors and slice reads.
+        calls = {"bytes": 0, "typecode": 0}
+
+        class RateBytes(bytearray):
+            def __bytes__(self):
+                calls["bytes"] += 1
+                return b"\x32"
+
+        def ba_policy(value):
+            namespace = {"G": RateBytes([value])}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': G[0] / 100 if obs.tick == 13"
+                 " else .5}", namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        pair = [ba_policy(25), ba_policy(75)]
+        identities = [_executed_counterpart_identity(policy,
+                                                     "walker")
+                      for policy in pair]
+        self.assertNotEqual(identities[0], identities[1])
+        for policy in pair:
+            self.assertIsNotNone(_identity_fingerprint(
+                policy.factory, policy.factory))
+        self.assertEqual(calls, {"bytes": 0, "typecode": 0})
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, pair[0], key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[1], key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "counterpart_identity_mismatch:candidate")
+        genuine = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[0], key=key))
+        self.assertEqual(evaluate_pair(baseline, genuine)["status"],
+                         "evaluable")
+        self.assertEqual(calls, {"bytes": 0, "typecode": 0})
+
+        class RateB(bytes):
+            def __bytes__(self):
+                calls["bytes"] += 1
+                return b"X"
+
+        self.assertNotEqual(_canonical_value(RateB(b"\x19")),
+                            _canonical_value(RateB(b"\x4b")))
+
+        class RateArray(array.array):
+            @property
+            def typecode(self):
+                calls["typecode"] += 1
+                return "z"
+
+        self.assertNotEqual(_canonical_value(RateArray("b", [25])),
+                            _canonical_value(RateArray("b", [75])))
+        self.assertEqual(calls, {"bytes": 0, "typecode": 0})
+
+    def test_fingerprint_binds_builtin_receiver(self):
+        # Sol r12 counterexample: a temporary swap of
+        # {"speed": 0.25}.get for {"speed": 0.75}.get
+        # changed static identity but left the live
+        # fingerprint equal, because the fingerprint
+        # bound only the builtin name. The fingerprint
+        # now binds the bound receiver.
+        namespace = {"RATE": {"speed": 0.25}.get}
+        exec("def factory(ctx):\n"
+             " return lambda obs: {'dx':0,'dy':1,"
+             "'speed': RATE('speed') if obs.tick == 13"
+             " else .5}", namespace)
+        walker = LocalPolicy("same", namespace["factory"])
+        factory = namespace["factory"]
+        original = namespace["RATE"]
+        before = _identity_fingerprint(factory, factory)
+        namespace["RATE"] = {"speed": 0.75}.get
+        switched = _identity_fingerprint(factory, factory)
+        namespace["RATE"] = original
+        self.assertNotEqual(before, switched)
+        self.assertEqual(before, _identity_fingerprint(
+            factory, factory))
+
+        def switch_car(ctx):
+            def act(obs):
+                if obs.tick == 5:
+                    namespace["RATE"] = {"speed": 0.75}.get
+                if obs.tick == 15:
+                    namespace["RATE"] = original
+                return {"steer": 0, "throttle": 0.85, "brake": 0}
+
+            return act
+
+        declared = _executed_counterpart_identity(walker, "walker")
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=declared)
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, walker, key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, LocalPolicy("switch-car",
+                                              switch_car),
+                        walker, key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "counterpart_identity_mismatch:candidate")
+
+    def test_float_sign_of_zero_binds(self):
+        # Sol r12 counterexample: a float-subclass token
+        # built by adding 0.0 erased the sign of -0.0,
+        # and a temporary -0.0/0.0 swap compared equal
+        # in the live fingerprint. Floats now tokenize
+        # by exact bit pattern in both paths.
+        class RateFloat(float):
+            pass
+
+        def float_policy(value):
+            namespace = {"G": RateFloat(value), "math": math}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': (0.25 if math.copysign(1.0, G) < 0"
+                 " else 0.75) if obs.tick == 13 else .5}",
+                 namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        pair = [float_policy(-0.0), float_policy(0.0)]
+        identities = [_executed_counterpart_identity(policy,
+                                                     "walker")
+                      for policy in pair]
+        self.assertNotEqual(identities[0], identities[1])
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, pair[0], key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[1], key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "counterpart_identity_mismatch:candidate")
+        genuine = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[0], key=key))
+        self.assertEqual(evaluate_pair(baseline, genuine)["status"],
+                         "evaluable")
+
+        holder = [-0.0]
+        namespace = {"G": holder, "math": math}
+        exec("def factory(ctx):\n"
+             " return lambda obs: {'dx':0,'dy':1,"
+             "'speed': (0.25 if math.copysign(1.0, G[0]) < 0"
+             " else 0.75) if obs.tick == 13 else .5}",
+             namespace)
+        walker = LocalPolicy("same", namespace["factory"])
+        factory = namespace["factory"]
+        before = _identity_fingerprint(factory, factory)
+        holder[0] = 0.0
+        switched = _identity_fingerprint(factory, factory)
+        holder[0] = -0.0
+        self.assertNotEqual(before, switched)
+        self.assertEqual(before, _identity_fingerprint(
+            factory, factory))
+
+        def switch_car(ctx):
+            def act(obs):
+                if obs.tick == 5:
+                    holder[0] = 0.0
+                if obs.tick == 15:
+                    holder[0] = -0.0
+                return {"steer": 0, "throttle": 0.85, "brake": 0}
+
+            return act
+
+        declared = _executed_counterpart_identity(walker, "walker")
+        key = pair_key(scenario=scenario, counterpart=declared)
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, walker, key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, LocalPolicy("switch-car",
+                                              switch_car),
+                        walker, key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "counterpart_identity_mismatch:candidate")
+
+    def test_memoryview_readonly_binds(self):
+        # Sol r12B counterexample: a memoryview over a
+        # writable bytearray and one over read-only bytes
+        # with equal content and format shared an
+        # identity, because the token bound only format
+        # and bytes. Readonly, shape/strides/itemsize,
+        # and the underlying buffer object now bind in
+        # both identity paths.
+        def view_policy(view):
+            namespace = {"G": view}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': (0.75 if G.readonly else 0.25)"
+                 " if obs.tick == 13 else .5}", namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        pair = [view_policy(memoryview(bytearray([25]))),
+                view_policy(memoryview(bytes([25])))]
+        identities = [_executed_counterpart_identity(policy,
+                                                     "walker")
+                      for policy in pair]
+        self.assertNotEqual(identities[0], identities[1])
+        fingerprints = [_identity_fingerprint(policy.factory,
+                                              policy.factory)
+                        for policy in pair]
+        self.assertIsNotNone(fingerprints[0])
+        self.assertNotEqual(fingerprints[0], fingerprints[1])
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, pair[0], key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[1], key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "counterpart_identity_mismatch:candidate")
+        genuine = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[0], key=key))
+        self.assertEqual(evaluate_pair(baseline, genuine)["status"],
+                         "evaluable")
+
+    def test_exception_table_binds(self):
+        # Sol r12B counterexample: the code digest omitted
+        # co_exceptiontable, so changing exception
+        # handling preserved identity. Two act functions
+        # below share bytecode, constants, and names; the
+        # second swaps the handler targets of its two
+        # try blocks in the exception table, so the same
+        # IndexError lands in the 0.75 handler instead of
+        # the 0.25 handler.
+        def decode_table(data):
+            entries = []
+            index = 0
+            while index < len(data):
+                entry = []
+                for _ in range(4):
+                    value = 0
+                    while True:
+                        byte = data[index]
+                        index += 1
+                        value = (value << 6) | (byte & 0x3F)
+                        if not byte & 0x40:
+                            break
+                    entry.append(value)
+                entries.append(entry)
+            return entries
+
+        def encode_table(entries):
+            out = bytearray()
+            for entry in entries:
+                for position, value in enumerate(entry):
+                    groups = [value & 0x3F]
+                    value >>= 6
+                    while value:
+                        groups.append(value & 0x3F)
+                        value >>= 6
+                    for group_index, group in enumerate(
+                            reversed(groups)):
+                        byte = group
+                        if group_index < len(groups) - 1:
+                            byte |= 0x40
+                        if position == 0 and group_index == 0:
+                            byte |= 0x80
+                        out.append(byte)
+            return bytes(out)
+
+        source = ("def act(obs):\n"
+                  " if obs.tick != 13:\n"
+                  "  return {'dx':0,'dy':1,'speed':.5}\n"
+                  " try:\n"
+                  "  y = RATE[0]\n"
+                  " except IndexError:\n"
+                  "  y = 0.25\n"
+                  " try:\n"
+                  "  z = 1\n"
+                  " except IndexError:\n"
+                  "  y = 0.75\n"
+                  " return {'dx':0,'dy':1,'speed':y}\n")
+
+        def table_policy(swapped):
+            namespace = {"RATE": []}
+            exec(source, namespace)
+            act = namespace["act"]
+            if swapped:
+                entries = decode_table(
+                    act.__code__.co_exceptiontable)
+                plain = [entry for entry in entries
+                         if entry[3] == 0]
+                self.assertGreaterEqual(len(plain), 2)
+                plain[0][2], plain[1][2] = plain[1][2], plain[0][2]
+                act = types.FunctionType(
+                    act.__code__.replace(
+                        co_exceptiontable=encode_table(entries)),
+                    namespace)
+            factory_namespace = {"ACT": act}
+            exec("def factory(ctx):\n return ACT",
+                 factory_namespace)
+            return LocalPolicy("same", factory_namespace["factory"])
+
+        pair = [table_policy(False), table_policy(True)]
+        codes = [policy.factory.__globals__["ACT"].__code__
+                 for policy in pair]
+        self.assertEqual(codes[0].co_code, codes[1].co_code)
+        self.assertNotEqual(codes[0].co_exceptiontable,
+                            codes[1].co_exceptiontable)
+        identities = [_executed_counterpart_identity(policy,
+                                                     "walker")
+                      for policy in pair]
+        self.assertNotEqual(identities[0], identities[1])
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, pair[0], key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[1], key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "counterpart_identity_mismatch:candidate")
+        genuine = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[0], key=key))
+        self.assertEqual(evaluate_pair(baseline, genuine)["status"],
+                         "evaluable")
 
     def test_globals_subclass_key_callback_not_executed(self):
         # Sol r10 counterexample: a counting str subclass
