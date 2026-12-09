@@ -5693,6 +5693,28 @@ class ConsentFixture:
         they denote, and the escaped forms
         cover uppercase hex.
 
+        Round 42 (Sol r39 defects 1-14): segment
+        matches verify by normalizing the prefix
+        against the real segments, so an excursion
+        popping a prefix segment never rewrites an
+        unrelated path; quoted contents normalize
+        as whole paths and relative spellings match
+        relatively, spaces and multi-level
+        excursions included. Rendered text is
+        coerced before any truth test, the trigger
+        scan covers the representation beside the
+        rendering and error parts, and malformed
+        notes are inconclusive-neutral instead of
+        a positive match. Iterators snapshot
+        through one shared cache, a shared leaf
+        keeps its first snapshot, cyclic locations
+        keep their sibling paths, and every spent
+        traversal budget counts as naming rather
+        than absence. Chain correction keeps the
+        outer staging location beside the link's
+        restored report and carries rewritten
+        notes from every link.
+
         Round 41 (red-team round 3): the trigger
         side now reads every exposure repeatedly,
         like the audit — an alternating args,
@@ -6255,33 +6277,79 @@ class ConsentFixture:
             return "".join(
                 _char_pat(char) for char in segment)
 
-        def _seg_body(segments):
+        # Round 42 (Sol r39 defects 1-2): the
+        # segment separator admits any excursion
+        # sequence (dot, dotdot, and sibling
+        # segments at any depth), and every
+        # segment-pattern match is verified by
+        # normalizing its prefix against the
+        # real segments before it may rewrite —
+        # an excursion that pops a prefix
+        # segment denotes a different path and
+        # never rewrites. Relative spellings
+        # match without a leading slash, with
+        # leading dot segments allowed.
+        _excursion_segment = (
+            r"(?:\\.|[^/'\"`)\]}>])+")
+        _excursion = (
+            _slash_pat + r"(?:"
+            + _excursion_segment + _slash_pat + r")*")
+
+        def _seg_body(segments, absolute=True):
             if not segments:
                 return None
-            body = _slash_pat + _seg_pat(segments[0])
-            for previous, segment in zip(
-                    segments, segments[1:]):
-                # Separator between two segments:
-                # plain or doubled slashes, dot
-                # segments, an excursion into a
-                # sibling segment and back, or a
-                # dotdot pop that re-enters the
-                # previous segment — each element
-                # in any escape spelling.
-                separator = (
-                    _slash_pat + r"(?:"
-                    + _slash_pat
-                    + r"|" + _dot_pat + _slash_pat
-                    + r"|" + _dot_pat + _dot_pat
-                    + _slash_pat + _seg_pat(previous)
-                    + _slash_pat
-                    + r"|[^/'\"`)\]}>]+"
-                    + _slash_pat + _dot_pat + _dot_pat
-                    + _slash_pat + r")*")
-                body += separator + _seg_pat(segment)
+            if absolute:
+                body = _slash_pat + _seg_pat(segments[0])
+            else:
+                body = (
+                    r"(?:\./)*" + _seg_pat(segments[0]))
+            for segment in segments[1:]:
+                body += _excursion + _seg_pat(segment)
             return body
 
-        _seg_body_text = _seg_body(trash_segments)
+        _left_rel = r"(?<![\w.\-/])"
+
+        def _prefix_denotes(prefix_text, segments,
+                            absolute):
+            # Normalize a matched prefix (escape
+            # spellings decoded) and require its
+            # segment stack to be exactly the
+            # real segments.
+            variants = [prefix_text]
+            for mode in ("char", "bytes"):
+                decoded = _decode_escapes(
+                    prefix_text, mode)
+                if decoded not in variants:
+                    variants.append(decoded)
+            for variant in variants:
+                found_absolute, stack = _segments(variant)
+                if found_absolute == absolute \
+                        and stack == list(segments):
+                    return True
+            return False
+
+        def _seg_replacement(phrase, segments, absolute,
+                             new):
+            base = _replacement(new, segments, phrase)
+
+            def replace(match):
+                matched = match.group(0)
+                tail = match.group("tail")
+                prefix_text = matched
+                if tail:
+                    prefix_text = matched[
+                        :len(matched) - len(tail)]
+                if phrase:
+                    prefix_text = prefix_text[
+                        len("tree remains at "):]
+                if not _prefix_denotes(
+                        prefix_text, segments, absolute):
+                    return matched
+                return base(match)
+            return replace
+
+        _seg_body_text = _seg_body(
+            trash_segments, trash_absolute)
         if _seg_body_text is None:
             seg_phrase_pat = seg_path_pat = None
         else:
@@ -6289,7 +6357,8 @@ class ConsentFixture:
                 r"tree remains at " + _seg_body_text
                 + r"(?:%s|%s)" % (_tail, _terminator))
             seg_path_pat = re.compile(
-                _left + _seg_body_text
+                (_left if trash_absolute else _left_rel)
+                + _seg_body_text
                 + r"(?:%s|%s)" % (_tail, _terminator))
 
         compiled = []
@@ -6326,12 +6395,18 @@ class ConsentFixture:
         _phrase = "tree remains at "
 
         def _token_restored(token, old_segments, new,
-                            decode=False):
+                            decode=False, absolute=True):
             # Round 41: with decode, escape
             # spellings in the token decode
             # before the component check, in
             # both code-point and UTF-8-byte
             # readings of hex escapes.
+            # Round 42 (Sol r39 defect 2): a
+            # relative spelling normalizes with
+            # leading dotdot segments kept, so
+            # only a spelling whose stack truly
+            # begins with the real segments
+            # denotes the tree.
             variants = []
             if decode:
                 for mode in ("char", "bytes"):
@@ -6341,6 +6416,8 @@ class ConsentFixture:
             if token not in variants:
                 variants.append(token)
             for core in variants:
+                if core.startswith("/") != absolute:
+                    continue
                 last = core.rsplit("/", 1)[-1]
                 suffix = ""
                 if last not in ("", ".", ".."):
@@ -6354,8 +6431,10 @@ class ConsentFixture:
                     if segment in ("", "."):
                         continue
                     if segment == "..":
-                        if stack:
+                        if stack and stack[-1] != "..":
                             stack.pop()
+                        elif not absolute:
+                            stack.append(segment)
                         continue
                     stack.append(segment)
                 if stack[:len(old_segments)] \
@@ -6398,28 +6477,140 @@ class ConsentFixture:
             pieces.append(text[last_end:])
             return "".join(pieces), True
 
-        def _rewrite_exact(rewritten):
+        # Round 42 (Sol r39 defect 2): relative
+        # spellings and quoted spellings get
+        # their own scans. A relative token is a
+        # maximal run of path characters not
+        # starting with a slash; a quoted span
+        # may contain spaces and excursions at
+        # any depth, so its content normalizes
+        # as a whole path (or, when the content
+        # is longer text, through the same
+        # passes one level down).
+        _rel_token_pat = re.compile(
+            r"(?:\\.|[^\s'\"`)\]}>])+")
+        _quoted_pat = re.compile(
+            r"(['\"`])((?:\\.|(?!\1)[^\\])*)\1")
+
+        def _rel_token_pass(text, old_segments, new):
+            pieces = []
+            last_end = 0
+            changed = False
+            for match in _rel_token_pat.finditer(text):
+                start = match.start()
+                if start > 0 and _left_char.match(
+                        text[start - 1]):
+                    continue
+                token = match.group(0)
+                if "/" not in token and "\\" not in token:
+                    continue
+                restored = _token_restored(
+                    token, old_segments, new,
+                    decode=True, absolute=False)
+                if restored is None:
+                    continue
+                head = text[last_end:start]
+                if head.endswith(_phrase):
+                    head = head[:len(head) - len(_phrase)]
+                    restored = "tree restored at " + restored
+                pieces.append(head)
+                pieces.append(restored)
+                last_end = match.end()
+                changed = True
+            if not changed:
+                return text, False
+            pieces.append(text[last_end:])
+            return "".join(pieces), True
+
+        def _encode_like(content, counterpart):
+            # Re-encode a rewritten path in the
+            # escape style its quoted spelling
+            # used, so the replacement stays a
+            # valid spelling inside the quotes.
+            if "\\" not in content:
+                return counterpart
+            encoded = _interior(json.dumps(counterpart))
+            if "\\/" in content:
+                encoded = encoded.replace("/", "\\/")
+            return encoded
+
+        def _quoted_restored(content):
+            # The whole quoted content as one
+            # path spelling, phrase included.
+            phrase = ""
+            core = content
+            if core.startswith(_phrase):
+                phrase = "tree restored at "
+                core = core[len(_phrase):]
+            restored = _token_restored(
+                core, trash_segments, backup_text,
+                decode=True, absolute=trash_absolute)
+            if restored is None:
+                return None
+            return phrase + _encode_like(core, restored)
+
+        def _quoted_pass(text, depth):
+            pieces = []
+            last_end = 0
+            changed = False
+            for match in _quoted_pat.finditer(text):
+                content = match.group(2)
+                if "/" not in content \
+                        and "\\" not in content:
+                    continue
+                restored = _quoted_restored(content)
+                if restored is None and depth == 0:
+                    inner, inner_changed = (
+                        _rewrite_exact(content, depth=1))
+                    if inner_changed:
+                        restored = inner
+                if restored is None:
+                    continue
+                pieces.append(text[last_end:match.start()])
+                pieces.append(match.group(1))
+                pieces.append(restored)
+                pieces.append(match.group(1))
+                last_end = match.end()
+                changed = True
+            if not changed:
+                return text, False
+            pieces.append(text[last_end:])
+            return "".join(pieces), True
+
+        def _rewrite_exact(rewritten, depth=0):
             # A spelling of the quarantine tree
             # needs a slash or a slash escape.
             if "/" not in rewritten \
                     and "\\" not in rewritten:
                 return rewritten, False
             changed = False
-            rewritten, token_changed = _token_pass(
-                rewritten, trash_segments, backup_text,
-                decode=True)
+            if depth == 0:
+                rewritten, quoted_changed = (
+                    _quoted_pass(rewritten, depth))
+                changed = changed or quoted_changed
+            if trash_absolute:
+                rewritten, token_changed = _token_pass(
+                    rewritten, trash_segments, backup_text,
+                    decode=True)
+            else:
+                rewritten, token_changed = (
+                    _rel_token_pass(
+                        rewritten, trash_segments,
+                        backup_text))
             changed = changed or token_changed
             if seg_phrase_pat is not None:
                 updated = seg_phrase_pat.sub(
-                    _replacement(
-                        backup_text, trash_segments, True),
+                    _seg_replacement(
+                        True, trash_segments,
+                        trash_absolute, backup_text),
                     rewritten)
                 if updated != rewritten:
                     changed = True
                     rewritten = updated
                 updated = seg_path_pat.sub(
-                    _replacement(
-                        backup_text, trash_segments, False),
+                    _seg_replacement(
+                        False, trash_segments,
+                        trash_absolute, backup_text),
                     rewritten)
                 if updated != rewritten:
                     changed = True
@@ -6462,36 +6653,71 @@ class ConsentFixture:
                     result = rewritten
                 return result, changed
             except BaseException:
-                return text, False
+                # Round 42 (Sol r39 defect 4): the
+                # failure return is coerced too, so
+                # no caller ever truth-tests a
+                # hostile str subclass.
+                try:
+                    return _exact_str(text), False
+                except BaseException:
+                    return text, False
 
         def text_names_trash(text):
             if not _type_is(text, str):
                 return False
             return rewrite_text(text)[1]
 
-        _backup_segments = _segments(backup_text)[1]
-        _backup_seg_body = _seg_body(_backup_segments)
+        _backup_absolute, _backup_segments = _segments(
+            backup_text)
+        _backup_seg_body = _seg_body(
+            _backup_segments, _backup_absolute)
         if _backup_seg_body is None:
             _backup_seg_pat = None
         else:
             _backup_seg_pat = re.compile(
-                _left + _backup_seg_body
+                (_left if _backup_absolute else _left_rel)
+                + _backup_seg_body
                 + r"(?:%s|%s)" % (_tail, _terminator))
 
         def _present_one(text, olds):
-            for match in _token_pat.finditer(text):
+            # Round 42: presence uses the same
+            # candidate scans as the rewrite —
+            # quoted contents, relative tokens,
+            # and segment matches verified
+            # against the real prefix.
+            for match in _quoted_pat.finditer(text):
+                content = match.group(2)
+                if _token_restored(
+                        content, _backup_segments,
+                        backup_text, decode=True,
+                        absolute=_backup_absolute) \
+                        is not None:
+                    return True
+            token_pat = _token_pat if _backup_absolute \
+                else _rel_token_pat
+            for match in token_pat.finditer(text):
                 start = match.start()
                 if start > 0 and _left_char.match(
                         text[start - 1]):
                     continue
                 if _token_restored(
                         match.group(0), _backup_segments,
-                        backup_text, decode=True) \
+                        backup_text, decode=True,
+                        absolute=_backup_absolute) \
                         is not None:
                     return True
             if _backup_seg_pat is not None:
                 for match in _backup_seg_pat.finditer(text):
                     tail = match.group("tail")
+                    matched = match.group(0)
+                    prefix_text = matched
+                    if tail:
+                        prefix_text = matched[
+                            :len(matched) - len(tail)]
+                    if not _prefix_denotes(
+                            prefix_text, _backup_segments,
+                            _backup_absolute):
+                        continue
                     if tail is None:
                         return True
                     if _tail_relative(
@@ -6669,6 +6895,19 @@ class ConsentFixture:
                                     and text_names_trash(
                                         rendering):
                                 return True
+                        # Round 42 (Sol r39 defect 9):
+                        # a nested exception's repr is
+                        # an exposure too.
+                        representations, _hostile = (
+                            _repeated(
+                                lambda: repr(item)))
+                        for representation in \
+                                representations:
+                            if _type_is(
+                                    representation, str) \
+                                    and text_names_trash(
+                                        representation):
+                                return True
                         for attr in ("filename", "filename2",
                                      "winerror", "errno",
                                      "strerror", "args",
@@ -6682,10 +6921,12 @@ class ConsentFixture:
                                     stack.append(
                                         (0, attr_value,
                                          generated))
-                        notes_hostile, notes = (
+                        # Round 42 (Sol r39 defect 14):
+                        # unreadable notes never count
+                        # as a naming; readable notes
+                        # are scanned as values.
+                        _notes_hostile, notes = (
                             collect_notes(item))
-                        if notes_hostile:
-                            return True
                         for note in notes:
                             stack.append((0, note, generated))
                         links, links_hostile, _gen = (
@@ -6695,6 +6936,24 @@ class ConsentFixture:
                         for link in links:
                             stack.append((0, link, True))
                         return False
+                    # Round 42 (Sol r39 defect 8): a
+                    # container or iterable whose
+                    # rendering names the quarantine
+                    # tree names it, even when its
+                    # members do not — the textual
+                    # probe runs beside traversal for
+                    # every non-exact type.
+                    if type(item) not in (
+                            dict, tuple, list, set,
+                            frozenset):
+                        try:
+                            rendered_item = str(item)
+                        except BaseException:
+                            rendered_item = None
+                        if _type_is(rendered_item, str) \
+                                and text_names_trash(
+                                    rendered_item):
+                            return True
                     if _type_is(item, dict):
                         if id(item) in seen:
                             return False
@@ -6741,9 +7000,31 @@ class ConsentFixture:
                             return False
                         is_iterator = _type_attr(
                             item, "__next__") is not None
+                        if is_iterator:
+                            # Round 42 (Sol r39
+                            # defect 11): an iterator
+                            # is single-use — snapshot
+                            # it through the shared
+                            # cache so the location
+                            # scan and rewrite reuse
+                            # the same members instead
+                            # of finding it exhausted.
+                            # An incomplete snapshot
+                            # is inconclusive and
+                            # counts as naming, never
+                            # as proof of absence.
+                            members, complete = (
+                                _cached_members(item))
+                            for member in members:
+                                if generated:
+                                    charge()
+                                stack.append(
+                                    (0, member, generated))
+                            if not complete:
+                                return True
+                            return False
                         push_stream(
-                            item, member_generated,
-                            1 if is_iterator else 3)
+                            item, member_generated, 3)
                         return False
                     try:
                         if text_names_trash(str(item)):
@@ -6811,7 +7092,11 @@ class ConsentFixture:
                     for member in reversed(chunk):
                         stack.append((0, member, generated))
             except _BudgetOut:
-                return False
+                # Round 42 (Sol r39 defect 7): a
+                # spent traversal budget is
+                # inconclusive and counts as
+                # naming, never as absence.
+                return True
             return False
 
         def _location_leaf_rewrite(value):
@@ -7061,6 +7346,14 @@ class ConsentFixture:
                 failed = False
                 while stack:
                     item = stack.pop()
+                    # Round 42 (Sol r39 defect 12):
+                    # a shared leaf snapshots once —
+                    # the first read wins at every
+                    # reference, so a flipping
+                    # __fspath__ cannot overwrite
+                    # the memo with a later spelling.
+                    if id(item) in done:
+                        continue
                     if _type_is(
                             item, (str, os.PathLike,
                                    bytes, bytearray)) \
@@ -7196,6 +7489,38 @@ class ConsentFixture:
                             remaining.append(
                                 (kind, item, members))
                     pending = remaining
+                    if not progress and pending:
+                        # Round 42 (Sol r39 defect
+                        # 11): an immutable or generic
+                        # container cycle cannot
+                        # assemble bottom-up. Break
+                        # the cycle by assembling one
+                        # pending container with its
+                        # unresolved cyclic members
+                        # replaced by an empty tuple,
+                        # so sibling paths survive
+                        # instead of the whole
+                        # location dropping.
+                        kind, item, members = pending[0]
+                        if kind == "dict":
+                            failed = True
+                            break
+                        rebuilt_members = [
+                            done.get(id(member), ())
+                            for member in members]
+                        if kind == "list":
+                            try:
+                                done[id(item)].extend(
+                                    rebuilt_members)
+                            except BaseException:
+                                failed = True
+                                break
+                        else:
+                            done[id(item)] = (
+                                _assemble_immutable(
+                                    item, rebuilt_members))
+                        pending = pending[1:]
+                        progress = True
                     if not progress:
                         failed = True
                         break
@@ -7215,7 +7540,6 @@ class ConsentFixture:
             # trash-naming note on one clean
             # read; unreadable notes are hostile.
             notes = []
-            seen_notes = set()
             values, hostile = _repeated(
                 lambda: getattr(
                     candidate, "__notes__", None))
@@ -7232,6 +7556,13 @@ class ConsentFixture:
                 except BaseException:
                     hostile = True
                     break
+            # Round 42: duplicate notes are
+            # distinct diagnostics — preserve the
+            # largest multiplicity any single
+            # read reported, in first-seen order,
+            # instead of collapsing repeats.
+            note_order = []
+            note_counts = {}
             for value in values:
                 if value is None:
                     continue
@@ -7241,6 +7572,7 @@ class ConsentFixture:
                 items, complete = _collect_members(value)
                 if not complete:
                     hostile = True
+                read_counts = {}
                 for item in items:
                     if _type_is(item, (bytes, bytearray)):
                         try:
@@ -7253,11 +7585,16 @@ class ConsentFixture:
                     else:
                         hostile = True
                         continue
-                    marker = _snapshot_key(item) \
-                        if _type_is(item, str) else text
-                    if marker not in seen_notes:
-                        seen_notes.add(marker)
-                        notes.append(text)
+                    if text not in read_counts:
+                        read_counts[text] = 0
+                        if text not in note_counts:
+                            note_order.append(text)
+                    read_counts[text] += 1
+                for text, count in read_counts.items():
+                    if count > note_counts.get(text, 0):
+                        note_counts[text] = count
+            for text in note_order:
+                notes.extend([text] * note_counts[text])
             return hostile, notes
 
         def error_names_trash(candidate):
@@ -7314,8 +7651,34 @@ class ConsentFixture:
             renderings, _hostile = _repeated(
                 lambda: str(candidate))
             for rendered in renderings:
-                if _type_is(rendered, str) and rendered \
-                        and text_names_trash(rendered):
+                # Round 42 (Sol r39 defect 4):
+                # coerce before any truth test — a
+                # str subclass whose __bool__
+                # raises must not cancel a rewrite
+                # that already succeeded.
+                if not _type_is(rendered, str):
+                    continue
+                rendered_exact = _exact_str(rendered)
+                if rendered_exact != "" \
+                        and text_names_trash(
+                            rendered_exact):
+                    names = True
+                    break
+            # Round 42 (Sol r39 defect 9): the
+            # representation is an exposure the
+            # audit already checks; the trigger
+            # scan checks it too, so a repr-only
+            # quarantine spelling corrects.
+            representations, _hostile = _repeated(
+                lambda: repr(candidate))
+            for representation in representations:
+                if not _type_is(representation, str):
+                    continue
+                representation_exact = _exact_str(
+                    representation)
+                if representation_exact != "" \
+                        and text_names_trash(
+                            representation_exact):
                     names = True
                     break
             for attr in ("stranded_locations",
@@ -7328,15 +7691,19 @@ class ConsentFixture:
                             location_names_trash(locations):
                         names = True
                         break
-            notes_hostile, notes = collect_notes(candidate)
-            if notes_hostile:
-                names = True
-            else:
-                for note in notes:
-                    if restored_for(note) is not None \
-                            or text_names_trash(note):
-                        names = True
-                        break
+            # Round 42 (Sol r39 defect 14):
+            # malformed or unreadable notes are
+            # inconclusive-neutral for the
+            # trigger — only a readable note
+            # naming the quarantine tree
+            # triggers, so a staging-only error
+            # with garbage notes propagates.
+            _notes_hostile, notes = collect_notes(candidate)
+            for note in notes:
+                if restored_for(note) is not None \
+                        or text_names_trash(note):
+                    names = True
+                    break
             return names, restored_filename, restored_filename2
 
         def chain_links(candidate):
@@ -7405,13 +7772,18 @@ class ConsentFixture:
             generated_budget = 20000
             while stack:
                 link, link_generated = stack.pop()
+                # Round 42 (Sol r39 defect 7): a
+                # spent walk budget is inconclusive,
+                # never proof of absence — it
+                # counts as naming so the audit
+                # rejects and the trigger fires.
                 if link_generated:
                     if generated_budget <= 0:
-                        return False
+                        return True
                     generated_budget -= 1
                 else:
                     if budget <= 0:
-                        return False
+                        return True
                     budget -= 1
                 if id(link) in seen:
                     continue
@@ -7519,9 +7891,36 @@ class ConsentFixture:
             # to the restored tree; unreadable
             # notes are dropped rather than
             # carried into the corrected error.
-            _notes_hostile, _raw_notes = collect_notes(error)
+            # Round 42 (Sol r39 defect 13): notes
+            # ride the whole chain — the corrected
+            # error replaces the chain, so notes
+            # from every link are carried,
+            # rewritten, instead of dropping with
+            # the link that held them. A source
+            # whose notes are unreadable
+            # contributes none; readable notes
+            # from other sources still carry.
             intended_notes = []
-            if not _notes_hostile:
+            note_sources = [error]
+            seen_sources = {id(error)}
+            source_stack = []
+            initial_links, _h, _g = chain_links(error)
+            source_stack.extend(initial_links)
+            source_budget = 1000000
+            while source_stack and source_budget > 0:
+                source_budget -= 1
+                source = source_stack.pop()
+                if id(source) in seen_sources:
+                    continue
+                seen_sources.add(id(source))
+                if not _type_is(source, BaseException):
+                    continue
+                note_sources.append(source)
+                next_links, _h, _g = chain_links(source)
+                source_stack.extend(next_links)
+            for source in note_sources:
+                _src_hostile, _raw_notes = (
+                    collect_notes(source))
                 for note in _raw_notes:
                     rewritten_note = rewrite_text(note)[0]
                     if not text_names_trash(rewritten_note):
@@ -7948,10 +8347,19 @@ class ConsentFixture:
                 link, link_generated = link_stack.pop()
                 if link_generated:
                     if generated_budget <= 0:
+                        # Round 42 (Sol r39 defect
+                        # 7): budget exhaustion is
+                        # inconclusive — trigger
+                        # correction rather than
+                        # reporting absence.
+                        if chain_link is None:
+                            chain_link = error
                         break
                     generated_budget -= 1
                 else:
                     if link_budget <= 0:
+                        if chain_link is None:
+                            chain_link = error
                         break
                     link_budget -= 1
                 if id(link) in seen_links:
@@ -7994,9 +8402,15 @@ class ConsentFixture:
                         restored_filename2)
             else:
                 # Only a chain link named the trash
-                # tree: report from that link, so
-                # the outer staging spelling drops
-                # with the chain it rode in on.
+                # tree. Round 42 (Sol r39 defect
+                # 13): the corrected diagnostic
+                # keeps the outer error's own
+                # report — its staging location
+                # names where entries are actually
+                # preserved — beside the link's
+                # restored report, instead of
+                # dropping the staging spelling
+                # with the chain.
                 try:
                     link_text = str(chain_link)
                 except BaseException:
@@ -8004,11 +8418,18 @@ class ConsentFixture:
                 rewritten_link, link_changed = rewrite_text(
                     link_text)
                 if link_changed and rewritten_link:
-                    detail = rewritten_link
+                    chain_detail = rewritten_link
                 else:
-                    detail = parts_detail(
+                    chain_detail = parts_detail(
                         chain_link, chain_filename,
                         chain_filename2)
+                outer_detail = detail
+                if outer_detail and chain_detail \
+                        and chain_detail not in outer_detail:
+                    detail = (
+                        outer_detail + "; " + chain_detail)
+                elif chain_detail:
+                    detail = chain_detail
             return build_corrected(detail)
         except BaseException:
             # Correction must never raise while the
@@ -20254,10 +20675,25 @@ class ConsentDryRunTest(unittest.TestCase):
             corrected, outer,
             "context link naming the trash tree did "
             "not trigger correction")
+        # Round 42 (Sol r39 defect 13): the
+        # corrected diagnostic keeps the outer
+        # staging location — it names where
+        # entries are actually preserved —
+        # while the link's quarantine child is
+        # reported under the restored tree.
+        rendered = traceback_text(outer)
+        self.assertIn(
+            f"{trash}.stage", rendered,
+            "chain correction dropped the actual "
+            "staging location")
         self.assertNotIn(
-            ".opg-discard-", traceback_text(outer),
+            str(trash / "file"), rendered,
             "traceback resurrects the quarantine "
             "path through the context link")
+        self.assertIn(
+            str(backup / "file"), rendered,
+            "restored child missing from the "
+            "corrected diagnostic")
         deep = OSError(
             errno.EIO, "io", str(trash / "deep"))
         middle = OSError("mid failure")
@@ -22080,6 +22516,379 @@ class ConsentDryRunTest(unittest.TestCase):
             "notes were lost on the corrected "
             "error")
 
+    def test_lexical_excursion_that_escapes_prefix_propagates(self):
+        # Round 42 (Sol r39 defect 1): the
+        # segment matcher treated a dotdot
+        # excursion as neutral even when it
+        # popped a prefix segment, rewriting
+        # an unrelated path that normalizes
+        # outside the quarantine tree. Matches
+        # now verify by normalizing the prefix
+        # against the real segments.
+        trash = self.root / ".opg-discard-esc42-token"
+        backup = self.root / "esc42-backup"
+        unrelated = (
+            f"{self.root.parent}/./../"
+            f"{self.root.name}/.opg-discard-esc42-token")
+        error = OSError(f'failed at "{unrelated}"')
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "excursion escaping the prefix "
+            "rewrote an unrelated path")
+        reentry = (
+            f"{self.root}/sibling/../"
+            f".opg-discard-esc42-token/file")
+        error = OSError(f"failed at {reentry}")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "re-entry spelling denoting the "
+            "tree escaped correction")
+        self.assertIn(
+            str(backup / "file"), str(corrected),
+            "re-entry spelling not rewritten "
+            "to the restored file")
+
+    def test_quoted_space_and_relative_spellings_corrected(self):
+        # Round 42 (Sol r39 defect 2): a quoted
+        # path whose segments contain spaces
+        # and a two-level excursion was split
+        # at the space, and relative spellings
+        # never matched. Quoted contents now
+        # normalize as whole paths and relative
+        # spellings match relatively.
+        trash = self.root / "my pilot" / "trash"
+        backup = self.root / "my pilot" / "raw"
+        spelling = (
+            f"{self.root}/my pilot/a/b/../../trash/x")
+        error = OSError(f'failed at "{spelling}"')
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "quoted space spelling escaped "
+            "correction")
+        self.assertIn(
+            f"{self.root}/my pilot/raw/x",
+            str(corrected),
+            "quoted space spelling not rewritten "
+            "to the restored file")
+        error = OSError('failed at "pilot/./trash/file"')
+        corrected = ConsentFixture._restored_discard_error(
+            error, Path("pilot/trash"), Path("pilot/raw"))
+        self.assertIsNot(
+            corrected, error,
+            "relative spelling escaped correction")
+        self.assertIn(
+            "pilot/raw/file", str(corrected),
+            "relative spelling not rewritten "
+            "to the restored file")
+
+    def test_mixed_case_and_solidus_escapes_corrected(self):
+        # Round 42 (Sol r39 defect 3): escaped
+        # spellings with mixed-case hex and the
+        # JSON solidus form stayed stale because
+        # the variants used uniform casing.
+        trash = self.root / "éñ" / "trash"
+        backup = self.root / "éñ" / "raw"
+        root_text = str(self.root)
+        escaped_root = root_text.replace(
+            "é", "\\u00e9").replace("ñ", "\\u00F1")
+        if "é" not in root_text:
+            escaped_root = (
+                root_text + "/\\u00e9\\u00F1")
+            trash = self.root / "éñ" / "trash"
+        error = OSError(
+            f'failed at "{escaped_root}/trash"')
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "mixed-case escape spelling escaped "
+            "correction")
+        trash = self.root / ".opg-discard-json42-token"
+        backup = self.root / "json42-backup"
+        error = OSError(
+            "failed at " + json.dumps(
+                str(trash)).replace("/", "\\/"))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "JSON solidus spelling escaped "
+            "correction")
+        self.assertIn(
+            str(backup), str(corrected),
+            "JSON solidus spelling not rewritten "
+            "to the restored tree")
+
+    def test_hostile_bool_rendering_still_corrects(self):
+        # Round 42 (Sol r39 defect 4): a str
+        # subclass whose __bool__ raises was
+        # truth-tested before coercion, and the
+        # stale exception returned even though
+        # the rewrite had succeeded.
+        trash = self.root / ".opg-discard-bool42-token"
+        backup = self.root / "bool42-backup"
+
+        class BoolRaises(str):
+            def __bool__(self):
+                raise RuntimeError("no bool")
+
+        class Wrap(OSError):
+            def __str__(self):
+                return BoolRaises(f"failed at {trash}")
+
+        error = Wrap(f"failed at {trash}")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "hostile __bool__ cancelled the "
+            "correction")
+        self.assertIn(
+            str(backup), str(corrected),
+            "corrected error does not name the "
+            "restored tree")
+
+    def test_unraisable_constructor_falls_back(self):
+        # Round 42 (Sol r39 defect 6): a
+        # constructor returning a plain object
+        # passed the audit, and raising the
+        # result produced TypeError masking the
+        # cleanup failure.
+        trash = self.root / ".opg-discard-raise42-token"
+        backup = self.root / "raise42-backup"
+
+        class Unraisable:
+            def __str__(self):
+                return (
+                    "raw backup discard failed; "
+                    f"tree restored at {backup}")
+
+            __cause__ = None
+            __context__ = None
+            __suppress_context__ = True
+
+        class Weird(OSError):
+            def __new__(cls, *args):
+                if any(
+                        isinstance(arg, str)
+                        and "tree restored at" in arg
+                        for arg in args):
+                    return Unraisable()
+                return super().__new__(cls, *args)
+
+        error = Weird(f"failed at {trash}")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            type(corrected), OSError,
+            "unraisable candidate kept instead "
+            "of the plain fallback")
+        with self.assertRaises(OSError):
+            raise corrected
+
+    def test_iterable_rendering_and_repr_trigger(self):
+        # Round 42 (Sol r39 defects 8-9): the
+        # generic-iterable branch skipped the
+        # textual probe, and the trigger scan
+        # skipped the representation the audit
+        # already checked.
+        trash = self.root / ".opg-discard-repr42-token"
+        backup = self.root / "repr42-backup"
+
+        class CleanStr(OSError):
+            def __str__(self):
+                return "cleanup failed"
+
+        class EmptyIter:
+            def __iter__(self):
+                return iter(())
+
+            def __str__(self):
+                return str(trash)
+
+        error = CleanStr("cleanup failed")
+        error.args = (EmptyIter(),)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "iterable rendering naming the tree "
+            "escaped correction")
+
+        class ReprOnly(OSError):
+            def __str__(self):
+                return "cleanup failed"
+
+            def __repr__(self):
+                return f"failed at {trash}"
+
+        error = ReprOnly("cleanup failed")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "repr-only quarantine spelling "
+            "escaped correction")
+
+    def test_shared_and_cyclic_locations_keep_paths(self):
+        # Round 42 (Sol r39 defect 11): an
+        # iterator shared between args and
+        # locations was consumed by the args
+        # scan, and a cyclic generic location
+        # lost its paths entirely.
+        trash = self.root / ".opg-discard-cyc42-token"
+        backup = self.root / "cyc42-backup"
+        shared = iter((str(trash / "child"),))
+        error = OSError("failed")
+        error.args = (shared,)
+        error.stranded_locations = shared
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            tuple(map(str, corrected.stranded_locations)),
+            (str(backup / "child"),),
+            "shared iterator locations lost")
+
+        class Cyclic:
+            def __iter__(self):
+                return iter((self, str(trash / "child")))
+
+        error = OSError("failed")
+        error.stranded_locations = Cyclic()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            str(backup / "child"),
+            repr(corrected.stranded_locations),
+            "cyclic location lost its restored "
+            "child path")
+
+    def test_shared_pathlike_leaf_snapshots_once(self):
+        # Round 42 (Sol r39 defect 12): a
+        # shared path-like leaf was read once
+        # per reference, and the second read
+        # overwrote the memo with a staging
+        # spelling.
+        trash = self.root / ".opg-discard-leaf42-token"
+        backup = self.root / "leaf42-backup"
+
+        class Shared(os.PathLike):
+            calls = 0
+
+            def __fspath__(self):
+                if sys._getframe(
+                        1).f_code.co_name == (
+                        "_location_leaf_rewrite"):
+                    self.calls += 1
+                    if self.calls == 1:
+                        return str(trash / "child")
+                    return str(trash) + ".stage/other"
+                return str(trash / "child")
+
+        leaf = Shared()
+        error = OSError(f"failed at {trash}")
+        error.stranded_locations = (leaf, leaf)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            tuple(map(str, corrected.stranded_locations)),
+            (str(backup / "child"),) * 2,
+            "shared leaf did not keep its first "
+            "snapshot at both references")
+
+    def test_chain_correction_keeps_staging_and_notes(self):
+        # Round 42 (Sol r39 defect 13): chain
+        # correction dropped the outer staging
+        # location and the chain link's notes.
+        trash = self.root / ".opg-discard-note42-token"
+        backup = self.root / "note42-backup"
+        staging = f"{trash}.stage/leftover"
+        error = OSError(
+            f"staging retained at {staging}")
+        cause = OSError("rmdir failed")
+        cause.add_note(f"inspect {trash}/child")
+        error.__cause__ = cause
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            staging, str(corrected),
+            "chain correction dropped the "
+            "staging location")
+        self.assertIn(
+            f"inspect {backup}/child",
+            corrected.__notes__,
+            "chain note not rewritten and "
+            "preserved")
+        error = OSError(
+            f"staging retained at {staging}")
+        error.__cause__ = OSError(
+            f"rmdir failed at {trash}/child")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            staging, str(corrected),
+            "chain correction dropped the "
+            "staging location")
+        self.assertIn(
+            str(backup / "child"), str(corrected),
+            "restored child missing from the "
+            "corrected diagnostic")
+
+    def test_malformed_notes_do_not_trigger(self):
+        # Round 42 (Sol r39 defect 14):
+        # unreadable notes counted as a
+        # positive match, replacing a
+        # staging-only error that should
+        # propagate untouched.
+        trash = self.root / ".opg-discard-mal42-token"
+        backup = self.root / "mal42-backup"
+        error = OSError(
+            f"staging retained at {trash}.stage/leftover")
+        error.__notes__ = 42
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "malformed notes falsely triggered "
+            "correction")
+
+    def test_endless_location_iterator_is_bounded(self):
+        # Round 42 (Sol r39 defect 10): an
+        # endless location iterator was
+        # materialized without bound before
+        # the failure could be reported.
+        trash = self.root / ".opg-discard-end42-token"
+        backup = self.root / "end42-backup"
+
+        class CountingRepeat:
+            pulls = 0
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                CountingRepeat.pulls += 1
+                return None
+
+        error = OSError(f"failed at {trash}")
+        error.stranded_locations = CountingRepeat()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "endless location iterator blocked "
+            "correction")
+        self.assertLessEqual(
+            CountingRepeat.pulls, 21000,
+            "endless location iterator was "
+            "read without bound")
+
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
         # substituted for the verified file after
@@ -22497,6 +23306,13 @@ class DocumentTieInTest(unittest.TestCase):
                        "recorded root above the tree still has",
                        "every stranded location is\nrecorded and named",
                        "path\nwithin the restored tree",
+                       "verified against the real prefix",
+                       "quoted and relative spellings",
+                       "representation is an exposure",
+                       "keeps the outer\nstaging location",
+                       "malformed notes never trigger",
+                       "single snapshot at every reference",
+                       "budget exhaustion is inconclusive",
                        "reported against the\nrestored tree",
                        "never the quarantine name\nthe pending error was raised under",
                        "no link of\nits exception chain resurrects",

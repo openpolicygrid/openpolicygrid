@@ -480,7 +480,24 @@ restored file they denote, as do dot, dotdot, and
 doubled-slash segments anywhere inside the path
 prefix. Notes naming the quarantine tree are
 rewritten to the restored tree and preserved on
-the corrected error. A failure that names
+the corrected error, notes from every chain link
+included, and a chain correction keeps the outer
+staging location it reports beside the link's
+restored report. Lexical excursions inside a
+spelling are verified against the real prefix
+before any rewrite, so an excursion that pops a
+prefix segment denotes a different path and never
+rewrites; quoted and relative spellings normalize
+the same way, spaces and multi-level excursions
+included. The representation is an exposure like
+the rendering, and malformed notes never trigger
+a correction on their own. A shared location leaf
+keeps a single snapshot at every reference, a
+cyclic location keeps its sibling paths, an
+endless location iterator is read only within a
+bound, and budget exhaustion is inconclusive —
+it counts toward correction, never as proof that
+no quarantine reference exists. A failure that names
 only a sibling staging location, which the restore
 does not rename, propagates as the original exception with
 its traceback and cause intact. The correction is
