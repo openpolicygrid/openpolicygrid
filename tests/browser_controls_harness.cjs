@@ -3109,6 +3109,131 @@ async function assertLatchRaces(script) {
     assert.match(r.roomElements.status.textContent, /^Live/, settle);
     assert.ok(rolesEnabled(r.roomElements), settle);
   }
+
+  // Sol r18 defect (exact sequence): B ends at tick 2 and an
+  // implied room C ends at tick 1; a tick-0 snapshot stays
+  // Ended, then a poll issued while latched fails, confirming
+  // C by loss. A poll held since B was live then settles: if
+  // it fails, B's delayed failure must record only B's loss
+  // record and never erase C's confirmation, so the next
+  // tick-0 snapshot recovers exactly as in the benign control.
+  for (const lateFailure of [false, true]) {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/, String(lateFailure));
+    assert.ok(rolesEnabled(r.roomElements), String(lateFailure));
+    const held = r.issue('B-held'); // issued while B live, held
+    const bTerm = r.issue('B-term');
+    const cTerm = r.issue('C-term');
+    await bTerm.answer(term(2)); // B ends at tick 2
+    assert.match(r.roomElements.status.textContent, /^Ended/, String(lateFailure));
+    assert.ok(rolesDisabled(r.roomElements), String(lateFailure));
+    await cTerm.answer(term(1)); // implied C ends at tick 1
+    assert.match(r.roomElements.status.textContent, /^Ended/, String(lateFailure));
+    assert.ok(rolesDisabled(r.roomElements), String(lateFailure));
+    await r.world().answer(0); // Ended at reference 1
+    assert.match(r.roomElements.status.textContent, /^Ended/, String(lateFailure));
+    assert.ok(rolesDisabled(r.roomElements), String(lateFailure));
+    await r.issue('C-loss-latched').lose(); // C confirmed by loss
+    assert.match(r.roomElements.status.textContent, /^Ended/, String(lateFailure));
+    assert.ok(rolesDisabled(r.roomElements), String(lateFailure));
+    if (lateFailure) await held.lose(); // B's delayed failure
+    else await held.answer({status: 200, ok: true, json: async () => ({})});
+    assert.match(r.roomElements.status.textContent, /^Ended/, String(lateFailure));
+    assert.ok(rolesDisabled(r.roomElements), String(lateFailure));
+    await r.world().answer(0); // C's loss confirmation survives
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.', String(lateFailure));
+    assert.ok(rolesEnabled(r.roomElements), String(lateFailure));
+  }
+
+  // Sol r18 defect (order-swap variant): two polls held since
+  // B was live fail on both sides of C's latched loss — the
+  // first before it, the second after it. Neither B failure
+  // may erase C's confirmation: the next tick-0 snapshot
+  // recovers.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const held1 = r.issue('B-held-1'); // issued while B live, held
+    const held2 = r.issue('B-held-2'); // issued while B live, held
+    const bTerm = r.issue('B-term');
+    const cTerm = r.issue('C-term');
+    await bTerm.answer(term(2)); // B ends at tick 2
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await cTerm.answer(term(1)); // implied C ends at tick 1
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // Ended at reference 1
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await held1.lose(); // B's first delayed failure, before C's loss
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('C-loss-latched').lose(); // C confirmed by loss
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await held2.lose(); // B's second delayed failure, after C's loss
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // C's loss confirmation survives both
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r18 defect (three-room variant): B ends at tick 2,
+  // implied C at tick 1, implied D at tick 0; a tick-0
+  // candidate stays Ended and a latched poll failure confirms
+  // D by loss. Two delayed failures then land after D's
+  // confirmation: a poll issued while the chain ended at C
+  // (binding to the chain-end room D, extending D's record)
+  // and B's held poll (recording only B). Neither may erase
+  // D's confirmation: the next tick-0 snapshot recovers.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const heldB = r.issue('B-held'); // issued while B live, held
+    const bTerm = r.issue('B-term');
+    const cTerm = r.issue('C-term');
+    await bTerm.answer(term(2)); // B ends at tick 2
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await cTerm.answer(term(1)); // implied C ends at tick 1
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // Ended at reference 1
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    const cEra = r.issue('C-era-latched'); // issued at C chain-end, held
+    await r.issue('D-term').answer(term(0)); // implied D ends at tick 0
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // candidate: D unconfirmed
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('D-loss-latched').lose(); // D confirmed by loss
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await cEra.lose(); // C-era failure binds chain-end D
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await heldB.lose(); // B's delayed failure records only B
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // D's loss confirmation survives both
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
 }
 
 (async () => {
