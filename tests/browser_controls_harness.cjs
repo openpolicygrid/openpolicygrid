@@ -5203,6 +5203,154 @@ async function assertLatchRaces(script) {
     assert.ok(rolesDisabled(r.roomElements));
   }
 
+  // Fix round 33: a confirmed intermediate room still closes
+  // the implied room before it. X ends at tick 4; C ends at
+  // tick 5, past X, and C's receipt confirms C. D then ends
+  // on its own tickless receipt: that receipt confirms D,
+  // never X, because C ran past X however the receipts were
+  // timed, so the tick-1 room recovers. Pre-fix confirmFor
+  // bounded X only by the rooms still unconfirmed and D's
+  // own final tick, spent D's receipt on X, and the tick-1
+  // room stayed Ended with no evidence left to confirm D.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(4)); // X implied room, unconfirmed
+    await r.world().answer(3); // C snapshot held Ended behind X
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    await r.issue('C-term').answer(term(5)); // C ends at tick 5, past X
+    await r.world().answer(2); // D snapshot held behind C
+    const cReceipt = r.issue('C-503');
+    await cReceipt.answer(s503()); // confirms C
+    const dReceipt = r.issue('D-503');
+    await dReceipt.answer(s503()); // ends and confirms D
+    const dReceiptSeq = vm.runInContext(
+      'Math.max(...episode.stops.filter(s => s.is503 && s.tick === null)' +
+      '.map(s => s.receiptSeq))', r.ctx);
+    await r.world().answer(1); // E recovers past D
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      dReceiptSeq);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Fix round 33: the same close through a regression-ended
+  // intermediate room and two implied predecessors. X ends
+  // at tick 6 and Y at tick 4; C ends at tick 3 with a
+  // corrected final at tick 8 and its receipt confirms C.
+  // D ends on termination evidence and its own receipt
+  // confirms D — X and Y closed at C's first snapshot even
+  // though C is already confirmed — so the tick-1 room
+  // recovers. Pre-fix D's receipt was spent on X.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(6)); // X implied room, unconfirmed
+    await r.issue('Y-term').answer(term(4)); // Y implied room, unconfirmed
+    await r.world().answer(3); // C snapshot held Ended behind Y
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    await r.issue('C-term').answer(term(3)); // C ends at tick 3
+    await r.issue('C-corrected').answer(term(8)); // C final tick 8, past X and Y
+    await r.issue('C-503').answer(s503()); // confirms C
+    await r.world().answer(2); // D recovers past C
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    await r.issue('D-term').answer(term(2)); // D ends, unconfirmed
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    await r.issue('D-503').answer(s503()); // confirms D, never X or Y
+    await r.world().answer(1); // E recovers past D
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Fix round 33: a stop issued before a room's first
+  // snapshot can still end that room, and its tick closes
+  // earlier implied rooms. X ends at tick 6; a tick-8 stop
+  // is requested before C's tick-3 snapshot and ends C at
+  // tick 8. C's receipt confirms C, D's receipt confirms
+  // D, and the tick-1 room recovers. Pre-fix the tick-8
+  // stop was invisible to the eventual-final scan, D's
+  // receipt was spent on X, and the tick-1 room stayed
+  // Ended.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(6)); // X implied room, unconfirmed
+    const t8 = r.issue('T8'); // requested before C's snapshot
+    await r.world().answer(3); // C snapshot held Ended behind X
+    await t8.answer(term(8)); // ends C at tick 8, past X
+    await r.issue('C-503').answer(s503()); // confirms C
+    await r.world().answer(2); // D recovers past C
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    await r.issue('D-term').answer(term(2)); // D ends, unconfirmed
+    await r.issue('D-503').answer(s503()); // confirms D, never X
+    await r.world().answer(1); // E recovers past D
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Fix round 33: snapshots delivered out of request order
+  // are still room evidence. C's tick-3 and tick-5
+  // snapshots and D's tick-2 snapshot are requested in
+  // that order but delivered in reverse; C's first
+  // snapshot still fixes C's start boundary, so the two
+  // receipts confirm C and D and the tick-1 room recovers.
+  // Pre-fix the tick-3 and tick-5 snapshots were dropped
+  // as stale once the tick-2 snapshot had been applied,
+  // and the tick-1 room stayed Ended.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(4)); // X implied room, unconfirmed
+    const c3 = r.world(), c5 = r.world(), d2 = r.world();
+    const r1 = r.issue('r1'), r2 = r.issue('r2');
+    await d2.answer(2); // delivered first
+    await c5.answer(5);
+    await c3.answer(3); // C's first snapshot, delivered last
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r1.answer(s503()); // confirms C
+    await r2.answer(s503()); // ends and confirms D
+    await r.world().answer(1); // E recovers past D
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Fix round 33: a snapshot requested after a tickless
+  // receipt was delivered never raises the final tick
+  // that receipt is judged against. X ends at tick 4;
+  // C's tickless receipt is judged at C's last known tick
+  // 3, below X, so the receipt binds X first and C stays
+  // live: the tick-5 snapshot requested after that
+  // receipt recovers C past X instead of C ending at
+  // tick 3 with its own receipt spent on X. D then ends
+  // C by regression at tick 5; D's first receipt binds
+  // C, its candidate predecessor, and D's own receipt
+  // then confirms D so the tick-1 room recovers. Pre-fix
+  // the tick-5 snapshot raised C's eventual final to 5
+  // for the binding bound, the receipt ended C at tick
+  // 3 unconfirmed, and the tick-5 snapshot stayed Ended.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(4)); // X implied room, unconfirmed
+    await r.world().answer(3); // C snapshot held Ended behind X
+    await r.issue('r1').answer(s503()); // binds X at C's tick 3
+    await r.world().answer(5); // C recovers past X on r1
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.world().answer(2); // D regression ends C at tick 5
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    await r.issue('D-term').answer(term(2)); // D ends, unconfirmed
+    await r.issue('r2').answer(s503()); // binds C, the candidate predecessor
+    await r.world().answer(1); // E: D still unconfirmed
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('r3').answer(s503()); // D's own receipt confirms D
+    await r.world().answer(1); // E recovers past D
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
   // Sol r24 helper-level gap (loss-only rival overlap): an
   // orphan loss record captured against the unsplit room
   // carries {term:6, loss:11}; the predecessor room holds
