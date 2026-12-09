@@ -9,7 +9,8 @@ import re
 import stat
 
 from .carla_episode import SCHEMA as EPISODE_SCHEMA, _at_goal
-from .carla_plan import accepted_plan_digests, load_plan, plan_digest, validate_plan, _unique, _constant
+from .carla_plan import (accepted_plan_digests, load_plan_document, plan_digest,
+                         validate_plan, _unique, _constant)
 from .server import LIMITS
 
 SCHEMA = "opg.carla-episode-check.v1"
@@ -185,7 +186,13 @@ def main(argv=None):
     parser.add_argument("result", type=Path)
     args = parser.parse_args(argv)
     try:
-        report = check_episode(_read_local(args.plan, load_plan), _read_local(args.result, load_result))
+        # Fix round 9 (Sol r9 defect 1): load the stored plan
+        # document verbatim so check_episode can compute the
+        # legacy v1 digest from the stored yaw; load_plan()
+        # would normalize -10.0 to 350.0 first and orphan
+        # legacy-bound receipts on the CLI path.
+        report = check_episode(_read_local(args.plan, load_plan_document),
+                               _read_local(args.result, load_result))
     except (OSError, ValueError, TypeError, RecursionError, OverflowError):
         parser.exit(2, "CARLA episode check refused the supplied files or evidence.\n")
     print(json.dumps(report, indent=2, sort_keys=True))

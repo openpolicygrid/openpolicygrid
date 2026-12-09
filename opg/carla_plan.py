@@ -106,6 +106,22 @@ def load_plan(stream):
     return validate_plan(_load(stream))
 
 
+def load_plan_document(stream):
+    """Read a bounded binary JSON stream and return the stored
+    plan document verbatim, after validating it (fix round 9,
+    Sol r9 defect 1). Receipt verification must compute the
+    legacy v1 digest from the stored yaw (e.g. -10.0); loading
+    through load_plan() normalizes the yaw to 350.0 first, so
+    the legacy digest collapses onto the canonical one and
+    stored v1 pairs fail through the file-based checker even
+    though the direct API accepts them. The returned document
+    is the caller's stored form; validate_plan()/plan_digest()
+    normalize it without mutating it."""
+    plan = _load(stream)
+    validate_plan(plan)
+    return plan
+
+
 def plan_digest(plan):
     canonical = json.dumps(validate_plan(plan), sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
