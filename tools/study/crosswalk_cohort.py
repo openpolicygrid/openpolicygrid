@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import random
 import sys
 from pathlib import Path
@@ -80,6 +81,14 @@ _OUTCOME_KEYS_ALLOWED = frozenset({
     "schema", "horizon", "status", "roles", "joint_completion", "timeout",
     "truncated", "contact", "scope"})
 _CONTACT_KEYS = frozenset({"evidence_class", "available", "episodes"})
+# The allowlist recurses into every nested T18 outcome structure: an
+# undeclared field inside a role, its action_counts, or the contact block
+# refuses the outcome just as an undeclared top-level field does.
+_ROLE_KEYS = frozenset({
+    "progress_fraction", "first_reach_tick", "reached", "off_corridor",
+    "opposite_direction_drift", "truncated", "action_counts"})
+_ACTION_COUNT_KEYS = frozenset({"commands", "holds", "fallbacks"})
+_OUTCOME_SCOPE = "descriptive_synthetic_encounter_outcome_not_safety_evidence"
 
 
 def _canonical(value):
@@ -126,6 +135,28 @@ def _cluster_id(recording_id, participant_id):
     return f"recording:{recording_id}"
 
 
+def _declared_names(value, allowed, name):
+    """Validate a freeze-time name list (controls / subgroups).
+
+    Only a list or tuple of allowlisted name strings is accepted. A mapping
+    such as ``{"stopped": {"joint_completion": True}}`` is refused rather
+    than silently reduced to its keys: no nested outcome payload may ride
+    along inside a declared-names value and be discarded unseen."""
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(
+            f"{name} must be a list of declared names, not "
+            f"{type(value).__name__}: nested values are refused, never "
+            "silently discarded")
+    declared = list(value)
+    for item in declared:
+        if type(item) is not str or item not in allowed:
+            raise ValueError(f"{name} entry {item!r} is not an allowlisted "
+                             "declared name")
+    if len(set(declared)) != len(declared):
+        raise ValueError(f"duplicate {name} entry")
+    return declared
+
+
 # ---------------------------------------------------------------------------
 # Frozen manifest: partitions + pairing + analysis settings, before results
 # ---------------------------------------------------------------------------
@@ -145,10 +176,13 @@ def freeze_manifest(recordings, pairs, *, controls=(), subgroups=(),
     anywhere in the inputs are refused (allowlist): the freeze precedes
     results.
 
-    The returned ``manifest_sha256`` must be recorded independently (outside
-    this manifest) before results exist; analysis refuses to run unless the
-    operator supplies that recorded digest and it matches, so a re-hashed
-    post-results edit cannot pass as the frozen design.
+    The returned ``manifest_sha256`` should be recorded independently
+    (outside this manifest) before results exist; analysis refuses to run
+    unless the operator supplies an expected digest and it matches, so a
+    re-hashed post-results edit cannot pass against the originally recorded
+    digest. The code checks digest equality only: whether the supplied
+    digest was in fact recorded independently before results is an operator
+    obligation the code cannot establish.
     """
     if not isinstance(recordings, list) or not recordings:
         raise ValueError("recordings must be a nonempty list")
@@ -229,18 +263,10 @@ def freeze_manifest(recordings, pairs, *, controls=(), subgroups=(),
             "partition": by_id[recording_id]["partition"],
         })
 
-    declared_controls = list(controls)
-    for control in declared_controls:
-        if control not in CONTROL_BASELINES:
-            raise ValueError(f"unknown descriptive control {control!r}")
-    if len(set(declared_controls)) != len(declared_controls):
-        raise ValueError("duplicate descriptive control")
-    declared_subgroups = list(subgroups)
-    for field in declared_subgroups:
-        if field not in SUBGROUP_FIELDS:
-            raise ValueError(f"subgroup field {field!r} is not pre-declarable")
-    if len(set(declared_subgroups)) != len(declared_subgroups):
-        raise ValueError("duplicate predeclared subgroup")
+    declared_controls = _declared_names(controls, CONTROL_BASELINES,
+                                        "controls")
+    declared_subgroups = _declared_names(subgroups, SUBGROUP_FIELDS,
+                                         "subgroups")
 
     manifest = {
         "schema": MANIFEST_SCHEMA,
@@ -265,9 +291,13 @@ def freeze_manifest(recordings, pairs, *, controls=(), subgroups=(),
 
 
 def _validate_manifest(manifest, expected_manifest_sha256):
-    """Validate a manifest against the independently recorded pre-results
-    digest. A self-consistent re-hash of an edited design fails here: only
-    the digest recorded before results were seen establishes the freeze."""
+    """Validate a manifest against the supplied expected digest.
+
+    A self-consistent re-hash of an edited design fails here when the
+    supplied digest is the one recorded at freeze time. The check is digest
+    equality only: it cannot establish that the supplied digest was in fact
+    recorded independently before results existed -- that recording is an
+    operator obligation outside what this code can verify."""
     if not isinstance(manifest, dict) \
             or manifest.get("schema") != MANIFEST_SCHEMA:
         raise ValueError("manifest schema mismatch")
@@ -277,8 +307,8 @@ def _validate_manifest(manifest, expected_manifest_sha256):
     recorded = _sha256(manifest.get("manifest_sha256"), "manifest_sha256")
     if recorded != expected:
         raise ValueError(
-            "manifest digest does not match the independently recorded "
-            "pre-results digest: this is not the frozen design")
+            "manifest digest does not match the supplied expected digest: "
+            "this is not the design that digest was computed over")
     body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
     if recorded != _digest(body):
         raise ValueError(
@@ -336,31 +366,134 @@ def check_tuning_allowed(manifest, recording_ids, *,
 # Encounter rows: T18 outcomes bound to frozen pairs
 # ---------------------------------------------------------------------------
 
+def _contact_unknown(outcome):
+    """Unknown-contact test with T18 semantics: an ``unknown`` evidence
+    class is unavailable contact no matter what an ``available`` flag
+    claims, and unavailable contact of any class stays unknown."""
+    contact = outcome["contact"]
+    return contact["evidence_class"] == "unknown" \
+        or not contact["available"]
+
+
+def _validate_role(role_name, spec, arm, horizon):
+    where = f"{arm} outcome role {role_name!r}"
+    if not isinstance(spec, dict) or set(spec) != _ROLE_KEYS:
+        raise ValueError(
+            f"{where} fields do not match the T18 role schema "
+            f"{sorted(_ROLE_KEYS)}: undeclared nested fields are refused")
+    progress = spec["progress_fraction"]
+    if type(progress) not in (int, float) or not math.isfinite(progress) \
+            or not 0.0 <= progress <= 1.0:
+        raise ValueError(f"{where} progress_fraction must lie in [0, 1]")
+    first_reach = spec["first_reach_tick"]
+    if first_reach is not None and (type(first_reach) is not int
+                                    or not 0 <= first_reach <= horizon):
+        raise ValueError(
+            f"{where} first_reach_tick must be null or a tick in range")
+    for field in ("reached", "off_corridor", "opposite_direction_drift",
+                  "truncated"):
+        if type(spec[field]) is not bool:
+            raise ValueError(f"{where} {field} must be boolean")
+    counts = spec["action_counts"]
+    if not isinstance(counts, dict) or set(counts) != _ACTION_COUNT_KEYS:
+        raise ValueError(
+            f"{where} action_counts keys do not match "
+            f"{sorted(_ACTION_COUNT_KEYS)}: undeclared nested fields are "
+            "refused")
+    for key, value in counts.items():
+        if not _is_count(value):
+            raise ValueError(f"{where} action_counts.{key} must be a count")
+    return {
+        "progress_fraction": progress,
+        "first_reach_tick": first_reach,
+        "reached": spec["reached"],
+        "off_corridor": spec["off_corridor"],
+        "opposite_direction_drift": spec["opposite_direction_drift"],
+        "truncated": spec["truncated"],
+        "action_counts": dict(counts),
+    }
+
+
 def _validate_outcome(outcome, arm):
+    """Validate one T18 outcome recursively and return a normalized copy.
+
+    The allowlist recurses: top-level fields, each role's fields, each
+    role's ``action_counts`` keys, and the contact fields must match the
+    T18 schema exactly, with typed values. Contact follows T18 semantics:
+    ``evidence_class="unknown"`` forces unavailable with null episodes even
+    if the input claims ``available=true`` with an episode count, so unknown
+    contact can never produce a numeric contact difference or vanish from
+    the unknown-contact counts. The input dict is never mutated; analysis
+    works on the normalized copy while ``encounters_sha256`` still hashes
+    the exact supplied inputs."""
     if outcome is None:
         return None
     if not isinstance(outcome, dict) or outcome.get("schema") != OUTCOME_SCHEMA:
         raise ValueError(f"{arm} outcome must be a {OUTCOME_SCHEMA} report")
-    _allowlist(outcome, _OUTCOME_KEYS_ALLOWED, f"{arm} outcome")
+    if set(outcome) != _OUTCOME_KEYS_ALLOWED:
+        raise ValueError(
+            f"{arm} outcome fields do not match the T18 schema "
+            f"{sorted(_OUTCOME_KEYS_ALLOWED)}: undeclared or missing fields "
+            "are refused")
     if outcome.get("status") not in TRIAL_STATUSES:
         raise ValueError(f"{arm} outcome status is unknown")
     if type(outcome.get("joint_completion")) is not bool:
         raise ValueError(f"{arm} outcome joint_completion must be boolean")
+    for field in ("timeout", "truncated"):
+        if type(outcome.get(field)) is not bool:
+            raise ValueError(f"{arm} outcome {field} must be boolean")
+    if outcome.get("scope") != _OUTCOME_SCOPE:
+        raise ValueError(f"{arm} outcome scope is not the T18 scope string")
     horizon = outcome.get("horizon")
     if type(horizon) is not int or horizon < 1:
         raise ValueError(f"{arm} outcome horizon must be a positive count")
-    if not isinstance(outcome.get("roles"), dict) \
-            or len(outcome["roles"]) != 2:
+    roles = outcome.get("roles")
+    if not isinstance(roles, dict) or len(roles) != 2:
         raise ValueError(f"{arm} outcome must carry exactly two roles")
+    normalized_roles = {}
+    for role_name, spec in roles.items():
+        if not isinstance(role_name, str) or not role_name.strip():
+            raise ValueError(f"{arm} outcome role names must be text")
+        normalized_roles[role_name] = _validate_role(
+            role_name, spec, arm, horizon)
     contact = outcome.get("contact")
-    if not isinstance(contact, dict):
-        raise ValueError(f"{arm} outcome contact evidence is malformed")
-    _allowlist(contact, _CONTACT_KEYS, f"{arm} outcome contact")
-    if type(contact.get("available")) is not bool:
-        raise ValueError(f"{arm} outcome contact evidence is malformed")
+    if not isinstance(contact, dict) or set(contact) != _CONTACT_KEYS:
+        raise ValueError(
+            f"{arm} outcome contact fields do not match "
+            f"{sorted(_CONTACT_KEYS)}: undeclared or missing fields are "
+            "refused")
     if contact.get("evidence_class") not in CONTACT_CLASSES:
         raise ValueError(f"{arm} outcome contact evidence class is unknown")
-    return outcome
+    if type(contact.get("available")) is not bool:
+        raise ValueError(f"{arm} outcome contact evidence is malformed")
+    episodes = contact.get("episodes")
+    if episodes is not None and not _is_count(episodes):
+        raise ValueError(
+            f"{arm} outcome contact episodes must be a count or null")
+    evidence_class = contact["evidence_class"]
+    available = contact["available"]
+    if evidence_class == "unknown":
+        # T18 semantics: unknown evidence is unavailable, episodes null,
+        # whatever the supplied flags claim.
+        available = False
+        episodes = None
+    elif available and episodes is None:
+        raise ValueError(
+            f"{arm} outcome available contact evidence needs episode count")
+    elif not available:
+        episodes = None
+    return {
+        "schema": OUTCOME_SCHEMA,
+        "horizon": horizon,
+        "status": outcome["status"],
+        "roles": normalized_roles,
+        "joint_completion": outcome["joint_completion"],
+        "timeout": outcome["timeout"],
+        "truncated": outcome["truncated"],
+        "contact": {"evidence_class": evidence_class,
+                    "available": available, "episodes": episodes},
+        "scope": _OUTCOME_SCOPE,
+    }
 
 
 def _pair_key(row):
@@ -405,6 +538,14 @@ def _encounter_row(row, pair):
         compared = compare_outcomes(baseline, candidate)
         progress = compared["candidate_minus_baseline"]
         contact_difference = compared["contact_episodes_difference"]
+        # A contact difference exists only when both arms carry available
+        # evidence of the same known class; unknown contact (including an
+        # "unknown" class that claimed availability, normalized above)
+        # stays null, never a number.
+        if _contact_unknown(baseline) or _contact_unknown(candidate) \
+                or baseline["contact"]["evidence_class"] \
+                != candidate["contact"]["evidence_class"]:
+            contact_difference = None
     return {
         "recording_id": pair["recording_id"],
         "encounter_id": _text(row.get("encounter_id"), "encounter_id"),
@@ -470,10 +611,13 @@ def _population_denominators(pair_list, rows):
         "missing_arm_candidate": count(lambda r: r["_candidate"] is None),
         "abstained_trials": sum(o["status"] == "abstained" for o in arms),
         "interrupted_trials": sum(o["status"] == "interrupted" for o in arms),
-        "unknown_contact_trials": sum(
-            not o["contact"]["available"] for o in arms),
+        "unknown_contact_trials": sum(_contact_unknown(o) for o in arms),
         "denominator_note": (
-            "rates use evaluable encounters; pairs with no encounters, "
+            "paired rates and descriptive control rates alike use "
+            "paired-evaluable encounters (both arms present and measurable) "
+            "and are null when their population has zero evaluable "
+            "encounters; baseline-measurable counts are diagnostics, never "
+            "a control-rate denominator; pairs with no encounters, "
             "missing-arm, abstained, interrupted, and unknown-contact "
             "counts above travel with every rate and are never silently "
             "dropped"),
@@ -521,10 +665,22 @@ def _recording_summaries(pair_list, rows, recordings):
         mean_difference = _mean([r["difference"] for r in evaluable])
         if evaluable:
             recording_means[recording_id] = mean_difference
+        # Every per-recording rate carries the full pair-aware denominator
+        # block for this recording's own frozen population in the summary:
+        # pairs attempted/evaluable/missing and pairs without encounters
+        # stay visible on the row itself, not only at stratum level.
+        recording_pairs = [p for p in pair_list
+                           if p["recording_id"] == recording_id]
+        denominators = _population_denominators(recording_pairs, members)
         recording_rows.append({
             "recording_id": recording_id,
             "cluster_id": recordings[recording_id]["cluster_id"],
             "partition": recordings[recording_id]["partition"],
+            "pairs_attempted": denominators["pairs_attempted"],
+            "pairs_evaluable": denominators["pairs_evaluable"],
+            "pairs_missing": denominators["pairs_missing"],
+            "pairs_no_encounters": denominators["pairs_no_encounters"],
+            "denominators": denominators,
             "n_encounters_attempted": len(members),
             "n_evaluable_encounters": len(evaluable),
             "n_missing_encounters": len(members) - len(evaluable),
@@ -535,8 +691,7 @@ def _recording_summaries(pair_list, rows, recordings):
             "abstained_trials": sum(o["status"] == "abstained" for o in arms),
             "interrupted_trials": sum(
                 o["status"] == "interrupted" for o in arms),
-            "unknown_contact_trials": sum(
-                not o["contact"]["available"] for o in arms),
+            "unknown_contact_trials": sum(_contact_unknown(o) for o in arms),
             "total_frames": sum(r["frame_count"] for r in members),
             "mean_difference": mean_difference,
             "baseline_joint_rate": _mean(
@@ -737,12 +892,33 @@ def _control_summaries(manifest, pairs, rows_by_pair):
                 present = [r for r in members if r["_baseline"] is not None]
                 measurable = [r for r in present
                               if r["_baseline"]["status"] in _MEASURABLE]
+                # Control rates share the paired denominator contract: the
+                # rate is computed over paired-evaluable encounters (both
+                # arms present and measurable) and is null when this
+                # recording has zero evaluable encounters -- a measurable
+                # baseline beside a missing candidate never yields a rate.
+                # Baseline-present/measurable counts remain diagnostics.
+                evaluable = [r for r in members if r["evaluable"]]
+                recording_pairs = [p for p in pair_list
+                                   if p["recording_id"] == recording_id]
+                denominators = _population_denominators(
+                    recording_pairs, members)
                 recording_rates.append({
                     "recording_id": recording_id,
+                    "pairs_attempted": denominators["pairs_attempted"],
+                    "pairs_evaluable": denominators["pairs_evaluable"],
+                    "pairs_missing": denominators["pairs_missing"],
+                    "pairs_no_encounters":
+                        denominators["pairs_no_encounters"],
+                    "denominators": denominators,
                     "n_encounters_attempted": len(members),
+                    "n_evaluable_encounters": len(evaluable),
+                    "n_missing_encounters": len(members) - len(evaluable),
                     "baseline_trials_present": len(present),
                     "baseline_trials_measurable": len(measurable),
                     "missing_arm_baseline": len(members) - len(present),
+                    "missing_arm_candidate": sum(
+                        1 for r in members if r["_candidate"] is None),
                     "abstained_trials": sum(
                         r["_baseline"]["status"] == "abstained"
                         for r in present),
@@ -750,11 +926,10 @@ def _control_summaries(manifest, pairs, rows_by_pair):
                         r["_baseline"]["status"] == "interrupted"
                         for r in present),
                     "unknown_contact_trials": sum(
-                        not r["_baseline"]["contact"]["available"]
-                        for r in present),
+                        _contact_unknown(r["_baseline"]) for r in present),
                     "joint_completion_rate": _mean(
                         [int(r["_baseline"]["joint_completion"])
-                         for r in measurable]),
+                         for r in evaluable]),
                 })
             present = [r for r in rows if r["_baseline"] is not None]
             measurable = [r for r in present
@@ -766,6 +941,9 @@ def _control_summaries(manifest, pairs, rows_by_pair):
                 "n_recordings_with_measurable_baseline": sum(
                     1 for r in recording_rates
                     if r["baseline_trials_measurable"] > 0),
+                "n_recordings_evaluable": sum(
+                    1 for r in recording_rates
+                    if r["n_evaluable_encounters"] > 0),
                 "baseline_trials_present": len(present),
                 "baseline_trials_measurable": len(measurable),
                 "missing_arm_baseline": len(rows) - len(present),
@@ -774,11 +952,16 @@ def _control_summaries(manifest, pairs, rows_by_pair):
                 "interrupted_trials": sum(
                     r["_baseline"]["status"] == "interrupted" for r in present),
                 "unknown_contact_trials": sum(
-                    not r["_baseline"]["contact"]["available"]
-                    for r in present),
+                    _contact_unknown(r["_baseline"]) for r in present),
                 "joint_completion_rate_recording_weighted": _mean(
                     [r["joint_completion_rate"] for r in recording_rates
                      if r["joint_completion_rate"] is not None]),
+                "rate_basis": (
+                    "paired-evaluable encounters only (both arms present "
+                    "and measurable), averaged within recording first; "
+                    "null when this stratum has zero evaluable encounters; "
+                    "baseline-measurable counts above are diagnostics, "
+                    "not the rate denominator"),
                 "weighting": ("baseline encounters averaged within recording "
                               "first; recordings weighted equally; strata "
                               "never pooled"),
@@ -795,10 +978,13 @@ def _control_summaries(manifest, pairs, rows_by_pair):
 def analyze_cohort(manifest, encounters, *, expected_manifest_sha256):
     """Analyze frozen pairs at encounter level; descriptive pilot output.
 
-    ``expected_manifest_sha256`` is the manifest digest recorded
-    independently before results existed; analysis refuses unless it matches
-    the supplied manifest. Bootstrap settings and the subgroup list are
-    derived from the frozen manifest, never chosen at analysis time.
+    ``expected_manifest_sha256`` is the operator-supplied expected manifest
+    digest (the digest recorded at freeze time, before results, by operator
+    procedure); analysis refuses unless it matches the supplied manifest.
+    The code establishes digest equality only -- independent pre-results
+    recording of that digest is an operator obligation it cannot establish.
+    Bootstrap settings and the subgroup list are derived from the frozen
+    manifest, never chosen at analysis time.
     """
     _validate_manifest(manifest, expected_manifest_sha256)
     bootstrap_seed = manifest["bootstrap_seed"]
@@ -857,8 +1043,9 @@ def analyze_cohort(manifest, encounters, *, expected_manifest_sha256):
         "independent_unit": "recording (participant cluster when declared)",
         "manifest_sha256": manifest["manifest_sha256"],
         "manifest_digest_anchor": (
-            "independently recorded pre-results digest supplied at analysis "
-            "and matched to the manifest"),
+            "supplied expected digest matched the manifest digest; "
+            "independent pre-results recording of that digest is an "
+            "operator obligation this code cannot establish"),
         "encounters_sha256": _digest(encounters),
         "bootstrap_seed": bootstrap_seed,
         "bootstrap_resamples": bootstrap_resamples,
@@ -898,17 +1085,20 @@ def analyze_cohort(manifest, encounters, *, expected_manifest_sha256):
 def verify_report(manifest, encounters, report, *,
                   expected_manifest_sha256):
     """Second-operator recomputation: every denominator and contrast, re-derived
-    from the hashed inputs under the independently recorded manifest digest,
-    must reproduce the displayed report. Comparison is canonical-JSON and
-    type-sensitive, so a report ``true`` replaced by ``1`` fails."""
+    from the hashed inputs under the supplied expected manifest digest, must
+    reproduce the displayed report. Comparison is canonical-JSON and
+    type-sensitive, so a report ``true`` replaced by ``1`` fails. Digest
+    equality is all this establishes about provenance: whether the expected
+    digest was recorded independently before results is an operator
+    obligation the code cannot establish."""
     if not isinstance(report, dict) or report.get("schema") != SCHEMA:
         raise ValueError("report schema mismatch")
     expected = _sha256(expected_manifest_sha256,
                        "expected_manifest_sha256")
     if report.get("manifest_sha256") != expected:
         raise ValueError(
-            "report was not computed from the independently recorded "
-            "manifest digest")
+            "report manifest digest does not match the supplied expected "
+            "digest")
     if report.get("encounters_sha256") != _digest(encounters):
         raise ValueError("report was not computed from these encounter inputs")
     recomputed = analyze_cohort(
@@ -933,8 +1123,10 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     freeze = sub.add_parser(
         "freeze", help="freeze partitions + pairing + analysis settings; "
-                       "record the printed manifest_sha256 independently "
-                       "before viewing results")
+                       "the operator should record the printed "
+                       "manifest_sha256 independently before viewing "
+                       "results (a procedural obligation the code cannot "
+                       "itself establish)")
     freeze.add_argument("recordings", type=Path)
     freeze.add_argument("pairs", type=Path)
     freeze.add_argument("--controls", nargs="*", default=[])
@@ -947,8 +1139,9 @@ def main(argv=None):
     analyze.add_argument("manifest", type=Path)
     analyze.add_argument("encounters", type=Path)
     analyze.add_argument("--manifest-sha256", required=True,
-                         help="manifest digest recorded independently at "
-                              "freeze time, before results")
+                         help="expected manifest digest (the digest "
+                              "recorded at freeze time by operator "
+                              "procedure; the code checks equality only)")
     args = parser.parse_args(argv)
     try:
         if args.command == "freeze":

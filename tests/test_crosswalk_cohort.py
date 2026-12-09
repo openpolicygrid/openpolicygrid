@@ -76,8 +76,9 @@ def manifest_for(recordings, pairs, **kwargs):
 
 
 def analyze(manifest, rows):
-    """Analysis anchored to the manifest's independently recorded digest
-    (in these fixtures, the digest returned at freeze time)."""
+    """Analysis anchored to the supplied expected digest (in these
+    fixtures, the digest returned at freeze time; independent pre-results
+    recording is an operator obligation the code cannot establish)."""
     return cohort.analyze_cohort(
         manifest, rows,
         expected_manifest_sha256=manifest["manifest_sha256"])
@@ -670,6 +671,182 @@ class DenominatorCoverage(unittest.TestCase):
         denoms = report["strata"][0]["denominators"]
         self.assertEqual(denoms["encounters_attempted"], 3)
         self.assertEqual(denoms["pairs_no_encounters"], 0)
+
+
+class PerRecordingDenominatorsRound2(unittest.TestCase):
+    """Sol round 2, blocker 2: per-recording rows carry pair denominators,
+    and control rates never appear without evaluable encounters."""
+
+    def test_per_recording_rows_carry_pair_denominators(self):
+        manifest = manifest_for(
+            [recording("r1"), recording("r2")], [pair("r1"), pair("r2")],
+            controls=["stopped"], subgroups=["partition"])
+        rows = [encounter("r2", "e0", outcome(False), outcome(True))]
+        report = analyze(manifest, rows)
+        paired = {r["recording_id"]: r
+                  for r in report["strata"][0]["recording_means"]}
+        r1 = paired["r1"]
+        self.assertEqual(r1["denominators"]["pairs_attempted"], 1)
+        self.assertEqual(r1["denominators"]["pairs_evaluable"], 0)
+        self.assertEqual(r1["denominators"]["pairs_missing"], 1)
+        self.assertEqual(r1["denominators"]["pairs_no_encounters"], 1)
+        self.assertEqual(r1["denominators"]["encounters_attempted"], 0)
+        self.assertEqual(r1["pairs_no_encounters"], 1)
+        self.assertIsNone(r1["mean_difference"])
+        r2 = paired["r2"]
+        self.assertEqual(r2["denominators"]["pairs_evaluable"], 1)
+        self.assertEqual(r2["denominators"]["pairs_no_encounters"], 0)
+        self.assertEqual(r2["denominators"]["encounters_evaluable"], 1)
+        control = {r["recording_id"]: r for r in
+                   report["controls"][0]["strata"][0]["recording_rates"]}
+        self.assertEqual(control["r1"]["denominators"]["pairs_attempted"], 1)
+        self.assertEqual(control["r1"]["denominators"]["pairs_missing"], 1)
+        self.assertEqual(
+            control["r1"]["denominators"]["pairs_no_encounters"], 1)
+        self.assertEqual(control["r1"]["pairs_no_encounters"], 1)
+        self.assertIsNone(control["r1"]["joint_completion_rate"])
+        self.assertEqual(control["r2"]["denominators"]["pairs_evaluable"], 1)
+        self.assertEqual(control["r2"]["joint_completion_rate"], 0.0)
+
+    def test_control_rate_null_when_zero_evaluable_encounters(self):
+        # A measurable baseline beside a missing candidate is not an
+        # evaluable encounter: the control rate must be null, not 1.0.
+        manifest = manifest_for([recording("r1")], [pair("r1")],
+                                controls=["stopped"])
+        rows = [encounter("r1", "e0", outcome(True), None)]
+        report = analyze(manifest, rows)
+        control = report["controls"][0]["strata"][0]
+        self.assertEqual(control["denominators"]["encounters_evaluable"], 0)
+        self.assertEqual(control["baseline_trials_measurable"], 1)
+        self.assertEqual(control["n_recordings_evaluable"], 0)
+        self.assertIsNone(control["joint_completion_rate_recording_weighted"])
+        rate = control["recording_rates"][0]
+        self.assertIsNone(rate["joint_completion_rate"])
+        self.assertEqual(rate["n_evaluable_encounters"], 0)
+        self.assertEqual(rate["denominators"]["pairs_missing"], 1)
+        self.assertIn("paired-evaluable", control["rate_basis"])
+
+    def test_control_rate_uses_only_evaluable_recordings(self):
+        manifest = manifest_for(
+            [recording("r1"), recording("r2")], [pair("r1"), pair("r2")],
+            controls=["stopped"])
+        rows = [encounter("r1", "e0", outcome(True), None),
+                encounter("r2", "e0", outcome(False), outcome(True))]
+        report = analyze(manifest, rows)
+        control = report["controls"][0]["strata"][0]
+        # r1's baseline-only success contributes no rate; only r2's
+        # evaluable 0.0 counts.
+        self.assertEqual(
+            control["joint_completion_rate_recording_weighted"], 0.0)
+        rates = {r["recording_id"]: r["joint_completion_rate"]
+                 for r in control["recording_rates"]}
+        self.assertEqual(rates, {"r1": None, "r2": 0.0})
+
+
+class NestedAllowlistRound2(unittest.TestCase):
+    """Sol round 2, blocker 4: recursive allowlists, controls shape,
+    unknown-contact semantics, honest digest provenance."""
+
+    def setUp(self):
+        self.manifest = manifest_for([recording("r1")], [pair("r1")])
+        self.row = encounter("r1", "e0", outcome(False), outcome(True))
+
+    def test_nested_outcome_fields_refused(self):
+        def mutated(mutate):
+            rows = copy.deepcopy([self.row])
+            mutate(rows[0]["baseline"])
+            return rows
+
+        cases = [
+            lambda o: o["roles"]["car"].update(
+                {"undeclared": {"joint_completion": True}}),
+            lambda o: o["roles"]["car"]["action_counts"].update(
+                {"undeclared": {"joint_completion": True}}),
+            lambda o: o["roles"]["car"].update(
+                {"progress_fraction": "high"}),
+            lambda o: o["roles"]["car"].pop("reached"),
+            lambda o: o.update({"scope": {"joint_completion": True}}),
+            lambda o: o["contact"].update({"episodes": "2"}),
+            lambda o: o["contact"].update({"episodes": None}),
+            lambda o: o.update({"timeout": 1}),
+        ]
+        for mutate in cases:
+            with self.assertRaises(ValueError):
+                analyze(self.manifest, mutated(mutate))
+
+    def test_freeze_controls_and_subgroups_shape_validated(self):
+        # A mapping must be refused, not silently reduced to its keys with
+        # the nested outcome payload discarded.
+        with self.assertRaises(ValueError):
+            manifest_for([recording("r1")], [pair("r1")],
+                         controls={"stopped": {"joint_completion": True}})
+        with self.assertRaises(ValueError):
+            manifest_for([recording("r1")], [pair("r1")],
+                         subgroups={"partition": {"joint_completion": True}})
+        with self.assertRaises(ValueError):
+            manifest_for([recording("r1")], [pair("r1")],
+                         controls="stopped")
+        with self.assertRaises(ValueError):
+            manifest_for([recording("r1")], [pair("r1")],
+                         controls=[{"joint_completion": True}])
+        with self.assertRaises(ValueError):
+            manifest_for([recording("r1")], [pair("r1")], subgroups=[123])
+        manifest = manifest_for([recording("r1")], [pair("r1")],
+                                controls=("stopped",))
+        self.assertEqual(manifest["controls"], ["stopped"])
+        # The same shape rule binds a re-hashed manifest at analysis time.
+        tampered = copy.deepcopy(manifest)
+        tampered["controls"] = {"stopped": {"joint_completion": True}}
+        body = {k: v for k, v in tampered.items()
+                if k != "manifest_sha256"}
+        tampered["manifest_sha256"] = cohort._digest(body)
+        with self.assertRaises(ValueError):
+            cohort.analyze_cohort(
+                tampered, [],
+                expected_manifest_sha256=tampered["manifest_sha256"])
+
+    def test_unknown_contact_class_forces_unavailable(self):
+        # Sol's exact counterexample: evidence_class="unknown" with
+        # available=true and episode counts in both arms. Unknown contact
+        # must count as unknown and yield no numeric difference.
+        row = copy.deepcopy(self.row)
+        for arm, count in (("baseline", 0), ("candidate", 2)):
+            row[arm]["contact"] = {"available": True,
+                                   "evidence_class": "unknown",
+                                   "episodes": count}
+        pristine = copy.deepcopy(row)
+        report = analyze(self.manifest, [row])
+        self.assertEqual(report["denominators"]["unknown_contact_trials"], 2)
+        raw = report["strata"][0]["raw_pairs"][0]
+        self.assertIsNone(raw["contact_episodes_difference"])
+        self.assertEqual(raw["baseline_contact_evidence_class"], "unknown")
+        self.assertEqual(raw["candidate_contact_evidence_class"], "unknown")
+        recording_row = report["strata"][0]["recording_means"][0]
+        self.assertEqual(recording_row["unknown_contact_trials"], 2)
+        # Inputs are not mutated by normalization, and a second operator
+        # verifying from pristine inputs still reproduces the report.
+        self.assertEqual(row, pristine)
+        self.assertTrue(verify(self.manifest, [row], report))
+        self.assertTrue(verify(self.manifest, [pristine], report))
+
+    def test_known_same_class_contact_difference_still_numeric(self):
+        row = encounter(
+            "r1", "e0",
+            outcome(True, contact_class="native_sensor", episodes=2),
+            outcome(True, contact_class="native_sensor", episodes=5))
+        report = analyze(self.manifest, [row])
+        raw = report["strata"][0]["raw_pairs"][0]
+        self.assertEqual(raw["contact_episodes_difference"], 3)
+        self.assertEqual(report["denominators"]["unknown_contact_trials"], 0)
+
+    def test_report_provenance_wording_is_honest(self):
+        report = analyze(self.manifest, [self.row])
+        anchor = report["manifest_digest_anchor"]
+        self.assertIn("matched the manifest digest", anchor)
+        self.assertIn("operator obligation", anchor)
+        self.assertIn("cannot establish", anchor)
+        self.assertNotIn("independently recorded pre-results digest "
+                         "supplied", anchor)
 
 
 class BootstrapRegressions(unittest.TestCase):

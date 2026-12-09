@@ -47,15 +47,23 @@ Before any outcome is viewed, two things are frozen and hashed
 
 Freeze inputs are **allowlisted**: any unrecognized field — including a
 nested outcome payload under an innocent key — refuses the freeze, so the
-freeze precedes results by construction, not by promise. The manifest
-carries `manifest_sha256` over its canonical form, and that digest must be
-**recorded independently before results exist** (outside the manifest
-itself). Analysis requires the operator to supply the recorded digest
-(`expected_manifest_sha256`; CLI `--manifest-sha256`) and refuses unless it
-matches the manifest, then recomputes the hash and rebuilds the manifest
-from its frozen inputs. A partition, pairing, seed, or subgroup list changed
-after the freeze and re-hashed therefore still fails: only the digest
-recorded before results establishes which design was frozen.
+freeze precedes results by construction, not by promise. The allowlist
+recurses into nested structures on both sides of the freeze: declared
+controls and subgroups must be lists of allowlisted names (a mapping such
+as `{"stopped": {"joint_completion": true}}` is refused, never silently
+reduced to its keys), and each T18 outcome's role fields, `action_counts`
+keys, and contact fields must match the T18 schema exactly with typed
+values. The manifest carries `manifest_sha256` over its canonical form,
+and that digest should be **recorded independently before results exist**
+(outside the manifest itself). Analysis requires the operator to supply an
+expected digest (`expected_manifest_sha256`; CLI `--manifest-sha256`) and
+refuses unless it matches the manifest, then recomputes the hash and
+rebuilds the manifest from its frozen inputs. A partition, pairing, seed,
+or subgroup list changed after the freeze and re-hashed therefore still
+fails against the originally recorded digest. What the code establishes is
+digest equality only: independent pre-results recording of the supplied
+digest is an operator obligation the code cannot establish, and reports
+state exactly that rather than claiming the provenance.
 
 ## One row per recording × changed role × counterpart
 
@@ -95,11 +103,23 @@ attempted/evaluable/missing including `pairs_no_encounters` (a frozen pair
 with no encounter rows stays visible instead of vanishing from subgroup and
 control summaries), encounters attempted/evaluable/missing, missing-arm
 counts per arm, and **abstained, interrupted, and unknown-contact trial
-counts**. Per-recording rows list every attempted recording, with null
-rates and full counts when none of its encounters is evaluable. Losses and
-unknown contact stay visible next to every rate (T18 rule), and a missing
-pair never drags an estimate toward zero because it contributes no
-difference at all.
+counts**. Per-recording rows — paired and control alike — each carry that
+full pair-aware block for the recording's own frozen pairs, so a recording
+whose pair has no encounters reports `pairs_attempted: 1`,
+`pairs_missing: 1`, `pairs_no_encounters: 1` on its own row, with null
+rates. All rates, descriptive control rates included, use
+**paired-evaluable encounters** (both arms present and measurable) and are
+null when their population has zero evaluable encounters: a measurable
+baseline beside a missing candidate yields no control rate, and
+baseline-measurable counts are diagnostics, never a rate denominator.
+Losses and unknown contact stay visible next to every rate (T18 rule), and
+a missing pair never drags an estimate toward zero because it contributes
+no difference at all. Contact evidence follows T18 semantics: an
+`unknown` evidence class forces unavailable with null episodes even if the
+input claims `available: true` with an episode count, counts as an
+unknown-contact trial, and yields a null contact-episode difference; a
+numeric contact difference requires available evidence of the same known
+class in both arms.
 
 ## Intervals: resample clusters, or stay descriptive
 
@@ -139,9 +159,14 @@ regime.
   descriptively, in manifest-declared order, **per full frozen stratum** —
   controls never combine roles, backends, or partitions into one rate — and
   averaged within each recording first, then across recordings, so
-  encounters never weight a control rate directly. Each control stratum
-  carries its own denominators, built from frozen pairs so a control pair
-  with no encounters stays counted. Controls are context, not a ranking.
+  encounters never weight a control rate directly. Control rates use the
+  same paired-evaluable denominator contract as every other rate: computed
+  over paired-evaluable encounters only, and null when the control
+  population has zero evaluable encounters (a measurable baseline with a
+  missing candidate contributes diagnostics, not a rate). Each control
+  stratum and each control per-recording row carries its own pair-aware
+  denominators, built from frozen pairs so a control pair with no
+  encounters stays counted. Controls are context, not a ranking.
 - **No unpaired leaderboard.** No ranking across controllers, counterparts,
   or studies is computed; the report states this explicitly.
 - **No post-hoc subgroups as pre-registered.** Subgroup summaries are
@@ -160,30 +185,47 @@ regime.
 Every report embeds `manifest_sha256` and `encounters_sha256` over its exact
 inputs. `verify_report(manifest, encounters, report,
 expected_manifest_sha256=...)` re-derives every denominator and contrast
-from those hashed inputs under the independently recorded manifest digest
+from those hashed inputs under the supplied expected manifest digest
 — bootstrap settings and subgroups come from the frozen manifest, never
 from the report under check — and requires a canonical-JSON,
 type-sensitive match with the displayed report (a report `true` replaced
 by `1` fails), so a second operator can recompute every number from the
-hashed inputs and the recorded digest alone. A tampered report, a changed
-or re-hashed partition or pairing, altered encounter rows, or a substituted
-seed all fail verification.
+hashed inputs and the supplied expected digest alone. A tampered report, a
+changed or re-hashed partition or pairing, altered encounter rows, or a
+substituted seed all fail verification against the original digest. The
+report's `manifest_digest_anchor` states the provenance honestly: the
+supplied expected digest matched the manifest digest, and independent
+pre-results recording of that digest is an operator obligation the code
+cannot establish — digest equality is checked, recording provenance is
+procedural.
 
 ## Verification
 
 `python3 -m unittest discover -s tests -p test_crosswalk_cohort.py` covers:
 duplicate recording rejection (same id; same trace digest under a new id);
 freeze allowlist refusal (outcome fields and nested outcome payloads under
-unrecognized keys); tampered and re-hashed manifest refusal against the
-independently recorded digest; analysis refusing to run without that
-digest; held-out tuning refusal; frozen bootstrap seed/resamples and
+unrecognized keys, undeclared fields inside role/action-count/contact
+structures, and mapping-shaped controls/subgroups whose nested values
+would otherwise be silently discarded); tampered and re-hashed manifest
+refusal against the originally recorded digest; analysis refusing to run
+without a supplied expected digest, with the report stating that digest
+equality is checked while independent pre-results recording remains an
+operator obligation; held-out tuning refusal; frozen bootstrap
+seed/resamples and
 subgroup list (no analysis-time override); present outcomes requiring their
 frozen arm identities; within-recording averaging preventing domination by
 a many-encounter recording; frame-count variation leaving estimates
 unchanged; removed arm marked missing (never zero, estimate unaffected);
 pair with no encounters marked missing and still counted in subgroup and
-control denominators; per-recording rates carrying missing-arm,
-abstention, interruption, and unknown-contact counts; unfrozen pairing and
+control denominators; per-recording paired and control rows each carrying
+their own pair-aware denominator block (pairs attempted/evaluable/missing
+and `pairs_no_encounters` on the row itself) plus missing-arm, abstention,
+interruption, and unknown-contact counts; control rates null when their
+population has zero paired-evaluable encounters (measurable baseline,
+missing candidate) and computed only from evaluable recordings otherwise;
+`unknown` contact class claiming availability forced to unavailable with a
+null contact difference and two unknown-contact trials, while same-known-
+class contact differences stay numeric; unfrozen pairing and
 duplicate encounter refusal; reversed changed role and mixed partitions
 producing separate unpooled strata (five train plus five held-out
 recordings never jointly produce an interval); native/kinematic separation
