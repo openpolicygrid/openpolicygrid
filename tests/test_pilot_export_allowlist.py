@@ -3186,6 +3186,83 @@ class ConsentFixture:
                     pass
             raise
 
+    @classmethod
+    def _rename_noreplace_at(cls, source_dir_fd, source_name,
+                             destination_dir_fd, destination_name):
+        """Rename between held directories without replacing.
+
+        Round 27 (Sol r26 defect 1): identity-bound
+        file removal moves a verified entry from its
+        held parent directory into attempt-owned
+        removal staging and back. Both directories
+        are addressed by held descriptors, so a
+        renamed or substituted parent pathname can
+        never redirect the move, and the rename is
+        atomic no-replace (``renameat2`` with
+        ``RENAME_NOREPLACE``): an occupied
+        destination name raises ``FileExistsError``
+        and moves nothing. Where renameat2 is
+        unavailable the destination name is claimed
+        exclusively inside the destination directory
+        (``O_CREAT | O_EXCL`` fails when a concurrent
+        creator wins the name) and the entry is
+        renamed onto the attempt's own claim; a
+        failed rename removes the claim again so no
+        placeholder is left behind. When neither
+        mechanism is available the rename fails
+        closed without moving anything.
+        """
+        syscall_number = cls._RENAMEAT2_SYSCALL.get(platform.machine())
+        syscall_function = None
+        if syscall_number is not None:
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                syscall_function = libc.syscall
+            except (OSError, AttributeError):
+                syscall_function = None
+        if syscall_function is not None:
+            result = syscall_function(
+                syscall_number, source_dir_fd,
+                os.fsencode(source_name), destination_dir_fd,
+                os.fsencode(destination_name), 1)
+            if result == 0:
+                return
+            error_number = ctypes.get_errno()
+            if error_number not in (errno.ENOSYS, errno.EINVAL,
+                                    errno.EPERM):
+                raise OSError(error_number,
+                              os.strerror(error_number),
+                              destination_name)
+            # renameat2 unavailable: fall through to the
+            # atomic-claim rename below.
+        try:
+            claim_fd = os.open(
+                destination_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600, dir_fd=destination_dir_fd)
+        except FileExistsError:
+            raise
+        except OSError as error:
+            raise OSError(
+                "no-replace rename unavailable for "
+                f"{destination_name}: {error}") from error
+        os.close(claim_fd)
+        try:
+            os.rename(source_name, destination_name,
+                      src_dir_fd=source_dir_fd,
+                      dst_dir_fd=destination_dir_fd)
+        except BaseException:
+            # Remove only this attempt's own empty
+            # claim; the claim lives in the held
+            # destination directory under a name no
+            # cooperating writer uses.
+            try:
+                os.unlink(destination_name,
+                          dir_fd=destination_dir_fd)
+            except OSError:
+                pass
+            raise
+
     @staticmethod
     def _quarantine_candidates(backup, token):
         """Attempt-unique trash names, in preference order.
@@ -3370,8 +3447,33 @@ class ConsentFixture:
         permission refusal) still propagates, so the
         caller restores the tree and surfaces the
         original error.
+
+        Round 27 (Sol r26 defect 1): file removal is
+        identity-bound through removal staging. The
+        round-26 unlink by name deleted a different
+        regular file substituted between the
+        second-phase verification and removal,
+        violating §3's abort-cleanup promise to
+        remove only attempt-created entries and
+        preserve replacements. A verified file is
+        now renamed no-replace from its held parent
+        directory into an attempt-owned staging
+        directory (claimed exclusively, mode 0o700,
+        held by descriptor, written only by this
+        cleanup), re-verified there against its
+        recorded identity and content digest, and
+        unlinked only on a match; a mismatch is
+        renamed back and preserved, and an entry
+        whose restore is blocked is preserved in
+        staging with its location named in the
+        report. Second-phase verification and the
+        rename address the entry through the same
+        held parent descriptor. The staged
+        verify-to-unlink window is closed within
+        the cooperating-writer model: cooperating
+        writers never mutate staging entries.
         """
-        def verified(entry):
+        def verified(entry, parent_fd=None):
             rel = entry.relative_to(trash).as_posix()
             recorded = created_entries.get(rel)
             if recorded is None:
@@ -3380,7 +3482,12 @@ class ConsentFixture:
             if signature is None:
                 return None
             try:
-                entry_stat = os.lstat(entry)
+                if parent_fd is not None:
+                    entry_stat = os.stat(
+                        entry.name, dir_fd=parent_fd,
+                        follow_symlinks=False)
+                else:
+                    entry_stat = os.lstat(entry)
             except OSError:
                 return None
             if cls._entry_signature(entry_stat) != signature:
@@ -3392,7 +3499,12 @@ class ConsentFixture:
             if not stat.S_ISREG(entry_stat.st_mode):
                 return None
             try:
-                fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW)
+                if parent_fd is not None:
+                    fd = os.open(entry.name,
+                                 os.O_RDONLY | os.O_NOFOLLOW,
+                                 dir_fd=parent_fd)
+                else:
+                    fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW)
             except OSError:
                 return None
             try:
@@ -3415,7 +3527,109 @@ class ConsentFixture:
             reverse=True)
         owned = {}
         held_dirs = {}
+        # Round 27 (Sol r26 defect 1): removal staging.
+        # A verified file is renamed no-replace from
+        # its held parent directory into an
+        # attempt-owned staging directory beside the
+        # quarantine tree, re-verified there, and
+        # unlinked only on an identity match, so a
+        # regular file substituted between the
+        # second-phase verification and removal is
+        # preserved instead of deleted by name. The
+        # staging directory is claimed exclusively
+        # (mode 0o700), held by descriptor, and
+        # written only by this cleanup; cooperating
+        # writers never mutate its entries, so the
+        # staged verify-to-unlink window is closed
+        # within the cooperating-writer model (a
+        # same-uid writer that ignores staging
+        # ownership is outside that model, exactly
+        # like a writer that substitutes confirmed
+        # evidence after a §5 confirmation).
+        staging = {"path": None, "fd": None, "counter": 0,
+                   "preserved": [], "current": None}
+
+        def claim_staging():
+            if staging["fd"] is not None:
+                return
+            base = trash.name + ".stage"
+            for suffix in ("", *(f"-{n}" for n in range(1, 33))):
+                candidate = trash.with_name(base + suffix)
+                try:
+                    os.mkdir(candidate, 0o700)
+                except FileExistsError:
+                    continue
+                except OSError as error:
+                    raise OSError(
+                        "removal staging unavailable: "
+                        f"{error}") from error
+                try:
+                    sampled = os.lstat(candidate)
+                    staging_fd = os.open(
+                        candidate,
+                        os.O_RDONLY | os.O_DIRECTORY
+                        | os.O_NOFOLLOW)
+                except OSError as error:
+                    raise OSError(
+                        "removal staging unavailable: "
+                        f"{error}") from error
+                # Register before verification so no
+                # failure leaks the descriptor.
+                staging["fd"] = staging_fd
+                staging["path"] = candidate
+                try:
+                    held_stat = os.fstat(staging_fd)
+                except OSError:
+                    held_stat = None
+                if held_stat is None or (
+                        held_stat.st_dev, held_stat.st_ino) != (
+                            sampled.st_dev, sampled.st_ino):
+                    raise OSError(
+                        "removal staging replaced during "
+                        "claim; failing closed")
+                return
+            raise OSError(
+                "no free removal staging name; failing closed")
+
+        def staged_matches(staged_name, signature, digest):
+            try:
+                fd = os.open(staged_name,
+                             os.O_RDONLY | os.O_NOFOLLOW,
+                             dir_fd=staging["fd"])
+            except OSError:
+                return False
+            try:
+                held_stat = os.fstat(fd)
+                if not stat.S_ISREG(held_stat.st_mode):
+                    return False
+                # The rename itself updates ctime, so
+                # staged identity compares device,
+                # inode, link count, size, and mtime
+                # plus the content digest; the full
+                # signature including ctime was already
+                # verified through the held parent
+                # descriptor immediately before the
+                # rename.
+                if (held_stat.st_dev, held_stat.st_ino,
+                        held_stat.st_nlink, held_stat.st_size,
+                        held_stat.st_mtime_ns) != (
+                            signature[0], signature[1],
+                            signature[2], signature[3],
+                            signature[4]):
+                    return False
+                return cls._descriptor_digest(fd) == digest
+            except OSError:
+                return False
+            finally:
+                os.close(fd)
+
         try:
+            try:
+                held_dirs["."] = os.open(
+                    trash,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError:
+                pass
             for entry in entries:
                 entry_stat = verified(entry)
                 if entry_stat is None:
@@ -3462,55 +3676,143 @@ class ConsentFixture:
                     continue
                 if stat.S_ISDIR(owned[rel].st_mode):
                     continue
-                if verified(entry) is None:
-                    # Round 25: a second-phase
-                    # replacement is preserved and
-                    # reported, never silently dropped
-                    # from the foreign report.
-                    owned.pop(rel, None)
-                    continue
-                # Round 26 (Sol r25 defect 2): remove
-                # the verified file with a nonrecursive
-                # unlink, through the held parent
-                # descriptor when the parent directory
-                # is held. The round-25 pathname
-                # dispatch re-checked the entry type
-                # after verification and recursively
-                # deleted a directory substituted for
-                # the verified file; an unlink of a
-                # directory fails closed instead, and
-                # the substituted subtree is preserved
-                # and reported. A genuine deletion
-                # failure still propagates so the
-                # caller restores the tree and
-                # surfaces the original error.
+                signature, digest = created_entries[rel]
                 parent_rel = entry.parent.relative_to(
                     trash).as_posix()
                 parent_fd = held_dirs.get(parent_rel)
+                temp_parent_fd = None
+                if parent_fd is None:
+                    # The parent directory is not held
+                    # (a foreign directory holding
+                    # attempt files): open it now so
+                    # verification and the staging
+                    # rename address the same directory
+                    # by descriptor.
+                    try:
+                        temp_parent_fd = os.open(
+                            entry.parent,
+                            os.O_RDONLY | os.O_DIRECTORY
+                            | os.O_NOFOLLOW)
+                        parent_fd = temp_parent_fd
+                    except OSError:
+                        owned.pop(rel, None)
+                        continue
                 try:
-                    if parent_fd is not None:
-                        os.unlink(entry.name, dir_fd=parent_fd)
-                    else:
-                        os.unlink(entry)
-                except (IsADirectoryError,
-                        FileNotFoundError):
-                    # The path no longer names the
-                    # verified regular file (replaced
-                    # by a directory, or already gone):
-                    # nothing attempt-owned was
-                    # removed here. A directory
-                    # replacement is preserved and
-                    # reported; a vanished entry is
-                    # simply absent from the report.
+                    if verified(entry, parent_fd) is None:
+                        # Round 25: a second-phase
+                        # replacement is preserved and
+                        # reported, never silently
+                        # dropped from the foreign
+                        # report.
+                        owned.pop(rel, None)
+                        continue
+                    # Round 27 (Sol r26 defect 1):
+                    # identity-bound removal. The
+                    # round-26 unlink by name deleted
+                    # a different regular file
+                    # substituted between verification
+                    # and removal. The verified entry
+                    # is instead renamed no-replace
+                    # into removal staging, re-verified
+                    # there against its recorded
+                    # identity and digest, and unlinked
+                    # only on a match; a mismatch —
+                    # including a directory substituted
+                    # for the file, which the rename
+                    # moves whole — is renamed back
+                    # and preserved, never deleted. A
+                    # genuine deletion failure restores
+                    # the entry to its path and then
+                    # propagates, so the caller
+                    # restores the tree and surfaces
+                    # the original error.
+                    claim_staging()
+                    staged_name = f"e{staging['counter']}"
+                    staging["counter"] += 1
+                    try:
+                        cls._rename_noreplace_at(
+                            parent_fd, entry.name,
+                            staging["fd"], staged_name)
+                    except FileNotFoundError:
+                        # The verified entry vanished
+                        # before the rename: nothing
+                        # attempt-owned remains here.
+                        owned.pop(rel, None)
+                        continue
+                    except FileExistsError:
+                        # The staging name is occupied:
+                        # nothing moved, so the entry
+                        # stays at its path, preserved
+                        # and reported.
+                        owned.pop(rel, None)
+                        continue
+                    staged_path = staging["path"] / staged_name
+                    staging["current"] = (
+                        staged_name, parent_fd, entry.name, rel)
+                    if not staged_matches(
+                            staged_name, signature, digest):
+                        try:
+                            cls._rename_noreplace_at(
+                                staging["fd"], staged_name,
+                                parent_fd, entry.name)
+                        except OSError:
+                            # The original name is
+                            # occupied or the restore
+                            # failed: the entry is
+                            # preserved in staging and
+                            # the report names its
+                            # staging location.
+                            staging["preserved"].append(
+                                (rel, staged_path))
+                        staging["current"] = None
+                        owned.pop(rel, None)
+                        continue
+                    try:
+                        os.unlink(staged_name,
+                                  dir_fd=staging["fd"])
+                    except FileNotFoundError:
+                        # The verified entry vanished
+                        # from staging: nothing remains
+                        # to preserve.
+                        pass
+                    except OSError as error:
+                        try:
+                            cls._rename_noreplace_at(
+                                staging["fd"], staged_name,
+                                parent_fd, entry.name)
+                        except OSError as restore_error:
+                            raise OSError(
+                                "removal staging entry "
+                                f"preserved at {staged_path}: "
+                                f"{error}") from restore_error
+                        staging["current"] = None
+                        raise
+                    staging["current"] = None
+                    removed.add(rel)
+                    # Round 26 (Sol r25 defect 1):
+                    # removal consumes ownership, so a
+                    # foreign entry recreated at this
+                    # path is named by the final walk
+                    # instead of skipped as owned.
                     owned.pop(rel, None)
-                    continue
-                removed.add(rel)
-                # Round 26 (Sol r25 defect 1):
-                # removal consumes ownership, so a
-                # foreign entry recreated at this
-                # path is named by the final walk
-                # instead of skipped as owned.
-                owned.pop(rel, None)
+                finally:
+                    if temp_parent_fd is not None:
+                        if staging["current"] is not None and (
+                                staging["current"][1]
+                                == temp_parent_fd):
+                            # An interruption caught the
+                            # entry mid-staging: the
+                            # outer handler renames it
+                            # back through this
+                            # descriptor, so ownership
+                            # transfers there.
+                            staging["temp_parent_fd"] = (
+                                temp_parent_fd)
+                        else:
+                            try:
+                                os.close(temp_parent_fd)
+                            except OSError:
+                                pass
             for entry in entries:
                 rel = entry.relative_to(trash).as_posix()
                 if rel not in owned or rel in removed:
@@ -3520,9 +3822,23 @@ class ConsentFixture:
                 dir_fd = held_dirs.get(rel)
                 preserved = True
                 if dir_fd is not None:
+                    # Round 27: the re-verification and
+                    # the rmdir address the directory
+                    # through the same held parent
+                    # descriptor, so a substituted
+                    # parent pathname cannot redirect
+                    # either operation.
+                    parent_rel = entry.parent.relative_to(
+                        trash).as_posix()
+                    parent_fd = held_dirs.get(parent_rel)
                     try:
                         held_stat = os.fstat(dir_fd)
-                        entry_stat = os.lstat(entry)
+                        if parent_fd is not None:
+                            entry_stat = os.stat(
+                                entry.name, dir_fd=parent_fd,
+                                follow_symlinks=False)
+                        else:
+                            entry_stat = os.lstat(entry)
                     except OSError:
                         entry_stat = None
                     # Round 25: full-signature
@@ -3543,7 +3859,11 @@ class ConsentFixture:
                                 cls._entry_signature(entry_stat)
                                 == cls._entry_signature(held_stat)):
                         try:
-                            entry.rmdir()
+                            if parent_fd is not None:
+                                os.rmdir(entry.name,
+                                         dir_fd=parent_fd)
+                            else:
+                                entry.rmdir()
                             removed.add(rel)
                             # Round 26 (Sol r25 defect
                             # 1): removal consumes
@@ -3562,10 +3882,56 @@ class ConsentFixture:
                             pass
                 if preserved:
                     owned.pop(rel, None)
+        except BaseException as error:
+            # An entry caught mid-staging by an
+            # interruption is renamed back to its
+            # path before the failure propagates; if
+            # the restore itself fails, the error
+            # names the staging location where the
+            # entry is preserved.
+            current = staging["current"]
+            if current is not None:
+                staged_name, parent_fd, name, _rel = current
+                staging["current"] = None
+                try:
+                    cls._rename_noreplace_at(
+                        staging["fd"], staged_name,
+                        parent_fd, name)
+                except OSError as restore_error:
+                    raise OSError(
+                        "removal staging entry preserved at "
+                        f"{staging['path'] / staged_name}: "
+                        f"{error}") from restore_error
+            raise
         finally:
             for dir_fd in held_dirs.values():
                 try:
                     os.close(dir_fd)
+                except OSError:
+                    pass
+            if staging["fd"] is not None:
+                try:
+                    os.close(staging["fd"])
+                except OSError:
+                    pass
+                staging["fd"] = None
+            temp_parent_fd = staging.get("temp_parent_fd")
+            if temp_parent_fd is not None:
+                try:
+                    os.close(temp_parent_fd)
+                except OSError:
+                    pass
+            if staging["path"] is not None \
+                    and staging["current"] is None \
+                    and not staging["preserved"]:
+                # An emptied staging directory is
+                # removed on every exit path; one
+                # holding preserved entries (or an
+                # entry caught mid-staging) stays for
+                # the report to name.
+                try:
+                    os.rmdir(staging["path"])
+                    staging["path"] = None
                 except OSError:
                     pass
         foreign = []
@@ -3575,6 +3941,25 @@ class ConsentFixture:
                 rel = entry.relative_to(trash).as_posix()
                 if rel not in owned:
                     foreign.append(rel)
+        if staging["path"] is not None:
+            for rel, staged_path in staging["preserved"]:
+                foreign.append(
+                    f"{rel} (preserved in removal staging "
+                    f"at {staged_path})")
+            if not staging["preserved"]:
+                try:
+                    os.rmdir(staging["path"])
+                except OSError:
+                    # Unexpected leftovers in staging
+                    # are named, never silently left
+                    # behind.
+                    for root, dirs, files in os.walk(
+                            staging["path"]):
+                        for name in dirs + files:
+                            leftover = Path(root) / name
+                            foreign.append(
+                                "removal staging leftover "
+                                f"preserved at {leftover}")
         return foreign
 
     def _discard_attempt_backup(self, backup, proof):
@@ -4289,6 +4674,30 @@ class ConsentFixture:
                                             # happened.
                                             dir_signature = None
                                             sample_error = error
+                                        if sample_error is not None:
+                                            # Round 27 (Sol
+                                            # r26 defect 2):
+                                            # a sampling
+                                            # failure takes
+                                            # the fail-closed
+                                            # path before
+                                            # any open. The
+                                            # round-26 code
+                                            # attempted the
+                                            # holding open
+                                            # anyway, so an
+                                            # open failure
+                                            # masked the
+                                            # chained sampling
+                                            # diagnostic.
+                                            raise OSError(
+                                                "raw backup entry "
+                                                "could not be "
+                                                "sampled after "
+                                                "creation: "
+                                                f"{rel}: "
+                                                f"{sample_error}"
+                                            ) from sample_error
                                         created_entries[rel] = (
                                             dir_signature, None)
                                         dir_fd = os.open(
@@ -4309,39 +4718,35 @@ class ConsentFixture:
                                         # between became the
                                         # held, attempt-owned
                                         # directory. A
-                                        # mismatch (or an
-                                        # unsampled mkdir
-                                        # identity) is
+                                        # mismatch is
                                         # foreign: never
                                         # held, never
                                         # recorded, and the
-                                        # copy fails closed.
+                                        # copy fails closed
+                                        # (a sampling failure
+                                        # already failed
+                                        # closed above,
+                                        # before this open).
                                         try:
                                             held_stat = os.fstat(
                                                 dir_fd)
-                                        except OSError:
+                                        except OSError as error:
                                             held_stat = None
-                                        if dir_signature is None \
-                                                or held_stat is None \
+                                            fstat_error = error
+                                        else:
+                                            fstat_error = None
+                                        if held_stat is None \
                                                 or (held_stat.st_dev,
                                                     held_stat.st_ino) \
                                                 != (dir_signature[0],
                                                     dir_signature[1]):
                                             os.close(dir_fd)
                                             del created_entries[rel]
-                                            if sample_error is not None:
-                                                raise OSError(
-                                                    "raw backup entry "
-                                                    "could not be "
-                                                    "sampled after "
-                                                    "creation: "
-                                                    f"{rel}: "
-                                                    f"{sample_error}"
-                                                ) from sample_error
                                             raise OSError(
                                                 "raw backup entry "
                                                 "replaced during "
-                                                f"copy: {rel}")
+                                                f"copy: {rel}"
+                                            ) from fstat_error
                                         created_dirs[rel] = dir_fd
                                         created_entries[rel] = (
                                             self._entry_signature(
@@ -13112,29 +13517,32 @@ class ConsentDryRunTest(unittest.TestCase):
         replacement_identity = []
 
         def unlink_then_replace(path, *args, **kwargs):
-            # Round 26: the verified child is removed by
-            # a nonrecursive unlink through the held
-            # parent descriptor, so the replacement
-            # lands after that unlink.
+            # Round 27: the verified child is removed
+            # through removal staging, so the
+            # replacement lands after the staged
+            # unlink (the child's path is already
+            # vacated by the staging rename).
             result = real_unlink(path, *args, **kwargs)
             target = Path(path)
             dir_fd = kwargs.get("dir_fd")
             if dir_fd is not None and not target.is_absolute():
                 target = Path(os.readlink(
                     f"/proc/self/fd/{dir_fd}")) / target
-            if target == extra and not replaced:
+            if ".stage" in target.parent.name and not replaced:
                 replaced.append(True)
                 nested.rmdir()
                 nested.mkdir()
+                fresh = real_stat(nested)
                 replacement_identity.append(
-                    (nested.stat().st_dev, nested.stat().st_ino))
-                bumped = nested.stat().st_mtime_ns + 5_000_000_000
+                    (fresh.st_dev, fresh.st_ino))
+                bumped = fresh.st_mtime_ns + 5_000_000_000
                 os.utime(nested, ns=(bumped, bumped))
             return result
 
-        def lstat_with_recycled_inode(path, *args, **kwargs):
-            result = real_lstat(path, *args, **kwargs)
-            if replaced and Path(path) == nested:
+        def stat_with_recycled_inode(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if replaced and (Path(path) == nested
+                             or path == nested.name):
                 fake = types.SimpleNamespace(**{
                     field: getattr(result, field)
                     for field in dir(result)
@@ -13143,10 +13551,13 @@ class ConsentDryRunTest(unittest.TestCase):
                 return fake
             return result
 
+        real_stat = os.stat
         with mock.patch.object(os, "unlink",
                                unlink_then_replace), \
                 mock.patch.object(os, "lstat",
-                                  lstat_with_recycled_inode):
+                                  stat_with_recycled_inode), \
+                mock.patch.object(os, "stat",
+                                  stat_with_recycled_inode):
             foreign = ConsentFixture._remove_attempt_entries(
                 trash, created_entries)
         self.assertTrue(replaced, "directory replacement not exercised")
@@ -13195,13 +13606,17 @@ class ConsentDryRunTest(unittest.TestCase):
             recreated = []
 
             def unlink_then_recreate(path, *args, **kwargs):
+                # Round 27: removal unlinks the staged
+                # entry; the recreation lands at the
+                # vacated original path right after.
                 result = real_unlink(path, *args, **kwargs)
                 resolved = Path(path)
                 dir_fd = kwargs.get("dir_fd")
                 if dir_fd is not None and not resolved.is_absolute():
                     resolved = Path(os.readlink(
                         f"/proc/self/fd/{dir_fd}")) / resolved
-                if resolved == target and not recreated:
+                if ".stage" in resolved.parent.name \
+                        and not recreated:
                     recreated.append(True)
                     target.write_bytes(b"recreated-foreign-bytes")
                 return result
@@ -13273,6 +13688,232 @@ class ConsentDryRunTest(unittest.TestCase):
                          ["trace.jsonl", "trace.jsonl/child.txt"],
                          "substituted directory omitted from "
                          "the foreign report")
+
+    def test_regular_file_substitution_before_removal_preserved(self):
+        # Round 27 (Sol r26 defect 1): trace.jsonl
+        # verifies in cleanup's second phase and is
+        # replaced by a different regular file before
+        # removal. The round-26 unlink by name deleted
+        # the replacement on the strength of the
+        # earlier verification, and the final walk
+        # had nothing left to report — violating §3's
+        # abort-cleanup promise to remove only
+        # attempt-created entries and preserve
+        # replacements. Removal is now identity-bound:
+        # the verified entry is renamed no-replace
+        # into attempt-owned staging, re-verified
+        # there (inode, size, times, digest), and
+        # unlinked only on a match; a mismatch is
+        # renamed back and preserved.
+        trash = self.root / "file-swap-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        real_digest = ConsentFixture._descriptor_digest
+        digest_calls = []
+        swapped = []
+
+        def digest_then_swap_file(fd):
+            result = real_digest(fd)
+            digest_calls.append(True)
+            if len(digest_calls) == 2 and not swapped:
+                # Second-phase verification has read the
+                # verified file's digest; substitute a
+                # different regular file before removal.
+                swapped.append(True)
+                target.unlink()
+                target.write_bytes(b"foreign-regular-bytes")
+            return result
+
+        with mock.patch.object(ConsentFixture, "_descriptor_digest",
+                               staticmethod(digest_then_swap_file)):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(swapped, "file substitution not exercised")
+        self.assertEqual(target.read_bytes(),
+                         b"foreign-regular-bytes",
+                         "cleanup deleted the regular file "
+                         "substituted for a verified file")
+        self.assertEqual(foreign, ["trace.jsonl"],
+                         "substituted regular file omitted "
+                         "from the foreign report")
+
+    def test_staging_name_occupied_preserves_entry(self):
+        # Round 27 (Sol r26 defect 1): the no-replace
+        # rename into removal staging fails because
+        # the staging name is occupied. Nothing may
+        # be moved or deleted on that failure: the
+        # entry stays at its path, preserved and
+        # reported, with its bytes intact.
+        self.assertTrue(
+            hasattr(ConsentFixture, "_rename_noreplace_at"),
+            "identity-bound staging rename not implemented")
+        trash = self.root / "staging-occupied-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        rename_calls = []
+
+        def rename_name_taken(*args, **kwargs):
+            rename_calls.append(True)
+            raise FileExistsError(
+                errno.EEXIST, "staging name occupied")
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(lambda cls, *a, **k: rename_name_taken(
+                    *a, **k))):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(rename_calls,
+                        "staging rename not attempted")
+        self.assertEqual(target.read_bytes(), b"attempt-bytes",
+                         "entry moved or deleted after the "
+                         "staging rename failed no-replace")
+        self.assertEqual(foreign, ["trace.jsonl"],
+                         "entry preserved after staging "
+                         "rename failure omitted from the "
+                         "foreign report")
+
+    def test_staging_restore_blocked_preserves_in_staging(self):
+        # Round 27 (Sol r26 defect 1): the staged
+        # entry fails re-verification (a substituted
+        # regular file was renamed into staging) and
+        # the original name is reoccupied before the
+        # restore rename. The entry is preserved in
+        # staging — never deleted, never renamed
+        # over the occupant — and the report names
+        # its staging location.
+        trash = self.root / "staging-blocked-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        real_digest = ConsentFixture._descriptor_digest
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        digest_calls = []
+        swapped = []
+        reoccupied = []
+
+        def digest_then_swap_file(fd):
+            result = real_digest(fd)
+            digest_calls.append(True)
+            if len(digest_calls) == 2 and not swapped:
+                swapped.append(True)
+                target.unlink()
+                target.write_bytes(b"foreign-regular-bytes")
+            return result
+
+        def rename_then_reoccupy(cls, src_fd, src_name,
+                                 dst_fd, dst_name):
+            result = real_rename_at(src_fd, src_name,
+                                    dst_fd, dst_name)
+            if not reoccupied:
+                reoccupied.append(True)
+                target.write_bytes(b"occupant-bytes")
+            return result
+
+        with mock.patch.object(ConsentFixture, "_descriptor_digest",
+                               staticmethod(digest_then_swap_file)), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(rename_then_reoccupy)):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(swapped and reoccupied,
+                        "staging restore block not exercised")
+        self.assertEqual(target.read_bytes(), b"occupant-bytes",
+                         "restore renamed over the occupant")
+        staging = trash.with_name(trash.name + ".stage")
+        staged = list(staging.iterdir())
+        self.assertEqual(len(staged), 1,
+                         "mismatched entry not preserved in "
+                         "staging")
+        self.assertEqual(staged[0].read_bytes(),
+                         b"foreign-regular-bytes",
+                         "staged entry bytes altered")
+        self.assertTrue(
+            any("trace.jsonl" in entry
+                and "removal staging" in entry
+                for entry in foreign),
+            f"staging location not named in report: {foreign}")
+
+    def test_post_mkdir_sampling_failure_not_masked_by_open(self):
+        # Round 27 (Sol r26 defect 2): the lstat
+        # sampling a just-created backup directory
+        # fails, and the holding open would fail too
+        # (the directory was removed in between). The
+        # round-26 code attempted the open anyway, so
+        # the open's error surfaced and the chained
+        # sampling diagnostic was never reached. A
+        # sampling failure now takes the fail-closed
+        # path before any open: the raised error
+        # names the sampling failure and chains it.
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        nested = backup / "nested"
+        real_lstat = os.lstat
+        real_open = os.open
+        sample_failed = []
+        open_attempts = []
+
+        def lstat_failing_sample(path, *args, **kwargs):
+            if Path(path) == nested and not sample_failed:
+                sample_failed.append(True)
+                raise FileNotFoundError(
+                    errno.ENOENT, "sampling lstat refused")
+            return real_lstat(path, *args, **kwargs)
+
+        def open_failing(path, flags, mode=0o777, *, dir_fd=None):
+            if (flags & os.O_DIRECTORY) and Path(path) == nested:
+                open_attempts.append(True)
+                raise FileNotFoundError(
+                    errno.ENOENT, "holding open refused")
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        def runner(path):
+            sources = capture_inputs(path)
+            extra_dir = Path(path) / "nested"
+            extra_dir.mkdir()
+            (extra_dir / "extra.txt").write_bytes(b"nested-bytes")
+            return sources
+
+        with mock.patch.object(os, "lstat", lstat_failing_sample), \
+                mock.patch.object(os, "open", open_failing):
+            with self.assertRaises(OSError) as caught:
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(sample_failed, "sampling failure not exercised")
+        self.assertFalse(
+            open_attempts,
+            "holding open attempted on an unsampled creation")
+        chain = []
+        seen = set()
+        error = caught.exception
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            chain.append(str(error))
+            error = error.__cause__ or error.__context__
+        self.assertTrue(
+            any("could not be sampled after creation" in entry
+                for entry in chain),
+            "sampling failure masked by the open failure: "
+            f"{chain}")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
 
     def test_quarantine_root_recreation_named_in_error(self):
         # Round 26 (Sol r25 defect 1, caller arm): an
@@ -13471,9 +14112,16 @@ class DocumentTieInTest(unittest.TestCase):
                        "post-completion withdrawal",
                        "Removal consumes\nownership",
                        "recreated at the\njust-removed path",
-                       "nonrecursive unlink",
-                       "directory\nsubstituted for the verified file",
-                       "preserved with its subtree",
+                       "identity-bound\nthrough removal staging",
+                       "renamed — atomically, without replacing",
+                       "attempt-owned staging directory",
+                       "re-verified there against its",
+                       "unlinked only on a match",
+                       "preserved in\nstaging with its staging location named",
+                       "cooperating writers never mutate",
+                       "directory substituted for the verified",
+                       "sample the created directory likewise fails",
+                       "names the sampling failure",
                        "byte-identical rebuild leaves"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)

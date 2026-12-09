@@ -217,7 +217,11 @@ directory is held only after the directory opened
 for holding is verified to be the directory sampled
 immediately after its exclusive creation; a
 replacement in between is foreign, never held or
-recorded, and fails the copy closed. Parent-directory
+recorded, and fails the copy closed. A failure to
+sample the created directory likewise fails the
+copy closed before any holding open is attempted,
+and the reported error names the sampling failure
+itself rather than a later operation's error. Parent-directory
 records refresh only through the held parent
 descriptor while the path still names the held
 inode, so a replaced parent is never recorded as
@@ -255,17 +259,36 @@ just-removed path is named in the report rather
 than skipped as owned, and a failure to remove the
 emptied quarantine root likewise names whatever
 entries remain instead of surfacing as a bare
-not-empty error. A verified file is removed by a
-nonrecursive unlink — through the held parent
-directory descriptor when the parent is held —
-never by a pathname dispatch that re-checks the
-entry type after verification, so a directory
-substituted for the verified file fails the unlink
-closed and is preserved with its subtree instead
-of being recursively deleted on the strength of
-the earlier verification; a genuine deletion
-failure still propagates, restoring the tree
-before the original error is reported. The copy itself fails closed when a fill
+not-empty error. File removal is identity-bound
+through removal staging, because an unlink by name
+after verification would delete a different
+regular file substituted in between. A verified
+file is renamed — atomically, without replacing
+any existing name — from its held parent directory
+into an attempt-owned staging directory beside the
+quarantine tree, re-verified there against its
+recorded identity (device, inode, link count,
+size, modification time) and content digest, and
+unlinked only on a match. The staging directory
+is claimed exclusively with restrictive
+permissions, held by descriptor, and written only
+by this cleanup; cooperating writers never mutate
+its entries, so the staged verify-to-unlink window
+is closed within the cooperating-writer model (a
+same-uid writer that ignores staging ownership is
+outside that model, exactly like a writer that
+substitutes confirmed evidence after a successful
+§5 confirmation). A mismatch in staging —
+including a directory substituted for the verified
+file, which the rename moves whole instead of
+recursively deleting it on the strength of the
+earlier verification — is renamed back without
+replacing any existing name and preserved; an
+entry whose restore is blocked is preserved in
+staging with its staging location named in the
+report, never deleted. A genuine deletion failure
+still propagates, restoring the entry and then the
+tree before the original error is reported. The copy itself fails closed when a fill
 or the post-copy sweep observes such a replacement,
 so a foreign file renamed over a placeholder is
 neither overwritten by the copy nor deleted by the
