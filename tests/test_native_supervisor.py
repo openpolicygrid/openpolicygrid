@@ -74,9 +74,15 @@ class FakeWorld:
     # Gated-run fakes ---------------------------------------------------------
 
     def make_runner(self, *, ticks=4, foreign_tick=False, restore=True,
-                    failure=None, use_guard=True, clock=None, clock_advance=0.0,
-                    hold_event=None):
+                    failure=None, use_guard=True, guard_limit=None, clock=None,
+                    clock_advance=0.0, hold_event=None):
         original = dict(self.settings)
+        observed = [0]
+
+        def observe(guard):
+            if use_guard and (guard_limit is None or observed[0] < guard_limit):
+                guard.observe(self.frame, self.snapshot_frame)
+                observed[0] += 1
 
         def run_episode(guard):
             with self._lock:
@@ -90,14 +96,14 @@ class FakeWorld:
                 # and restores settings on close.
                 self.settings = {**original, "synchronous_mode": True,
                                  "fixed_delta_seconds": 0.05}
-                self._tick(guard, use_guard)
+                self._tick(observe, guard)
                 priming = self.frame
                 executed = []
                 for index in range(ticks):
                     if foreign_tick and index == 1:
                         self.frame += 1  # a foreign ticker advances the world
                         self.snapshot_frame = self.frame
-                    self._tick(guard, use_guard)
+                    self._tick(observe, guard)
                     executed.append(index)
                 if failure is not None:
                     raise failure
@@ -113,11 +119,10 @@ class FakeWorld:
 
         return run_episode
 
-    def _tick(self, guard, use_guard):
+    def _tick(self, observe, guard):
         self.frame += 1
         self.snapshot_frame = self.frame
-        if use_guard:
-            guard.observe(self.frame, self.snapshot_frame)
+        observe(guard)
 
 
 class NativeSupervisorTest(unittest.TestCase):
@@ -125,6 +130,9 @@ class NativeSupervisorTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.lock_path = os.path.join(self.tmp.name, "native.lock")
+        self.state_path = self.lock_path + ".state.json"
+        self.init_marker_path = self.state_path + ".init.json"
+        self.quarantine_marker_path = self.state_path + ".quarantine.json"
         self.world = FakeWorld()
         self.clock = FakeClock()
 
@@ -142,8 +150,9 @@ class NativeSupervisorTest(unittest.TestCase):
     def clean_run(self, supervisor=None, **runner_kwargs):
         supervisor = self.supervisor() if supervisor is None else supervisor
         with supervisor.acquire_lease() as lease:
-            return lease.run(self.world.make_runner(**runner_kwargs),
-                             timeout_seconds=30)
+            return lease.run(
+                self.world.make_runner(**runner_kwargs), timeout_seconds=30,
+                expected_ticks=runner_kwargs.get("ticks", 4) + 1)
 
     # -- happy path -----------------------------------------------------------
 
@@ -170,9 +179,9 @@ class NativeSupervisorTest(unittest.TestCase):
     def test_lease_runs_exactly_once(self):
         supervisor = self.supervisor()
         with supervisor.acquire_lease() as lease:
-            lease.run(self.world.make_runner(), timeout_seconds=30)
+            lease.run(self.world.make_runner(), timeout_seconds=30, expected_ticks=5)
             with self.assertRaises(SupervisorError):
-                lease.run(self.world.make_runner(), timeout_seconds=30)
+                lease.run(self.world.make_runner(), timeout_seconds=30, expected_ticks=5)
         self.assertEqual(self.world.runner_calls, 1)
 
     # -- contention -------------------------------------------------------------
@@ -191,7 +200,7 @@ class NativeSupervisorTest(unittest.TestCase):
                     # claim, so the denial happens under contention.
                     outcomes[name] = lease.run(
                         self.world.make_runner(hold_event=loser_attempted),
-                        timeout_seconds=30)
+                        timeout_seconds=30, expected_ticks=5)
             except (LeaseUnavailable, QuarantinedError) as exc:
                 outcomes[name] = exc
                 loser_attempted.set()
@@ -216,7 +225,7 @@ class NativeSupervisorTest(unittest.TestCase):
         with self.assertRaises(LeaseUnavailable):
             second.acquire_lease()
         # The first holder still completes its run undisturbed.
-        result = lease.run(self.world.make_runner(), timeout_seconds=30)
+        result = lease.run(self.world.make_runner(), timeout_seconds=30, expected_ticks=5)
         self.assertEqual(result["cleanup_status"], "complete")
         self.assertEqual(first.status()["state"], "idle")
         # Only after verified release may the rival proceed.
@@ -256,7 +265,7 @@ class NativeSupervisorTest(unittest.TestCase):
         lease = supervisor.acquire_lease()
         self.world.handles = {**self.world.handles, "world": "world-2"}
         with self.assertRaises(LeaseRefused):
-            lease.run(self.world.make_runner(), timeout_seconds=30)
+            lease.run(self.world.make_runner(), timeout_seconds=30, expected_ticks=5)
         self.assertEqual(supervisor.status()["state"], "idle")
         self.assertEqual(self.world.runner_calls, 0)
 
@@ -267,7 +276,7 @@ class NativeSupervisorTest(unittest.TestCase):
         with supervisor.acquire_lease() as lease:
             with self.assertRaises(ForeignFrameError):
                 lease.run(self.world.make_runner(foreign_tick=True),
-                          timeout_seconds=30)
+                          timeout_seconds=30, expected_ticks=5)
         self.assertEqual(supervisor.status()["state"], "quarantined")
         with self.assertRaises(QuarantinedError):
             supervisor.acquire_lease()
@@ -278,18 +287,68 @@ class NativeSupervisorTest(unittest.TestCase):
         with supervisor.acquire_lease() as lease:
             with self.assertRaises(VerificationError):
                 lease.run(self.world.make_runner(foreign_tick=True, use_guard=False),
-                          timeout_seconds=30)
+                          timeout_seconds=30, expected_ticks=5)
         self.assertEqual(supervisor.status()["state"], "quarantined")
 
     def test_frame_guard_rejects_mismatch_and_non_unit_steps(self):
         guard = FrameGuard(10)
         self.assertEqual(guard.observe(11, 11), 11)
+        self.assertEqual(guard.observations, 1)
         with self.assertRaises(ForeignFrameError):
             guard.observe(12, 13)
         with self.assertRaises(ForeignFrameError):
             guard.observe(13, 13)
         with self.assertRaises(ForeignFrameError):
             guard.observe(11, 11)
+        self.assertEqual(guard.observations, 1)  # failures do not count
+
+    def test_untouched_guard_quarantines(self):
+        # A runner that never calls the guard cannot certify per-tick
+        # continuity from its own result, even with a clean advance.
+        supervisor = self.supervisor()
+        with supervisor.acquire_lease() as lease:
+            with self.assertRaises(VerificationError):
+                lease.run(self.world.make_runner(use_guard=False),
+                          timeout_seconds=30, expected_ticks=5)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease()
+
+    def test_guard_observations_fewer_than_ticks_quarantines(self):
+        supervisor = self.supervisor()
+        with supervisor.acquire_lease() as lease:
+            with self.assertRaises(VerificationError):
+                lease.run(self.world.make_runner(guard_limit=2),
+                          timeout_seconds=30, expected_ticks=5)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+
+    def test_expected_tick_count_mismatch_quarantines(self):
+        supervisor = self.supervisor()
+        with supervisor.acquire_lease() as lease:
+            with self.assertRaises(VerificationError):
+                lease.run(self.world.make_runner(),
+                          timeout_seconds=30, expected_ticks=4)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+
+    def test_expected_advance_mismatch_quarantines(self):
+        supervisor = self.supervisor()
+        with supervisor.acquire_lease() as lease:
+            with self.assertRaises(VerificationError):
+                lease.run(self.world.make_runner(), timeout_seconds=30,
+                          expected_ticks=5, expected_frame_advance=6)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+
+    def test_missing_expected_ticks_refused_before_mutation(self):
+        supervisor = self.supervisor()
+        with supervisor.acquire_lease() as lease:
+            with self.assertRaises(TypeError):
+                lease.run(self.world.make_runner(), timeout_seconds=30)
+            with self.assertRaises(ValueError):
+                lease.run(self.world.make_runner(), timeout_seconds=30,
+                          expected_ticks=-1)
+        self.assertEqual(self.world.runner_calls, 0)
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.clean_run(supervisor)
 
     # -- timeout and teardown ------------------------------------------------------
 
@@ -298,7 +357,7 @@ class NativeSupervisorTest(unittest.TestCase):
         with supervisor.acquire_lease() as lease:
             with self.assertRaises(TimeoutError):
                 lease.run(self.world.make_runner(failure=TimeoutError("rpc deadline")),
-                          timeout_seconds=30)
+                          timeout_seconds=30, expected_ticks=5)
         self.assertEqual(supervisor.status()["state"], "quarantined")
         with self.assertRaises(QuarantinedError):
             supervisor.acquire_lease()
@@ -309,14 +368,14 @@ class NativeSupervisorTest(unittest.TestCase):
         with supervisor.acquire_lease() as lease:
             with self.assertRaises(TimeoutError):
                 lease.run(self.world.make_runner(clock=self.clock, clock_advance=60),
-                          timeout_seconds=30)
+                          timeout_seconds=30, expected_ticks=5)
         self.assertEqual(supervisor.status()["state"], "quarantined")
 
     def test_uncertain_teardown_quarantines(self):
         supervisor = self.supervisor()
         with supervisor.acquire_lease() as lease:
             with self.assertRaises(VerificationError):
-                lease.run(self.world.make_runner(restore=False), timeout_seconds=30)
+                lease.run(self.world.make_runner(restore=False), timeout_seconds=30, expected_ticks=5)
         self.assertEqual(supervisor.status()["state"], "quarantined")
         with self.assertRaises(QuarantinedError):
             supervisor.acquire_lease()
@@ -327,7 +386,7 @@ class NativeSupervisorTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lease.run(
                     self.world.make_runner(failure=RuntimeError("episode refused")),
-                    timeout_seconds=30, expected_frame_advance=5)
+                    timeout_seconds=30, expected_ticks=5, expected_frame_advance=5)
         # Cleanup was verified against the snapshot, so the world is reusable.
         self.assertEqual(supervisor.status()["state"], "idle")
         self.clean_run(supervisor)
@@ -339,7 +398,7 @@ class NativeSupervisorTest(unittest.TestCase):
                 lease.run(
                     self.world.make_runner(failure=RuntimeError("cleanup unknown"),
                                            restore=False),
-                    timeout_seconds=30, expected_frame_advance=5)
+                    timeout_seconds=30, expected_ticks=5, expected_frame_advance=5)
         self.assertEqual(supervisor.status()["state"], "quarantined")
 
     # -- quarantine recovery ----------------------------------------------------------
@@ -349,7 +408,7 @@ class NativeSupervisorTest(unittest.TestCase):
         with supervisor.acquire_lease() as lease:
             with self.assertRaises(TimeoutError):
                 lease.run(self.world.make_runner(failure=TimeoutError("deadline")),
-                          timeout_seconds=30)
+                          timeout_seconds=30, expected_ticks=5)
         with self.assertRaises(ValueError):
             supervisor.operator_reset("  ")
         status = supervisor.operator_reset("world reinspected; settings restored by hand")
@@ -360,7 +419,7 @@ class NativeSupervisorTest(unittest.TestCase):
         supervisor = self.supervisor()
         with supervisor.acquire_lease() as lease:
             with self.assertRaises(VerificationError):
-                lease.run(self.world.make_runner(restore=False), timeout_seconds=30)
+                lease.run(self.world.make_runner(restore=False), timeout_seconds=30, expected_ticks=5)
         # Operator restores settings but a foreign client is still attached:
         # reset must refuse rather than destroy or ignore it.
         self.world.settings = {**self.world.settings, "synchronous_mode": False,
@@ -402,13 +461,119 @@ class NativeSupervisorTest(unittest.TestCase):
         with first.acquire_lease() as lease:
             with self.assertRaises(TimeoutError):
                 lease.run(self.world.make_runner(failure=TimeoutError("deadline")),
-                          timeout_seconds=30)
+                          timeout_seconds=30, expected_ticks=5)
         second = self.supervisor()
         self.assertEqual(second.status()["state"], "quarantined")
         with self.assertRaises(QuarantinedError):
             second.acquire_lease()
         second.operator_reset("reinspected by operator")
         self.clean_run(second)
+
+    # -- durable markers: deletion cannot clear quarantine ---------------------
+
+    def _quarantine(self, supervisor):
+        with supervisor.acquire_lease() as lease:
+            with self.assertRaises(TimeoutError):
+                lease.run(self.world.make_runner(failure=TimeoutError("deadline")),
+                          timeout_seconds=30, expected_ticks=5)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        self.assertTrue(os.path.exists(self.quarantine_marker_path))
+
+    def test_fresh_directory_initializes_with_markers_first(self):
+        supervisor = self.supervisor()
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.assertTrue(os.path.exists(self.init_marker_path))
+        self.assertTrue(os.path.exists(self.state_path))
+        self.assertFalse(os.path.exists(self.quarantine_marker_path))
+        self.clean_run(supervisor)
+
+    def test_deleted_state_file_after_quarantine_still_denies_claims(self):
+        self._quarantine(self.supervisor())
+        os.unlink(self.state_path)
+        supervisor = self.supervisor()
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease()
+        # Only operator reset clears the durable evidence.
+        supervisor.operator_reset("reinspected after state file loss")
+        self.assertFalse(os.path.exists(self.quarantine_marker_path))
+        self.clean_run(supervisor)
+
+    def test_deleted_state_and_marker_after_quarantine_still_denies(self):
+        self._quarantine(self.supervisor())
+        os.unlink(self.state_path)
+        os.unlink(self.quarantine_marker_path)
+        # The init marker remains: missing state after initialization
+        # fails closed instead of reading as a fresh idle world.
+        supervisor = self.supervisor()
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease()
+        supervisor.operator_reset("reinspected; explicit re-initialization")
+        self.clean_run(supervisor)
+
+    def test_deleted_state_file_after_clean_idle_quarantines(self):
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        self.assertEqual(supervisor.status()["state"], "idle")
+        os.unlink(self.state_path)
+        restarted = self.supervisor()
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease()
+        restarted.operator_reset("state file lost; world reinspected")
+        self.clean_run(restarted)
+
+    def test_deleted_quarantine_marker_alone_does_not_clear_quarantine(self):
+        self._quarantine(self.supervisor())
+        os.unlink(self.quarantine_marker_path)
+        supervisor = self.supervisor()
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease()
+
+    def test_corrupt_quarantine_marker_fails_closed(self):
+        self._quarantine(self.supervisor())
+        with open(self.quarantine_marker_path, "w", encoding="utf-8") as stream:
+            stream.write("{corrupt")
+        supervisor = self.supervisor()
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease()
+        supervisor.operator_reset("marker corrupt; world reinspected")
+        self.clean_run(supervisor)
+
+    def test_corrupt_init_marker_fails_closed(self):
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        with open(self.init_marker_path, "w", encoding="utf-8") as stream:
+            stream.write("{corrupt")
+        restarted = self.supervisor()
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease()
+
+    def test_state_file_without_init_marker_fails_closed(self):
+        with open(self.state_path, "w", encoding="utf-8") as stream:
+            json.dump({"schema": "opg.native-supervisor-state.v1",
+                       "state": "idle", "detail": "planted"}, stream)
+        supervisor = self.supervisor()
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease()
+        supervisor.operator_reset("planted state rejected; reinspected")
+        self.assertTrue(os.path.exists(self.init_marker_path))
+        self.clean_run(supervisor)
+
+    def test_replaced_idle_state_cannot_clear_quarantine(self):
+        self._quarantine(self.supervisor())
+        with open(self.state_path, "w", encoding="utf-8") as stream:
+            json.dump({"schema": "opg.native-supervisor-state.v1",
+                       "state": "idle", "detail": "forged"}, stream)
+        supervisor = self.supervisor()
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease()
 
 
 if __name__ == "__main__":

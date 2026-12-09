@@ -16,14 +16,21 @@ Ownership model, stated plainly:
   dedicated world under operator control: no TrafficManager or
   ScenarioRunner auto-ticker, no unowned clients, settings compatible with
   the fixed 0.05 s step, and a consistent tick/snapshot frame pair.
-- The supervisor snapshots settings and handle fingerprints before the run
-  and re-verifies them afterwards. A run is only "cleaned" when cleanup is
-  verified (settings restored, handles unchanged, frame advance exact);
-  a hard timeout or any verification failure quarantines the world.
-- Quarantine is persisted. A supervisor that starts and finds a previous
-  lease interrupted mid-flight (leased/running/cleaned) quarantines the
-  world instead of assuming it was restored. Lease reuse after quarantine
-  requires an explicit operator reset backed by fresh inspections.
+- The supervisor snapshots the clock-related settings subset and handle
+  fingerprints before the run and re-verifies them afterwards. A run is
+  only "cleaned" when cleanup is verified (snapshotted settings subset
+  restored, handles unchanged, frame advance exact); settings outside
+  the snapshotted subset are not verified by the supervisor. A hard
+  timeout or any verification failure quarantines the world.
+- Quarantine is persisted durably, separately from the mutable state
+  file: an initialization marker and a quarantine marker live beside the
+  state file and are fsynced with state transitions. Deleting the state
+  file after initialization — or after quarantine — fails closed into
+  quarantine; it never returns the world to idle. Quarantine evidence is
+  cleared only by an explicit operator reset backed by fresh
+  inspections. A supervisor that starts and finds a previous lease
+  interrupted mid-flight (leased/running/cleaned) likewise quarantines
+  the world instead of assuming it was restored.
 - The supervisor never retries a failed run automatically, never steals a
   live lock, and never destroys foreign actors. Refusal and quarantine are
   the only responses to foreign ownership.
@@ -49,6 +56,8 @@ except ImportError:  # pragma: no cover - native hosts are POSIX (T02)
     fcntl = None
 
 SCHEMA = "opg.native-supervisor-state.v1"
+INIT_SCHEMA = "opg.native-supervisor-init.v1"
+QUARANTINE_SCHEMA = "opg.native-supervisor-quarantine.v1"
 FIXED_DELTA_SECONDS = 0.05
 STATES = ("idle", "leased", "running", "cleaned", "quarantined")
 _INTERRUPTED_STATES = ("leased", "running", "cleaned")
@@ -182,21 +191,31 @@ def _foreign_tick_owners(raw):
 
 
 class FrameGuard:
-    """Per-tick frame continuity checker the runner may call each tick.
+    """Per-tick frame continuity checker the runner must call each tick.
 
     Seeded with the frame observed at lease time. Each observation must be
     exactly one frame later than the previous and must agree with the tick
     snapshot frame; anything else means another ticker advanced the world.
+    The supervisor requires one successful observation per declared native
+    tick: a guard that was never called, or called fewer times than the
+    declared tick count, proves nothing and quarantines the world.
     """
 
     def __init__(self, initial_frame):
         if type(initial_frame) is not int or initial_frame < 0:
             raise ValueError("initial frame must be a nonnegative integer")
+        self._initial_frame = initial_frame
         self._last_frame = initial_frame
+        self._observations = 0
 
     @property
     def last_frame(self):
         return self._last_frame
+
+    @property
+    def observations(self):
+        """Successful per-tick observations recorded so far."""
+        return self._observations
 
     def observe(self, tick_frame, snapshot_frame):
         tick_frame, snapshot_frame = _normalize_frame_pair((tick_frame, snapshot_frame))
@@ -207,6 +226,7 @@ class FrameGuard:
             raise ForeignFrameError(
                 f"non-unit frame increment: {self._last_frame} -> {tick_frame}")
         self._last_frame = tick_frame
+        self._observations += 1
         return tick_frame
 
 
@@ -268,7 +288,10 @@ class NativeSupervisor:
     - ``inspect_tick_owners()`` -> iterable of ``{"kind": str, "owned":
       bool}`` descriptors for every tick-capable owner the operator can
       detect (clients, TrafficManager, ScenarioRunner). Any auto-ticker or
-      unowned entry refuses the lease.
+      unowned entry refuses the lease. The callback reports what the
+      operator's wiring detects; no real CARLA enumeration exists yet
+      (T24 host work), so owner-absence is unproven until that wiring is
+      qualified on a host. Native execution stays blocked meanwhile.
     - ``inspect_settings()`` -> settings mapping or ``SettingsSnapshot``.
     - ``inspect_frame()`` -> ``(frame, snapshot_frame)`` pair.
 
@@ -287,15 +310,23 @@ class NativeSupervisor:
             if not callable(callback):
                 raise TypeError(f"{name} must be callable")
         self._lock = _HostLock(lock_path)
+        self._lock_path = Path(lock_path)
         self._state_path = (Path(state_path) if state_path is not None
                             else Path(str(lock_path) + ".state.json"))
+        # Durable evidence lives beside the mutable state file. The init
+        # marker records that this world was initialized; the quarantine
+        # marker records quarantine independently of the state file, so
+        # deleting the state file can never clear either fact.
+        self._init_marker_path = Path(str(self._state_path) + ".init.json")
+        self._quarantine_marker_path = Path(
+            str(self._state_path) + ".quarantine.json")
         self._inspect_handles = inspect_handles
         self._inspect_tick_owners = inspect_tick_owners
         self._inspect_settings = inspect_settings
         self._inspect_frame = inspect_frame
         self._clock = clock
         self._mutex = threading.RLock()
-        self._state, self._detail = self._load_state()
+        self._state, self._detail = self._initialize_or_load()
         if self._state in _INTERRUPTED_STATES:
             # Distinguish a live rival mid-lease from a holder that died or
             # was hard-killed: only quarantine when the host lock is free.
@@ -311,41 +342,112 @@ class NativeSupervisor:
                 self._lock.release()
 
     # -- state persistence -------------------------------------------------
+    #
+    # Three files carry the durable record, all on host-local disk:
+    # the init marker (written first, at initialization), the quarantine
+    # marker (written whenever the world enters quarantine, cleared only
+    # by operator reset), and the mutable state file. The lock file's
+    # holder record is a fourth piece of prior-use evidence. A missing
+    # state file therefore never reads as "idle": after initialization it
+    # fails closed into quarantine, and re-initialization requires an
+    # operator reset. Only a directory with no evidence at all — no
+    # markers, no state file, no lock record — is fresh, and it becomes
+    # idle only through explicit initialization that writes the markers
+    # first.
+
+    def _evidence_present(self, *, include_lock_record=True):
+        if self._init_marker_path.exists() or self._quarantine_marker_path.exists() \
+                or self._state_path.exists():
+            return True
+        if not include_lock_record:
+            return False
+        try:
+            return self._lock_path.stat().st_size > 0
+        except OSError:
+            return False
+
+    def _initialize_or_load(self):
+        if self._evidence_present():
+            return self._load_state()
+        # Fresh directory: initialize explicitly under the host lock so a
+        # simultaneous fresh contender cannot interleave marker writes.
+        try:
+            self._lock.acquire()
+        except SupervisorError:
+            # A rival is initializing or holding a lease; report the
+            # persisted truth (fail-closed until initialization lands).
+            return self._load_state()
+        try:
+            # Under our own lock the holder record we just wrote is not
+            # prior-use evidence; only markers/state count here.
+            if self._evidence_present(include_lock_record=False):
+                return self._load_state()
+            self._state = "idle"
+            self._detail = "initialized; no prior lease recorded"
+            self._persist_state()
+            return self._state, self._detail
+        finally:
+            self._lock.release()
+
+    @staticmethod
+    def _read_marker(path, schema, field):
+        """Return ("absent"|"ok"|"corrupt", value) for a marker file."""
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return "absent", None
+        except (OSError, ValueError):
+            return "corrupt", None
+        if not isinstance(raw, dict) or raw.get("schema") != schema:
+            return "corrupt", None
+        value = raw.get(field)
+        if field == "initialized" and value is not True:
+            return "corrupt", None
+        if field == "detail" and type(value) is not str:
+            return "corrupt", None
+        return "ok", value
 
     def _load_state(self):
+        init_status, _ = self._read_marker(
+            self._init_marker_path, INIT_SCHEMA, "initialized")
+        quarantine_status, quarantine_detail = self._read_marker(
+            self._quarantine_marker_path, QUARANTINE_SCHEMA, "detail")
+        if quarantine_status == "corrupt":
+            return "quarantined", "quarantine marker corrupt; failing closed"
+        if init_status == "corrupt":
+            return "quarantined", "initialization marker corrupt; failing closed"
         try:
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return "idle", "no prior lease recorded"
+            if quarantine_status == "ok":
+                return "quarantined", quarantine_detail or \
+                    "quarantined; state file missing"
+            if init_status == "ok":
+                return "quarantined", \
+                    "state file missing after initialization; failing closed"
+            return "quarantined", \
+                "supervisor state not initialized; failing closed"
         except (OSError, ValueError):
             return "quarantined", "supervisor state unreadable; failing closed"
         if not isinstance(raw, dict) or raw.get("schema") != SCHEMA \
                 or raw.get("state") not in STATES:
             return "quarantined", "supervisor state malformed; failing closed"
+        if quarantine_status == "ok":
+            # The marker outranks the mutable state file: editing or
+            # replacing the state file cannot clear quarantine.
+            return "quarantined", quarantine_detail or \
+                "quarantined (durable marker)"
+        if init_status != "ok":
+            # A state file that initialization never wrote is not trusted.
+            return "quarantined", \
+                "state file present without initialization marker; failing closed"
         detail = raw.get("detail")
         return raw["state"], detail if type(detail) is str else ""
 
-    def _persist_state(self):
-        payload = json.dumps(
-            {"schema": SCHEMA, "state": self._state, "detail": self._detail,
-             "pid": os.getpid()}, sort_keys=True).encode("ascii")
-        fd, tmp = tempfile.mkstemp(prefix=self._state_path.name + ".tmp",
-                                   dir=self._state_path.parent)
+    @staticmethod
+    def _fsync_dir(parent):
         try:
-            os.write(fd, payload)
-            os.fsync(fd)
-            os.close(fd)
-            fd = None
-            os.replace(tmp, self._state_path)
-        finally:
-            if fd is not None:
-                os.close(fd)
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-        try:
-            dir_fd = os.open(self._state_path.parent, os.O_RDONLY)
+            dir_fd = os.open(parent, os.O_RDONLY)
             try:
                 os.fsync(dir_fd)
             finally:
@@ -353,10 +455,56 @@ class NativeSupervisor:
         except OSError:
             pass
 
-    def _transition(self, state, detail):
+    @classmethod
+    def _write_json_atomic(cls, path, payload_dict):
+        payload = json.dumps(payload_dict, sort_keys=True).encode("ascii")
+        fd, tmp = tempfile.mkstemp(prefix=path.name + ".tmp", dir=path.parent)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+            os.close(fd)
+            fd = None
+            os.replace(tmp, path)
+        finally:
+            if fd is not None:
+                os.close(fd)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        cls._fsync_dir(path.parent)
+
+    def _persist_state(self, *, clear_quarantine=False):
+        # Markers first: a crash between writes must leave the more
+        # restrictive record behind, never a clean slate.
+        if not self._init_marker_path.exists():
+            self._write_json_atomic(
+                self._init_marker_path,
+                {"schema": INIT_SCHEMA, "initialized": True,
+                 "pid": os.getpid()})
+        if self._state == "quarantined":
+            self._write_json_atomic(
+                self._quarantine_marker_path,
+                {"schema": QUARANTINE_SCHEMA, "detail": self._detail,
+                 "pid": os.getpid()})
+        self._write_json_atomic(
+            self._state_path,
+            {"schema": SCHEMA, "state": self._state, "detail": self._detail,
+             "pid": os.getpid()})
+        if clear_quarantine:
+            # Only operator reset may clear quarantine evidence, and only
+            # after fresh inspections pass. Clearing after the state write
+            # keeps every crash interleaving fail-closed.
+            try:
+                os.unlink(self._quarantine_marker_path)
+            except FileNotFoundError:
+                pass
+            self._fsync_dir(self._state_path.parent)
+
+    def _transition(self, state, detail, *, clear_quarantine=False):
         self._state = state
         self._detail = detail
-        self._persist_state()
+        self._persist_state(clear_quarantine=clear_quarantine)
 
     def status(self):
         with self._mutex:
@@ -418,6 +566,9 @@ class NativeSupervisor:
                 state, detail = self._load_state()
                 if state == "quarantined":
                     self._state, self._detail = state, detail
+                    # Make the quarantine durable even when it was derived
+                    # from missing/corrupt evidence rather than recorded.
+                    self._persist_state()
                     raise QuarantinedError(
                         "world is quarantined; operator reset with fresh "
                         f"reinspection is required ({detail})")
@@ -471,25 +622,42 @@ class NativeSupervisor:
             except BaseException:
                 self._lock.release()
                 raise
-            self._transition("idle", f"operator reset after reinspection: {note.strip()}")
+            self._transition(
+                "idle", f"operator reset after reinspection: {note.strip()}",
+                clear_quarantine=True)
             self._lock.release()
             return self.status()
 
     # -- run execution (called by Lease) --------------------------------------
 
-    def _execute(self, lease, run_episode, *, timeout_seconds, expected_frame_advance):
+    def _execute(self, lease, run_episode, *, timeout_seconds, expected_ticks,
+                 expected_frame_advance):
         with self._mutex:
             if lease._consumed:
                 raise SupervisorError("this lease has already been used")
             lease._consumed = True
             if self._state != "leased" or not self._lock.held:
                 raise SupervisorError("lease is no longer active")
-            if type(timeout_seconds) not in (int, float) \
-                    or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-                raise ValueError("timeout_seconds must be a positive finite number")
-            if expected_frame_advance is not None and (
-                    type(expected_frame_advance) is not int or expected_frame_advance < 0):
-                raise ValueError("expected_frame_advance must be a nonnegative integer or None")
+            # Lease parameters are validated before any mutation; a bad
+            # declaration refuses the run and returns the world to idle.
+            try:
+                if type(timeout_seconds) not in (int, float) \
+                        or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+                    raise ValueError("timeout_seconds must be a positive finite number")
+                if type(expected_ticks) is not int or expected_ticks < 0:
+                    raise ValueError(
+                        "expected_ticks must be a nonnegative integer: the "
+                        "native tick count (including any priming tick) the "
+                        "runner is declared to execute")
+                if expected_frame_advance is not None and (
+                        type(expected_frame_advance) is not int
+                        or expected_frame_advance < 0):
+                    raise ValueError(
+                        "expected_frame_advance must be a nonnegative integer or None")
+            except ValueError:
+                self._transition("idle", "run refused: invalid lease parameters")
+                self._lock.release()
+                raise
             # Handles must not have drifted between lease inspection and run.
             try:
                 current = self._inspect_world()
@@ -542,7 +710,8 @@ class NativeSupervisor:
                     "run timed out; a hard timeout cannot prove the world was restored")
                 self._lock.release()
                 raise failure
-            problems = self._verify_cleanup(baseline, guard, result, expected_frame_advance)
+            problems = self._verify_cleanup(
+                baseline, guard, result, expected_ticks, expected_frame_advance)
             if problems:
                 self._transition(
                     "quarantined",
@@ -560,7 +729,8 @@ class NativeSupervisor:
                 raise failure
             return result
 
-    def _verify_cleanup(self, baseline, guard, result, expected_frame_advance):
+    def _verify_cleanup(self, baseline, guard, result, expected_ticks,
+                        expected_frame_advance):
         problems = []
         try:
             after = self._inspect_world()
@@ -572,7 +742,9 @@ class NativeSupervisor:
         if after["handles"] != baseline["handles"]:
             problems.append("inspected handles changed during run")
         if not _settings_equal(after["settings"], baseline["settings"]):
-            problems.append("world settings were not restored to the pre-run snapshot")
+            problems.append(
+                "snapshotted clock-related settings subset was not restored "
+                "to the pre-run snapshot")
         if after["frame"] != after["snapshot_frame"]:
             problems.append(
                 f"tick/snapshot frame mismatch after run: "
@@ -580,17 +752,25 @@ class NativeSupervisor:
         advance = after["frame"] - baseline["frame"]
         if advance < 0:
             problems.append("world frame moved backwards during run")
-        expected = expected_frame_advance
-        if expected is None and isinstance(result, dict):
-            priming = result.get("priming_native_frame")
-            ticks = result.get("ticks")
-            if type(priming) is int and isinstance(ticks, list):
-                expected = (priming - baseline["frame"]) + len(ticks)
-        if expected is not None and advance != expected:
+        # The expected count comes from the lease declaration, never from
+        # the runner's own result: runner-supplied evidence cannot certify
+        # itself. Each declared native tick must advance the frame by one
+        # and must have been observed by the guard.
+        expected = expected_ticks if expected_frame_advance is None \
+            else expected_frame_advance
+        if advance != expected:
             problems.append(
                 f"frame advance {advance} does not match expected {expected}; "
                 "a foreign tick may have advanced the world")
-        if guard.last_frame != baseline["frame"] and guard.last_frame != after["frame"]:
+        if guard.observations == 0 and expected_ticks > 0:
+            problems.append(
+                "frame guard recorded no observations; per-tick frame "
+                "continuity is unproven")
+        elif guard.observations != expected_ticks:
+            problems.append(
+                f"frame guard observations {guard.observations} do not match "
+                f"declared native ticks {expected_ticks}")
+        if guard.last_frame != after["frame"]:
             problems.append("per-tick frame guard disagrees with post-run frame")
         return problems
 
@@ -622,11 +802,20 @@ class Lease:
     def settings_snapshot(self):
         return self._inspection["settings"]
 
-    def run(self, run_episode, *, timeout_seconds, expected_frame_advance=None):
+    def run(self, run_episode, *, timeout_seconds, expected_ticks,
+            expected_frame_advance=None):
         """Execute ``run_episode(guard)`` once under this lease.
 
-        The callable receives a ``FrameGuard`` it may call per tick to
-        detect foreign frame increments immediately. It must perform the
+        ``expected_ticks`` is the caller's independent declaration of how
+        many native ticks the run will execute, including any priming
+        tick. The callable receives a ``FrameGuard`` it must call once
+        per native tick; the supervisor requires the guard's observation
+        count to equal ``expected_ticks`` and the total frame advance to
+        match it (or ``expected_frame_advance`` when given). A runner
+        that never calls the guard, calls it fewer times than the
+        declared ticks, or advances the frame by a different count
+        quarantines the world: per-tick continuity cannot be certified
+        from the runner's result alone. The callable must perform the
         existing gated run and return its result mapping. The supervisor
         never retries: any failure propagates after the world is either
         verified cleaned (back to idle) or quarantined.
@@ -635,6 +824,7 @@ class Lease:
             raise TypeError("run_episode must be callable")
         return self._supervisor._execute(
             self, run_episode, timeout_seconds=timeout_seconds,
+            expected_ticks=expected_ticks,
             expected_frame_advance=expected_frame_advance)
 
     def release(self):

@@ -29,26 +29,45 @@ Ownership is established by inspection, not by assertion:
 - Read-only inspections, injected as callables so fakes can drive the
   logic, must then show a dedicated world under operator control:
   - no TrafficManager or ScenarioRunner auto-ticker and no unowned
-    clients among the detected tick owners;
+    clients among the tick owners the inspection callback reports;
   - a consistent tick/snapshot frame pair;
   - substepping compatible with the fixed 0.05 s step (when substepping
     is enabled: `0 < max_substep_delta_time <= 0.05` and
     `max_substep_delta_time * max_substeps >= 0.05`).
-- The supervisor snapshots the settings subset (synchronous mode, fixed
-  delta, substepping fields) and the client/world/map handle
-  fingerprints. Immediately before the run it re-inspects and requires
-  the same handles and settings; drift between lease and run refuses the
-  run before mutation.
+
+  **Owner-absence is unproven until host inspection wiring exists.** The
+  tick-owner inspection is a callback that reports what operator wiring
+  detects; this card contains no real CARLA enumeration of clients,
+  TrafficManager instances, or ScenarioRunner instances. An empty
+  report therefore means "nothing was reported", not "nothing exists".
+  Real enumeration is T24 host-qualification work, and native execution
+  remains blocked until it exists and is qualified on a host.
+- The supervisor snapshots the clock-related settings subset
+  (synchronous mode, fixed delta, substepping fields) and the
+  client/world/map handle fingerprints. Immediately before the run it
+  re-inspects and requires the same handles and settings subset; drift
+  between lease and run refuses the run before mutation. Settings
+  outside the snapshotted subset are **not** verified by the
+  supervisor: no claim is made that every world setting was restored,
+  only that the snapshotted clock-related subset matches its pre-run
+  values.
 - During the run, the gated engine enforces unit frame increments and
   tick/snapshot agreement per tick. The supervisor additionally hands
-  the runner a `FrameGuard` for the same checks at the lease boundary,
-  and after the run it verifies the total frame advance against the
-  episode result (`priming_native_frame` + executed ticks) or an
-  explicit expected advance.
-- After the run, cleanup is *verified*, not assumed: settings must equal
-  the pre-run snapshot, handles must be unchanged, no foreign tick
-  owners may be present, and the frame pair must be consistent with the
-  exact expected advance. Only then is the world released.
+  the runner a `FrameGuard` that the runner **must call once per native
+  tick**. The caller declares the native tick count up front
+  (`expected_ticks`, including any priming tick) as a lease parameter;
+  after the run the supervisor requires the guard's observation count
+  to equal that declared count and the total frame advance to match it
+  (or an explicit `expected_frame_advance`). The expected count never
+  comes from the runner's own result — runner-supplied evidence cannot
+  certify itself. A runner that never calls the guard, calls it fewer
+  times than the declared ticks, or advances the frame by a different
+  count quarantines the world.
+- After the run, cleanup is *verified*, not assumed: the snapshotted
+  clock-related settings subset must equal its pre-run values, handles
+  must be unchanged, no foreign tick owners may be reported, and the
+  frame pair must be consistent with the exact expected advance and a
+  complete per-tick guard record. Only then is the world released.
 
 Sole tick ownership is never inferred from a token, a lock record, or a
 port number. The runner's loopback-only contract (`127.0.0.1`, see
@@ -83,8 +102,28 @@ must be quoted narrowly:
 
 ## 3. State machine
 
-States persist in a JSON state file beside the lock (atomic replace,
-fsync), so quarantine survives process death.
+States persist beside the lock (atomic replace, fsync), so quarantine
+survives process death. Three files carry the durable record:
+
+- an **initialization marker** (`<state>.init.json`), written first when
+  a fresh directory is explicitly initialized;
+- a **quarantine marker** (`<state>.quarantine.json`), written whenever
+  the world enters quarantine and cleared only by operator reset (§4);
+- the **state file** itself (`<state>.json`).
+
+The lock file's holder record is a fourth piece of prior-use evidence.
+Deleting the state file therefore never returns the world to idle:
+after initialization a missing state file fails closed into
+quarantine, the quarantine marker outranks any state-file content, a
+corrupt marker fails closed, and a state file that initialization
+never wrote is not trusted. Re-initialization after evidence loss
+requires an operator reset. Only a directory with no evidence at all
+— no markers, no state file, no lock record — is fresh, and it becomes
+idle only through explicit initialization that writes the markers
+first. (Deleting every evidence file including the lock file is
+indistinguishable from a fresh directory; the evidence files live on
+the operator-controlled host disk beside the lock, and that residual
+is an operator-trust boundary, not a supervisor guarantee.)
 
 ```
 idle ──acquire──▶ leased ──run──▶ running ──verified cleanup──▶ cleaned ──▶ idle
@@ -110,20 +149,24 @@ Transitions to quarantine:
 - **Timeout.** The runner raises `TimeoutError`, or returns after its
   deadline. A hard process timeout cannot prove the world was restored,
   so a late result is not trusted either. No automatic retry follows.
-- **Verification failure.** Settings not restored, handles changed,
-  foreign tick owners present, tick/snapshot mismatch, or a frame
-  advance that does not match the episode (a foreign tick may have
-  advanced the world). This covers uncertain teardown: a runner failure
-  whose cleanup cannot be verified quarantines; a runner failure whose
-  cleanup *is* verified against the snapshot returns the world to idle
-  and propagates the failure.
+- **Verification failure.** Snapshotted settings subset not restored,
+  handles changed, foreign tick owners reported, tick/snapshot
+  mismatch, a frame advance that does not match the declared tick
+  count, or an incomplete per-tick guard record (guard never called,
+  or called fewer times than the declared ticks). This covers
+  uncertain teardown: a runner failure whose cleanup cannot be
+  verified quarantines; a runner failure whose cleanup *is* verified
+  against the snapshot returns the world to idle and propagates the
+  failure.
 - **Crash or hard kill.** A supervisor that starts and finds a persisted
   leased/running/cleaned state with the host lock free knows the
   previous holder died mid-lease; it quarantines the world instead of
   assuming restoration. If the lock is held, a cooperating lease is
   legitimately in progress and the newcomer is simply refused.
-- **Unreadable state.** A corrupt state file fails closed into
-  quarantine.
+- **Unreadable or missing evidence.** A corrupt state file or marker
+  fails closed into quarantine, as does a state file missing after
+  initialization or present without an initialization marker. Deleting
+  files is never a path back to idle.
 
 Pre-mutation refusals (foreign tick owners, incompatible substepping,
 frame-pair mismatch, handle or settings drift before the run) are not
@@ -142,15 +185,18 @@ path back to idle.
 
 1. Inspect the world by operator means: confirm no foreign clients,
    TrafficManager, or ScenarioRunner instances are attached; confirm
-   settings are the intended pre-run settings (restore them by hand if
-   a dead run left the synchronous clock applied); confirm the world is
-   the dedicated world the next lease will use.
+   settings are the intended pre-run settings — including settings
+   outside the supervisor's snapshotted clock-related subset, which
+   the supervisor does not verify (restore them by hand if a dead run
+   left the synchronous clock applied); confirm the world is the
+   dedicated world the next lease will use.
 2. Call `operator_reset` with a nonempty note recording the
    reinspection. The supervisor takes the host lock, re-reads persisted
-   state, and re-runs every inspection. If any foreign tick owner is
-   present, the frame pair is inconsistent, or substepping is
+   evidence, and re-runs every inspection. If any foreign tick owner is
+   reported, the frame pair is inconsistent, or substepping is
    incompatible, the reset is refused and the world stays quarantined.
 3. On success the state returns to idle with the reset note recorded,
+   the quarantine marker is cleared (the only path that clears it),
    and the next lease proceeds through the normal inspection path.
 
 Reset destroys nothing and changes no settings; it records that a human
@@ -172,16 +218,22 @@ retries the episode automatically.
 
 ## 6. Verification status
 
-Verified with fakes (`tests/test_native_supervisor.py`, 22 tests):
+Verified with fakes (`tests/test_native_supervisor.py`, 36 tests):
 simultaneous claim with exactly one winner and no concurrent episodes;
 live lock never stolen; foreign tick owners and incompatible substepping
 refused before mutation; handle drift refused; foreign frame increment
-and frame-advance mismatch quarantine; timeout and late return
-quarantine with subsequent claims denied and no retry; uncertain
-teardown quarantines; runner failure with verified cleanup returns to
-idle; operator reset re-enables leasing and refuses while foreign
-owners remain; interrupted-lease and corrupt-state startup quarantine;
-quarantine persists across supervisor instances.
+and frame-advance mismatch quarantine; untouched guard, incomplete
+guard record, and declared-tick-count mismatch quarantine; timeout and
+late return quarantine with subsequent claims denied and no retry;
+uncertain teardown quarantines; runner failure with verified cleanup
+returns to idle; operator reset re-enables leasing and refuses while
+foreign owners remain; interrupted-lease and corrupt-state startup
+quarantine; quarantine persists across supervisor instances; deleting
+the state file (after quarantine or after clean idle), deleting the
+quarantine marker, replacing the state file with a forged idle record,
+and corrupting either marker all fail closed with claims denied until
+operator reset; a fresh directory initializes with markers first and a
+state file without an initialization marker is rejected.
 
 **NOT RUN — host evidence pending.** The following require an
 owner-approved dedicated GPU host (T02) and are T24 qualification work,
