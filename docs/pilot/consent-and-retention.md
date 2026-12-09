@@ -146,7 +146,12 @@ runs, or after capture but before the session is marked completed
 copy, immediately before completion is marked), discards the
 uncommitted capture instead of completing the session: the session
 stays started and single-use, never completes, and no capture is
-bound. Discarding is a scoped abort-discard exception to §5's
+bound. Removing the attempt owner marker from the backup (below)
+is setup, not completion: the completion gate re-reads the
+evidence after the owner marker is removed, as the literal last
+step before completion is marked, so a withdrawal that becomes
+visible at or after the marker removal still discards the
+uncommitted capture instead of completing the trial. Discarding is a scoped abort-discard exception to §5's
 pending-evidence deletion ban: abort cleanup may remove only the
 in-progress capture created by the current start attempt — its
 recording tree, plus the raw backup copy that same attempt just
@@ -181,7 +186,35 @@ A partial copy inside an attempt-created destination may
 be discarded; files another writer later writes inside
 an attempt-created destination are within the operator
 trust boundary, since cooperating writers never write
-into another attempt's backup.
+into another attempt's backup. Ownership is
+identity-bound: the attempt records the created
+directory's identity (its device and inode) at creation,
+writes the owner marker through the held directory
+descriptor, and treats the destination as its own only
+while the path still names the recorded identity and the
+marker token matches — a destination substituted after
+the identity is recorded names a different inode and is
+preserved even though it could receive the attempt's
+token, and a destination that was not empty at creation
+is never the attempt's, so a substitute carrying foreign
+content is preserved whenever it was swapped in. (A
+content-free empty shell swapped inside the single
+creation-to-identity-record window is indistinguishable
+from the attempt's own empty destination; it can only
+ever contain data this attempt wrote.) Removal
+re-verifies the identity immediately before deleting and
+removes through a rename quarantine: the tree is renamed
+to an attempt-unique trash name, its identity is
+verified again, and it is deleted only on a match; on a
+mismatch the tree is renamed back and preserved, and a
+deletion failure likewise restores the canonical path
+before the failure is reported. A backup substituted
+during abort cleanup itself is therefore preserved,
+never deleted by pathname on an earlier token read. A
+crash during quarantine removal can leave the
+attempt-unique trash tree beside the canonical path; it
+is never bound as a backup and the session remains
+uncompleted.
 
 ## 4. Opaque session IDs and artifact naming
 
@@ -406,7 +439,18 @@ first-checked name is re-checked last — and a closing
 directory listing as the literal last observation, so a
 marker appearing (or a witness disappearing) during the
 final scan itself, after its own check already passed,
-still fails confirmation. Evidence
+still fails confirmation. The closing verification
+re-verifies full identity, not only presence: each scan
+compares every evidence file's entry signature and
+cross-checks each held descriptor's identity against
+its path, and the closing directory listing binds each
+evidence name to the inode number the directory reports
+for it. An evidence inode replaced at any point during
+closing — including after its own check in the reverse
+scan, while another name is being checked — changes an
+entry signature, a held-identity cross-check, or a
+listed inode number and fails confirmation, because the
+replacement inode was never synced. Evidence
 paths must be regular files by lstat: a symlink at an
 evidence path fails confirmation as pending, and the
 comparison binds the directory entry itself through its
