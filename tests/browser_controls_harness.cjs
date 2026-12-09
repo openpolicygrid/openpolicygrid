@@ -1632,6 +1632,10 @@ async function assertLatchRaces(script) {
       resolveWorld(); await pendingWorld; // pre-503 snapshot cannot recover
     } else {
       resolveWorld(); await pendingWorld;
+      // Mid-sequence: B's stop poll is still outstanding, so the
+      // pre-503 snapshot must not enable roles even transiently.
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
       resolveStop(); await pendingStop; // B's 503 re-adjudicates the set
     }
     assert.equal(roomElements.status.textContent, stopped, order);
@@ -1640,6 +1644,166 @@ async function assertLatchRaces(script) {
     assert.equal(roomElements.status.textContent, 'Waiting · Watching the room at tick 0.', order);
     assert.equal(roomElements.tick.textContent, 'Map tick: 0', order);
     assert.ok(rolesEnabled(roomElements), order);
+  }
+
+  // A repeated 503 never revokes an existing confirmation: A
+  // confirms its stop at tick 10, another poll to A is issued, then
+  // B's tick-2 snapshot is requested. The repeat 503 also reports
+  // tick 10; confirmation is monotonic per room, so B recovers and
+  // stays Live in either delivery order.
+  for (const order of ['repeat-first', 'snapshot-first']) {
+    let worldCalls = 0, statusCalls = 0, captureCalls = 0;
+    let resolveRepeat, resolveWorld;
+    const stopAt = tick => ({ok: false, status: 503,
+      json: async () => ({state: 'stopped', snapshot_tick: tick})});
+    const {roomElements, tick, slots, capture} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        return stopAt(10);
+      }
+      if (path === '/capture-status') {
+        captureCalls++;
+        if (captureCalls === 1) return {ok: true, status: 200,
+          json: async () => ({schema: 1, snapshot_tick: 10, eligible_tick: null, reason: 'awaiting_pair'})};
+        return new Promise(resolve => {resolveRepeat = () => resolve(stopAt(10));});
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      if (worldCalls === 2) return new Promise(resolve => {
+        resolveWorld = () => resolve({ok: true, status: 200, json: async () => worldAt(2)});
+      });
+      return {ok: true, status: 200, json: async () => worldAt(worldCalls === 1 ? 10 : 2)};
+    });
+    await sleep(0);
+    await slots(); // A confirms its stop at tick 10
+    assert.equal(roomElements.status.textContent, stopped, order);
+    const pendingRepeat = capture(); // repeat poll to A issued
+    const pendingWorld = tick(); // B's tick-2 snapshot requested
+    if (order === 'repeat-first') {
+      resolveRepeat(); await pendingRepeat;
+      assert.equal(roomElements.status.textContent, stopped, order);
+      resolveWorld(); await pendingWorld;
+    } else {
+      resolveWorld(); await pendingWorld;
+      assert.match(roomElements.status.textContent, /^Live/, order);
+      resolveRepeat(); await pendingRepeat; // repeat must not relatch B
+    }
+    assert.match(roomElements.status.textContent, /^Live/, order);
+    assert.equal(roomElements.tick.textContent, 'Map tick: 2', order);
+    assert.ok(rolesEnabled(roomElements), order);
+  }
+
+  // An older room's tickless 503 never confirms a later room's
+  // stop: after A confirms at tick 10, a second poll to A is issued
+  // and B recovers at tick 2. B ends on termination evidence alone.
+  // A's tickless 503, delivered either before or after B's
+  // termination, is retired once adjudication has advanced past
+  // A's stop, so the next tick-0 snapshot stays Ended until B's
+  // own 503 confirms B's stop.
+  for (const order of ['tickless-first', 'termination-first']) {
+    let worldCalls = 0, statusCalls = 0, captureCalls = 0;
+    let resolveTickless, resolveTerm;
+    const stopAt = tick => ({ok: false, status: 503,
+      json: async () => tick === undefined ? {} : ({state: 'stopped', snapshot_tick: tick})});
+    const termination = {termination_schema: 1, kind: 'opg_paired_trial_termination',
+      stage: 'started', last_tick: 2, trace_sha256: 'a'.repeat(64), reason: 'graceful_stop'};
+    const {roomElements, tick, slots, capture} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        if (statusCalls === 2) return stopAt(10);
+        return new Promise(resolve => {resolveTerm = () => resolve({ok: true, status: 200, json: async () => ({termination})});});
+      }
+      if (path === '/capture-status') {
+        captureCalls++;
+        if (captureCalls === 1) return {ok: true, status: 200,
+          json: async () => ({schema: 1, snapshot_tick: 10, eligible_tick: null, reason: 'awaiting_pair'})};
+        if (captureCalls === 2) return new Promise(resolve => {resolveTickless = () => resolve(stopAt());});
+        return stopAt(2);
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      return {ok: true, status: 200, json: async () => worldAt([10, 2, 0, 0][worldCalls - 1])};
+    });
+    await sleep(0);
+    await slots(); // A confirms its stop at tick 10
+    assert.equal(roomElements.status.textContent, stopped, order);
+    const pendingTickless = capture(); // second poll to A issued
+    await tick(); // B recovers at tick 2
+    assert.match(roomElements.status.textContent, /^Live/, order);
+    const pendingTerm = slots(); // B's termination evidence issued
+    if (order === 'tickless-first') {
+      resolveTickless(); await pendingTickless; // A's tickless 503: retired
+      assert.match(roomElements.status.textContent, /^Live/, order);
+      assert.ok(rolesEnabled(roomElements), order);
+      resolveTerm(); await pendingTerm; // B ends on termination alone
+    } else {
+      resolveTerm(); await pendingTerm;
+      assert.match(roomElements.status.textContent, /^Ended/, order);
+      resolveTickless(); await pendingTickless; // A's tickless 503: retired
+    }
+    assert.match(roomElements.status.textContent, /^Ended/, order);
+    assert.ok(rolesDisabled(roomElements), order);
+    await tick(); // tick 0: A's tickless receipt cannot confirm B's stop
+    assert.match(roomElements.status.textContent, /^Ended/, order);
+    assert.ok(rolesDisabled(roomElements), order);
+    await capture(); // B's own 503 at tick 2
+    assert.match(roomElements.status.textContent, /^Ended/, order);
+    await tick(); // snapshot after B's own confirmation recovers
+    assert.equal(roomElements.status.textContent, 'Waiting · Watching the room at tick 0.', order);
+    assert.ok(rolesEnabled(roomElements), order);
+  }
+
+  // Equal stops, candidate requested before either 503 header
+  // arrives: A ends at tick 10, two polls reporting stops at tick
+  // 4 are issued, then the candidate is requested. The stops'
+  // tick evidence qualifies as two implied rooms ending at 4, so
+  // a candidate at tick 3 recovers and one at tick 4 stays Ended
+  // in all six delivery orders.
+  for (const order of ['XYS', 'XSY', 'YXS', 'YSX', 'SXY', 'SYX']) {
+    for (const freshTick of [3, 4]) {
+      let worldCalls = 0, statusCalls = 0, captureCalls = 0;
+      let resolveX, resolveY, resolveS;
+      const stopAt = tick => ({ok: false, status: 503,
+        json: async () => ({state: 'stopped', snapshot_tick: tick})});
+      const {ctx, roomElements, tick, slots, capture} = makeRoom(async path => {
+        if (path === '/status') {
+          statusCalls++;
+          if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+          if (statusCalls === 2) return stopAt(10);
+          return new Promise(resolve => {resolveX = () => resolve(stopAt(4));});
+        }
+        if (path === '/capture-status') {
+          captureCalls++;
+          if (captureCalls === 1) return {ok: true, status: 200,
+            json: async () => ({schema: 1, snapshot_tick: 10, eligible_tick: null, reason: 'awaiting_pair'})};
+          return new Promise(resolve => {resolveY = () => resolve(stopAt(4));});
+        }
+        if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+        worldCalls++;
+        if (worldCalls === 2) return new Promise(resolve => {
+          resolveS = () => resolve({ok: true, status: 200, json: async () => worldAt(freshTick)});
+        });
+        return {ok: true, status: 200, json: async () => worldAt(10)};
+      });
+      await sleep(0);
+      await slots(); // A ends at tick 10
+      assert.equal(roomElements.status.textContent, stopped, order);
+      const pending = {X: slots(), Y: capture(), S: tick()};
+      const deliver = {X: async () => {resolveX(); await pending.X;},
+        Y: async () => {resolveY(); await pending.Y;},
+        S: async () => {resolveS(); await pending.S;}};
+      for (const key of order) await deliver[key]();
+      if (freshTick === 3) {
+        assert.match(roomElements.status.textContent, /^Live/, order);
+        assert.ok(rolesEnabled(roomElements), order);
+      } else {
+        assert.equal(roomElements.status.textContent, stopped, order);
+        assert.ok(rolesDisabled(roomElements), order);
+        assert.equal(vm.runInContext('endedLastTick', ctx), 4, order);
+      }
+    }
   }
 }
 
