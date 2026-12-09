@@ -2094,6 +2094,248 @@ async function assertLatchRaces(script) {
       }
     }
   }
+
+  // An implied room's termination-only stop needs its own
+  // confirmation: A confirms its stop at tick 10, A's repeat
+  // tickless 503 completes, then B's termination-only response at
+  // tick 4 arrives before any B snapshot. The implied stop
+  // changes the reference and advances the predecessor boundary,
+  // so A's receipt is spent: a tick-3 candidate stays Ended
+  // until B's own 503 confirms B's stop, with or without A's
+  // repeat.
+  for (const repeat of [false, true]) {
+    let worldCalls = 0, statusCalls = 0, captureCalls = 0;
+    const stopAt = tick => ({ok: false, status: 503,
+      json: async () => tick === undefined ? {} : ({state: 'stopped', snapshot_tick: tick})});
+    const termination = {termination_schema: 1, kind: 'opg_paired_trial_termination',
+      stage: 'started', last_tick: 4, trace_sha256: 'a'.repeat(64), reason: 'graceful_stop'};
+    const {ctx, roomElements, tick, slots, capture} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        if (statusCalls === 2) return stopAt(10);
+        return {ok: true, status: 200, json: async () => ({termination})};
+      }
+      if (path === '/capture-status') {
+        captureCalls++;
+        if (captureCalls === 1) return {ok: true, status: 200,
+          json: async () => ({schema: 1, snapshot_tick: 10, eligible_tick: null, reason: 'awaiting_pair'})};
+        if (repeat && captureCalls === 2) return stopAt(); // A's repeat tickless 503
+        return stopAt(4); // B's own 503
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      return {ok: true, status: 200, json: async () => worldAt([10, 3, 3][worldCalls - 1])};
+    });
+    await sleep(0);
+    await slots(); // A confirms its stop at tick 10
+    assert.equal(roomElements.status.textContent, stopped, `repeat ${repeat}`);
+    if (repeat) await capture(); // A's repeat tickless 503 completes
+    await slots(); // B's termination-only stop at tick 4, before any B snapshot
+    assert.match(roomElements.status.textContent, /^Ended/, `repeat ${repeat}`);
+    assert.ok(rolesDisabled(roomElements), `repeat ${repeat}`);
+    assert.equal(vm.runInContext('endedLastTick', ctx), 4, `repeat ${repeat}`);
+    await tick(); // tick-3 candidate: A's receipt cannot confirm B's stop
+    assert.match(roomElements.status.textContent, /^Ended/, `repeat ${repeat}`);
+    assert.ok(rolesDisabled(roomElements), `repeat ${repeat}`);
+    await capture(); // B's own 503 at tick 4
+    assert.match(roomElements.status.textContent, /^Ended/, `repeat ${repeat}`);
+    assert.ok(rolesDisabled(roomElements), `repeat ${repeat}`);
+    await tick(); // snapshot after B's own confirmation recovers
+    assert.match(roomElements.status.textContent, /^Live/, `repeat ${repeat}`);
+    assert.equal(roomElements.tick.textContent, 'Map tick: 3', `repeat ${repeat}`);
+    assert.ok(rolesEnabled(roomElements), `repeat ${repeat}`);
+  }
+
+  // A current-room stop poll issued before the loss latch defers
+  // recovery: B recovers and settles at tick 2, its capture-status
+  // poll is left pending, and a status fetch reset latches Ended.
+  // The pending poll belongs to B's generation whenever it was
+  // issued, so a tick-0 snapshot delivered before the poll's 503
+  // headers — or after them, or after the full 503 — stays Ended
+  // at every mid-sequence step; the next snapshot after the 503
+  // recovers.
+  for (const order of ['snapshot-first', 'headers-first', 'stop-first']) {
+    let worldCalls = 0, statusCalls = 0, captureCalls = 0;
+    let resolveHeaders, resolveBody, resolveWorld;
+    const stopAt = tick => ({ok: false, status: 503,
+      json: async () => ({state: 'stopped', snapshot_tick: tick})});
+    const {roomElements, tick, slots, capture} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        if (statusCalls === 2) return stopAt(10);
+        throw new TypeError('fetch reset');
+      }
+      if (path === '/capture-status') {
+        captureCalls++;
+        if (captureCalls === 1) return {ok: true, status: 200,
+          json: async () => ({schema: 1, snapshot_tick: 10, eligible_tick: null, reason: 'awaiting_pair'})};
+        return new Promise(resolve => {
+          resolveHeaders = () => resolve({ok: false, status: 503,
+            json: () => new Promise(bodyResolve => {
+              resolveBody = () => bodyResolve({state: 'stopped', snapshot_tick: 2});
+            })});
+        });
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      if (worldCalls === 4) return new Promise(resolve => {
+        resolveWorld = () => resolve({ok: true, status: 200, json: async () => worldAt(0)});
+      });
+      return {ok: true, status: 200, json: async () => worldAt([10, 2, 2, 0, 0][worldCalls - 1])};
+    });
+    await sleep(0);
+    await slots(); // A ends at tick 10
+    await tick(); // B provisionally recovers at tick 2
+    assert.match(roomElements.status.textContent, /^Live/, order);
+    await tick(); // B settles at tick 2
+    assert.match(roomElements.status.textContent, /^Live/, order);
+    const pendingStop = capture(); // B's stop poll issued before the latch
+    await slots(); // status fetch reset latches B Ended
+    assert.equal(roomElements.status.textContent, stopped, order);
+    assert.ok(rolesDisabled(roomElements), order);
+    const pendingWorld = tick(); // tick-0 snapshot requested
+    if (order === 'snapshot-first') {
+      resolveWorld(); await pendingWorld;
+      // Mid-sequence: the pre-latch poll is still outstanding, so
+      // the snapshot must not enable roles.
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
+      resolveHeaders(); await sleep(0); // B's 503 headers arrive
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
+    } else if (order === 'headers-first') {
+      resolveHeaders(); await sleep(0); // B's 503 headers arrive first
+      assert.equal(roomElements.status.textContent, stopped, order);
+      resolveWorld(); await pendingWorld;
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
+    } else {
+      resolveHeaders(); await sleep(0);
+      resolveBody(); await pendingStop; // full 503 settles first
+      assert.equal(roomElements.status.textContent, stopped, order);
+      resolveWorld(); await pendingWorld;
+      // The snapshot was requested before B's confirmation
+      // receipt, so it stays Ended.
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
+    }
+    if (order !== 'stop-first') {
+      resolveBody(); await pendingStop; // B's 503 body reports tick 2
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
+    }
+    await tick(); // snapshot requested after B's 503 recovers
+    assert.equal(roomElements.status.textContent, 'Waiting · Watching the room at tick 0.', order);
+    assert.ok(rolesEnabled(roomElements), order);
+  }
+
+  // A continuation snapshot applies the outstanding-poll check:
+  // B provisionally recovers at tick 2, a fetch reset latches it
+  // Ended, the tick-3 snapshot is requested, and then B's stop
+  // poll is issued. Delivering tick 3 before the poll's tick-3
+  // 503 holds Ended with roles disabled; with the headers first
+  // the page also stays Ended, and after the 503 fully settles a
+  // post-confirmation tick-0 snapshot recovers in every order. A
+  // benign poll settling applies the held continuation at once,
+  // while a poll loss after the snapshot's body leaves the latch
+  // for the next snapshot.
+  for (const order of ['snapshot-first', 'headers-first', 'stop-first', 'benign-poll', 'poll-loss']) {
+    let worldCalls = 0, statusCalls = 0, captureCalls = 0;
+    let resolveHeaders, resolveBody, resolveWorld, rejectPoll;
+    const stopAt = tick => ({ok: false, status: 503,
+      json: async () => ({state: 'stopped', snapshot_tick: tick})});
+    const {ctx, roomElements, tick, slots, capture} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        if (statusCalls === 2) return stopAt(10);
+        throw new TypeError('fetch reset');
+      }
+      if (path === '/capture-status') {
+        captureCalls++;
+        if (captureCalls === 1) return {ok: true, status: 200,
+          json: async () => ({schema: 1, snapshot_tick: 10, eligible_tick: null, reason: 'awaiting_pair'})};
+        if (order === 'benign-poll') return new Promise(resolve => {
+          resolveHeaders = () => resolve({ok: true, status: 200,
+            json: async () => ({schema: 1, snapshot_tick: 3, eligible_tick: null, reason: 'awaiting_pair'})});
+        });
+        if (order === 'poll-loss') return new Promise((resolve, reject) => {
+          rejectPoll = () => reject(new TypeError('fetch reset'));
+        });
+        return new Promise(resolve => {
+          resolveHeaders = () => resolve({ok: false, status: 503,
+            json: () => new Promise(bodyResolve => {
+              resolveBody = () => bodyResolve({state: 'stopped', snapshot_tick: 3});
+            })});
+        });
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      if (worldCalls === 3) return new Promise(resolve => {
+        resolveWorld = () => resolve({ok: true, status: 200, json: async () => worldAt(3)});
+      });
+      return {ok: true, status: 200, json: async () => worldAt((order === 'poll-loss' ? [10, 2, 3, 3] : [10, 2, 3, 0])[worldCalls - 1])};
+    });
+    await sleep(0);
+    await slots(); // A ends at tick 10
+    await tick(); // B provisionally recovers at tick 2
+    assert.match(roomElements.status.textContent, /^Live/, order);
+    await slots(); // fetch reset latches B Ended before it settles
+    assert.equal(roomElements.status.textContent, stopped, order);
+    const pendingWorld = tick(); // tick-3 continuation snapshot requested
+    const pendingStop = capture(); // B's stop poll issued second
+    if (order === 'snapshot-first' || order === 'benign-poll' || order === 'poll-loss') {
+      resolveWorld(); await pendingWorld;
+      // Mid-sequence: the continuation snapshot is held while
+      // B's poll is outstanding.
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
+    }
+    if (order === 'snapshot-first') {
+      resolveHeaders(); await sleep(0); // B's 503 headers arrive
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
+      resolveBody(); await pendingStop; // B's 503 body reports tick 3
+    } else if (order === 'headers-first') {
+      resolveHeaders(); await sleep(0); // B's 503 headers arrive first
+      assert.equal(roomElements.status.textContent, stopped, order);
+      resolveWorld(); await pendingWorld;
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
+      resolveBody(); await pendingStop;
+    } else if (order === 'stop-first') {
+      resolveHeaders(); await sleep(0);
+      resolveBody(); await pendingStop; // full 503 settles first
+      assert.equal(roomElements.status.textContent, stopped, order);
+      resolveWorld(); await pendingWorld;
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
+    } else if (order === 'benign-poll') {
+      resolveHeaders(); await pendingStop; // benign 200 settles the blocker
+      // The held continuation applies on settle, map included.
+      assert.match(roomElements.status.textContent, /^Live/, order);
+      assert.equal(roomElements.tick.textContent, 'Map tick: 3', order);
+      assert.ok(rolesEnabled(roomElements), order);
+      continue;
+    } else { // poll-loss
+      rejectPoll(); await pendingStop; // loss after the snapshot's body
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
+      await tick(); // next tick-3 snapshot recovers as continuation
+      assert.match(roomElements.status.textContent, /^Live/, order);
+      assert.equal(roomElements.tick.textContent, 'Map tick: 3', order);
+      assert.ok(rolesEnabled(roomElements), order);
+      continue;
+    }
+    assert.equal(roomElements.status.textContent, stopped, order);
+    assert.ok(rolesDisabled(roomElements), order);
+    assert.equal(vm.runInContext('endedLastTick', ctx), 3, order);
+    await tick(); // post-confirmation tick-0 snapshot recovers
+    assert.equal(roomElements.status.textContent, 'Waiting · Watching the room at tick 0.', order);
+    assert.ok(rolesEnabled(roomElements), order);
+  }
 }
 
 (async () => {
