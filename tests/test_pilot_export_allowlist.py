@@ -4494,20 +4494,35 @@ class ConsentFixture:
                             # defect 2): name every
                             # stranded location, not
                             # only the primary one.
+                            # Round 35 (Sol r34 defect):
+                            # name the claims by their
+                            # tree-relative paths. This
+                            # error text is copied into
+                            # the post-teardown
+                            # diagnostic and re-raised
+                            # after the caller restores
+                            # the tree, so an absolute
+                            # quarantine path would go
+                            # stale; the relative path
+                            # resolves under the
+                            # restored tree.
                             placeholder_ats = [
-                                (trash / rel).parent / location
+                                (Path(rel).parent
+                                 / location).as_posix()
                                 for location in (
                                     cls._signal_locations(
                                         restore_error))]
                             if not placeholder_ats:
-                                placeholder_ats = [trash / rel]
+                                placeholder_ats = [
+                                    Path(rel).as_posix()]
                             raise OSError(
                                 "removal staging entry "
                                 f"preserved at {staged_path}; "
                                 "rename claim placeholder "
                                 "preserved at "
-                                f"{', '.join(str(item) for item in placeholder_ats)}: "
-                                f"{error}") from restore_error
+                                f"{', '.join(placeholder_ats)} "
+                                "(within the restored "
+                                f"tree): {error}") from restore_error
                         except OSError as restore_error:
                             raise OSError(
                                 "removal staging entry "
@@ -5491,9 +5506,23 @@ class ConsentFixture:
                 except ValueError:
                     root_rel = None
                 for leftover in leftovers:
-                    if root_rel is not None:
+                    # Round 35 (Sol r34 note): an
+                    # ancestor root (relative_to
+                    # fails) still has in-tree
+                    # descendants; name each
+                    # leftover by its own
+                    # tree-relative path when it
+                    # lies under the tree, so no
+                    # in-tree path is ever emitted
+                    # by absolute quarantine path.
+                    try:
+                        leftover_rel = (
+                            leftover.relative_to(trash))
+                    except ValueError:
+                        leftover_rel = None
+                    if leftover_rel is not None:
                         foreign.append(
-                            f"{leftover.relative_to(trash).as_posix()} "
+                            f"{leftover_rel.as_posix()} "
                             "(rename claim placeholder "
                             "preserved)")
                     else:
@@ -17025,6 +17054,160 @@ class ConsentDryRunTest(unittest.TestCase):
             "diagnostic carries stale absolute quarantine "
             "path")
 
+    def test_staged_unlink_failure_names_claim_relatively(self):
+        # Round 35 (Sol r34 defect): the staged-unlink
+        # failure path formatted stranded rename
+        # claims as absolute quarantine paths in its
+        # raised error; the post-teardown diagnostic
+        # copied the text verbatim and the caller
+        # re-raised it after restoring the tree,
+        # leaving stale paths. The error now names
+        # claims by tree-relative path.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-unlink-claim-trash"))
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        real_unlink = os.unlink
+        claim_name = "trace.jsonl.opg-claim-cleanup-testtoken"
+        unlink_failed = []
+        claim_stranded = []
+
+        def unlink_staged_fails(path, *args, **kwargs):
+            if (kwargs.get("dir_fd") is not None
+                    and str(path).startswith("e")
+                    and not unlink_failed):
+                unlink_failed.append(True)
+                raise OSError(
+                    errno.EIO, "staged unlink failed")
+            return real_unlink(path, *args, **kwargs)
+
+        def strand_claim_on_restore(
+                cls, src_fd, src_name, dst_fd, dst_name):
+            if dst_name == "trace.jsonl" and not claim_stranded:
+                claim_stranded.append(True)
+                fd = os.open(
+                    claim_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600, dir_fd=dst_fd)
+                try:
+                    os.write(fd, b"claim-bytes")
+                finally:
+                    os.close(fd)
+                raise cls._placeholder_remains(
+                    claim_name,
+                    OSError(errno.EIO, "restore rename failed"))
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        with mock.patch("os.unlink", unlink_staged_fails), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(strand_claim_on_restore)):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(unlink_failed and claim_stranded,
+                        "staged-unlink claim path not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(
+            f"{claim_name} (within the restored tree)",
+            diagnostic,
+            "diagnostic does not name claim by restored "
+            "tree-relative path")
+        self.assertNotIn(
+            f"{trash}/", diagnostic,
+            "diagnostic carries stale absolute quarantine "
+            "path")
+
+    def test_ancestor_root_walk_relativizes_in_tree_children(self):
+        # Round 35 (Sol r34 note): when a recorded
+        # root's relative_to(trash) fails (an
+        # ancestor root), the foreign report fell
+        # back to absolute naming for the whole
+        # walk, including descendants inside the
+        # tree. Each leftover is now named by its
+        # own tree-relative path when it lies
+        # under the tree. The ancestor condition
+        # is simulated by making the claim root's
+        # relative_to raise while descendants
+        # still relativize.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-ancestor-root-trash"))
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        claim_name = "trace.jsonl.opg-claim-cleanup-testtoken"
+        substituted = []
+        claim_stranded = []
+
+        def substitute_then_strand_claim_dir(
+                cls, src_fd, src_name, dst_fd, dst_name):
+            if dst_name.startswith("e") and not substituted:
+                substituted.append(True)
+                os.unlink(src_name, dir_fd=src_fd)
+                fd = os.open(src_name, os.O_WRONLY | os.O_CREAT,
+                             0o600, dir_fd=src_fd)
+                try:
+                    os.write(fd, b"foreign-bytes")
+                finally:
+                    os.close(fd)
+                return real_rename_at(src_fd, src_name,
+                                      dst_fd, dst_name)
+            if dst_name == "trace.jsonl" and not claim_stranded:
+                claim_stranded.append(True)
+                os.mkdir(claim_name, 0o700, dir_fd=dst_fd)
+                fd = os.open(
+                    f"{claim_name}/child.txt",
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600, dir_fd=dst_fd)
+                try:
+                    os.write(fd, b"foreign-child")
+                finally:
+                    os.close(fd)
+                raise cls._placeholder_remains(
+                    claim_name,
+                    OSError(errno.EIO, "restore rename failed"))
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        real_relative_to = Path.relative_to
+        claim_root = trash / claim_name
+
+        def ancestor_relative_to(self, *other, **kwargs):
+            # Simulate the ancestor condition only at
+            # the foreign report's root relativization
+            # (the ``root_rel = root.relative_to``
+            # call); the removal walk itself must
+            # still relativize the claim directory.
+            import inspect
+            caller = inspect.currentframe().f_back
+            if (self == claim_root
+                    and "root_rel" in caller.f_code.co_varnames
+                    and caller.f_locals.get("root") == claim_root
+                    and "leftovers" in caller.f_locals):
+                raise ValueError(
+                    "simulated ancestor root")
+            return real_relative_to(self, *other, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(substitute_then_strand_claim_dir)), \
+                mock.patch.object(
+                    Path, "relative_to", ancestor_relative_to):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(substituted and claim_stranded,
+                        "ancestor-root walk not exercised")
+        self.assertTrue(
+            any(f"{claim_name}/child.txt (rename claim "
+                "placeholder preserved)" in entry
+                for entry in foreign),
+            f"in-tree child not relativized under "
+            f"ancestor root: {foreign}")
+        self.assertFalse(
+            any(f"{trash}/" in entry for entry in foreign),
+            f"stale absolute quarantine path in report: "
+            f"{foreign}")
+
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
         # substituted for the verified file after
@@ -17438,6 +17621,8 @@ class DocumentTieInTest(unittest.TestCase):
                        "signals the\ndestination like any other cleanup failure",
                        "nonempty\nforeign directory that replaces such a claim",
                        "root and children\nalike, by tree-relative path",
+                       "Every\nraised diagnostic follows the same rule",
+                       "recorded root above the tree still has",
                        "every stranded location is\nrecorded and named",
                        "path\nwithin the restored tree",
                        "identity is sampled from\nits held descriptor",

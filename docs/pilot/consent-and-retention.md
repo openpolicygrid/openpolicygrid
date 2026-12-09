@@ -377,7 +377,13 @@ is named the same way, root and children
 alike, by tree-relative path in both the
 normal report and the post-teardown
 diagnostic, never by a quarantine path the
-caller's restore rename would leave stale. The same
+caller's restore rename would leave stale. Every
+raised diagnostic follows the same rule —
+including the staged-unlink failure error,
+whose stranded claims are named by
+tree-relative path within the restored tree —
+and a recorded root above the tree still has
+its in-tree descendants named relatively. The same
 identity-verified cleanup governs the
 quarantine claim directory: a failed
 quarantine rename whose claim cannot be
