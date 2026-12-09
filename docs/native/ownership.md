@@ -189,35 +189,48 @@ must be quoted narrowly:
   instead: the commit stands durably, but reporting
   success would claim the world claimable while contenders
   stay blocked. The registration is retained, `held` stays
-  truthful, and once identity checks succeed a release
-  retry — or token-death reaping — frees the flock. The
+  truthful, and the supervisor records the incomplete
+  release on the lock: every later lock observation then
+  retries the release independently of token liveness, so
+  once identity checks succeed the flock is reaped even
+  while the caller retains the exception — whose traceback
+  frames reference the token and would otherwise pin it
+  alive past recovery. The raise sites also drop their
+  token references before raising, so the retained
+  traceback holds no token in the first place. The
   close is description-checked, not merely inode-checked:
   at acquire time the supervisor records a sentinel on the
-  lock descriptor — its (device, inode), a distinctive file
+  lock descriptor — its (device, inode), a 16-byte random
+  content token written into the lock file while the flock
+  is held (128-bit entropy; a replacement hold overwrites
+  it with its own draw, so two acquires collide with
+  probability ~2**-128 per pair), a distinctive file
   position beyond EOF (an `lseek` there does not extend the
-  file; the offset is randomized per acquire with 48 bits
-  of entropy over a `0x1000` stride, so a replacement hold
-  taken through the same lock class records a different
-  position — two acquires collide with probability
-  ~2**-48 per pair, birthday bound ~2**24 acquires), and
+  file; the offset is randomized per acquire over a
+  `0x1000` stride but bounded below 2**43, because ext4
+  bounds seeks on extent-mapped 4 KiB-block files to
+  roughly 16 TiB and an offset range reaching ~1 EiB would
+  make nearly every acquire fail with `EINVAL` there), and
   its `F_GETFL` flags —
-  and release verifies all three before unlocking or
-  closing. A descriptor number reused by a replacement
+  and release verifies all of them (the token by `pread`,
+  which does not move the position it helps verify) before
+  unlocking or closing. A descriptor number reused by a replacement
   open description of the same inode (fresh position, its
-  own flock) therefore counts the original hold already
-  closed and is never unlocked or closed by the retry, so
-  the replacement owner's flock survives. Only `EBADF`, or a verified description change,
+  own content token, its own flock) therefore counts the
+  original hold already closed and is never unlocked or
+  closed by the retry, so the replacement owner's flock
+  survives. Only `EBADF`, or a verified description change,
   counts as closed: a verification failure such as `EIO`
   from `fstat` proves nothing, the registration is
   retained, and release retries until the owned descriptor
   is verifiably closed — `held` never reports false while
   the owned descriptor remains open. One bound remains: a
   same-process description that deliberately reproduces the
-  sentinel position and flags on the reused number is
-  indistinguishable from the original; that requires
-  trusted in-process code acting against the supervisor and
-  is inside the operator-trust boundary, not a supervisor
-  guarantee.
+  full sentinel — content token, position, and flags — on
+  the reused number is indistinguishable from the original;
+  that requires trusted in-process code acting against the
+  supervisor and is inside the operator-trust boundary, not
+  a supervisor guarantee.
 
 ## 3. State machine
 
@@ -411,11 +424,15 @@ Transitions to quarantine:
   re-read (sealed for this attempt: landed; unsealed or stale:
   not landed; reads failing: unconfirmable) and by the rename
   boundary itself, recorded in shared state at the rename:
-  the temp file gone after an interrupt at the rename proves
-  the rename landed even while commit reads fail, so a
-  landed-but-unreadable seal reaches the commit point and
-  its outcome is decided by rollback durability. A rename
-  that failed before landing leaves no such proof; with
+  positive filesystem proof — the destination carrying the
+  temp file's recorded (device, inode) after an interrupt at
+  the rename — proves the rename landed even while commit
+  reads fail, so a landed-but-unreadable seal reaches the
+  commit point and its outcome is decided by rollback
+  durability. A missing temp file proves nothing (another
+  writer may have removed it, and a stat failure reads as
+  absence), and any stat error leaves the landing unproven.
+  A rename that failed before landing leaves no such proof; with
   reads still failing the seal is unproven, the failure
   decision re-reads the commit record before deciding, and
   while it stays unreadable the reset fails closed — an
@@ -447,9 +464,11 @@ Transitions to quarantine:
   leaves durability unproven exactly like a reported fsync
   failure, and only an interrupt at or after actual fsync
   completion counts the denial durable. Landing is likewise
-  classified by the filesystem (the temp file gone proves
-  the rename landed; the record absent proves the unlink
-  landed), so an interrupt delivered before a mutation runs
+  classified by positive filesystem proof (the destination
+  carrying the temp file's recorded inode proves the rename
+  landed; a stat raising `FileNotFoundError` proves the
+  unlink landed — absence inferred from a failed stat proves
+  nothing), so an interrupt delivered before a mutation runs
   never counts as landed. The same recording covers every
   helper handoff in the reset paths: the seal classification,
   the rollback outcome, the re-assertion outcome, and the
@@ -492,14 +511,17 @@ Transitions to quarantine:
   ambiguity except that confirming fsync. Ambiguity lives
   in the reset decision's shared outcome box, recorded by
   the directory fsync itself on the same line that records
-  the sync ambiguous (and cleared on the line that records
-  a completion, which persists every pending directory
-  change and so settles earlier ambiguity too): an
-  interrupted return — at a classification line, at a
-  helper's return boundary — cannot discard it, and every
-  retry of the same reset (rollback, re-assertion, the
-  fail-closed fallback) carries it forward until a
-  confirming fsync completes. Commit recording is likewise
+  the sync ambiguous, keyed by directory identity
+  ((device, inode) of the directory): a completing fsync
+  clears only its own directory's ambiguity, because it
+  persists only that directory's pending changes, so an
+  unrelated directory's fsync on the same thread can never
+  settle the state directory's ambiguity. An interrupted
+  return — at a classification line, at a helper's return
+  boundary — cannot discard it, and every retry of the
+  same reset (rollback, re-assertion, the fail-closed
+  fallback) carries it forward until a confirming fsync
+  of the state directory completes. Commit recording is likewise
   seal-gated: re-assertion records a commit only on a
   completed fsync over the verified trio, a read-verified
   sealed trio, or a confirmed landed seal; rounds that
@@ -523,6 +545,15 @@ Transitions to quarantine:
   landed (tracked at the rename/unlink boundary), and the
   synced state is then classified by re-reading the disk:
   a sealed grant found standing keeps the commit. The
+  accounting is attempt-wide: a denial mutation the
+  rollback landed earlier in the same reset attempt counts
+  like one landed in the fallback, because the completing
+  fsync persists it too; it stops counting only when a
+  re-read has since verified the sealed trio visible,
+  proving the grant side overwrote it. An unreadable
+  verification with attempt-wide denial outstanding fails
+  closed the same way — the fsync may have persisted that
+  denial, and no commit is recorded on a guess. The
   classification is recorded in shared state on every
   exit from the denial syncs, so an interrupt at the
   classification lines cannot lose a completed denial
@@ -737,9 +768,19 @@ after durable denial never recording a commit, an
 interrupt at the wrapper handler's own outcome check
 reporting the recorded commit, a release `fstat` EIO
 retaining the lock registration until the descriptor is
-verifiably closed, and a same-inode replacement
+verifiably closed, a same-inode replacement
 description keeping its flock across the original hold's
-close retry
+close retry, a rollback-landed marker persisted by the
+fallback fsync under EIO verification raising instead of
+committing (with the no-rollback-denial control still
+committing), an unrelated directory fsync leaving
+state-directory ambiguity intact through the re-assertion
+retry, a seal rename interrupted with its temp file
+removed independently (or its stat returning EIO) staying
+unproven, a retained `ReleaseIncompleteError` still
+reaping once `fstat` recovers, and acquire succeeding
+under the modeled ext4 seek bound with the content token
+distinguishing a same-position replacement
 — restore
 never unlinks the last evidence record, a size-zero or
 partial lock file (including one raced into existence between
@@ -784,4 +825,4 @@ not established by this card:
 Until that host work runs, native execution remains blocked and this
 supervisor is a fake-verified lease core awaiting its host.
 
-- Delivery and durability classification are interrupt-exact at return boundaries: tokens and leases are delivered through pending slots with frame locals cleared, so a retained traceback cannot pin an undelivered flock; descriptor release verifies the open-description sentinel (inode, sentinel file position, `F_GETFL` flags) before closing, so a retry never closes or unlocks a same-inode replacement description, and an `EIO` identity check retains the registration until the owned descriptor is verifiably closed; directory-fsync durability is recorded by a confirming retry fsync, so an interrupt after a completed sync is never misclassified as undurable, and fsync ambiguity is sticky across mixed retry sequences until a confirming fsync completes; the fail-closed reset path raises only on proven-durable denial, a failed verification read never records a commit over landed denial, and the wrapper's recorded-commit return absorbs interrupts at its own outcome check; a verified reset reports its recorded success even if final reporting is interrupted; and reset failure reporting works on Python 3.10 (no `sys.exception()`).
+- Delivery and durability classification are interrupt-exact at return boundaries: tokens and leases are delivered through pending slots with frame locals cleared, so a retained traceback cannot pin an undelivered flock; descriptor release verifies the open-description sentinel (inode, 16-byte content token, bounded sentinel file position, `F_GETFL` flags) before closing, so a retry never closes or unlocks a same-inode replacement description, an `EIO` identity check retains the registration until the owned descriptor is verifiably closed, and a recorded incomplete release is reaped by later lock observations even while the caller retains its exception; directory-fsync durability is recorded by a confirming retry fsync, so an interrupt after a completed sync is never misclassified as undurable, and fsync ambiguity is sticky across mixed retry sequences, keyed by directory identity, until a confirming fsync of the same directory completes; seal landing requires positive inode proof (a missing temp file or failed stat proves nothing); the fail-closed reset path raises only on proven-durable denial, accounting for denial landed anywhere in the attempt, a failed verification read never records a commit over landed denial, and the wrapper's recorded-commit return absorbs interrupts at its own outcome check; a verified reset reports its recorded success even if final reporting is interrupted; and reset failure reporting works on Python 3.10 (no `sys.exception()`).

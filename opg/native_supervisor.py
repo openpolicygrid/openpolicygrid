@@ -443,18 +443,24 @@ class _HostLock:
     interrupt boundary.
     """
 
-    # Distinctive file position recorded on the lock
-    # descriptor at acquire time (see _unlock_close): an
-    # lseek beyond EOF does not extend the file, and a
-    # replacement open description of the same inode starts
-    # at position 0, so position plus F_GETFL flags
-    # distinguish our open description from a reused
-    # descriptor number. The offset is randomized per
-    # acquire: a replacement hold taken through this same
-    # class records its own sentinel position, and a fixed
-    # offset would make that rival description
-    # indistinguishable from ours to a close retry.
+    # Open-description sentinel recorded on the lock
+    # descriptor at acquire time (see _unlock_close): a
+    # 16-byte random content token written into the lock
+    # file while the flock is held, a distinctive file
+    # position beyond EOF, and the F_GETFL flags. The
+    # content token is the primary distinguisher: a
+    # replacement hold taken through this same class
+    # overwrites the token with its own 128-bit draw, so
+    # a stale close retry preads a different token and
+    # recognizes the replacement (two acquires collide
+    # with probability ~2**-128 per pair). The position
+    # component is randomized per acquire but bounded
+    # below 2**43: ext4 bounds seeks on extent-mapped
+    # files with 4 KiB blocks to roughly 16 TiB (2**44),
+    # so an unbounded offset range would make most
+    # acquires fail with EINVAL on such filesystems.
     _SENTINEL_OFFSET = 0x0BAD5EED
+    _SENTINEL_TOKEN_BYTES = 16
 
     def __init__(self, path):
         self._path = Path(path)
@@ -462,6 +468,15 @@ class _HostLock:
         self._fd_sentinel = None
         self._token_ref = None
         self._pending_token = None
+        # True when the supervisor recorded that this hold's
+        # release budgets expired with the descriptor still
+        # registered (ReleaseIncompleteError). Observations
+        # then retry the release independently of token
+        # liveness: a caller retaining that exception — its
+        # traceback frames reference the token — must not be
+        # able to strand the flock by keeping the token
+        # alive past identity-check recovery.
+        self._release_incomplete = False
         # True when the most recent acquire found the lock file
         # already present (created by an earlier holder, however
         # briefly). Fresh initialization consults this: only an
@@ -508,6 +523,7 @@ class _HostLock:
                     self._fd = None
                     self._fd_sentinel = None
                     self._token_ref = None
+                    self._release_incomplete = False
                     break
 
     @property
@@ -564,6 +580,7 @@ class _HostLock:
             self._fd = fd
             token = _LockToken()
             self._token = token
+            self._release_incomplete = False
             self._file_preexisted = preexisted
             # Informational only: who holds the lock. This record is
             # never used as ownership proof and grants no clock
@@ -583,36 +600,51 @@ class _HostLock:
                 {"pid": os.getpid(), "schema": SCHEMA}).encode("ascii")
             os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, record)
-            os.ftruncate(fd, len(record))
+            # Write the content sentinel while the flock is
+            # held: 16 random bytes immediately after the
+            # holder record. A replacement hold overwrites
+            # them with its own draw, so a stale close
+            # retry can tell the replacement description
+            # apart by content alone (128-bit entropy; two
+            # acquires collide with probability ~2**-128
+            # per pair). The token rides in the same fsync
+            # as the holder record.
+            sentinel_token = os.urandom(self._SENTINEL_TOKEN_BYTES)
+            sentinel_token_offset = len(record)
+            os.pwrite(fd, sentinel_token, sentinel_token_offset)
+            os.ftruncate(fd, sentinel_token_offset
+                         + self._SENTINEL_TOKEN_BYTES)
             os.fsync(fd)
             # Record the open-description sentinel release
             # verifies before closing: (device, inode) name
-            # the file, but only the file position and
-            # F_GETFL flags name this open description. The
-            # sentinel position is beyond EOF (lseek there
-            # does not extend the file); nothing in the
-            # supervisor moves the lock descriptor's position
-            # afterwards, so a descriptor number reused by
-            # a replacement description — same inode, fresh
-            # position — is recognized and never closed or
-            # unlocked by this hold's release. The offset
-            # is randomized per acquire (48 bits of entropy
-            # over a 0x1000 stride): a fixed offset would
-            # let an ordinary same-class replacement acquire
-            # reproduce the sentinel exactly, and an
-            # interrupted first release would then mistake
-            # the replacement for its own description and
-            # close it. With 2**48 offsets, two acquires
-            # collide with probability ~2**-48 per pair
-            # (birthday bound ~2**24 acquires for even
-            # odds), far beyond any plausible acquire count.
+            # the file, but only the content token, the
+            # file position, and F_GETFL flags name this
+            # open description. The sentinel position is
+            # beyond EOF (lseek there does not extend the
+            # file); nothing in the supervisor moves the
+            # lock descriptor's position afterwards, so a
+            # descriptor number reused by a replacement
+            # description — same inode, fresh position,
+            # its own content token — is recognized and
+            # never closed or unlocked by this hold's
+            # release. The position is randomized per
+            # acquire over a 0x1000 stride but bounded
+            # below 2**43: ext4 bounds seeks on
+            # extent-mapped 4 KiB-block files to roughly
+            # 16 TiB, and an offset range reaching ~1 EiB
+            # would make nearly every acquire fail with
+            # EINVAL there. The bounded position is
+            # defense in depth behind the content token,
+            # whose 128 bits carry the distinction.
             stat = os.fstat(fd)
             sentinel_offset = self._SENTINEL_OFFSET + int.from_bytes(
-                os.urandom(6), "little") * 0x1000 + 0x1000
+                os.urandom(3), "little") * 0x1000 + 0x1000
             os.lseek(fd, sentinel_offset, os.SEEK_SET)
             flags = fcntl.fcntl(fd, fcntl.F_GETFL)
             self._fd_sentinel = (stat.st_dev, stat.st_ino,
-                                 sentinel_offset, flags)
+                                 sentinel_offset, flags,
+                                 sentinel_token,
+                                 sentinel_token_offset)
             if token_box is not None:
                 # Weakly: the box must never keep a token alive
                 # past its owner's receipt. The return value
@@ -672,18 +704,22 @@ class _HostLock:
 
         Returns "same" when the descriptor still refers to
         the recorded open description — same (device,
-        inode), same file position, same F_GETFL flags;
-        "gone" when the number no longer refers to any
-        description (EBADF); "different" when the number
-        now refers to another description (a different
-        inode, or the same inode reopened: a fresh
-        description starts at position 0, not at the
-        sentinel offset recorded at acquire time); and
-        "unknown" when verification itself fails (for
-        example EIO from fstat, or an interrupt), which
-        proves nothing either way.
+        inode), same content token (when one was recorded
+        at acquire time), same file position, same
+        F_GETFL flags; "gone" when the number no longer
+        refers to any description (EBADF); "different"
+        when the number now refers to another description
+        (a different inode, or the same inode reopened: a
+        fresh description starts at position 0, and a
+        same-class replacement hold has overwritten the
+        content token with its own draw); and "unknown"
+        when verification itself fails (for example EIO
+        from fstat or pread, or an interrupt), which
+        proves nothing either way. The content check uses
+        pread, which does not move the file position it
+        helps verify.
         """
-        dev, ino, position, flags = sentinel
+        dev, ino, position, flags, token, token_offset = sentinel
         try:
             stat = os.fstat(fd)
         except OSError as exc:
@@ -692,6 +728,15 @@ class _HostLock:
             return "unknown"
         if (stat.st_dev, stat.st_ino) != (dev, ino):
             return "different"
+        if token is not None:
+            try:
+                current_token = os.pread(fd, len(token), token_offset)
+            except OSError as exc:
+                return "gone" if exc.errno == errno.EBADF else "unknown"
+            except BaseException:
+                return "unknown"
+            if current_token != token:
+                return "different"
         try:
             current_position = os.lseek(fd, 0, os.SEEK_CUR)
             current_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
@@ -708,19 +753,22 @@ class _HostLock:
         """Record ``fd``'s current open-description sentinel.
 
         Used when no acquire-time sentinel exists (a hold
-        abandoned before its sentinel was recorded). Returns
-        the sentinel, "gone" when the descriptor is already
-        closed (EBADF), or None when capture fails (for
-        example EIO): an uncapturable identity proves
-        nothing, and the caller must not treat the
-        descriptor as closed.
+        abandoned before its sentinel was recorded, so no
+        content token was written for it either). Returns
+        the sentinel — (device, inode), current position,
+        and F_GETFL flags, with no content token — "gone"
+        when the descriptor is already closed (EBADF), or
+        None when capture fails (for example EIO): an
+        uncapturable identity proves nothing, and the
+        caller must not treat the descriptor as closed.
         """
         for _ in range(3):
             try:
                 stat = os.fstat(fd)
                 position = os.lseek(fd, 0, os.SEEK_CUR)
                 flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-                return (stat.st_dev, stat.st_ino, position, flags)
+                return (stat.st_dev, stat.st_ino, position, flags,
+                        None, 0)
             except OSError as exc:
                 if exc.errno == errno.EBADF:
                     return "gone"
@@ -745,10 +793,12 @@ class _HostLock:
         The close is description-checked, not merely
         inode-checked: before unlocking or closing, the
         descriptor must still match the sentinel recorded
-        at acquire time — (device, inode), the sentinel
-        file position, and F_GETFL flags. A number reused
-        by a replacement open description of the same inode
-        (fresh position, its own flock) therefore counts
+        at acquire time — (device, inode), the content
+        token the acquire wrote into the lock file, the
+        sentinel file position, and F_GETFL flags. A
+        number reused by a replacement open description
+        of the same inode (fresh position, its own
+        content token, its own flock) therefore counts
         this hold already closed and is never unlocked or
         closed by the retry, so the replacement owner's
         flock survives. Only EBADF (or a verified
@@ -833,7 +883,24 @@ class _HostLock:
                 self._fd = None
                 self._fd_sentinel = None
                 self._token = None
+                self._release_incomplete = False
                 break
+
+    def mark_release_incomplete(self):
+        """Record that this hold's release could not complete.
+
+        Set by the supervisor when a committed reset's
+        release budgets expire with the hold still
+        registered. From then on every lock observation
+        retries the release (see _reap_dead_token), so
+        recovery does not depend on the token dying: a
+        caller retaining the ReleaseIncompleteError — and
+        with it, through traceback frames, the token —
+        cannot strand the flock once descriptor identity
+        checks succeed again.
+        """
+        if self._fd is not None:
+            self._release_incomplete = True
 
     def release(self, token=None):
         """Release the flock only for its current owner.
@@ -885,6 +952,7 @@ class _HostLock:
                 self._fd = None
                 self._fd_sentinel = None
                 self._token = None
+                self._release_incomplete = False
                 break
 
     def _reap_dead_token(self):
@@ -897,9 +965,16 @@ class _HostLock:
         lock observation therefore reaps lazily: a registered
         hold whose token reference is dead is abandoned here,
         retry-safely, before the observation is answered.
+        A hold whose release the supervisor recorded
+        incomplete (mark_release_incomplete) is reaped the
+        same way regardless of token liveness: the token
+        may be pinned alive by a retained
+        ReleaseIncompleteError traceback, and recovery must
+        not wait for the caller to drop it.
         """
         if self._fd is not None and self._token_ref is not None \
-                and self._token_ref() is None:
+                and (self._token_ref() is None
+                     or self._release_incomplete):
             fd = self._fd
             for _ in range(3):
                 box = {}
@@ -911,6 +986,7 @@ class _HostLock:
                     self._fd = None
                     self._fd_sentinel = None
                     self._token_ref = None
+                    self._release_incomplete = False
                     break
 
     def owns(self, token):
@@ -1412,6 +1488,15 @@ class NativeSupervisor:
         try:
             dir_fd = os.open(parent, os.O_RDONLY)
             try:
+                # Ambiguity in the shared sink is keyed by
+                # directory identity: a completing fsync
+                # persists only its own directory's pending
+                # changes, so it settles ambiguity recorded
+                # for that directory alone. A successful
+                # fsync of some other directory on this
+                # thread (same-thread reentrancy) must never
+                # clear the state directory's ambiguity.
+                dir_identity = cls._dir_identity(dir_fd, parent)
                 interrupt = None
                 saw_interrupt = False
                 for _ in range(3):
@@ -1423,14 +1508,21 @@ class NativeSupervisor:
                         # earlier ambiguous attempt in this
                         # sequence is settled. The shared
                         # ambiguity sink (when a reset decision
-                        # installed one) clears on the same
+                        # installed one) clears this
+                        # directory's ambiguity on the same
                         # line: the completion persists every
-                        # pending directory change, settling
-                        # ambiguity recorded by earlier syncs
-                        # of the same decision as well.
+                        # pending change of this directory,
+                        # settling ambiguity recorded by
+                        # earlier syncs of this directory in
+                        # the same decision as well — and no
+                        # other directory's.
                         box["unknown"] = False
                         if sink is not None:
-                            sink["denial_unknown"] = False
+                            unknown_dirs = sink.setdefault(
+                                "denial_unknown_dirs", set())
+                            unknown_dirs.discard(dir_identity)
+                            sink["denial_unknown"] = bool(
+                                unknown_dirs)
                         break
                     except BaseException as exc:
                         # An interrupt may land after the fsync
@@ -1470,6 +1562,9 @@ class NativeSupervisor:
                         # until a confirming fsync completes.
                         box["unknown"] = True
                         if sink is not None:
+                            sink.setdefault(
+                                "denial_unknown_dirs",
+                                set()).add(dir_identity)
                             sink["denial_unknown"] = True
                     raise interrupt
             finally:
@@ -1508,33 +1603,57 @@ class NativeSupervisor:
     # fsync runs leaves it false and only an interrupt at or
     # after actual fsync completion counts durable. ``landed``
     # is set after the rename/unlink returns, and an
-    # interrupt around it is classified by the filesystem
-    # itself (the temp file gone proves the rename landed;
-    # the record absent proves the unlink landed), so an
-    # interrupt delivered before the mutation runs never
-    # counts as landed. Thread-local for the same reason as
-    # the deferred-fsync depth above: writes run
-    # synchronously on the caller's thread under the
-    # supervisor mutex.
+    # interrupt around it is classified by positive
+    # filesystem proof (the destination carrying the temp
+    # file's recorded inode proves the rename landed; a
+    # stat raising FileNotFoundError proves the unlink
+    # landed — a missing temp file or a failed stat proves
+    # nothing), so an interrupt delivered before the
+    # mutation runs never counts as landed. Thread-local
+    # for the same reason as the deferred-fsync depth
+    # above: writes run synchronously on the caller's
+    # thread under the supervisor mutex.
     _durability_box_local = threading.local()
 
     # While a reset failure decision runs, an ambiguity sink
     # (the decision's outcome box) is active on the current
     # thread: _fsync_dir records fsync ambiguity into it at
-    # the fsync itself, and clears it when a directory fsync
-    # completes. Ambiguity therefore lives in shared state
+    # the fsync itself, keyed by directory identity, and a
+    # completing fsync clears only its own directory's
+    # ambiguity. Ambiguity therefore lives in shared state
     # across every retry of the same reset — restore,
     # re-assertion, and the fail-closed fallback all consult
-    # and update the same flag — instead of in a frame local
-    # an interrupted return could discard. The sink is exact,
-    # never inferred: it is set on the same line that records
+    # and update the same record — instead of in a frame
+    # local an interrupted return could discard, and an
+    # unrelated directory's fsync can never clear the state
+    # directory's ambiguity. The sink is exact, never
+    # inferred: it is set on the same line that records
     # ``unknown`` in the active durability box, and cleared
     # on the same line that records ``durable``, because a
     # completed directory fsync persists every pending
-    # directory change and so settles all earlier ambiguity
-    # about directory-state durability. Thread-local for the
-    # same reason as the durability box above.
+    # change of its own directory and so settles earlier
+    # ambiguity about that directory's durability.
+    # Thread-local for the same reason as the durability
+    # box above.
     _ambiguity_sink_local = threading.local()
+
+    # While a reset decision runs, the current thread also
+    # carries a mutation side: "denial" while rollback,
+    # fallback, or visible-denial mutations land, "grant"
+    # while sealed-trio re-assertion mutations land. Every
+    # landed denial mutation is recorded into the decision's
+    # outcome box (the ambiguity sink) at the rename/unlink
+    # itself, so the fail-closed fallback accounts for ALL
+    # denial mutations landed during the reset attempt —
+    # rollback mutations included — not only its own: a
+    # completing fallback fsync persists whatever denial
+    # landed earlier, and classifying by the fallback's own
+    # mutations alone would record a commit over it. A
+    # landed denial mutation also clears the box's
+    # grant-overwrite verification: only a re-read that
+    # verifies the sealed trio visible after the last
+    # denial landing proves the grant side overwrote it.
+    _mutation_side_local = threading.local()
 
     @classmethod
     def _active_durability_box(cls):
@@ -1545,6 +1664,46 @@ class NativeSupervisor:
         return getattr(cls._ambiguity_sink_local, "box", None)
 
     @classmethod
+    def _record_landed_mutation(cls):
+        """Record a landed mutation into the reset decision's box.
+
+        Denial-side landings set ``denial_landed`` and clear
+        ``grant_overwrite_verified`` in the active ambiguity
+        sink (the decision's outcome box); grant-side
+        landings record nothing — only a re-read verifying
+        the sealed trio visible proves a grant overwrite.
+        Outside a reset decision (no sink, or no side set)
+        this is a no-op.
+        """
+        sink = cls._active_ambiguity_sink()
+        if sink is None:
+            return
+        if getattr(cls._mutation_side_local, "side", None) \
+                == "denial":
+            sink["denial_landed"] = True
+            sink["grant_overwrite_verified"] = False
+
+    @classmethod
+    def _dir_identity(cls, dir_fd, parent):
+        """Identity of an open directory for ambiguity keying.
+
+        (st_dev, st_ino) of the directory itself, so two
+        paths naming the same directory share one identity
+        and different directories never do. Falls back to
+        the canonical path when fstat fails; a fallback
+        identity never matches an fstat identity, so a
+        completing fsync whose identity could not be read
+        the same way settles nothing — ambiguity persists
+        and the decision fails closed instead of clearing
+        on a guess.
+        """
+        try:
+            stat = os.fstat(dir_fd)
+            return (stat.st_dev, stat.st_ino)
+        except BaseException:
+            return ("path", os.path.realpath(str(parent)))
+
+    @classmethod
     def _write_json_atomic(cls, path, payload_dict):
         durability_box = cls._active_durability_box()
         payload = json.dumps(payload_dict, sort_keys=True).encode("ascii")
@@ -1552,6 +1711,13 @@ class NativeSupervisor:
         try:
             os.write(fd, payload)
             os.fsync(fd)
+            # Record the temp file's identity before the
+            # rename: it is the positive landing proof an
+            # interrupt around the rename is classified
+            # by. The rename landed exactly when the
+            # destination now carries this inode.
+            tmp_stat = os.fstat(fd)
+            tmp_identity = (tmp_stat.st_dev, tmp_stat.st_ino)
             os.close(fd)
             fd = None
             try:
@@ -1559,18 +1725,30 @@ class NativeSupervisor:
             except OSError:
                 raise
             except BaseException:
-                # An interrupt around the rename is classified
-                # by the filesystem: the temp file is gone
-                # exactly when the rename took effect. An
-                # interrupt delivered before the rename runs
-                # leaves the temp file in place and never
-                # counts as landed.
-                if durability_box is not None \
-                        and not os.path.exists(tmp):
-                    durability_box["landed"] = True
+                # An interrupt around the rename is
+                # classified by positive filesystem proof:
+                # the rename landed exactly when the
+                # destination stat matches the temp file's
+                # recorded (device, inode). A missing temp
+                # file proves nothing — another writer may
+                # have removed it, and a stat failure (EIO)
+                # reads as absence to exists() — so absence
+                # never counts as landed, and any stat
+                # error leaves the landing unproven.
+                try:
+                    dest_stat = os.stat(path)
+                except OSError:
+                    dest_stat = None
+                if dest_stat is not None and (
+                        dest_stat.st_dev, dest_stat.st_ino) \
+                        == tmp_identity:
+                    if durability_box is not None:
+                        durability_box["landed"] = True
+                    cls._record_landed_mutation()
                 raise
             if durability_box is not None:
                 durability_box["landed"] = True
+            cls._record_landed_mutation()
         finally:
             if fd is not None:
                 os.close(fd)
@@ -1674,12 +1852,24 @@ class NativeSupervisor:
         except OSError:
             return False, False
         except BaseException:
-            if durability_box is not None \
-                    and not os.path.exists(path):
-                durability_box["landed"] = True
+            # An interrupt around the unlink counts landed
+            # only on positive proof of absence: a stat
+            # that raises FileNotFoundError. A stat
+            # failure (EIO) reads as absence to exists()
+            # but proves nothing, so it never counts as
+            # landed.
+            try:
+                os.stat(path)
+            except FileNotFoundError:
+                if durability_box is not None:
+                    durability_box["landed"] = True
+                type(self)._record_landed_mutation()
+            except OSError:
+                pass
             raise
         if durability_box is not None:
             durability_box["landed"] = True
+        type(self)._record_landed_mutation()
         try:
             self._fsync_dir(path.parent)
         except SupervisorError:
@@ -1757,6 +1947,14 @@ class NativeSupervisor:
         """
         self._state = "quarantined"
         self._detail = detail
+        # Every restore mutation is denial-side: landed
+        # avenues record attempt-wide denial into the
+        # decision's outcome box (see
+        # _record_landed_mutation), so the fail-closed
+        # fallback accounts for rollback mutations too.
+        side_local = type(self)._mutation_side_local
+        previous_side = getattr(side_local, "side", None)
+        side_local.side = "denial"
         restored = False
         durable_denial = False
         denial_unknown = False
@@ -1990,6 +2188,7 @@ class NativeSupervisor:
                 restore_box["durable_denial"] = durable_denial
                 restore_box["denial_unknown"] = denial_unknown
                 restore_box["completed"] = True
+            side_local.side = previous_side
 
     def _confirm_seal(self, generation, attempt, seal_box=None):
         """Classify the seal rename from the commit record.
@@ -2036,8 +2235,9 @@ class NativeSupervisor:
         is "landed" when the seal rename took effect (the write
         returned normally, a confirmation re-read shows this
         attempt's sealed record, or the rename is proven landed
-        by the filesystem itself — the temp file gone after an
-        interrupt at the rename boundary), "not_landed" when
+        by positive filesystem proof — the destination carrying
+        the temp file's recorded inode after an interrupt at
+        the rename boundary), "not_landed" when
         the seal definitively did not take effect and the
         unsealed record still denies, and "unknown" when the
         rename's effect cannot be confirmed because reads fail
@@ -2064,9 +2264,11 @@ class NativeSupervisor:
         # A durability box records the rename boundary
         # exactly: ``landed`` is set when the rename returns,
         # or — for an interrupt at the rename itself — when
-        # the temp file is gone, proving the rename took
-        # effect. A rename that failed before landing leaves
-        # it false. The classification below therefore
+        # the destination carries the temp file's recorded
+        # inode, proving the rename took effect. A rename
+        # that failed before landing (or whose landing
+        # cannot be positively proven) leaves it false. The
+        # classification below therefore
         # distinguishes a landed-but-unreadable seal (commit
         # point reached; outcome decided by rollback
         # durability) from a seal that never landed behind
@@ -2156,9 +2358,14 @@ class NativeSupervisor:
         when every denial mutation failed before landing, the
         fsync persisted the sealed grant instead, so denial
         counts durable only when a mutation actually landed
-        (tracked in the durability box at the rename/unlink
-        itself) and the synced state is then classified by
-        re-reading the disk.
+        (tracked at the rename/unlink itself) and the synced
+        state is then classified by re-reading the disk.
+        The accounting is attempt-wide: a denial mutation
+        the rollback landed earlier in this reset attempt
+        counts like one landed here, because the completing
+        fsync persists it too; it stops counting only when
+        a re-read has since verified the sealed trio
+        visible, proving the grant side overwrote it.
         Visible-only denial is never enough to raise: when
         every denial fsync cleanly reports failure, denial
         is provably not durable and the earlier durable
@@ -2188,6 +2395,13 @@ class NativeSupervisor:
             outcome_box and outcome_box.get("denial_unknown"))
         denial_box = {"landed": False, "durable": False}
         landed = False
+        # The fallback's mutations are denial-side: landings
+        # record into the decision's outcome box alongside
+        # any denial the rollback landed earlier in this
+        # attempt (see _record_landed_mutation).
+        side_local = type(self)._mutation_side_local
+        previous_side = getattr(side_local, "side", None)
+        side_local.side = "denial"
         type(self)._durability_box_local.box = denial_box
         try:
             try:
@@ -2224,24 +2438,45 @@ class NativeSupervisor:
                         break
         finally:
             type(self)._durability_box_local.box = None
+            side_local.side = previous_side
+            # Denial accounting is attempt-wide: a denial
+            # mutation the rollback landed earlier in this
+            # reset attempt counts exactly like one landed
+            # here, because a completing fsync persists
+            # every pending directory change, rollback
+            # mutations included. It stops counting only
+            # when a re-read has since verified the sealed
+            # trio visible (a proven grant overwrite after
+            # the last denial landing). Compute it here, in
+            # shared-state terms, before any classification
+            # line below runs.
+            denial_outstanding = bool(
+                outcome_box
+                and outcome_box.get("denial_landed")
+                and not outcome_box.get(
+                    "grant_overwrite_verified"))
             # Record the denial classification in shared
             # state on every exit, before any classification
             # line below runs: an interrupt delivered at
             # those lines (or at this call's return) must
             # not lose a completed denial fsync or its
             # ambiguity. Denial is durable only when a
-            # denial mutation actually landed and a
+            # denial mutation actually landed — in this
+            # fallback or earlier in the attempt — and a
             # confirming fsync then completed; a completed
             # fsync over mutations that never landed
             # persisted the grant, not denial.
             if outcome_box is not None:
                 if denial_box["durable"] and (
-                        landed or denial_box["landed"]):
+                        landed or denial_box["landed"]
+                        or denial_outstanding):
                     outcome_box["denial_durable"] = True
-                    outcome_box["denial_unknown"] = False
+                    outcome_box["denial_unknown"] = bool(
+                        outcome_box.get("denial_unknown_dirs"))
                 elif denial_box.get("unknown"):
                     outcome_box["denial_unknown"] = True
-        denial_durable = bool(denial_box["durable"]) and landed
+        denial_durable = bool(denial_box["durable"]) and (
+            landed or denial_outstanding)
         denial_ambiguous = bool(denial_box.get("unknown")) \
             or denial_unknown
         if denial_durable:
@@ -2271,26 +2506,31 @@ class NativeSupervisor:
             verified = visible_state
             break
         if verified is None:
-            if landed:
-                # A denial mutation landed but verification
-                # cannot read the record: fail closed with
-                # denial standing, and never record a commit
-                # on an unreadable verification.
+            if landed or denial_outstanding:
+                # A denial mutation landed — here, or
+                # earlier in this attempt during rollback
+                # without a verified grant overwrite since —
+                # but verification cannot read the record:
+                # a completing fsync may have persisted that
+                # denial, so fail closed with denial
+                # standing, and never record a commit on an
+                # unreadable verification.
                 self._state = "quarantined"
                 self._detail = (
                     "operator reset could not durably clear "
                     "quarantine evidence; world remains "
                     "quarantined")
                 return False
-            # Nothing landed and reads fail: storage is
-            # rejecting the denial mutations. The commit
-            # stands only when the seal is confirmed landed —
-            # the sealed trio and its seal then govern both
-            # live claims (once reads recover) and replay.
-            # With the seal unconfirmed, the unreadable
-            # record may be the unsealed denial, and
-            # recording a commit would report success over
-            # it; fail closed instead.
+            # No denial landed anywhere in the attempt and
+            # reads fail: storage is rejecting the denial
+            # mutations. The commit stands only when the
+            # seal is confirmed landed — the sealed trio
+            # and its seal then govern both live claims
+            # (once reads recover) and replay. With the
+            # seal unconfirmed, the unreadable record may
+            # be the unsealed denial, and recording a
+            # commit would report success over it; fail
+            # closed instead.
             if outcome_box is not None \
                     and outcome_box.get("state") == "landed":
                 return self._record_commit_stands(
@@ -2431,6 +2671,12 @@ class NativeSupervisor:
                     and self._generation == generation \
                     and self._attempt == attempt \
                     and not self._records_unreadable:
+                # Proven grant overwrite (see
+                # _reassert_sealed_commit): record it in
+                # the decision's shared box.
+                sink = type(self)._active_ambiguity_sink()
+                if sink is not None:
+                    sink["grant_overwrite_verified"] = True
                 box = {"landed": False, "durable": False}
                 type(self)._durability_box_local.box = box
                 try:
@@ -2476,18 +2722,24 @@ class NativeSupervisor:
 
     def _reassert_denial_visibly(self, generation, attempt):
         """Best-effort visible denial after an ambiguous trio fsync."""
+        side_local = type(self)._mutation_side_local
+        previous_side = getattr(side_local, "side", None)
+        side_local.side = "denial"
         try:
-            self._write_quarantine_marker(
-                "operator reset could not durably clear "
-                "quarantine evidence; world remains quarantined",
-                generation=generation, attempt=attempt)
-        except BaseException:
-            pass
-        try:
-            if self._evidence_record_count() > 1:
-                self._unlink_record(self._commit_record_path)
-        except BaseException:
-            pass
+            try:
+                self._write_quarantine_marker(
+                    "operator reset could not durably clear "
+                    "quarantine evidence; world remains quarantined",
+                    generation=generation, attempt=attempt)
+            except BaseException:
+                pass
+            try:
+                if self._evidence_record_count() > 1:
+                    self._unlink_record(self._commit_record_path)
+            except BaseException:
+                pass
+        finally:
+            side_local.side = previous_side
 
     def _reassert_sealed_commit(self, generation, attempt,
                                 target_state, target_detail,
@@ -2575,6 +2827,14 @@ class NativeSupervisor:
                     and self._generation == generation \
                     and self._attempt == attempt \
                     and not self._records_unreadable:
+                # The re-read verifies the sealed trio
+                # visible: record the proven grant overwrite
+                # in shared state, so attempt-wide denial
+                # accounting stops charging denial mutations
+                # landed before this verification (a denial
+                # landing after it clears the flag again).
+                if outcome_box is not None:
+                    outcome_box["grant_overwrite_verified"] = True
                 # The sealed trio is verified visible; only now
                 # may a directory fsync run, so its success
                 # persists the grant. Success requires that
@@ -2788,8 +3048,12 @@ class NativeSupervisor:
         sink_local = type(self)._ambiguity_sink_local
         previous_sink = getattr(sink_local, "box", None)
         sink_local.box = outcome_box
+        outcome_box.setdefault("denial_unknown_dirs", set())
+        outcome_box.setdefault("denial_landed", False)
+        outcome_box.setdefault("grant_overwrite_verified", False)
         outcome_box["denial_unknown"] = bool(
-            outcome_box.get("denial_unknown"))
+            outcome_box.get("denial_unknown")
+            or outcome_box["denial_unknown_dirs"])
         try:
             return self._decide_reset_failure_inner(outcome_box)
         finally:
@@ -3331,6 +3595,7 @@ class NativeSupervisor:
         released = True
         if held_token is not None:
             released = self._release_lock_retry(held_token)
+        released = released and not self._lock.held
         if outcome_box["committed"] \
                 or outcome_box.get("decision") == "commit":
             if not released:
@@ -3338,11 +3603,20 @@ class NativeSupervisor:
                 # not be verifiably released: surface the
                 # incomplete release distinctly instead of
                 # reporting success with the flock held.
+                # Record the incomplete release so lock
+                # observations retry it independently of
+                # token liveness, and drop this frame's
+                # token references first: a caller retaining
+                # the exception must not pin the token (and
+                # the flock) alive through its traceback.
+                self._lock.mark_release_incomplete()
+                token = None
+                held_token = None
                 raise ReleaseIncompleteError(
                     "operator reset committed but the flock "
                     "could not be released (descriptor "
                     "identity verification failing); hold "
-                    "registration retained for reap")
+                    "registration retained for reap") from None
             return {"state": self._state,
                     "detail": self._detail,
                     "lock_held": self._lock.held}
@@ -3352,6 +3626,10 @@ class NativeSupervisor:
         propagating = sys.exception() if hasattr(sys, "exception") \
             else sys.exc_info()[1]
         if propagating is not None:
+            if self._lock.held:
+                self._lock.mark_release_incomplete()
+            token = None
+            held_token = None
             raise propagating
         return {"state": self._state,
                 "detail": self._detail,
@@ -3375,10 +3653,11 @@ class NativeSupervisor:
         identity verification keeps failing (for example
         persistent EIO), the descriptor was never verifiably
         closed, and the flock stays held. The registration
-        is retained — a later release retry, or token-death
-        reaping once identity checks succeed, frees it —
-        but callers must not report ordinary success over
-        an incomplete release.
+        is retained — a later release retry, token-death
+        reaping, or observation-driven reaping of a
+        recorded incomplete release frees it once identity
+        checks succeed — but callers must not report
+        ordinary success over an incomplete release.
         """
         for _ in range(3):
             try:
@@ -3628,21 +3907,36 @@ class NativeSupervisor:
                         held_token = _box_token(token_box)
                         if held_token is not None:
                             self._release_lock_retry(held_token)
+                        if self._lock.held:
+                            self._lock.mark_release_incomplete()
+                        held_token = None
                         raise body_error
                     _HostLock._token_box_local.box = None
                     held_token = _box_token(token_box)
-                    if held_token is not None and not \
-                            self._release_lock_retry(held_token):
+                    released = held_token is None or \
+                        self._release_lock_retry(held_token)
+                    released = released and not self._lock.held
+                    if not released:
+                        # Record the incomplete release for
+                        # observation-driven reaping, and
+                        # drop token references before
+                        # raising so a retained traceback
+                        # cannot pin the token alive.
+                        self._lock.mark_release_incomplete()
+                        held_token = None
+                        body_error = None
                         raise ReleaseIncompleteError(
                             "operator reset committed but the "
                             "flock could not be released "
                             "(descriptor identity verification "
                             "failing); hold registration "
-                            "retained for reap")
+                            "retained for reap") from None
                     return {"state": self._state,
                             "detail": self._detail,
                             "lock_held": self._lock.held}
                 except ReleaseIncompleteError:
+                    held_token = None
+                    body_error = None
                     raise
                 except BaseException:
                     # Re-read the recorded outcome inside the
@@ -3719,12 +4013,18 @@ class NativeSupervisor:
                   # descriptor identity verification keeps
                   # failing. Surface the incomplete release
                   # distinctly; the handler below re-checks
-                  # it on the same rule.
+                  # it on the same rule. Record the
+                  # incomplete release for observation-driven
+                  # reaping and drop the token reference
+                  # first, so a retained traceback cannot
+                  # pin the token alive.
+                  self._lock.mark_release_incomplete()
+                  token = None
                   raise ReleaseIncompleteError(
                       "operator reset committed but the flock "
                       "could not be released (descriptor "
                       "identity verification failing); hold "
-                      "registration retained for reap")
+                      "registration retained for reap") from None
               result = self.status()
               return result
             except BaseException:
@@ -3748,6 +4048,12 @@ class NativeSupervisor:
                   # The flock must be free before any outcome
                   # is reported from this handler.
                   released = self._release_lock_retry(held_token)
+              # A token dropped while scrubbing (above)
+              # leaves held_token None here; the lock's own
+              # report decides: a registration still held
+              # after the release attempt (and its reap)
+              # is an incomplete release, never a success.
+              released = released and not self._lock.held
               if outcome_box["committed"] \
                       or outcome_box.get("decision") == "commit":
                   if not released:
@@ -3755,13 +4061,18 @@ class NativeSupervisor:
                       # be verifiably released: surface the
                       # incomplete release distinctly instead
                       # of reporting success with the flock
-                      # held.
+                      # held. Record it for
+                      # observation-driven reaping and drop
+                      # token references first.
+                      self._lock.mark_release_incomplete()
+                      token = None
+                      held_token = None
                       raise ReleaseIncompleteError(
                           "operator reset committed but the "
                           "flock could not be released "
                           "(descriptor identity verification "
                           "failing); hold registration "
-                          "retained for reap")
+                          "retained for reap") from None
                   # The reset committed durably and the outcome
                   # was recorded in shared state before the
                   # interrupted call returned: report the
@@ -3772,6 +4083,16 @@ class NativeSupervisor:
                             "detail": self._detail,
                             "lock_held": self._lock.held}
                   return result
+              # The failure propagates: if the flock is
+              # still held (release budgets expired), record
+              # the incomplete release so observations reap
+              # it without waiting for the token to die, and
+              # drop token references so the retained
+              # traceback cannot pin it alive.
+              if self._lock.held:
+                  self._lock.mark_release_incomplete()
+              token = None
+              held_token = None
               raise
             finally:
               try:
@@ -3786,17 +4107,27 @@ class NativeSupervisor:
                   if outcome_box["committed"] \
                           or outcome_box.get("decision") == "commit":
                       held_token = _box_token(token_box)
-                      if held_token is not None and not \
-                              self._release_lock_retry(held_token):
+                      released = held_token is None or \
+                          self._release_lock_retry(held_token)
+                      released = released and not self._lock.held
+                      if not released:
+                          self._lock.mark_release_incomplete()
+                          token = None
+                          held_token = None
                           raise ReleaseIncompleteError(
                               "operator reset committed but "
                               "the flock could not be released "
                               "(descriptor identity "
                               "verification failing); hold "
-                              "registration retained for reap")
+                              "registration retained for reap") \
+                              from None
                       return {"state": self._state,
                               "detail": self._detail,
                               "lock_held": self._lock.held}
+                  if self._lock.held:
+                      self._lock.mark_release_incomplete()
+                  token = None
+                  held_token = None
                   raise
     # -- run execution (called by Lease) --------------------------------------
 
