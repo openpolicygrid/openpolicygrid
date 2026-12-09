@@ -108,9 +108,12 @@ said or did before receiving help.
   Ended until the next snapshot, and while that room's stop poll is
   still outstanding the snapshot does not enable the role buttons
   even briefly — whether the poll was requested before or after
-  the snapshot. When an outstanding poll settles without supplying
-  a stop, the held snapshot is judged again at once, so a benign
-  poll never leaves an eligible snapshot waiting for a fresh one.
+  the snapshot, and whether it was requested before or after the
+  Ended status appeared: any poll for the ended room that is
+  still in flight could yet deliver that room's stop. When an
+  outstanding poll settles without supplying a stop, the held
+  snapshot is judged again at once, so a benign poll never leaves
+  an eligible snapshot waiting for a fresh one.
   Confirmation is monotonic for a room: a repeat 503
   reporting the same final tick never revokes a confirmation an
   earlier receipt already granted, so a room at tick 2 stays Live
@@ -122,7 +125,13 @@ said or did before receiving help.
   body only completed afterward, or the whole response arrived
   before the recovery. So a tick-0 snapshot after the replacement
   ends on termination evidence alone stays Ended until the
-  replacement's own 503. When
+  replacement's own 503. The same spending applies when the
+  replacement room is only implied by its stop: if a
+  termination-only stop at tick 4 arrives before any snapshot of
+  that room, an earlier room's completed tickless 503 does not
+  confirm it, so a tick-3 snapshot stays Ended until that room's
+  own 503, and the snapshot after that confirmation recovers.
+  When
   two stops at tick 4 were both requested before a candidate
   snapshot, their tick evidence alone implies two rooms ending at
   4, so the candidate at tick 3 recovers and one at tick 4 stays
@@ -204,7 +213,14 @@ said or did before receiving help.
   merely transient, the same room recovers as a continuation on its
   next snapshot at or after the last live tick, with its final tick
   unchanged, while a fresh room after a genuine stop recovers only
-  on a tick restart. If the status returns to Live or the role
+  on a tick restart. The continuation snapshot is held to the same
+  outstanding-poll rule: while a poll for that room is still in
+  flight it does not re-enable the role buttons, and it applies
+  when the poll settles unless the poll delivered the room's stop
+  — a room displayed at tick 2 whose tick-3 snapshot arrives while
+  its tick-3 stop poll is outstanding stays Ended, and the tick-0
+  snapshot requested after that 503 fully settles recovers, in
+  either delivery order. If the status returns to Live or the role
   buttons re-enable after an Ended status without the recovery
   conditions above, or the page stays Live with the role buttons
   enabled after the recovered room stops and its listener closes,
