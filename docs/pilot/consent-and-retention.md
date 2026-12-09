@@ -242,7 +242,15 @@ dropped without closing it), so a child forked inside the consent
 flock must acquire its own flock before persisting and never
 persists lock-free at inherited depth; exiting an inherited lock
 section in the child neither persists nor releases the parent's
-hold. Raw
+hold. Fork safety does not depend on hook ordering: every entry
+point (temp routing, build lock, consent lock, state load) checks
+the pid first and self-resets if the process forked since state
+was initialized — a lazy pid-check reset at entry, in addition to
+the at-fork handler — so an earlier-registered child hook that
+enters routing or a lock before this module's handler runs still
+observes system-default routing and fresh locks, and build-lock
+entry never reaches an inherited registry mutex before the pid
+check. Raw
 copies occur only inside the serialized build (build lock held, §5
 lock ordering below); routing covers the in-process production
 calls where every raw copy on this path is made, and unrelated temp
@@ -271,17 +279,28 @@ phase and again for commit, and the builder runs outside the
 consent flock. Withdrawal therefore preempts an in-flight build:
 before taking any lock it durably records a revocation marker.
 The role is validated first (an invalid role creates no marker);
-then the marker file is created and written, the marker file is
-fsynced, and its directory is fsynced — the withdrawal counts as
-durable only after the directory fsync succeeds, and a directory
-fsync failure fails the withdrawal closed (it raises, deletes
-nothing, and must be retried) instead of proceeding as if
-durable. Marker creation is visible to live processes
-immediately, but a storage crash before the directory fsync
-completes can lose the directory entry; the durability guarantee
-is bounded by storage honoring fsync. Only after the marker is
-durable does withdrawal persist its revocation and notifications
-to disk state write-ahead, before deleting anything (§7.1).
+then a complete marker record (session, role, day, checksum) is
+created and written, the marker file is fsynced, and its
+directory is fsynced; only after that directory fsync succeeds
+is a durability witness written and fsynced the same way. A
+directory fsync failure fails the withdrawal closed (it raises,
+deletes nothing, and must be retried) instead of proceeding as
+if durable. The durability guarantee is bounded by storage
+honoring fsync. Reader contract: a visible marker is not yet
+durability. A marker whose writer's directory fsync is pending
+or failed (no witness) is *pending* — every gate, commit
+recheck, and release refuses on it (the safe direction), but no
+reader may take destructive or irreversible action on it: no
+publish undo destroying copies, no deletion, no persisted
+revocation, no notifications, because a storage crash can
+still lose the marker entry. *Durable* means a complete
+checksummed marker plus its witness (created strictly after
+the marker's directory fsync completed, so witness visibility
+proves marker durability); destructive actions require a
+durable marker re-read under the consent flock. Only after the
+marker is durable does withdrawal persist its revocation and
+notifications to disk state write-ahead, before deleting
+anything (§7.1).
 Because the marker needs no flock, it lands while the builder is
 still running and also while a commit holds the flock; the commit
 re-reads consent from disk and **rechecks consent at commit**,
@@ -290,32 +309,57 @@ verification, after each swap-phase journal write, before and
 after the binding is applied, and as the final commit-point
 check after cleanup, immediately before `derived_built` is
 returned), so a withdrawal arriving at any commit phase —
-including during post-binding cleanup — aborts and undoes the
-publish (`refused_revoked`) instead of racing the withdrawal to
-commit, and no active copy survives the withdrawal retry or the
-backup horizon. Release likewise re-reads consent and the marker
-from disk under the flock, and commits by a single
-check-and-persist under the flock (the marker is rechecked
-immediately before and after the persisting state replace; a
-marker landing in between undoes the release), so a recorded
-revocation refuses release even if the withdrawal's deletions
-are unfinished. Commit-point ordering: a withdrawal whose marker
-is durable before a publication or release commit point wins and
-the operation refuses; a withdrawal durable after the commit
-point applies to subsequent releases and triggers deletion and
-notification of the committed release's recipients.
-Both lock files are acquired with an inode check (the held fd's
-inode must still be the inode the path names, else release and
-retry), re-verified when the critical section is entered, and
-re-verified immediately before every state-mutating operation —
-state replace, journal write and replace, artifact rename or
-removal, journal unlink — failing closed on mismatch, so a
-replacement landing after the entry check cannot let a stale
-holder journal, rename, or replace canonical state; an unlink
-gap at `stat` is retried onto the current inode rather than
-raised. Pilot operations never sweep the lock files, so an
-external unlink-and-recreate cannot split the lock across two
-inodes. Recipients and sharing scopes are validated
+including during post-binding cleanup — aborts the publish
+(`refused_revoked`) instead of racing the withdrawal to commit,
+and no active copy survives the withdrawal retry or the backup
+horizon. A durable marker undoes the publish; a pending marker
+refuses with no undo and no deletion (the binding and copies
+stand consistent — superseded-copy cleanup already completed
+as part of the publish stands, since the publication is
+consistent whether the marker later proves durable, in which
+case recovery undoes it, or vanishes in a crash, in which case
+the publication stands). Undo is all-or-nothing with respect to the
+binding: the prior binding is restored only if both superseded
+copies are restored intact; if cleanup already destroyed either
+one — including exactly one — the publication is removed and
+the binding cleared instead of reapplying the prior binding
+over mixed copies. Release likewise re-reads consent and the
+marker from disk under the flock. Its commit point is a
+confirmation persist ordered by a flock-held monotonic
+sequence: the release entry is first persisted unconfirmed
+with its sequence, the marker and copy snapshot are rechecked
+under the flock, and a second persist confirms it. A marker
+durable before confirmation voids the release; a releaser
+killed before confirmation leaves an unconfirmed entry that
+the next load voids, and withdrawal records preemption for it
+rather than release notifications. Commit-point ordering: a
+withdrawal whose marker is durable before a publication or
+release commit point wins and the operation refuses; a
+withdrawal durable after the commit point applies to
+subsequent releases and triggers deletion and notification of
+the committed release's recipients.
+The flock rides directory fds, never lock files: the consent
+flock is the pilot root directory itself and the build flock is
+a dedicated lock directory. External unlink-and-recreate of a
+lock file therefore cannot split the lock — a second holder
+queues on the same directory flock while the first holder
+mutates, so canonical state is never written by two holders
+concurrently and there is no check-then-act syscall gap for
+lock-file replacement. Canonical replaces and renames run
+relative to pinned directory fds, so path-component
+replacement cannot redirect them. Holders verify the lock
+directory's inode (held fd vs path) at section entry and
+immediately before every state-mutating operation — state
+replace, journal write and replace, artifact rename or
+removal, journal unlink — failing closed if a lock directory
+itself was replaced; an unlink gap at `stat` is retried rather
+than raised. Honest bound: renaming or replacing the pilot
+root directory itself (or recursively deleting a lock
+directory) is an operator-level tree replacement outside the
+modeled external action (lock-file unlink/recreate); inode
+verification detects it at entry and before mutations, and
+cooperating holders can never split among themselves. Pilot
+operations never sweep the lock files or directories. Recipients and sharing scopes are validated
 as opaque IDs before any state mutation: a recording ID, seat
 token, actor ID, session ID, token-shaped or path-like value
 refuses release (`refused_invalid_recipient`) and can never reach
@@ -355,10 +399,21 @@ and backup) hash from actual file content to exactly the
 journal's digests, pass production verification on both copies,
 and the journal's trace digest equals the session's recorded
 trace digest (anchored in consent state at trial completion,
-never the journal's own claim). Well-formed but wrong digests,
-or a trace digest differing from the session's, roll back under
-the prior binding; release likewise verifies against the
-session's recorded trace digest, not the recovered binding's.
+never the journal's own claim). Verification covers the same
+copies the binding commits: each copy is snapshotted through
+pinned fds (directory and file inodes plus digests of the bytes
+read), production-verified, and re-snapshotted, and the binding
+is re-verified against the snapshot immediately before and
+after its persist — a copy replaced during verification of the
+other copy never reaches binding persistence with mismatched
+bytes, and a publisher killed between persist and
+re-verification is repaired by recovery re-verifying the
+committed journal. The journal records the prior binding, so
+recovery undo works from disk alone. Well-formed but wrong
+digests, or a trace digest differing from the session's, roll
+back under the prior binding; release likewise verifies
+against the session's recorded trace digest, not the recovered
+binding's.
 Deeply nested journal JSON (a 10,000-level array, which exhausts
 the decoder) is treated as malformed, never a crash before
 cleanup. The active
@@ -489,27 +544,34 @@ deletion status.
   (opaque ID, timestamp), the export gate (§5) refuses the session, and
   raw + derived operator-held copies are deleted under §7.2.
   Withdrawal needs no reason. The revocation marker is recorded
-  write-ahead — role validated, marker created and written, file
-  fsynced, then directory fsynced (durable only after the
-  directory fsync succeeds; a fsync failure fails the withdrawal
-  closed for retry, and the guarantee is bounded by storage
-  honoring fsync) — before the consent state replacement and
-  before any file is deleted, so a crash before the state temp
-  write, after it but before replacement, or after replacement
-  all leave the durable marker, and every later gate, build
-  commit, and release re-reads it: a withdrawal that began never
-  leaves releasable consent behind, even if its deletions were
-  interrupted. Withdrawal preempts an in-flight build the same
-  way (§5).
+  write-ahead — role validated, complete marker record created
+  and written, file fsynced, directory fsynced, then the
+  durability witness written and fsynced the same way (durable
+  only after the marker's directory fsync succeeds; a fsync
+  failure fails the withdrawal closed for retry, and the
+  guarantee is bounded by storage honoring fsync) — before the
+  consent state replacement and before any file is deleted, so
+  a crash before the state temp write, after it but before
+  replacement, or after replacement all leave the durable
+  marker, and every later gate, build commit, and release
+  re-reads it: a withdrawal that began never leaves releasable
+  consent behind, even if its deletions were interrupted. A
+  marker still pending durability refuses releases and
+  publishes but triggers no deletion or persisted revocation
+  until its witness lands (§5 reader contract). Withdrawal
+  preempts an in-flight build the same way (§5).
 - **After release:** revocation stops all future distribution and
   triggers deletion of operator-held copies under §7.2. Copies already
   shared with named recipients cannot be recalled by the operator; the
-  operator notifies every recipient of **every** release the session
-  ever made (a second release under a new scope never erases the first
-  release's recipients) and records each notification (recipient ID,
-  date, that release's scope) in the deletion receipt. This limit is
-  stated to the participant before Consent B is asked. No stronger
-  promise is made.
+  operator notifies every recipient of **every** confirmed release the
+  session ever made (a second release under a new scope never erases
+  the first release's recipients) and records each notification
+  (recipient ID, date, that release's scope) in the deletion receipt.
+  A release preempted by a durable marker before its confirmation
+  commit point (§5) never reached recipients: it is voided and
+  recorded as a preemption notice, not a release notification. This
+  limit is stated to the participant before Consent B is asked. No
+  stronger promise is made.
 - Revocation state is checked at export time, at sharing time, and
   before any report is generated. A revoked session contributes no data
   to any later analysis or report.
@@ -686,7 +748,12 @@ production room machinery. No human data is involved.
    the install lock completes its first routing section without
    hanging, and a child forked inside the consent flock blocks
    until it acquires its own flock instead of persisting at
-   inherited depth. A byte-identical rebuild interrupted before any
+   inherited depth. Fork safety does not depend on hook ordering:
+   a child entering routing, the build lock, the consent lock, or
+   state load before this module's at-fork handler runs (stale
+   pid, parent scratch routed, a locked inherited registry mutex)
+   self-resets on the entry pid check and observes system-default
+   routing and fresh locks. A byte-identical rebuild interrupted before any
    swap keeps the prior binding and both copies; interrupted just
    after the active copy moves aside, recovery restores it and
    keeps the untouched backup; release refuses when the bound
@@ -717,22 +784,33 @@ production room machinery. No human data is involved.
     `derived_swapped`, `backup_swapped`, `committed`), during
     post-binding cleanup, or between release's check and its
     committing persist aborts with `refused_revoked`, never
-    `derived_built` or `released`.
+    `derived_built` or `released`. A pending marker (visible,
+    witness absent) landing during post-binding cleanup refuses
+    without destroying the publication or persisting a
+    revocation, and withdrawal deletes once durability lands. A
+    releaser killed after its unconfirmed persist but before
+    confirmation leaves a release the next load voids;
+    withdrawal records preemption for it, never release
+    notifications. Publish undo after cleanup destroyed exactly
+    one superseded copy clears the binding instead of reapplying
+    the prior binding over mixed copies. A copy swapped during
+    journal verification of the other copy never reaches binding
+    persistence; the prior binding stands.
     Release refuses a recording ID, seat token, actor ID, session
     ID, token-shaped or path-like recipient before any state
     mutation — including uppercase 64-hex tokens and uppercase
     session IDs, case-insensitive like their lowercase forms,
     while a 64-character non-hex opaque ID still releases —
     poisoned sharing scopes refuse, and arbitrary deletion scopes
-    raise before reaching a receipt filename or payload. Lock
-    acquisition retries onto the current inode when `.pilot.lock`
-    is replaced between open and flock, an unlink gap at `stat`
-    retries instead of raising, a replacement after acquisition
-    is detected at section entry and queues on the replacement
-    holder, a replacement before a journal write, an artifact
-    rename, or a state replace refuses that mutation (the stale
-    holder never replaces canonical state), and pilot operations
-    never sweep the lock files. A
+    raise before reaching a receipt filename or payload. The
+    flock rides directory fds: replacing `.pilot.lock` between
+    open and flock, after acquisition, before a journal write,
+    an artifact rename, or during a state persist cannot split
+    the lock — acquisition queues on the directory holder, the
+    holder's pinned mutation lands serially, and a second holder
+    queues and then loads the first holder's persisted state;
+    an unlink gap at `stat` retries instead of raising, and
+    pilot operations never sweep the lock files or directories. A
     kill before the first journal replacement leaves both stage
     directories and `derived.publish.tmp`; release recovery sweeps
     them. A lone `derived.scratch` from an interrupted first build
