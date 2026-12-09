@@ -154,22 +154,21 @@ Deliberately **not** packaged (verified by
 
 ## Rebuild and verify (exact commands)
 
-Run from the source root of a clean checkout at the base above.
-Build only into new paths in private temporary directories; the
-builder refuses to overwrite an existing file. Never commit a `.pyz`
-or any generated output.
+Two receipts exist (see `docs/release/source-receipt.md`). Verify
+each against its own base; the historical base's tests cannot
+verify the current receipt, and vice versa. Build only into new
+paths in private temporary directories; the builder refuses to
+overwrite an existing file. Never commit a `.pyz` or any generated
+output. Both verifications require the pinned commit in local Git
+history (full clone, not a history-pruned export) and `tar`.
+
+### Historical receipt (T01/T06, pinned source)
 
 ```sh
+git checkout b74eda912948e7712cccd5c80aad985bbfdd0b02
 git rev-parse HEAD
-# expect b74eda912948e7712cccd5c80aad985bbfdd0b02 for the historical
-# receipt above; for the current post-T11 receipt use 4814908
-# (the receipt commit on top changes only tests/docs, never
-# inventoried or packaged bytes, so both digest pairs still verify)
-# (the T06 fix commits on top of it change only this document and
-# tests/test_release_inventory.py, never packaged sources)
+# expect b74eda912948e7712cccd5c80aad985bbfdd0b02
 git cat-file -e 729c849361b89388fab8581ec97c3824b7505e4f^{commit}
-# the pinned commit must be present: the tie-back test enumerates
-# tracked paths at the pin with git ls-tree
 grep -Fx 'version = "0.75.0"' pyproject.toml
 
 WORK=$(mktemp -d)
@@ -178,6 +177,32 @@ python3 tools/build_portable.py "$WORK/first/openpolicygrid.pyz"
 python3 tools/build_portable.py "$WORK/second/openpolicygrid.pyz"
 cmp "$WORK/first/openpolicygrid.pyz" "$WORK/second/openpolicygrid.pyz"
 sha256sum "$WORK/first/openpolicygrid.pyz" "$WORK/second/openpolicygrid.pyz"
+# expect d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b
+# (411430 bytes, member-inventory 4f4dd08b24c740782ce35e47b6818d8e5215caaeb90e7c44bb5be491a5fdc607)
+python3 -m unittest discover -s tests -p test_release_inventory.py -v
+# expect 11 tests OK at this base (historical tie-back only)
+```
+
+### Current receipt (post-T11)
+
+```sh
+git checkout 4814908
+git rev-parse HEAD
+# expect 4814908 (the receipt commits on top change only
+# tests/docs, never inventoried or packaged bytes)
+git cat-file -e 729c849361b89388fab8581ec97c3824b7505e4f^{commit}
+
+WORK=$(mktemp -d)
+mkdir -p "$WORK/first" "$WORK/second" "$WORK/clean"
+python3 tools/build_portable.py "$WORK/first/openpolicygrid.pyz"
+python3 tools/build_portable.py "$WORK/second/openpolicygrid.pyz"
+cmp "$WORK/first/openpolicygrid.pyz" "$WORK/second/openpolicygrid.pyz"
+sha256sum "$WORK/first/openpolicygrid.pyz" "$WORK/second/openpolicygrid.pyz"
+# expect f94a3085e6a65db2747e58e725e4698ed70e9cf83a8dbf3f7422cd7a7119c95a
+# (416939 bytes, member-inventory 5a00f099e48a32212c115be637c8bb59685fbf40a295b7d34bb41c4063edc1f2)
+python3 -m unittest discover -s tests -p test_release_inventory.py -v
+# expect 13 tests OK (both receipts: historical blob inventory +
+# pin-export archive rebuild, current inventory/archive/member)
 ```
 
 Extract the member inventory and its deterministic digest:
