@@ -3500,6 +3500,35 @@ class ConsentFixture:
         writerless open; verification opens of
         recorded entries are nonblocking for the
         same reason.
+
+        Round 29 (Sol r28 defects 1-3): recovery
+        clears the staging intent only after the
+        rename-back outcome is determined, and
+        only ``FileNotFoundError`` proves the
+        staged name absent — a recovery stat
+        failing any other way, including an
+        interruption of the stat itself, names
+        the staging location instead of treating
+        the entry as restored; the leftover scan
+        runs even when recovery is itself
+        interrupted. The staging candidate is
+        recorded before its open attempt, so a
+        failed claim open still names leftovers
+        by a pathname scan of the candidate.
+        Teardown claims the staging directory
+        entry by a no-replace rename to a
+        teardown-unique name, verifies the
+        renamed directory against the claimed
+        identity (pinned by the held
+        descriptor), and removes only the
+        renamed, verified directory; a mismatch
+        renames the entry back and preserves
+        it, and after a removal the parent is
+        scanned for the claimed identity so a
+        claimed directory that survived
+        elsewhere, or a staging pathname
+        reoccupied after the claim rename, is
+        named in the report.
         """
         def verified(entry, parent_fd=None):
             rel = entry.relative_to(trash).as_posix()
@@ -3586,7 +3615,7 @@ class ConsentFixture:
         # evidence after a §5 confirmation).
         staging = {"path": None, "fd": None, "counter": 0,
                    "preserved": [], "current": None,
-                   "identity": None}
+                   "identity": None, "candidate": None}
 
         def claim_staging():
             if staging["fd"] is not None:
@@ -3602,6 +3631,16 @@ class ConsentFixture:
                     raise OSError(
                         "removal staging unavailable: "
                         f"{error}") from error
+                # Round 29 (Sol r28 defect 2):
+                # record the candidate this cleanup
+                # just created BEFORE sampling or
+                # opening it. If the open fails, no
+                # staging descriptor is held, and
+                # exception-path reporting falls
+                # back to a pathname scan of the
+                # recorded candidate so leftovers
+                # inside it are still named.
+                staging["candidate"] = candidate
                 try:
                     sampled = os.lstat(candidate)
                     staging_fd = os.open(
@@ -3995,28 +4034,67 @@ class ConsentFixture:
             # staging leftovers are named on every
             # exception exit path, not only in the
             # normal-path report.
+            #
+            # Round 29 (Sol r28 defects 1-2): the
+            # intent is cleared only after the
+            # rename-back outcome is determined.
+            # Absence of the staged name is proven
+            # by FileNotFoundError alone — any
+            # other stat failure, including an
+            # interruption of the stat itself,
+            # leaves the entry's state unknown and
+            # the staging location is named. The
+            # leftover scan runs even when the
+            # recovery steps are themselves
+            # interrupted, and when no staging
+            # descriptor was ever held (a failed
+            # claim open) it falls back to a
+            # pathname scan of the candidate
+            # recorded before the open attempt.
             notes = []
             current = staging["current"]
-            if current is not None:
-                staged_name, parent_fd, name, _rel = current
-                staging["current"] = None
-                restored = False
-                try:
-                    cls._rename_noreplace_at(
-                        staging["fd"], staged_name,
-                        parent_fd, name)
-                    restored = True
-                except BaseException:
+            try:
+                if current is not None:
+                    staged_name, parent_fd, name, _rel = current
+                    restored = False
                     try:
-                        os.stat(staged_name,
-                                dir_fd=staging["fd"],
-                                follow_symlinks=False)
-                    except OSError:
+                        cls._rename_noreplace_at(
+                            staging["fd"], staged_name,
+                            parent_fd, name)
                         restored = True
-                if not restored:
+                    except BaseException:
+                        try:
+                            os.stat(staged_name,
+                                    dir_fd=staging["fd"],
+                                    follow_symlinks=False)
+                        except FileNotFoundError:
+                            # The staged name is gone:
+                            # the restore landed, or
+                            # the forward rename never
+                            # did. Nothing is stranded.
+                            restored = True
+                        except BaseException:
+                            # The entry's state is
+                            # unknown: it may still
+                            # sit in staging, so its
+                            # location is named below.
+                            restored = False
+                    if restored:
+                        staging["current"] = None
+                    else:
+                        notes.append(
+                            "removal staging entry preserved "
+                            f"at {staging['path'] / staged_name}")
+            except BaseException:
+                # A failure inside the recovery
+                # accounting itself must not skip
+                # the leftover scan or lose the
+                # staged location: name it and
+                # continue to the scan.
+                if current is not None and not notes:
                     notes.append(
                         "removal staging entry preserved at "
-                        f"{staging['path'] / staged_name}")
+                        f"{staging['path'] / current[0]}")
             accounted = set()
             for rel, staged_path in staging["preserved"]:
                 notes.append(
@@ -4025,17 +4103,28 @@ class ConsentFixture:
                 accounted.add(Path(staged_path).name)
             if current is not None and notes:
                 accounted.add(current[0])
+            scan_path = staging["path"] or staging["candidate"]
+            leftovers = []
             if staging["fd"] is not None:
                 try:
                     leftovers = os.listdir(staging["fd"])
-                except OSError:
+                except BaseException:
                     leftovers = []
-                for leftover in sorted(leftovers):
-                    if leftover not in accounted:
-                        notes.append(
-                            "removal staging leftover "
-                            "preserved at "
-                            f"{staging['path'] / leftover}")
+            if not leftovers and scan_path is not None:
+                # No descriptor scan available (a
+                # failed claim open holds none) or
+                # it was interrupted: name what
+                # remains by pathname instead.
+                try:
+                    leftovers = os.listdir(scan_path)
+                except BaseException:
+                    leftovers = []
+            for leftover in sorted(leftovers):
+                if leftover not in accounted:
+                    notes.append(
+                        "removal staging leftover "
+                        "preserved at "
+                        f"{scan_path / leftover}")
             if notes:
                 raise OSError(
                     "; ".join(notes) + f": {error}") from error
@@ -4044,10 +4133,7 @@ class ConsentFixture:
             # Round 28 (Sol r27 defect 2): an
             # emptied staging directory is removed
             # only while its pathname still names
-            # the claimed directory. The claimed
-            # identity is compared against both the
-            # held descriptor (sampled before it
-            # closes) and the pathname; a pathname
+            # the claimed directory; a pathname
             # naming a substitute — or a claim
             # whose identity never verified — is
             # preserved and reported, never
@@ -4055,28 +4141,166 @@ class ConsentFixture:
             # preserved entries (or an entry caught
             # mid-staging) likewise stays for the
             # report to name.
+            #
+            # Round 29 (Sol r28 defect 3): sampling
+            # the pathname and then removing it by
+            # name left a window in which a
+            # substitute installed after the sample
+            # was removed instead. Teardown now
+            # claims the directory entry atomically:
+            # the staging pathname is renamed
+            # no-replace to a teardown-unique name,
+            # the renamed directory's identity is
+            # verified against the claim (the held
+            # descriptor pins the claimed inode, so
+            # the comparison cannot be fooled by
+            # recycling), and only the renamed,
+            # verified directory is removed. An
+            # identity mismatch renames the entry
+            # back and preserves it; after a
+            # removal, the parent directory is
+            # scanned for the claimed identity so
+            # a claimed directory that survived
+            # elsewhere is named instead of
+            # silently lost, and a staging
+            # pathname reoccupied after the claim
+            # rename is likewise preserved and
+            # reported.
             if staging["path"] is not None \
                     and staging["current"] is None \
                     and not staging["preserved"] \
                     and staging["identity"] is not None \
                     and staging["fd"] is not None:
+                staging_path = staging["path"]
+                parent_fd = None
                 try:
+                    parent_fd = os.open(
+                        staging_path.parent,
+                        os.O_RDONLY | os.O_DIRECTORY
+                        | os.O_NOFOLLOW)
                     held_stat = os.fstat(staging["fd"])
-                    placed_stat = os.lstat(staging["path"])
-                    identity_ok = (
-                        (held_stat.st_dev, held_stat.st_ino)
-                        == staging["identity"]
-                        == (placed_stat.st_dev,
-                            placed_stat.st_ino)
-                        and stat.S_ISDIR(placed_stat.st_mode))
+                    if (held_stat.st_dev, held_stat.st_ino) \
+                            == staging["identity"]:
+                        teardown_name = None
+                        for n in range(33):
+                            candidate_name = (
+                                staging_path.name
+                                + f".teardown-{n}")
+                            try:
+                                cls._rename_noreplace_at(
+                                    parent_fd,
+                                    staging_path.name,
+                                    parent_fd, candidate_name)
+                            except FileExistsError:
+                                continue
+                            except OSError:
+                                break
+                            teardown_name = candidate_name
+                            break
+                        if teardown_name is not None:
+                            teardown_path = (
+                                staging_path.parent
+                                / teardown_name)
+                            # The claimed entry now
+                            # sits at the teardown
+                            # name; record it before
+                            # verifying so an
+                            # interruption still names
+                            # the right location.
+                            staging["path"] = teardown_path
+                            try:
+                                renamed_stat = os.stat(
+                                    teardown_name,
+                                    dir_fd=parent_fd,
+                                    follow_symlinks=False)
+                                identity_ok = (
+                                    (renamed_stat.st_dev,
+                                     renamed_stat.st_ino)
+                                    == staging["identity"]
+                                    and stat.S_ISDIR(
+                                        renamed_stat.st_mode))
+                            except OSError:
+                                identity_ok = False
+                            if identity_ok:
+                                try:
+                                    os.rmdir(
+                                        teardown_name,
+                                        dir_fd=parent_fd)
+                                except OSError:
+                                    identity_ok = False
+                            if identity_ok:
+                                # The removal landed;
+                                # confirm the claimed
+                                # directory is actually
+                                # gone. The held
+                                # descriptor pins its
+                                # inode, so finding the
+                                # claimed identity in
+                                # the parent proves the
+                                # claimed directory
+                                # survived elsewhere.
+                                survivor = None
+                                try:
+                                    for sibling in os.listdir(
+                                            parent_fd):
+                                        try:
+                                            sibling_stat = os.stat(
+                                                sibling,
+                                                dir_fd=parent_fd,
+                                                follow_symlinks=False)
+                                        except OSError:
+                                            continue
+                                        if (sibling_stat.st_dev,
+                                                sibling_stat.st_ino) \
+                                                == staging["identity"]:
+                                            survivor = sibling
+                                            break
+                                except OSError:
+                                    survivor = None
+                                if survivor is not None:
+                                    staging["path"] = (
+                                        staging_path.parent
+                                        / survivor)
+                                else:
+                                    staging["path"] = None
+                                    # A staging pathname
+                                    # reoccupied after
+                                    # the claim rename is
+                                    # another writer's
+                                    # directory: name it
+                                    # for the report.
+                                    try:
+                                        os.lstat(staging_path)
+                                    except OSError:
+                                        pass
+                                    else:
+                                        staging["path"] = (
+                                            staging_path)
+                            else:
+                                # The renamed entry is
+                                # not the claimed
+                                # directory (or its
+                                # removal failed):
+                                # rename it back and
+                                # preserve it.
+                                try:
+                                    cls._rename_noreplace_at(
+                                        parent_fd,
+                                        teardown_name,
+                                        parent_fd,
+                                        staging_path.name)
+                                    staging["path"] = (
+                                        staging_path)
+                                except OSError:
+                                    pass
                 except OSError:
-                    identity_ok = False
-                if identity_ok:
-                    try:
-                        os.rmdir(staging["path"])
-                        staging["path"] = None
-                    except OSError:
-                        pass
+                    pass
+                finally:
+                    if parent_fd is not None:
+                        try:
+                            os.close(parent_fd)
+                        except OSError:
+                            pass
             for dir_fd in held_dirs.values():
                 try:
                     os.close(dir_fd)
@@ -13957,16 +14181,23 @@ class ConsentDryRunTest(unittest.TestCase):
                 hashlib.sha256(b"attempt-bytes").hexdigest()),
         }
         rename_calls = []
+        real_rename_at = ConsentFixture._rename_noreplace_at
 
-        def rename_name_taken(*args, **kwargs):
-            rename_calls.append(True)
-            raise FileExistsError(
-                errno.EEXIST, "staging name occupied")
+        def rename_name_taken(cls, src_fd, src_name,
+                              dst_fd, dst_name):
+            # Only the staging-entry name is
+            # occupied; teardown's claim rename to
+            # its unique name proceeds normally.
+            if dst_name.startswith("e"):
+                rename_calls.append(True)
+                raise FileExistsError(
+                    errno.EEXIST, "staging name occupied")
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
 
         with mock.patch.object(
                 ConsentFixture, "_rename_noreplace_at",
-                classmethod(lambda cls, *a, **k: rename_name_taken(
-                    *a, **k))):
+                classmethod(rename_name_taken)):
             foreign = ConsentFixture._remove_attempt_entries(
                 trash, created_entries)
         self.assertTrue(rename_calls,
@@ -14197,6 +14428,234 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertTrue(staging.is_dir(),
                         "teardown removed the substitute "
                         "staging directory")
+        self.assertTrue(moved_aside.is_dir(),
+                        "claimed staging directory lost")
+        self.assertTrue(
+            any("removal staging" in entry for entry in foreign),
+            f"staging substitution not reported: {foreign}")
+
+    def _staging_recovery_fixture(self, label):
+        trash = self.root / label
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        return trash, target, created_entries
+
+    def test_double_interrupt_in_staging_recovery_names_location(self):
+        # Round 29 (Sol r28 defect 1): the forward
+        # rename completes, an interruption lands,
+        # the rename-back fails, and a second
+        # interruption hits the recovery stat that
+        # decides whether the entry is stranded.
+        # The raised diagnostic must still name
+        # the staging location; the second
+        # interrupt must not escape before the
+        # leftover scan.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-double-interrupt-trash"))
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        real_stat = os.stat
+        interrupted = []
+        stat_interrupted = []
+
+        def rename_forward_then_interrupt(cls, src_fd, src_name,
+                                          dst_fd, dst_name):
+            if dst_name.startswith("e"):
+                result = real_rename_at(src_fd, src_name,
+                                        dst_fd, dst_name)
+                interrupted.append(True)
+                raise KeyboardInterrupt
+            raise OSError(errno.EIO, "rename-back failed")
+
+        def stat_then_interrupt(path, *args, **kwargs):
+            if path == "e0" and kwargs.get("dir_fd") is not None:
+                stat_interrupted.append(True)
+                raise KeyboardInterrupt
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(rename_forward_then_interrupt)), \
+                mock.patch("os.stat", stat_then_interrupt):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(interrupted and stat_interrupted,
+                        "double interruption not exercised")
+        staging = trash.with_name(trash.name + ".stage")
+        staged = staging / "e0"
+        self.assertEqual(staged.read_bytes(), b"attempt-bytes",
+                         "staged entry lost after double "
+                         "interruption")
+        self.assertIn(str(staged), str(raised.exception),
+                      "staging location not named after "
+                      "double interruption")
+
+    def test_recovery_stat_eio_is_not_absence_proof(self):
+        # Round 29 (Sol r28 defect 1): only
+        # FileNotFoundError proves the staged name
+        # is gone. A recovery stat failing with
+        # EIO leaves the entry's state unknown, so
+        # recovery must name the staging location
+        # instead of treating the entry as
+        # restored.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-stat-eio-trash"))
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        real_stat = os.stat
+        stat_failed = []
+
+        def rename_forward_then_interrupt(cls, src_fd, src_name,
+                                          dst_fd, dst_name):
+            if dst_name.startswith("e"):
+                result = real_rename_at(src_fd, src_name,
+                                        dst_fd, dst_name)
+                raise KeyboardInterrupt
+            raise OSError(errno.EIO, "rename-back failed")
+
+        def stat_eio(path, *args, **kwargs):
+            if path == "e0" and kwargs.get("dir_fd") is not None:
+                stat_failed.append(True)
+                raise OSError(errno.EIO, "recovery stat failed")
+            return real_stat(path, *args, **kwargs)
+
+        def listdir_unavailable(path=None, *args, **kwargs):
+            # The leftover scan cannot rescue the
+            # false absence conclusion: with the
+            # scan unavailable, only the recovery
+            # handler's own accounting can name
+            # the staged location.
+            raise OSError(errno.EIO, "staging scan unavailable")
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(rename_forward_then_interrupt)), \
+                mock.patch("os.stat", stat_eio), \
+                mock.patch("os.listdir", listdir_unavailable):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(stat_failed,
+                        "recovery stat failure not exercised")
+        staging = trash.with_name(trash.name + ".stage")
+        staged = staging / "e0"
+        self.assertEqual(staged.read_bytes(), b"attempt-bytes",
+                         "staged entry lost after recovery "
+                         "stat EIO")
+        self.assertIn(str(staged), str(raised.exception),
+                      "staging location not named after "
+                      "recovery stat EIO")
+
+    def test_staging_claim_open_failure_names_leftovers(self):
+        # Round 29 (Sol r28 defect 2): the staging
+        # claim's open fails after the exclusive
+        # mkdir, with a foreign leftover already
+        # inside the candidate directory. The
+        # candidate is recorded before the open
+        # attempt, so exception-path reporting
+        # names the leftover by pathname even
+        # though no staging descriptor was held.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-claim-open-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        real_open = os.open
+        claim_failed = []
+
+        def open_then_fail_claim(path, flags, *args, **kwargs):
+            if str(path) == str(staging) \
+                    and flags & os.O_DIRECTORY \
+                    and not claim_failed:
+                claim_failed.append(True)
+                (staging / "e0").write_bytes(b"leftover-bytes")
+                raise PermissionError(
+                    errno.EACCES, "denied", str(staging))
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("os.open", open_then_fail_claim):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(claim_failed,
+                        "staging claim open failure not "
+                        "exercised")
+        self.assertEqual((staging / "e0").read_bytes(),
+                         b"leftover-bytes",
+                         "staging leftover altered after "
+                         "claim open failure")
+        self.assertIn(str(staging / "e0"),
+                      str(raised.exception),
+                      "staging leftover not named after "
+                      "claim open failure")
+
+    def test_staging_teardown_swap_after_sample_preserved(self):
+        # Round 29 (Sol r28 defect 3): the staging
+        # pathname is swapped immediately after
+        # teardown's identity sample. Teardown
+        # claims the directory entry by a
+        # no-replace rename to a teardown-unique
+        # name and verifies the renamed
+        # directory's identity before removing
+        # it, so the substitute installed after
+        # the sample is renamed back and
+        # preserved, never removed.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-teardown-swap-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        moved_aside = trash.with_name(trash.name + ".stage-moved")
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        real_lstat = os.lstat
+        real_unlink = os.unlink
+        unlinked = []
+        swapped = []
+
+        def swap_staging():
+            swapped.append(True)
+            os.rename(staging, moved_aside)
+            staging.mkdir()
+
+        def unlink_marking(path, *args, **kwargs):
+            result = real_unlink(path, *args, **kwargs)
+            if kwargs.get("dir_fd") is not None:
+                unlinked.append(True)
+            return result
+
+        def lstat_then_swap(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if str(path) == str(staging) and unlinked \
+                    and not swapped:
+                swap_staging()
+            return result
+
+        def rename_swap_at_teardown(cls, src_fd, src_name,
+                                    dst_fd, dst_name):
+            if ".teardown" in dst_name and not swapped:
+                swap_staging()
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        with mock.patch("os.unlink", unlink_marking), \
+                mock.patch("os.lstat", lstat_then_swap), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(rename_swap_at_teardown)):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(swapped,
+                        "post-sample staging swap not "
+                        "exercised")
+        self.assertTrue(staging.is_dir(),
+                        "teardown removed the substitute "
+                        "installed after its identity "
+                        "sample")
         self.assertTrue(moved_aside.is_dir(),
                         "claimed staging directory lost")
         self.assertTrue(
@@ -14598,7 +15057,10 @@ class DocumentTieInTest(unittest.TestCase):
                        "staging intent is recorded before the forward",
                        "names the staging location where the",
                        "every exception",
-                       "only\nwhile its pathname still names the claimed",
+                       "only a\nfile-not-found result proves the staged name",
+                       "candidate is recorded before its open",
+                       "claimed by a no-replace\nrename to a teardown-unique name",
+                       "renamed\ndirectory still names the claimed directory",
                        "substitute directory installed at the",
                        "type-check before",
                        "hanging cleanup on a blocking open",

@@ -298,12 +298,30 @@ diagnostic names the staging location where the
 entry is preserved; preserved entries and staging
 leftovers are likewise named on every exception
 exit path, not only in the normal-path report. The
+intent is cleared only after the rename-back
+outcome is determined, and only a
+file-not-found result proves the staged name
+absent: a recovery check failing any other way —
+including an interruption of the check itself —
+names the staging location instead of treating
+the entry as restored, and the leftover scan runs
+even when recovery is itself interrupted. The
+staging candidate is recorded before its open
+attempt, so a failed claim open still names
+leftovers inside the candidate by pathname. The
 staging directory is removed at teardown only
-while its pathname still names the claimed
-directory identity recorded when the claim was
-verified — a substitute directory installed at the
-staging pathname is preserved and reported, never
-removed. Staged identity checks type-check before
+after its pathname is claimed by a no-replace
+rename to a teardown-unique name and the renamed
+directory still names the claimed directory
+identity recorded when the claim was verified —
+a substitute directory installed at the staging
+pathname, even after teardown's identity sample,
+is renamed back, preserved, and reported, never
+removed; after a removal the parent directory is
+scanned for the claimed identity, so a claimed
+directory that survived elsewhere, or a staging
+pathname reoccupied after the claim rename, is
+likewise named. Staged identity checks type-check before
 opening and open nonblocking, so a non-regular
 entry substituted for a verified file (a FIFO, for
 example) takes the mismatch restore path instead
