@@ -373,7 +373,31 @@ Transitions to quarantine:
   replacement proves no landing in the pinned directory.
   Durability proofs likewise count only when the
   fsync's directory identity, the decision's pinned identity, and
-  the inspected directory's identity all agree. Record payloads
+  the inspected directory's identity all agree. A sync completion
+  is also bound to the mutations it followed: each completion
+  records the mutation sequence it covers, so a mutation sharing
+  a durability box with an earlier one can never inherit the
+  earlier mutation's sync — an unlink whose own syncs failed
+  reports not durable even when a preceding write synced the
+  same directory. Error returns perform the same
+  directory-identity recheck as success returns: an unlink that
+  landed in the pinned directory but reported an error after
+  the path was replaced reports not landed for the directory
+  replay follows. Seal recovery pins the record directory
+  before its confirmation reads, so its confirming sync
+  persists the directory the confirmation described, never a
+  replacement that took the path in between. Reset outcome
+  decisions classify the seal before any rollback mutation
+  runs — rollback unlinks the commit record, and a durable
+  seal classified only afterwards would read as missing — and
+  the seal's rename box is shared into the decision before the
+  seal write runs, so a sync that completed before an
+  interrupt preempted the classification still proves the
+  durable seal. Re-assertion that exhausts its rounds with
+  readable denial still standing visibly (the marker removal
+  kept failing) never records a commit: success requires a
+  claimable record, so the reset fails closed with the
+  divergence recorded for a decision retry. Record payloads
   are written whole or not at all (a short write is completed
   or raised, never fsynced and renamed as a truncated record,
   and the lock sentinel is written the same way so a short

@@ -9800,6 +9800,218 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(
             outcome["identity"], (stat.st_dev, stat.st_ino))
 
+    # -- Sol round 34 (parts A+B) regressions ---------------------------
+
+    @staticmethod
+    def _dir_fsync_eio(real_fsync):
+        import errno
+        import stat as stat_module
+
+        def fsync(fd):
+            if stat_module.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "dir fsync EIO (injected)")
+            return real_fsync(fd)
+
+        return fsync
+
+    def test_unlink_does_not_inherit_earlier_write_completion(self):
+        # Sol r34 A1: a durability box shared across a
+        # marker write and a commit unlink retains the
+        # write's sync completion; when the unlink's own
+        # syncs all fail, the unlink must not report
+        # durable on the earlier sync, which preceded it.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        box = {"landed": False, "durable": False}
+        NativeSupervisor._durability_box_local.box = box
+        try:
+            supervisor._write_quarantine_marker(
+                "r34 A1 probe", generation=1,
+                attempt=supervisor._attempt)
+            self.assertTrue(box["durable"])
+            with mock.patch.object(
+                    os, "fsync",
+                    self._dir_fsync_eio(os.fsync)):
+                landed, durable = supervisor._unlink_record(
+                    supervisor._commit_record_path)
+        finally:
+            NativeSupervisor._durability_box_local.box = None
+        self.assertTrue(landed)
+        self.assertFalse(durable)
+        self.assertFalse(os.path.exists(self.commit_record_path))
+
+    def test_unlink_oserror_path_rechecks_directory_identity(self):
+        # Sol r34 A2: the unlink lands in pinned A but
+        # reports EIO after the path flipped to B; the
+        # OSError return must recheck the pin identity
+        # and report not landed for the directory
+        # replay follows (B still holds its record).
+        dir_a, dir_b, link = self._flip_dirs()
+        self.clean_run(self._flip_supervisor(dir_a))
+        self.clean_run(self._flip_supervisor(dir_b))
+        supervisor = self._flip_supervisor(link)
+        real_unlink = os.unlink
+        flipped = []
+
+        def flipping_unlink(path, *args, **kwargs):
+            result = real_unlink(path, *args, **kwargs)
+            if not flipped:
+                flipped.append(True)
+                tmp = link + ".flip"
+                os.symlink(dir_b, tmp)
+                os.replace(tmp, link)
+                raise OSError(5, "unlink EIO (injected)")
+            return result
+
+        with mock.patch.object(os, "unlink", flipping_unlink):
+            landed, durable = supervisor._unlink_record(
+                supervisor._commit_record_path)
+        self.assertFalse(os.path.exists(
+            os.path.join(dir_a, "state.json.commit.json")))
+        self.assertTrue(os.path.exists(
+            os.path.join(dir_b, "state.json.commit.json")))
+        self.assertFalse(landed)
+        self.assertFalse(durable)
+
+    def test_seal_recovery_syncs_confirmed_directory_only(self):
+        # Sol r34 A3: the seal lands in A, its sync
+        # fails, recovery confirms the seal in A, then
+        # the path flips to B before the confirming
+        # sync. Syncing B must not report the seal
+        # durable: B never held it.
+        dir_a, dir_b, link = self._flip_dirs()
+        self.clean_run(self._flip_supervisor(dir_a))
+        supervisor = self._flip_supervisor(link)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        seal_box = {}
+        fail_dirs = [True]
+        real_fsync = os.fsync
+        import stat as stat_module
+
+        def fsync(fd):
+            if fail_dirs[0] and stat_module.S_ISDIR(
+                    os.fstat(fd).st_mode):
+                raise OSError(5, "dir fsync EIO (injected)")
+            return real_fsync(fd)
+
+        def confirming_seal(instance, gen, att, box=None):
+            tmp = link + ".flip"
+            os.symlink(dir_b, tmp)
+            os.replace(tmp, link)
+            fail_dirs[0] = False
+            if box is not None:
+                box["state"] = "landed"
+            return "landed"
+
+        with mock.patch.object(os, "fsync", fsync), \
+                mock.patch.object(
+                    NativeSupervisor, "_confirm_seal",
+                    confirming_seal):
+            state, durable, _error = \
+                supervisor._seal_commit_record(
+                    generation, attempt, seal_box)
+        self.assertEqual(state, "landed")
+        self.assertFalse(durable)
+        self.assertFalse(seal_box["durable"])
+
+    def test_trio_exhaustion_with_marker_visible_never_commits(self):
+        # Sol r34 B1: re-assertion rounds exhaust with
+        # the quarantine marker still visible (marker
+        # removal keeps failing) and every sync cleanly
+        # failing. That is visible denial, not a clean
+        # failure the commit may stand on: success
+        # requires a claimable record.
+        supervisor = self.supervisor()
+        self._quarantine(supervisor)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+
+        def no_grant_mutations(*args, **kwargs):
+            return None
+
+        with mock.patch.object(
+                NativeSupervisor, "_run_grant_mutations",
+                no_grant_mutations), \
+                mock.patch.object(
+                    os, "fsync",
+                    self._dir_fsync_eio(os.fsync)):
+            trio = supervisor._reassert_trio_durably(
+                generation, attempt, "idle", "")
+        self.assertEqual(trio, "denial_visible")
+        outcome = {
+            "state": "landed", "generation": generation,
+            "attempt": attempt, "committed_generation": 0,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "",
+            "committed": False}
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    NativeSupervisor, "_run_grant_mutations",
+                    no_grant_mutations), \
+                    mock.patch.object(
+                        os, "fsync",
+                        self._dir_fsync_eio(os.fsync)):
+                result = supervisor \
+                    ._fail_closed_after_unproven_commit(
+                        generation, attempt, "idle", "",
+                        outcome, denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+
+    def test_durable_seal_classified_before_rollback_hides_it(self):
+        # Sol r34 B2: the seal write and its directory
+        # sync complete, then an interrupt lands before
+        # the seal classification is recorded. The
+        # failure decision must account for the durable
+        # seal (classify before rollback mutations hide
+        # it), not raise over the trio replay grants.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        outcome = {
+            "state": "pre_seal", "generation": generation,
+            "attempt": attempt, "committed_generation": 0,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "",
+            "committed": False}
+        real_proven = NativeSupervisor._box_sync_proven
+        fired = []
+
+        def interrupting_proven(instance, box, sink):
+            if not fired:
+                fired.append(True)
+                raise KeyboardInterrupt(
+                    "interrupt after seal sync (injected)")
+            return real_proven(instance, box, sink)
+
+        with mock.patch.object(
+                NativeSupervisor, "_box_sync_proven",
+                interrupting_proven):
+            with self.assertRaises(KeyboardInterrupt):
+                supervisor._seal_commit_record(
+                    generation, attempt, outcome)
+        self.assertTrue(fired)
+        self.assertEqual(outcome["state"], "unknown")
+        rename_box = outcome.get("seal_rename_box") or {}
+        self.assertTrue(rename_box.get("durable"))
+        with mock.patch.object(
+                os, "fsync",
+                self._dir_fsync_eio(os.fsync)):
+            decision = supervisor._decide_reset_failure(outcome)
+        self.assertTrue(decision)
+        self.assertEqual(outcome["decision"], "commit")
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "idle")
+        self.clean_run(fresh)
+
 
 if __name__ == "__main__":
     unittest.main()
