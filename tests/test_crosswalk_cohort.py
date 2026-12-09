@@ -475,7 +475,7 @@ class FrozenDesignVerification(unittest.TestCase):
                 if k != "manifest_sha256"}
         tampered["manifest_sha256"] = cohort._digest(body)
         # The tampered manifest is internally self-consistent, but it is
-        # not the design whose digest was recorded before results.
+        # not the design the supplied expected digest was computed over.
         with self.assertRaises(ValueError):
             cohort.analyze_cohort(
                 tampered, [],
@@ -989,6 +989,145 @@ class Round3Regressions(unittest.TestCase):
                          paired["denominators"]["interrupted_trials"])
         self.assertEqual(paired["unknown_contact_trials"],
                          paired["denominators"]["unknown_contact_trials"])
+
+
+class Round4Regressions(unittest.TestCase):
+    """Sol round 4: CLI duplicate keys, snapshot-validated freeze, wording."""
+
+    def setUp(self):
+        self.manifest = manifest_for(
+            [recording("r1")], [pair("r1")], controls=["stopped"],
+            subgroups=["partition"])
+
+    def _run_cli(self, argv):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            cohort.main(argv)
+        return out.getvalue(), err.getvalue()
+
+    def test_cli_duplicate_evidence_class_refused(self):
+        # Sol's counterexample: candidate evidence_class supplied twice
+        # (unknown, then kinematic_overlap). Default JSON decoding kept
+        # the known class and emitted contact difference 2 under the
+        # clean input's digest; a first-key-wins decode yielded null.
+        # The CLI must refuse the file and emit nothing.
+        rows = [encounter("r1", "e0", outcome(True),
+                          outcome(True, episodes=2))]
+        clean = json.dumps(rows, sort_keys=True)
+        ambiguous = clean.replace(
+            '"episodes": 2, "evidence_class": "kinematic_overlap"',
+            '"episodes": 2, "evidence_class": "unknown", '
+            '"evidence_class": "kinematic_overlap"')
+        self.assertNotEqual(ambiguous, clean)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "manifest.json").write_text(json.dumps(self.manifest))
+            (tmp / "encounters.json").write_text(ambiguous)
+            import io
+            from contextlib import redirect_stderr, redirect_stdout
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                with self.assertRaises(SystemExit) as caught:
+                    cohort.main(
+                        ["analyze", str(tmp / "manifest.json"),
+                         str(tmp / "encounters.json"),
+                         "--manifest-sha256",
+                         self.manifest["manifest_sha256"]])
+            self.assertNotEqual(caught.exception.code, 0)
+            # No report, difference, or digest is emitted for the
+            # ambiguous file.
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("duplicate JSON object key 'evidence_class'",
+                          err.getvalue())
+            # The loader itself refuses, and the clean file still works.
+            with self.assertRaises(ValueError):
+                cohort._load_json(tmp / "encounters.json")
+            (tmp / "encounters.json").write_text(clean)
+            stdout, _ = self._run_cli(
+                ["analyze", str(tmp / "manifest.json"),
+                 str(tmp / "encounters.json"), "--manifest-sha256",
+                 self.manifest["manifest_sha256"]])
+            report = json.loads(stdout)
+            raw = report["strata"][0]["raw_pairs"][0]
+            self.assertEqual(raw["contact_episodes_difference"], 2)
+
+    def test_cli_freeze_duplicate_frame_count_refused(self):
+        # Sol's counterexample: an outcome object hidden in a duplicate
+        # frame_count was silently discarded by CLI freeze.
+        recordings_text = json.dumps([recording("r1")])
+        ambiguous = recordings_text.replace(
+            '"frame_count": 100',
+            '"frame_count": {"joint_completion": true}, '
+            '"frame_count": 100')
+        self.assertNotEqual(ambiguous, recordings_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "recordings.json").write_text(ambiguous)
+            (tmp / "pairs.json").write_text(json.dumps([pair("r1")]))
+            import io
+            from contextlib import redirect_stderr, redirect_stdout
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                with self.assertRaises(SystemExit) as caught:
+                    cohort.main(["freeze", str(tmp / "recordings.json"),
+                                 str(tmp / "pairs.json")])
+            self.assertNotEqual(caught.exception.code, 0)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("duplicate JSON object key 'frame_count'",
+                          err.getvalue())
+
+    def test_api_duplicate_items_keys_refused(self):
+        # A dict subclass whose items() yields a key twice serializes
+        # with duplicate keys; the snapshot parse refuses it outright.
+        class DuplicateContact(dict):
+            def items(self):
+                return [*super().items(), ("evidence_class", "unknown")]
+
+        row = encounter("r1", "e0", outcome(True), outcome(True))
+        row["candidate"]["contact"] = DuplicateContact(
+            row["candidate"]["contact"])
+        with self.assertRaisesRegex(ValueError, "duplicate JSON object key"):
+            analyze(self.manifest, [row])
+
+    def test_freeze_validates_nonemptiness_on_snapshot(self):
+        # Sol's counterexample: a nonempty list subclass whose __iter__
+        # yields nothing passed the pre-snapshot check and froze a
+        # hashed manifest with pairs: [], which analysis then rejected.
+        class EmptyIteration(list):
+            def __iter__(self):
+                return iter(())
+
+        self.assertTrue(EmptyIteration([pair("r1")]))
+        with self.assertRaisesRegex(ValueError, "pairs must be a nonempty"):
+            manifest_for([recording("r1")], EmptyIteration([pair("r1")]))
+        with self.assertRaisesRegex(
+                ValueError, "recordings must be a nonempty"):
+            manifest_for(EmptyIteration([recording("r1")]), [pair("r1")])
+        # Plain empty inputs stay refused, and a well-behaved subclass
+        # freezes through its snapshot.
+        with self.assertRaises(ValueError):
+            manifest_for([recording("r1")], [])
+        manifest = manifest_for([recording("r1")],
+                                type("Pairs", (list,), {})([pair("r1")]))
+        self.assertEqual(len(manifest["pairs"]), 1)
+        self.assertEqual(analyze(manifest, [])["pairs_attempted"], 1)
+
+    def test_no_timing_overclaim_wording_in_source(self):
+        # Emitted fields already pass; the source and doc must not carry
+        # timing/provenance claims the code cannot support.
+        source = Path(cohort.__file__).read_text()
+        doc = (_REPO / "research" / "crosswalk"
+               / "cohort-analysis.md").read_text()
+        for text in (source, doc):
+            self.assertNotIn("precedes results by construction", text)
+            self.assertNotIn("Predeclared", text)
+            self.assertNotIn("predeclared", text)
+            self.assertNotIn("pre_registered", text)
+            self.assertNotIn("frozen_before_results", text)
+        self.assertIn("Declared subgroup summaries", source)
+        self.assertIn("operator obligation", source)
 
 
 class BootstrapRegressions(unittest.TestCase):

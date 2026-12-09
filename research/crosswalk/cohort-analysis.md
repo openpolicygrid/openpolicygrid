@@ -36,7 +36,9 @@ pre-results timing is established by the operator's independent digest
 recording, not by this code:
 
 - **Recording-level partitions.** Each independent recording is assigned to
-  exactly one of `train`, `tune`, or `held_out` before results exist. A
+  exactly one of `train`, `tune`, or `held_out` in the declared frozen
+  design (the operator procedure makes that assignment before outcomes are
+  viewed; the code cannot establish that ordering). A
   recording is identified by `recording_id` and its `trace_sha256`; a
   duplicate id, or the same trace digest under a new id, is rejected —
   re-sampling or copying a recording creates no new independent unit
@@ -83,12 +85,24 @@ Every API entry (`freeze_manifest`, `analyze_cohort`, `verify_report`,
 `check_tuning_allowed`) first **snapshots its inputs through a canonical
 plain-JSON round-trip** — serialize, then parse into plain
 dicts/lists/scalars — and hashes and analyzes only that snapshot.
-Non-JSON types and non-finite numbers are rejected. A mapping subclass
+Structural validation runs on the snapshot, never on the raw input, so
+freeze cannot emit a manifest its own analysis would reject (a list
+subclass whose iteration yields nothing snapshots to an empty list and
+is refused as empty). Non-JSON types and non-finite numbers are
+rejected. A mapping subclass
 whose indexed reads diverge from its JSON serialization (for example
 returning a known contact class while serializing as `unknown`) therefore
 cannot smuggle a different analyzed value under the same digest: the
 snapshot is exactly what the digest binds, and a subclass input produces
-the identical report and hash as its plain JSON decoding.
+the identical report and hash as its plain JSON decoding. JSON text is
+parsed just as strictly: **duplicate object keys are refused at parse
+time** — in the CLI loader used by every CLI entry point and in the
+snapshot round-trip — because default JSON decoding would silently keep
+one of the duplicated values (for example a candidate `evidence_class`
+given as both `unknown` and a known class, or an outcome payload hidden
+in a duplicated `frame_count`), letting the same file analyze two ways
+under one digest. A file with a duplicate key is refused and emits no
+report or digest.
 
 ## One row per recording × changed role × counterpart
 

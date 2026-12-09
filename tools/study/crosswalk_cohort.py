@@ -61,8 +61,10 @@ DEFAULT_BOOTSTRAP_RESAMPLES = 2000
 _MEASURABLE = ("completed", "timeout")
 
 # Freeze inputs are allowlisted: any unrecognized key -- including a nested
-# outcome payload smuggled under an innocent name -- refuses the freeze. The
-# freeze precedes results by construction, not by promise.
+# outcome payload smuggled under an innocent name -- refuses the freeze.
+# Whether a freeze preceded results is an operator obligation established
+# only by the operator's independent digest recording; this code cannot
+# establish that timing and never claims it.
 _RECORDING_INPUT_KEYS = frozenset({
     "recording_id", "trace_sha256", "partition", "frame_count",
     "participant_id"})
@@ -117,6 +119,25 @@ def _digest(value):
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
 
 
+def _no_duplicate_keys(pairs):
+    """``object_pairs_hook`` rejecting duplicate JSON object keys.
+
+    Python's default JSON decoding silently keeps the last value for a
+    repeated key, so a file carrying ``evidence_class`` twice (unknown,
+    then a known class) would analyze as the known class under the clean
+    input's digest while a first-key-wins decode of the same bytes yields
+    the unknown class. Duplicate keys are ambiguous input and are refused
+    at parse time, before any snapshot, hashing, or analysis."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(
+                f"duplicate JSON object key {key!r}: ambiguous input is "
+                "refused, never silently resolved to one of its values")
+        obj[key] = value
+    return obj
+
+
 def _snapshot(value, name):
     """Canonical plain-JSON snapshot of an API input.
 
@@ -127,14 +148,20 @@ def _snapshot(value, name):
     under the same digest: the snapshot is exactly what the digest binds.
     Non-JSON types (sets, arbitrary objects) and non-finite numbers are
     rejected, as is any value whose canonical form does not round-trip
-    unchanged (e.g. duplicate keys after string conversion)."""
+    unchanged (e.g. duplicate keys after string conversion). The parse
+    back rejects duplicate object keys outright, so a subclass whose
+    ``items()`` yields a key twice is refused rather than resolved."""
     try:
         text = _canonical(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(
             f"{name} is not plain JSON data (non-JSON type or non-finite "
             f"number): {exc}") from exc
-    snapshot = json.loads(text)
+    try:
+        snapshot = json.loads(text, object_pairs_hook=_no_duplicate_keys)
+    except ValueError as exc:
+        raise ValueError(
+            f"{name} is not unambiguous plain JSON data: {exc}") from exc
     if _canonical(snapshot) != text:
         raise ValueError(
             f"{name} does not round-trip through canonical JSON unchanged: "
@@ -200,7 +227,8 @@ def _declared_names(value, allowed, name):
 
 
 # ---------------------------------------------------------------------------
-# Frozen manifest: partitions + pairing + analysis settings, before results
+# Frozen manifest: declared partitions + pairing + analysis settings
+# (pre-results timing is an operator obligation, not established here)
 # ---------------------------------------------------------------------------
 
 def freeze_manifest(recordings, pairs, *, controls=(), subgroups=(),
@@ -228,14 +256,18 @@ def freeze_manifest(recordings, pairs, *, controls=(), subgroups=(),
     outcomes exist still succeeds -- the emitted manifest therefore claims
     only ``frozen_manifest_declared``, never pre-results timing. All inputs
     are snapshotted through a canonical plain-JSON round-trip first, and
-    only the snapshot is hashed and analyzed.
+    only the snapshot is validated, hashed, and analyzed: structural checks
+    such as nonemptiness run on the snapshot, never on the raw input, so a
+    list subclass whose iteration diverges from its serialization cannot
+    pass a pre-snapshot check and then freeze an empty design that this
+    module's own analysis would reject.
     """
+    recordings = _snapshot(recordings, "recordings")
+    pairs = _snapshot(pairs, "pairs")
     if not isinstance(recordings, list) or not recordings:
         raise ValueError("recordings must be a nonempty list")
     if not isinstance(pairs, list) or not pairs:
         raise ValueError("pairs must be a nonempty list")
-    recordings = _snapshot(recordings, "recordings")
-    pairs = _snapshot(pairs, "pairs")
     controls = _snapshot(controls, "controls")
     subgroups = _snapshot(subgroups, "subgroups")
     bootstrap_seed = _snapshot(bootstrap_seed, "bootstrap_seed")
@@ -884,7 +916,9 @@ def _stratum_summary(key, pair_list, rows, recordings, seed, resamples):
 
 
 def _subgroup_summaries(manifest, pairs, rows_by_pair, recordings):
-    """Predeclared subgroup summaries, each rate confined to one full frozen
+    """Declared subgroup summaries (declared in the frozen manifest;
+    pre-results timing is an operator obligation this code cannot
+    establish), each rate confined to one full frozen
     stratum (partition included). A subgroup field never averages across
     strata: the same field value in two strata yields two groups, so a
     partition subgroup cannot blend a car/kinematic contrast with a
@@ -1056,8 +1090,9 @@ def analyze_cohort(manifest, encounters, *, expected_manifest_sha256):
     """Analyze frozen pairs at encounter level; descriptive pilot output.
 
     ``expected_manifest_sha256`` is the operator-supplied expected manifest
-    digest (the digest recorded at freeze time, before results, by operator
-    procedure); analysis refuses unless it matches the supplied manifest.
+    digest (the digest the operator recorded at freeze time under the
+    pre-results recording obligation); analysis refuses unless it matches
+    the supplied manifest.
     The code establishes digest equality only -- independent pre-results
     recording of that digest is an operator obligation it cannot establish.
     Bootstrap settings and the subgroup list are derived from the frozen
@@ -1203,8 +1238,13 @@ def verify_report(manifest, encounters, report, *,
 # ---------------------------------------------------------------------------
 
 def _load_json(path):
+    """Load one CLI JSON input, refusing duplicate object keys at parse
+    time. Every CLI entry point (freeze, analyze) loads its JSON inputs
+    through here, so a repeated key can never be silently discarded
+    before the API snapshot sees the value: the file is refused and no
+    report, difference, or digest is emitted for it."""
     with open(path, "rb") as handle:
-        return json.load(handle)
+        return json.load(handle, object_pairs_hook=_no_duplicate_keys)
 
 
 def main(argv=None):
