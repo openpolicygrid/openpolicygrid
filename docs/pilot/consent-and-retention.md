@@ -453,7 +453,13 @@ naming the tree's actual location (the tree remains at
 its quarantine name), and an occupied canonical path —
 including one taken after any absence observation —
 blocks the restore the same way rather than overwriting
-another writer's tree. A
+another writer's tree. When a restore succeeds —
+including a retry after a transient restore failure —
+the failure that prompted it is reported against the
+restored tree: the diagnostic names the canonical path
+the tree was restored to, never the quarantine name
+the pending error was raised under, and no link of
+its exception chain resurrects the stale location. A
 backup substituted during abort cleanup itself is
 therefore preserved, never deleted by pathname on an
 earlier token read. A crash during quarantine removal

@@ -5544,6 +5544,55 @@ class ConsentFixture:
                         f"preserved at {root}")
         return foreign
 
+    @classmethod
+    def _restored_discard_error(cls, error, trash, backup):
+        """Correct a discard diagnostic after a successful restore.
+
+        Round 36 (Sol r35 defects 1-2): once the
+        quarantined tree is renamed back to the
+        canonical path, a pending error that names
+        the quarantine location is stale — the
+        root-rmdir failure carries the trash path
+        as its filename, and a failed first
+        restore reports "tree remains at" the
+        trash name even when the retry restores
+        the tree. The corrected error names the
+        restored tree and rewrites every trash
+        path in the original text to its restored
+        counterpart; sibling staging paths (the
+        trash name plus a suffix, never renamed by
+        the restore) are left untouched. An error
+        that never named the trash path — the
+        tree-relative and staging diagnostics —
+        propagates unchanged.
+        """
+        detail = str(error)
+        trash_text = str(trash)
+        if trash_text not in detail:
+            return error
+        detail = detail.replace(
+            f"tree remains at {trash_text}",
+            f"tree restored at {backup}")
+        detail = detail.replace(
+            f"{trash_text}/", f"{backup}/")
+        detail = re.sub(
+            r"(?<![\w.\-])" + re.escape(trash_text)
+            + r"(?![\w.\-])",
+            str(backup), detail)
+        message = (
+            f"raw backup discard failed; tree restored "
+            f"at {backup}: {detail}")
+        try:
+            corrected = type(error)(message)
+        except Exception:
+            corrected = OSError(message)
+        for attr in ("stranded_locations",
+                     "placeholder_location"):
+            if hasattr(error, attr):
+                setattr(corrected, attr,
+                        getattr(error, attr))
+        return corrected
+
     def _discard_attempt_backup(self, backup, proof):
         """Remove an attempt-owned backup via rename quarantine.
 
@@ -5586,6 +5635,12 @@ class ConsentFixture:
         replaced, and exhaustion of candidates fails
         closed with the tree still at the canonical
         path.
+
+        Round 36 (Sol r35 defects 1-2): a failure
+        reported after the tree was restored to
+        the canonical path names the restored
+        location, never the quarantine name the
+        pending error was raised under.
         """
         if not self._backup_owned_by_attempt(backup, proof):
             return
@@ -5645,7 +5700,26 @@ class ConsentFixture:
                         raise
         except OSError as error:
             self._restore_quarantine(trash, backup, error)
-            raise
+            # Round 36 (Sol r35 defects 1-2): the
+            # restore succeeded, so the tree is back
+            # at the canonical path, but the pending
+            # error may still name the quarantine
+            # location — a root-rmdir failure carries
+            # the trash path as its filename, and a
+            # failed first restore reports "tree
+            # remains at" the trash name. Re-raising
+            # either verbatim leaves a stale
+            # location in the diagnostic. The error
+            # is corrected to name the restored tree
+            # and raised after this handler exits,
+            # so neither its text nor its exception
+            # chain resurrects the quarantine path.
+            restored_error = self._restored_discard_error(
+                error, trash, backup)
+        else:
+            restored_error = None
+        if restored_error is not None:
+            raise restored_error
         self._restore_quarantine(trash, backup)
         raise OSError(
             f"foreign entries preserved in raw backup at {backup}: "
@@ -17208,6 +17282,151 @@ class ConsentDryRunTest(unittest.TestCase):
             f"stale absolute quarantine path in report: "
             f"{foreign}")
 
+    def test_root_rmdir_failure_names_restored_tree(self):
+        # Round 36 (Sol r35 defect 1): the
+        # quarantine root's rmdir fails with the
+        # trash path as the error filename, the
+        # follow-up walk finds no entries, and the
+        # handler restores the tree before
+        # re-raising. The diagnostic named the
+        # quarantine path although the tree was
+        # back at the canonical path. The
+        # corrected diagnostic names the restored
+        # tree, and no link of its exception chain
+        # resurrects the quarantine name.
+        backup = self.root / "root-rmdir-backup"
+        backup.mkdir()
+        target = backup / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(
+                    os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        token = "root-rmdir-token-0123456789abcdef"
+        candidate = backup.with_name(
+            ".opg-discard-" + token[:16])
+        proof = (
+            ConsentFixture._backup_path_identity(backup),
+            token, True, created_entries)
+        real_rmdir = Path.rmdir
+        rmdir_failed = []
+
+        def rmdir_root_fails(path_self, *args, **kwargs):
+            if path_self == candidate and not rmdir_failed:
+                rmdir_failed.append(True)
+                raise OSError(
+                    errno.EIO, "Input/output error",
+                    str(candidate))
+            return real_rmdir(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "rmdir",
+                               rmdir_root_fails):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(rmdir_failed,
+                        "root rmdir failure not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(
+            f"tree restored at {backup}", diagnostic,
+            "diagnostic does not name the restored tree")
+        self.assertNotIn(
+            ".opg-discard-", diagnostic,
+            "diagnostic carries stale quarantine path")
+        chain = []
+        seen = set()
+        error = raised.exception
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            chain.append(str(error))
+            error = error.__cause__ or error.__context__
+        self.assertFalse(
+            any(".opg-discard-" in message
+                for message in chain),
+            f"exception chain resurrects quarantine "
+            f"path: {chain}")
+        self.assertTrue(backup.is_dir(),
+                        "tree not restored to canonical path")
+        self.assertFalse(candidate.exists(),
+                         "quarantine name still present "
+                         "after restore")
+
+    def test_restore_retry_success_names_restored_tree(self):
+        # Round 36 (Sol r35 defect 2): on a
+        # post-quarantine ownership mismatch the
+        # first restore fails transiently and
+        # reports "tree remains at" the quarantine
+        # name; the handler retries the restore,
+        # which succeeds, but the bare re-raise
+        # still told the caller the tree remained
+        # quarantined. The corrected diagnostic
+        # reports the tree restored at the
+        # canonical path.
+        backup = self.root / "restore-retry-backup"
+        backup.mkdir()
+        (backup / "trace.jsonl").write_bytes(
+            b"attempt-bytes")
+        token = "restore-retry-token-0123456789abcde"
+        candidate = backup.with_name(
+            ".opg-discard-" + token[:16])
+        proof = (
+            ConsentFixture._backup_path_identity(backup),
+            token, True, {})
+        real_rename = ConsentFixture._rename_noreplace
+        restore_failed = []
+
+        def rename_restore_transient(cls, src, dst):
+            if dst == backup and not restore_failed:
+                restore_failed.append(True)
+                raise OSError(
+                    errno.EIO, "Input/output error",
+                    str(src))
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                self.fx, "_backup_owned_by_attempt",
+                side_effect=[True, False]), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace",
+                    classmethod(rename_restore_transient)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(restore_failed,
+                        "transient restore failure not "
+                        "exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(
+            f"tree restored at {backup}", diagnostic,
+            "diagnostic does not report the restored "
+            "tree")
+        self.assertNotIn(
+            "tree remains at", diagnostic,
+            "diagnostic still claims the tree remains "
+            "quarantined")
+        self.assertNotIn(
+            ".opg-discard-", diagnostic,
+            "diagnostic carries stale quarantine path")
+        chain = []
+        seen = set()
+        error = raised.exception
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            chain.append(str(error))
+            error = error.__cause__ or error.__context__
+        self.assertFalse(
+            any(".opg-discard-" in message
+                for message in chain),
+            f"exception chain resurrects quarantine "
+            f"path: {chain}")
+        self.assertEqual(
+            (backup / "trace.jsonl").read_bytes(),
+            b"attempt-bytes",
+            "tree not restored to canonical path")
+        self.assertFalse(candidate.exists(),
+                         "quarantine name still present "
+                         "after restore")
+
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
         # substituted for the verified file after
@@ -17625,6 +17844,9 @@ class DocumentTieInTest(unittest.TestCase):
                        "recorded root above the tree still has",
                        "every stranded location is\nrecorded and named",
                        "path\nwithin the restored tree",
+                       "reported against the\nrestored tree",
+                       "never the quarantine name\nthe pending error was raised under",
+                       "no link of\nits exception chain resurrects",
                        "identity is sampled from\nits held descriptor",
                        "unlinked only on an identity match",
                        "substituted for the placeholder\nis renamed back and preserved",
