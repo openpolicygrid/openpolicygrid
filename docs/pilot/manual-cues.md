@@ -242,7 +242,23 @@ said or did before receiving help.
   termination evidence alone, a snapshot at or after the earlier
   room's last live tick stays Ended with the role buttons disabled
   until the fresh room's own stop is confirmed — the role buttons
-  never enable while the banner reads Ended. The continuation snapshot is held to the same
+  never enable while the banner reads Ended. Continuation is
+  valid only while the room whose poll failed has no stop report
+  of its own: once that room's termination record or 503 arrives
+  — at any final tick, including a tick below the next snapshot
+  or below the failed poll's tick, and whether it was requested
+  before or after the failure — the room is genuinely stopped,
+  continuation is void, and the next snapshot stays Ended with
+  the role buttons disabled at the room's final tick; it is
+  judged as a fresh-room candidate and recovers only on a tick
+  restart after the stop is confirmed, never by continuing past
+  the termination. A connection failure confirms only its own
+  room's stop: when later stop reports imply further rooms, the
+  failure grants no recovery past those rooms' unconfirmed
+  stops, however many snapshots arrive. A delayed connection
+  failure from an earlier room — requested before the current
+  room recovered, delivered after — never ends the room now
+  live: the page stays Live with the role buttons enabled. The continuation snapshot is held to the same
   outstanding-poll rule: while a poll for that room is still in
   flight it does not re-enable the role buttons, and it applies
   when the poll settles unless the poll delivered the room's stop
