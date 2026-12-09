@@ -499,9 +499,39 @@ function adjudicate(ep){
   // ending stop plus its own loss stops that join as repeat
   // reports, so a record intersecting the room only through
   // a loss-join token still spans both rooms.
+  // The reference this room ends at is provisional: a stop
+  // requested after the ending stop can still be this room's
+  // own corrected final tick, raising the reference during
+  // replay (advanceBefore attributes a stop above the
+  // reference to the ended room when it was requested
+  // before the candidate it precedes and above that
+  // candidate's tick; this room's own loss stop raises it
+  // likewise). The interval boundary below must use that
+  // final reference: with the provisional one, a candidate
+  // between the two references is skipped as a same-room
+  // continuation, the next room's tickless receipt is
+  // consumed here, and the corrected final then admits
+  // that candidate as a distinct room whose own receipt
+  // is already spent. Mirror advanceBefore's attribution
+  // over the stops after this stop, in request order.
+  let finalReference=reference;
+  const correctedFinal=new Set();
+  const sortedCandidates=[...ep.candidates].sort((a,b)=>a.seq-b.seq);
+  for(const t of [...stops].sort((a,b)=>a.seq-b.seq)){
+   if(t.seq<=s.seq||t.tick===null)continue;
+   if(t.loss){
+    if(t.roomStart===roomStartSeq&&t.tick>finalReference){
+     finalReference=t.tick;correctedFinal.add(t.seq);}
+    continue;
+   }
+   if(t.tick<=finalReference)continue;
+   const cNext=sortedCandidates.find(c2=>c2.seq>t.seq);
+   if(!cNext||t.tick>cNext.tick){
+    finalReference=t.tick;correctedFinal.add(t.seq);}
+  }
   const rivalSet=new Set([stopToken(s)]);
   for(const t of stops)if(t.loss&&t.roomStart===roomStartSeq
-   &&t.tick!==null&&t.tick<=reference)rivalSet.add(stopToken(t));
+   &&t.tick!==null&&t.tick<=finalReference)rivalSet.add(stopToken(t));
   const predUnconfirmed=predConfirmSeq===Infinity
    &&!lossConfirmsFor(predKey,predStopSet,latestSeq,
     [{key:'c:'+roomStartSeq,set:rivalSet}]);
@@ -510,22 +540,26 @@ function adjudicate(ep){
   // interval: requested after its first snapshot and before
   // the next room starts. The next room starts at the first
   // later candidate that can only recover past this room's
-  // reference (a tick-0 snapshot, or a snapshot below the
-  // reference requested after this stop), or at an implied
-  // room's stop below the reference requested after this
-  // stop. A receipt at or after that boundary was issued
-  // for the later room: consuming it here would spend the
-  // later room's own confirmation on this room and leave
-  // the later room unconfirmed. Predecessor-first spending
-  // above is not bounded this way: while the predecessor is
-  // unconfirmed the receipt binds that earlier room first,
-  // whichever later room it was requested after.
+  // final reference (a tick-0 snapshot, or a snapshot below
+  // the final reference requested after this stop), or at
+  // an implied room's stop below the final reference
+  // requested after this stop — this room's own corrected
+  // final stops are not implied rooms and never bound the
+  // interval. A receipt at or after that boundary was
+  // issued for the later room: consuming it here would
+  // spend the later room's own confirmation on this room
+  // and leave the later room unconfirmed.
+  // Predecessor-first spending above is not bounded this
+  // way: while the predecessor is unconfirmed the receipt
+  // binds that earlier room first, whichever later room it
+  // was requested after.
   let nextStartSeq=Infinity;
   for(const c2 of ep.candidates)if(c2.seq>s.seq
-   &&(c2.tick===0||c2.tick<reference)&&c2.seq<nextStartSeq)
+   &&(c2.tick===0||c2.tick<finalReference)&&c2.seq<nextStartSeq)
    nextStartSeq=c2.seq;
   for(const t of stops)if(!t.loss&&t.tick!==null&&t.seq>s.seq
-   &&t.tick<reference&&t.seq<nextStartSeq)nextStartSeq=t.seq;
+   &&!correctedFinal.has(t.seq)
+   &&t.tick<finalReference&&t.seq<nextStartSeq)nextStartSeq=t.seq;
   let best=Infinity;
   for(const t of stops){
    if(!t.is503||t.seq<=roomStartSeq)continue;
