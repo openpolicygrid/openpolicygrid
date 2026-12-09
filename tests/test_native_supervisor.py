@@ -11234,6 +11234,212 @@ class NativeSupervisorTest(unittest.TestCase):
                       str(caught.exception))
         self.assertNotIn(self._identity_of(dir_b), synced)
 
+    def test_verification_mismatch_survives_unreadable_round(
+            self):
+        # Sol r38A-1: the fallback syncs A; a
+        # verification round pins replacement B and
+        # records the mismatch; a later round pins
+        # A again but its load is unreadable. The
+        # unreadable round must not erase the
+        # mismatch: with no verified load, the
+        # classification stays pending instead of
+        # recording durable denial.
+        dir_a, dir_b, link = self._flip_dirs()
+        self.clean_run(self._flip_supervisor(dir_a))
+        supervisor = self._flip_supervisor(link)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        outcome = {
+            "state": "landed", "generation": generation,
+            "attempt": attempt, "committed_generation": 0,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "",
+            "committed": False,
+            "record_dir_identity": self._identity_of(dir_a)}
+        real_replace = os.replace
+        real_unlink = os.unlink
+        real_stat = os.stat
+        real_fsync = os.fsync
+        real_pin = NativeSupervisor._pin_dir
+        import errno
+        import stat as stat_module
+
+        def flip(target):
+            tmp = link + ".flip"
+            os.symlink(target, tmp)
+            os.replace(tmp, link)
+
+        def replace(src, dst, *args, **kwargs):
+            if str(dst).endswith(".quarantine.json") \
+                    and not replace.done:
+                replace.done = True
+                result = real_replace(src, dst, *args, **kwargs)
+                raise OSError(
+                    errno.EIO, "replace EIO after landing")
+            return real_replace(src, dst, *args, **kwargs)
+        replace.done = False
+
+        stat_fail = {"on": False}
+
+        def unlink(path, *args, **kwargs):
+            if str(path).endswith(".commit.json"):
+                stat_fail["on"] = True
+                raise OSError(
+                    errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        def stat(path, *args, **kwargs):
+            if stat_fail["on"] and str(path).endswith(
+                    ".quarantine.json"):
+                raise OSError(
+                    errno.EIO, "marker stat EIO (injected)")
+            return real_stat(path, *args, **kwargs)
+
+        pin_b_seen = {"done": False}
+        load_calls = {"count": 0}
+
+        def pin_dir(parent):
+            pin = real_pin(parent)
+            identity = NativeSupervisor._dir_identity(
+                pin["fd"], parent)
+            if identity == self._identity_of(dir_b) \
+                    and not pin_b_seen["done"]:
+                # A verification round pins B (the
+                # mismatch); the path returns to A
+                # for the remaining rounds.
+                pin_b_seen["done"] = True
+                flip(dir_a)
+            return pin
+
+        def unreadable_load(instance, dir_fd=None):
+            load_calls["count"] += 1
+            instance._records_unreadable = True
+            instance._inspected_dir_identity = \
+                self._identity_of(dir_a)
+            if load_calls["count"] == 1:
+                # The first verification round read A
+                # (unreadable); the path leaves for B
+                # before the next round pins it.
+                flip(dir_b)
+            return "quarantined", "unreadable (injected)"
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(os, "replace", replace), \
+                    mock.patch.object(os, "unlink", unlink), \
+                    mock.patch.object(os, "stat", stat), \
+                    mock.patch.object(
+                        NativeSupervisor, "_pin_dir",
+                        classmethod(
+                            lambda cls, parent: pin_dir(parent))), \
+                    mock.patch.object(
+                        NativeSupervisor, "_load_state",
+                        unreadable_load):
+                result = supervisor \
+                    ._fail_closed_after_unproven_commit(
+                        generation, attempt, "idle", "",
+                        outcome, denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertTrue(replace.done)
+        self.assertTrue(pin_b_seen["done"])
+        self.assertFalse(result)
+        self.assertFalse(outcome.get("denial_durable"))
+        self.assertTrue(
+            outcome.get("denial_classification_pending"))
+
+    def test_seal_retry_entry_stamp_keeps_inspected_directory(
+            self):
+        # Sol r38A-2: the reset inspected A, B takes
+        # the path, and seal recovery returns
+        # unknown. Failure-decision entry must not
+        # restamp from the path (adopting B): the
+        # stamp derives from the inspected binding,
+        # so B's readable commit from another
+        # attempt publishes nothing for A's seal.
+        dir_a, dir_b, link = self._flip_dirs()
+        self.clean_run(self._flip_supervisor(dir_a))
+        supervisor = self._flip_supervisor(link)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        with open(os.path.join(
+                dir_a, "state.json.commit.json"), "rb") as stream:
+            commit = json.loads(stream.read())
+        commit["attempt"] = "another-attempt"
+        with open(os.path.join(
+                dir_b, "state.json.commit.json"), "wb") as stream:
+            stream.write(json.dumps(commit).encode())
+        self._flip_to(link, dir_b)
+        outcome = {
+            "state": "unknown",
+            "record_dir_identity": ("unknown", link)}
+        supervisor._stamp_record_dir_identity(outcome)
+        self.assertEqual(outcome["record_dir_identity"],
+                         self._identity_of(dir_a))
+        seal_state = supervisor._classify_seal_with_retries(
+            outcome, generation, attempt)
+        self.assertEqual(seal_state, "unknown")
+        self.assertEqual(outcome["state"], "unknown")
+
+    def test_preseal_recovery_pin_failure_keeps_write_error(
+            self):
+        # Sol r38A-3: the unsealed write fails and
+        # the record path is replaced by a
+        # non-directory before recovery pins it.
+        # The pin's ENOTDIR must not replace the
+        # original write error: recovery cannot
+        # confirm the original directory, so the
+        # write error stands.
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        with supervisor.acquire_lease(horizon_ticks=4) as lease:
+            with self.assertRaises(TimeoutError):
+                lease.run(
+                    self.world.make_runner(
+                        failure=TimeoutError("deadline")),
+                    timeout_seconds=30, expected_ticks=5)
+        self.assertEqual(supervisor.status()["state"],
+                         "quarantined")
+        real_fsync = os.fsync
+        real_write_commit = supervisor._write_commit_record
+        import errno
+        import stat as stat_module
+        state = {"fail_dirs": False, "written": False}
+        plain_file = os.path.join(self.tmp.name, "plain-file")
+        with open(plain_file, "wb") as stream:
+            stream.write(b"not a directory")
+
+        def fsync(fd):
+            if stat_module.S_ISDIR(os.fstat(fd).st_mode) \
+                    and state["fail_dirs"]:
+                raise OSError(
+                    errno.EIO, "dir fsync EIO (injected)")
+            return real_fsync(fd)
+
+        def write_commit(*args, **kwargs):
+            state["fail_dirs"] = True
+            try:
+                return real_write_commit(*args, **kwargs)
+            finally:
+                state["fail_dirs"] = False
+                state["written"] = True
+                self._flip_to(link, plain_file)
+
+        with mock.patch.object(os, "fsync", fsync), \
+                mock.patch.object(
+                    supervisor, "_write_commit_record",
+                    write_commit), \
+                mock.patch.object(
+                    supervisor, "_decide_reset_failure",
+                    return_value=False):
+            with self.assertRaises(SupervisorError) as caught:
+                supervisor.operator_reset(
+                    "preseal recovery pin probe")
+        self.assertTrue(state["written"])
+        self.assertIn("directory fsync failed",
+                      str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

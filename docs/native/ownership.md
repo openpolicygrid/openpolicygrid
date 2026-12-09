@@ -466,7 +466,22 @@ Transitions to quarantine:
   to the synced directory before the final sample — pairs
   no foreign marker with the sync; the round retries, and
   exhaustion leaves the classification pending with
-  ambiguity recorded, never durable denial. Confirmation
+  ambiguity recorded, never durable denial. A mismatch
+  observed in any verification round is sticky for the
+  whole verification: a later round that pins the synced
+  directory but cannot read it does not erase the earlier
+  round's evidence that the path left the synced
+  directory, and only a successful verified load in the
+  synced directory clears it. The decision stamp likewise
+  derives from evidence bound to the decision — the seal
+  attempt's bound directory, the mutation binding, the
+  inspected identity — before any fresh path sample, and
+  the seal attempt records its bound directory when it
+  runs, so failure-decision entry can never adopt a
+  replacement as the seal's directory. A pre-seal
+  recovery whose pin cannot even be acquired — the path
+  gone or replaced by a non-directory — confirms nothing
+  and re-raises the original write error. Confirmation
   reads are descriptor-relative
   under the pin that governs their confirming sync —
   seal recovery, trio re-assertion, and sealed-commit

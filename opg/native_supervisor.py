@@ -3122,7 +3122,38 @@ class NativeSupervisor:
         if existing is not None and existing[0] != "unknown":
             return
         parent = self._state_path.parent
+        # A restamp derives from evidence already
+        # bound to this decision before it samples
+        # the path fresh: the seal attempt's bound
+        # directory, the mutation binding, and the
+        # identity the deciding load inspected all
+        # name the directory this decision's evidence
+        # describes. Sampling the path first would
+        # adopt a replacement that took the path
+        # after inspection as the decision's
+        # directory, letting its records classify
+        # this decision's seal and proofs. Only with
+        # no bound evidence at all does the stamp
+        # sample the path.
+        bound = None
+        seal_identity = outcome_box.get("seal_dir_identity")
+        if type(self)._identity_proven(seal_identity):
+            bound = seal_identity
+        if bound is None:
+            expected = type(self)._expected_dir_identity()
+            if type(self)._identity_proven(expected):
+                bound = expected
+        if bound is None and type(self)._identity_proven(
+                self._inspected_dir_identity):
+            bound = self._inspected_dir_identity
+        if bound is None:
+            rename_box = outcome_box.get("seal_rename_box")
+            if rename_box is not None and type(self) \
+                    ._identity_proven(
+                        rename_box.get("fsync_dir_identity")):
+                bound = rename_box["fsync_dir_identity"]
         outcome_box["record_dir_identity"] = \
+            bound if bound is not None else \
             self._current_record_dir_identity()
         outcome_box["record_dir_path"] = os.path.realpath(
             str(parent))
@@ -5017,6 +5048,30 @@ class NativeSupervisor:
         if seal_box is not None:
             seal_box["state"] = "unknown"
             seal_box["durable"] = False
+            # Bind the seal attempt to the directory
+            # its evidence describes — the stamped
+            # identity when proven, else the mutation
+            # binding, else the inspected identity —
+            # recorded now, before any failure path
+            # can restamp from the path. Seal
+            # classification retries consult this
+            # binding, so a replacement taking the
+            # path after the attempt can never be
+            # adopted as the seal's directory.
+            seal_identity = None
+            if type(self)._identity_proven(
+                    seal_box.get("record_dir_identity")):
+                seal_identity = seal_box[
+                    "record_dir_identity"]
+            elif type(self)._identity_proven(
+                    type(self)._expected_dir_identity()):
+                seal_identity = type(self) \
+                    ._expected_dir_identity()
+            elif type(self)._identity_proven(
+                    self._inspected_dir_identity):
+                seal_identity = self._inspected_dir_identity
+            if seal_identity is not None:
+                seal_box["seal_dir_identity"] = seal_identity
         # A durability box records the rename boundary
         # exactly: ``landed`` is set when the rename returns,
         # or — for an interrupt at the rename itself — when
@@ -5814,6 +5869,17 @@ class NativeSupervisor:
         grant_verified = False
         load_identity = None
         load_completed = False
+        # A directory mismatch observed in any round is
+        # sticky for the whole verification: a later
+        # round that pins the synced directory but
+        # cannot read it does not erase the earlier
+        # round's evidence that the path left the
+        # synced directory mid-verification. Only a
+        # successful verified load in the synced
+        # directory clears it (``verified`` below);
+        # unreadable rounds never overwrite the
+        # recorded mismatch.
+        mismatch_seen = False
         expected_identities = [
             identity for identity in
             (pinned_identity, box_identity)
@@ -5833,6 +5899,7 @@ class NativeSupervisor:
                         for identity in expected_identities):
                     load_identity = pin_identity
                     load_completed = True
+                    mismatch_seen = True
                     continue
                 try:
                     visible_state, _ = self._load_state(
@@ -5851,6 +5918,7 @@ class NativeSupervisor:
                 if expected_identities and any(
                         load_identity != identity
                         for identity in expected_identities):
+                    mismatch_seen = True
                     continue
                 verified = visible_state
                 grant_verified = visible_state == target_state \
@@ -5877,8 +5945,9 @@ class NativeSupervisor:
             load_completed
             and verified is None
             and expected_identities
-            and any(load_identity != identity
-                    for identity in expected_identities))
+            and (mismatch_seen
+                 or any(load_identity != identity
+                        for identity in expected_identities)))
         identity_disagrees = bool(
             identity_disagrees
             or load_disagrees
@@ -7688,7 +7757,16 @@ class NativeSupervisor:
         exhaust. Only exhaustion leaves "unknown".
         """
         rename_box = outcome_box.get("seal_rename_box")
-        stamped = outcome_box.get("record_dir_identity")
+        # The seal attempt's own bound directory
+        # governs seal classification: the decision
+        # stamp may legitimately name the directory
+        # replay follows for denial avenues, but the
+        # seal's evidence describes the directory
+        # the attempt bound, and only that
+        # directory's commit record may classify it.
+        stamped = outcome_box.get("seal_dir_identity")
+        if not type(self)._identity_proven(stamped):
+            stamped = outcome_box.get("record_dir_identity")
         if not type(self)._identity_proven(stamped):
             # The stamp's sampling failed transiently
             # (a stat error at decision entry): recover
@@ -8164,8 +8242,22 @@ class NativeSupervisor:
                     # replacement, proceeding past the
                     # durability step on evidence from
                     # two directories.
-                    pin = type(self)._pin_dir(
-                        self._state_path.parent)
+                    # A pin that cannot even be
+                    # acquired — the path gone or
+                    # replaced by a non-directory —
+                    # confirms nothing about the
+                    # original directory, so the
+                    # original write error stands:
+                    # the pin's own ENOENT/ENOTDIR
+                    # must not replace it as the
+                    # failure the decision carries.
+                    try:
+                        pin = type(self)._pin_dir(
+                            self._state_path.parent)
+                    except OSError:
+                        pin = None
+                    if pin is None:
+                        raise
                     try:
                         if not type(self) \
                                 ._pin_matches_expected(
