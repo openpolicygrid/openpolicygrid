@@ -2859,6 +2859,116 @@ async function assertLatchRaces(script) {
     assert.ok(rolesEnabled(r.roomElements));
   }
 
+  // Sol r16 defect 2 (corrected-final variant): B's loss poll
+  // is issued after the first tick-0 snapshot request, so the
+  // tick-1 report ends that candidate in stop selection and
+  // B's loss stop is still unused when the second tick-0
+  // snapshot replays. The loss stop must not join the tick-1
+  // room's stop set as a corrected final tick: both snapshots
+  // stay Ended until the tick-1 room's own 503 confirms it.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const bTerm = r.issue('B-term'); // will report B's final tick 2
+    const c1 = r.world(); // first tick-0 snapshot request, held
+    const implied = r.issue('implied-1'); // will report a later room at 1
+    await r.issue('B-loss').lose(); // B's loss poll fails first
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await bTerm.answer(term(2)); // B's termination ends B
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await implied.answer(term(1)); // later room ends at tick 1
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await c1.answer(0); // first tick-0 snapshot stays Ended
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // replay must not move the loss report
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('C-confirm').answer(s503(1)); // tick-1 room's own 503
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // snapshot after that confirmation recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r16 defect 2 (implied-advance variant): a tick-3
+  // snapshot at or above the tick-1 reference advances the
+  // chain through implied stops. B's loss stop must not be
+  // consumed as an implied room there either: the following
+  // tick-0 snapshot stays Ended until the tick-1 room's own
+  // 503 confirms it.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const bTerm = r.issue('B-term'); // will report B's final tick 2
+    const implied = r.issue('implied-1'); // will report a later room at 1
+    await r.issue('B-loss').lose(); // B's loss poll fails first
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await bTerm.answer(term(2)); // B's termination ends B
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await implied.answer(term(1)); // later implied room ends at tick 1
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(3); // implied advance must not spend B's loss
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // B's loss must not authorize this recovery
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('C-confirm').answer(s503(1)); // tick-1 room's own 503
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // snapshot after that confirmation recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r16 defect 1 (old-generation termination): a
+  // termination record delivered by a poll issued before B
+  // recovered still ends B in the chain, so it also voids
+  // B's continuation: the tick-6 snapshot stays Ended at
+  // reference 5 instead of resurrecting B.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const b = r.world(), old = r.issue('A-old'); // old-generation poll held
+    await b.answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.issue('B-loss').lose(); // B's poll fails: loss latches Ended
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await old.answer(term(5)); // termination ends B at tick 5 in the chain
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 5);
+    await r.world().answer(6); // continuation must not bypass the termination
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 5);
+    await r.issue('B-confirm').answer(s503(5)); // B's own 503 confirms B
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // tick restart after confirmation recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
   // Sol r16 defect 3: a delayed connection failure from an
   // earlier room must not latch the room now live. B's /world
   // request and an old-generation poll are both pending; B's
