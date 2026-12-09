@@ -3003,6 +3003,396 @@ class NativeSupervisorTest(unittest.TestCase):
         fresh.operator_reset("interrupt investigated; reinspected")
         self.clean_run(fresh)
 
+    def test_mixed_retry_fsync_ambiguity_is_sticky(self):
+        # Sol r14 defect 1: the rollback directory-fsync
+        # retry sequence is EIO, then an interrupt after
+        # the fsync completed (denial is the durable
+        # state), then EIO. Classifying the sequence by
+        # its first exception loses the ambiguity and a
+        # later re-assertion reports idle while replay
+        # quarantines. Ambiguity must stay sticky until a
+        # confirming fsync completes: reset raises, live
+        # claims deny, and reboot replay denies.
+        from pathlib import Path
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        real_fsync = os.fsync
+        real_read_text = Path.read_text
+        durable = {"snapshot": self._durable_snapshot(record_paths)}
+        syncs = {"count": 0}
+
+        def injected_fsync(fd):
+            import stat
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                return real_fsync(fd)
+            syncs["count"] += 1
+            if syncs["count"] == 8:
+                raise OSError("directory fsync EIO (injected)")
+            if syncs["count"] == 9:
+                # The fsync completes, then the interrupt
+                # lands before its completion is recorded.
+                real_fsync(fd)
+                durable["snapshot"] = self._durable_snapshot(
+                    record_paths)
+                raise KeyboardInterrupt
+            if syncs["count"] > 9:
+                raise OSError("directory fsync EIO (injected)")
+            result = real_fsync(fd)
+            durable["snapshot"] = self._durable_snapshot(record_paths)
+            return result
+
+        def interrupt_verification_read(path, *args, **kwargs):
+            if syncs["count"] >= 7 \
+                    and str(path) == self.state_path \
+                    and not interrupt_verification_read.fired:
+                interrupt_verification_read.fired = True
+                raise KeyboardInterrupt
+            return real_read_text(path, *args, **kwargs)
+        interrupt_verification_read.fired = False
+
+        with mock.patch("os.fsync", injected_fsync), \
+                mock.patch.object(Path, "read_text",
+                                  interrupt_verification_read):
+            with self.assertRaises(KeyboardInterrupt):
+                restarted.operator_reset(
+                    "init marker corrupt; reinspected")
+        self.assertTrue(interrupt_verification_read.fired)
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        self.assertFalse(self._replay_grants(
+            durable["snapshot"], record_paths))
+        fresh.operator_reset("interrupt investigated; reinspected")
+        self.clean_run(fresh)
+
+    def test_visible_only_denial_does_not_raise_over_durable_seal(self):
+        # Sol r14 defect 2: the rollback fsync is
+        # interrupted before completion (the durable seal
+        # still governs replay) and every denial fsync
+        # cleanly reports EIO, so denial is visible but
+        # provably not durable. Raising over that
+        # visible-only denial would diverge from replay,
+        # which grants. Once a confirming fsync can
+        # complete, the sealed trio is re-asserted
+        # durably and the commit stands: reset reports
+        # success, live claims grant, and replay grants.
+        from pathlib import Path
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_read_text = Path.read_text
+        durable = {"snapshot": self._durable_snapshot(record_paths)}
+        calls = {"count": 0}
+
+        def injected_fsync_dir(parent):
+            calls["count"] += 1
+            if calls["count"] == 8:
+                # Rollback fsync interrupted before it
+                # completes: ambiguity is recorded, but the
+                # durable snapshot still holds the seal.
+                box = NativeSupervisor._active_durability_box()
+                if box is not None:
+                    box["unknown"] = True
+                raise KeyboardInterrupt
+            if 9 <= calls["count"] <= 22:
+                raise SupervisorError(
+                    "directory fsync failed (injected EIO)")
+            result = real_fsync_dir(parent)
+            durable["snapshot"] = self._durable_snapshot(record_paths)
+            return result
+
+        def interrupt_verification_read(path, *args, **kwargs):
+            if calls["count"] >= 7 \
+                    and str(path) == self.state_path \
+                    and not interrupt_verification_read.fired:
+                interrupt_verification_read.fired = True
+                raise KeyboardInterrupt
+            return real_read_text(path, *args, **kwargs)
+        interrupt_verification_read.fired = False
+
+        with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                               staticmethod(injected_fsync_dir)), \
+                mock.patch.object(Path, "read_text",
+                                  interrupt_verification_read):
+            status = restarted.operator_reset(
+                "init marker corrupt; reinspected")
+        self.assertTrue(interrupt_verification_read.fired)
+        self.assertEqual(status["state"], "idle")
+        self.assertFalse(status["lock_held"])
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "idle")
+        self.assertTrue(self._replay_grants(
+            durable["snapshot"], record_paths))
+        self.clean_run(fresh)
+
+    def test_verification_eio_never_records_commit_over_denial(self):
+        # Sol r14 defect 3: the rollback fsync is
+        # interrupted before completion, restore and
+        # re-assertion fsyncs fail, and the fail-closed
+        # denial fsync then completes — denial is durable
+        # in the snapshot — but the fallback's
+        # verification read returns EIO. A failed
+        # verification read must never record a commit
+        # once a denial mutation has landed: reset
+        # raises, live claims deny, and replay denies.
+        from pathlib import Path
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_read_text = Path.read_text
+        durable = {"snapshot": self._durable_snapshot(record_paths)}
+        calls = {"count": 0}
+
+        def injected_fsync_dir(parent):
+            calls["count"] += 1
+            if calls["count"] == 8:
+                box = NativeSupervisor._active_durability_box()
+                if box is not None:
+                    box["unknown"] = True
+                raise KeyboardInterrupt
+            if 9 <= calls["count"] <= 17:
+                raise SupervisorError(
+                    "directory fsync failed (injected EIO)")
+            result = real_fsync_dir(parent)
+            durable["snapshot"] = self._durable_snapshot(record_paths)
+            return result
+
+        def eio_verification_read(path, *args, **kwargs):
+            if calls["count"] >= 18 \
+                    and str(path) == self.state_path:
+                raise OSError("state read EIO (injected)")
+            if calls["count"] >= 7 \
+                    and str(path) == self.state_path \
+                    and not eio_verification_read.fired:
+                eio_verification_read.fired = True
+                raise KeyboardInterrupt
+            return real_read_text(path, *args, **kwargs)
+        eio_verification_read.fired = False
+
+        with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                               staticmethod(injected_fsync_dir)), \
+                mock.patch.object(Path, "read_text",
+                                  eio_verification_read):
+            with self.assertRaises(KeyboardInterrupt):
+                restarted.operator_reset(
+                    "init marker corrupt; reinspected")
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        self.assertFalse(self._replay_grants(
+            durable["snapshot"], record_paths))
+        fresh.operator_reset("interrupt investigated; reinspected")
+        self.clean_run(fresh)
+
+    def test_wrapper_handler_interrupt_reports_recorded_commit(self):
+        # Sol r14 defect 4: an interrupt delivered at the
+        # operator_reset wrapper handler's own outcome
+        # check, after the commit is recorded, must not
+        # reach the caller. The recorded outcome is
+        # re-read in a loop that absorbs the interrupt:
+        # the reset returns success with the flock
+        # released, matching the grantable records.
+        import inspect
+        import sys
+        restarted = self._corrupt_init_with_idle_state()
+        source_lines, first_line = inspect.getsourcelines(
+            NativeSupervisor.operator_reset)
+        check_line = None
+        for offset, text in enumerate(source_lines):
+            if "committed = bool(" in text:
+                check_line = first_line + offset
+                break
+        self.assertIsNotNone(check_line)
+        fired = []
+
+        def failing_report(note, outcome_box, token_box):
+            outcome_box["committed"] = True
+            restarted._state = "idle"
+            restarted._detail = "operator reset after reinspection"
+            raise OSError("injected failure after commit")
+
+        def interrupt_at_check(frame, event, arg):
+            if frame.f_code is NativeSupervisor.operator_reset.__code__:
+                if event == "line" and frame.f_lineno == check_line \
+                        and not fired:
+                    fired.append(True)
+                    raise KeyboardInterrupt
+                return interrupt_at_check
+            return None
+
+        with mock.patch.object(restarted, "_operator_reset_body",
+                               side_effect=failing_report):
+            sys.settrace(interrupt_at_check)
+            try:
+                status = restarted.operator_reset(
+                    "init marker corrupt; reinspected")
+            finally:
+                sys.settrace(None)
+        self.assertEqual(fired, [True])
+        self.assertEqual(status["state"], "idle")
+        self.assertFalse(status["lock_held"])
+
+    def test_release_fstat_eio_retains_registration_and_retries(self):
+        # Sol r14 defect 5: the release identity check's
+        # initial fstat raises EIO. EIO proves nothing
+        # about closure: the registration must be retained
+        # and release must retry until the owned
+        # descriptor is verifiably closed, so a contender
+        # can acquire afterwards and held never reports
+        # False while the descriptor still holds the lock.
+        import errno
+        import fcntl
+        from opg.native_supervisor import _HostLock
+        lock = _HostLock(self.lock_path)
+        token = lock.acquire()
+        real_fstat = os.fstat
+        failures = {"count": 0}
+
+        def eio_once(fd):
+            if failures["count"] == 0:
+                failures["count"] += 1
+                raise OSError(errno.EIO, "fstat EIO (injected)")
+            return real_fstat(fd)
+
+        with mock.patch.object(os, "fstat", eio_once):
+            lock.release(token)
+        self.assertEqual(failures["count"], 1)
+        self.assertFalse(lock.held)
+        contender = os.open(self.lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(contender)
+        del token
+
+    def test_close_retry_never_closes_same_inode_replacement(self):
+        # Sol r14 defect 6: the close succeeds, the
+        # descriptor number is immediately reused by a
+        # replacement open description of the same inode
+        # holding its own flock, and an interrupt lands
+        # before the close is recorded. The retry must
+        # distinguish open descriptions (sentinel file
+        # position and F_GETFL flags), not just the
+        # inode: the replacement stays open and locked,
+        # and a contender remains blocked.
+        import fcntl
+        from opg.native_supervisor import _HostLock
+        lock = _HostLock(self.lock_path)
+        token = lock.acquire()
+        owner_fd = lock._fd
+        real_close = os.close
+        replacement = {}
+
+        def close_and_reuse(close_fd):
+            result = real_close(close_fd)
+            if close_fd == owner_fd and "fd" not in replacement:
+                replacement["fd"] = os.open(
+                    self.lock_path, os.O_RDWR)
+                self.assertEqual(replacement["fd"], owner_fd)
+                fcntl.flock(replacement["fd"],
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+                raise KeyboardInterrupt
+            return result
+
+        with mock.patch.object(os, "close", close_and_reuse):
+            lock.release(token)
+        self.assertFalse(lock.held)
+        # The replacement description is still open and
+        # still holds its flock.
+        os.fstat(replacement["fd"])
+        contender = os.open(self.lock_path, os.O_RDWR)
+        try:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(contender,
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(contender)
+            os.close(replacement["fd"])
+        del token
+
+    def test_close_retry_never_closes_same_class_replacement(self):
+        # The replacement description is a rival hold taken
+        # through this same _HostLock class, which records
+        # its own sentinel position at acquire time. The
+        # sentinel offset is randomized per acquire, so the
+        # rival description is distinguishable from ours:
+        # the interrupted close retry must leave the rival
+        # descriptor open and its flock held.
+        import fcntl
+        from opg.native_supervisor import _HostLock
+        lock = _HostLock(self.lock_path)
+        token = lock.acquire()
+        owner_fd = lock._fd
+        rival = _HostLock(self.lock_path)
+        rival_token = {}
+        real_close = os.close
+
+        def close_and_reacquire(close_fd):
+            result = real_close(close_fd)
+            if close_fd == owner_fd and "token" not in rival_token:
+                rival_token["token"] = rival.acquire()
+                self.assertEqual(rival._fd, owner_fd)
+                raise KeyboardInterrupt
+            return result
+
+        with mock.patch.object(os, "close", close_and_reacquire):
+            lock.release(token)
+        self.assertFalse(lock.held)
+        self.assertTrue(rival.held)
+        os.fstat(rival._fd)
+        contender = os.open(self.lock_path, os.O_RDWR)
+        try:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(contender,
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(contender)
+        rival.release(rival_token["token"])
+        self.assertFalse(rival.held)
+        del token
+
+    def test_trio_partial_write_never_persists_partial_commit(self):
+        # The sealed-trio reassertion used by the
+        # fail-closed fallback must verify the trio
+        # visible before any fsync: when the state-record
+        # write keeps failing, a completing fsync must
+        # never persist the partial trio behind a commit
+        # reported as standing. Readable denial is fsynced
+        # durable instead, and replay denies.
+        supervisor = self.supervisor()
+        self._quarantine(supervisor)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+
+        def failing_state_write(*args, **kwargs):
+            raise OSError("state write EIO (injected)")
+
+        with mock.patch.object(supervisor, "_write_state_record",
+                               failing_state_write):
+            result = supervisor._reassert_trio_durably(
+                generation, attempt, "idle",
+                "operator reset after reinspection")
+        self.assertEqual(result, "denial_durable")
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        self.assertFalse(self._replay_grants(
+            self._durable_snapshot(record_paths), record_paths))
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        fresh.operator_reset("partial trio investigated; reinspected")
+        self.clean_run(fresh)
+
     def test_reset_refusal_not_masked_without_sys_exception(self):
         # Python 3.10 has no sys.exception(); the reset
         # finalizer must fall back to exc_info so a refusal

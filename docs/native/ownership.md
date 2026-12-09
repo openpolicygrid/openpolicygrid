@@ -180,7 +180,31 @@ must be quoted narrowly:
   release itself until the lock reports free — an interrupt
   on entry to `release()` after a verified reset therefore
   still frees the flock before the reset reports, and a
-  committed reset never returns with the flock held.
+  committed reset never returns with the flock held. The
+  close is description-checked, not merely inode-checked:
+  at acquire time the supervisor records a sentinel on the
+  lock descriptor — its (device, inode), a distinctive file
+  position beyond EOF (an `lseek` there does not extend the
+  file; the offset is randomized per acquire, so a
+  replacement hold taken through the same lock class
+  records a different position), and its `F_GETFL` flags —
+  and release verifies all three before unlocking or
+  closing. A descriptor number reused by a replacement
+  open description of the same inode (fresh position, its
+  own flock) therefore counts the original hold already
+  closed and is never unlocked or closed by the retry, so
+  the replacement owner's flock survives. Only `EBADF`, or a verified description change,
+  counts as closed: a verification failure such as `EIO`
+  from `fstat` proves nothing, the registration is
+  retained, and release retries until the owned descriptor
+  is verifiably closed — `held` never reports false while
+  the owned descriptor remains open. One bound remains: a
+  same-process description that deliberately reproduces the
+  sentinel position and flags on the reused number is
+  indistinguishable from the original; that requires
+  trusted in-process code acting against the supervisor and
+  is inside the operator-trust boundary, not a supervisor
+  guarantee.
 
 ## 3. State machine
 
@@ -433,21 +457,55 @@ Transitions to quarantine:
   replay denies. With fsyncs deferred, a successful fsync
   can only persist the verified sealed trio, a failed one
   leaves the fsynced seal in place, and no fsync runs at all
-  while reads fail. A reported success requires the
-  re-assertion fsync to actually complete whenever
-  durability is ambiguous — an interrupt-ambiguous rollback
-  or confirming fsync (an interrupt whose confirming retries
-  also fail) may have completed and made denial the durable
-  state, so an unproven confirming fsync fails the reset
-  closed: denial is re-asserted visibly and reset raises,
-  keeping live claims and reboot replay in agreement. A
+  while reads fail. Fsync ambiguity is sticky: a retry
+  sequence is classified by every attempt, never by its
+  first exception alone, so a mixed sequence (a reported
+  failure, then an interrupt after the fsync completed,
+  then a reported failure) stays ambiguous until a
+  confirming fsync completes after the last mutation; no
+  rollback, unlink, or re-assertion handler may clear the
+  ambiguity except that confirming fsync. A reported
+  success requires the re-assertion fsync to actually
+  complete whenever durability is ambiguous — an
+  interrupt-ambiguous rollback or confirming fsync (an
+  interrupt whose confirming retries also fail) may have
+  completed and made denial the durable state, so an
+  unproven confirming fsync fails the reset closed: denial
+  is re-asserted and reset raises, keeping live claims and
+  reboot replay in agreement. The fail-closed path raises
+  only on proven denial: it re-asserts denial and raises
+  once a confirming fsync completes after the denial
+  mutations land; visible-only denial whose fsyncs cleanly
+  report failure is provably not durable, so the sealed
+  trio is re-asserted durably and the commit stands
+  instead of raising over a record replay grants. That
+  re-assertion verifies the trio visible by re-read
+  before any fsync, so a trio write that fails part-way
+  can never let a completing fsync persist a partial
+  trio; readable denial left standing by a failed trio
+  write is fsynced durable instead, and the reset raises
+  over denial replay also denies. A
+  verification read that fails (EIO, an interrupt,
+  unreadable records) never records a commit once a denial
+  mutation has landed — unreadable verification fails
+  closed with denial standing, and durable denial raises
+  whatever verification returns. One bound remains: an
+  ambiguous fsync under persistent storage failure is
+  indistinguishable completed-from-not, so the reset fails
+  closed without granting (denial visible, caller raises)
+  and replay follows whichever fsync actually completed;
+  no outcome can be proven consistent in that window. A
   cleanly reported fsync failure instead proves
   non-completion, so the fsynced seal governs replay and
   the commit stands. The reset outcome guard also runs in a
   wrapper frame around the reset body, so an interrupt
   delivered at the body's finally lines themselves — which
   no handler in that frame covers — still reports a
-  verified committed reset instead of raising over it.
+  verified committed reset instead of raising over it; the
+  wrapper's own outcome check is likewise interrupt-proof
+  once a commit is recorded, re-reading the recorded
+  outcome in a loop that absorbs interrupts so a recorded
+  commit always returns success with the flock released.
   Post-commit reporting is likewise best-effort: an
   interrupt in the status re-read after unlock reports the
   committed outcome instead of raising over the sealed
@@ -549,7 +607,7 @@ retries the episode automatically.
 
 ## 6. Verification status
 
-Verified with fakes (`tests/test_native_supervisor.py`, 113 tests):
+Verified with fakes (`tests/test_native_supervisor.py`, 139 tests):
 simultaneous claim with exactly one winner and no concurrent episodes;
 live lock never stolen; foreign tick owners and incompatible substepping
 refused before mutation; handle drift refused; foreign frame increment
@@ -614,7 +672,18 @@ directory fsync completes but before its completion is
 recorded (the durable denial governs: reset raises and
 reboot replay denies), and an interrupt at the reset
 transition's return boundary after persistence completes
-(the committed reset is reported, live and after replay)
+(the committed reset is reported, live and after replay),
+a mixed EIO/interrupt/EIO rollback fsync sequence whose
+ambiguity stays sticky until a confirming fsync completes,
+visible-only denial with cleanly failing fsyncs standing
+down for a durably re-asserted trio, a verification EIO
+after durable denial never recording a commit, an
+interrupt at the wrapper handler's own outcome check
+reporting the recorded commit, a release `fstat` EIO
+retaining the lock registration until the descriptor is
+verifiably closed, and a same-inode replacement
+description keeping its flock across the original hold's
+close retry
 — restore
 never unlinks the last evidence record, a size-zero or
 partial lock file (including one raced into existence between
@@ -659,4 +728,4 @@ not established by this card:
 Until that host work runs, native execution remains blocked and this
 supervisor is a fake-verified lease core awaiting its host.
 
-- Delivery and durability classification are interrupt-exact at return boundaries: tokens and leases are delivered through pending slots with frame locals cleared, so a retained traceback cannot pin an undelivered flock; descriptor release verifies the descriptor identity before closing, so a retry never closes a reused descriptor number; directory-fsync durability is recorded by a confirming retry fsync, so an interrupt after a completed sync is never misclassified as undurable; a verified reset reports its recorded success even if final reporting is interrupted; and reset failure reporting works on Python 3.10 (no `sys.exception()`).
+- Delivery and durability classification are interrupt-exact at return boundaries: tokens and leases are delivered through pending slots with frame locals cleared, so a retained traceback cannot pin an undelivered flock; descriptor release verifies the open-description sentinel (inode, sentinel file position, `F_GETFL` flags) before closing, so a retry never closes or unlocks a same-inode replacement description, and an `EIO` identity check retains the registration until the owned descriptor is verifiably closed; directory-fsync durability is recorded by a confirming retry fsync, so an interrupt after a completed sync is never misclassified as undurable, and fsync ambiguity is sticky across mixed retry sequences until a confirming fsync completes; the fail-closed reset path raises only on proven-durable denial, a failed verification read never records a commit over landed denial, and the wrapper's recorded-commit return absorbs interrupts at its own outcome check; a verified reset reports its recorded success even if final reporting is interrupted; and reset failure reporting works on Python 3.10 (no `sys.exception()`).
