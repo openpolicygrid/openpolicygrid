@@ -201,7 +201,7 @@ merge, or authorization to push, publish, or deploy.
 - Current archive: SHA-256
   `0d1e53e3b45f49f4bc5e1ab5efc7eaec7afefdbb4dd4182859da3ddb367b660b`,
   527987 bytes, 54 members, member-inventory SHA-256
-  `94f084ffd997440baf36254c6906278c4e1b4e81b49a6875c8a891b763a14927`.
+  `02271a57172762f53803e939d7ea2e077c4b386b64211fcab6b95326f8392cea`.
   Two clean builds byte-identical (`cmp` clean).
 - Historical archive (rebuilt from a `git archive` export of the
   pin with the pinned builder): SHA-256
