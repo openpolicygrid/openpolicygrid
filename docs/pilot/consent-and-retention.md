@@ -356,10 +356,19 @@ moved to an attempt-unique cleanup name and
 unlinked only on an identity match there, so a
 foreign entry substituted for the placeholder
 is renamed back and preserved instead of
-deleted. When the placeholder cannot be
-verified away, the candidate location is
-recorded and named, so a placeholder is never
-left behind unreported. The same
+deleted. The cleanup name carries a per-attempt
+token for every caller, so it is never
+predictable from the destination name alone.
+When the placeholder cannot be
+verified away, every stranded location is
+recorded and named — including both the
+cleanup name and the destination name when a
+failed rename-back and a failed claim removal
+strand two entries at once, and including a
+restore claim stranded by a staged-identity
+mismatch restore, which is named by its path
+within the restored tree — so a placeholder is
+never left behind unreported. The same
 identity-verified cleanup governs the
 quarantine claim directory: a failed
 quarantine rename whose claim cannot be
