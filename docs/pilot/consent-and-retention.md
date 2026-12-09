@@ -14,9 +14,12 @@ that review question is answered in writing by the operator.
 enumerates the exact derived-export fields and types from the actual
 production handoff and support outputs, dry-runs the consent scenarios
 in §8 against a real short synthetic strict-room trial, and fails if a
-seeded fake identifier appears in any emitted export, support, or
-deletion-receipt byte stream. If this document and the test disagree,
-the work is not done: fix one of them before any human use.
+seeded fake identifier appears in any emitted export, support output
+(including the support summary's stdout bytes), or deletion-receipt
+filename or byte stream — receipts are enumerated, every emitted
+receipt file is scanned, never just one known path. If this document
+and the test disagree, the work is not done: fix one of them before
+any human use.
 
 ## 1. Defaults
 
@@ -179,6 +182,39 @@ artifact built for the old scope refuses as an artifact scope
 mismatch; the export must be rebuilt under the new scope (replacing
 and rebinding the artifact) before release is allowed.
 
+**The handoff is bound to the consented recording and the checked
+labels.** The production handoff is built from the consented session's
+own capture sources (trace, ticket, receipt, termination) — never
+from a second capture taken at build time — and from the exact labels
+that passed the vocabulary gate. The builder receives the validated
+sources and labels as its only inputs and takes no independent label
+parameters, so checked labels and built labels cannot diverge. Before
+anything is published, the staged handoff must verify as a complete
+production handoff whose plan labels equal the validated labels and
+whose `trace_sha256` equals the consented recording's trace digest; a
+handoff built from any other recording, or with any other labels,
+refuses and publishes nothing. Because the build consumes the raw
+sources, a derived export must be built while the raw recording is
+still retained; after the raw deadline (§7) a fresh build refuses
+rather than substituting another capture.
+
+**Builds are staged, verified, and published atomically.** A build
+writes only to an inventoried staging area (plus an inventoried
+scratch area for case/arm intermediates) inside the session inventory;
+it never copies a finished handoff in from an uninventoried scratch
+tree. The staged output must be a complete flat set of regular files
+— for the production handoff, exactly the four files below — before
+publishing swaps the replacement artifact, its backup copy, and its
+scope binding together. A failed rebuild (builder error, incomplete
+file set, label or trace-digest mismatch) removes staging and scratch
+and leaves the prior complete artifact intact and still bound to its
+scope: partial output is never releasable, and the prior artifact
+remains releasable only while consent for its bound scope currently
+holds. Release re-verifies completeness against the recorded file
+set and digests (and, for a handoff, production verification and the
+trace binding): a directory with no handoff files, a missing or extra
+file, or altered bytes refuses release.
+
 The only exportable artifact is the private derived-only handoff already
 implemented by `opg/captured_policy_handoff.py`, containing exactly
 these four files and no others:
@@ -204,7 +240,8 @@ labels must be the fixed neutral vocabulary (§4), digests must be
 SHA-256 hex, counts must be integers, and one shared
 seeded-identifier set (seeded fakes, real actor IDs, seat tokens,
 recording ID) is scanned against emitted filenames and bytes for the
-handoff, the support summary, and deletion receipts alike.
+handoff, the support summary (including its stdout bytes), and every
+emitted deletion receipt alike.
 
 **Never exportable:** the raw trace (`trace.jsonl`), capture ticket,
 receipt, termination file, case source files, seat-invite files or
@@ -219,9 +256,11 @@ narrower surface: exactly `schema`, `status`, `recording`,
 `termination`, `recorded_ticks`, `capture`, `case`, with fixed state
 vocabulary. The executable specification checks the actual
 `preview_support` result for a synthetic session whose recording
-directory also holds seeded private artifacts. A support summary may be
-shared for troubleshooting only with Consent B from both seats for that
-scope; the whole session directory must never be copied for support.
+directory also holds seeded private artifacts, and scans the JSON the
+support command emits on stdout against the same seeded-identifier
+set. A support summary may be shared for troubleshooting only with
+Consent B from both seats for that scope; the whole session directory
+must never be copied for support.
 
 Even allowlisted derived data can be sensitive: a derived starting pose
 and timing describe one recorded moment. Derived exports stay private
@@ -307,8 +346,11 @@ storage owner:
 
 1. Inventories every location for the opaque ID, separately for the
    raw and derived scopes: session/recording directory, case directory,
-   handoff directory, support-summary copies, temporary copies, and the
-   backup/snapshot copies of each scope.
+   handoff directory, build staging and scratch areas (§5),
+   support-summary copies, temporary copies, and the backup/snapshot
+   copies of each scope. Staging and scratch copies are derived-scope
+   copies: deletion removes them, and no deletion status may report
+   expiry while one survives.
 2. Deletes the scope in question from active storage, then verifies
    absence by scanning the inventoried active locations for the
    scope's artifact names. The first deletion of a scope fixes its
@@ -317,9 +359,11 @@ storage owner:
 3. Records a deletion receipt containing only: opaque session ID, scope
    deleted (raw / derived / raw+derived), deletion date, backup horizon
    date, verification method, status, whether released copies exist
-   that cannot be recalled, and any recipient notifications. The
-   receipt itself is scanned by the executable specification for
-   seeded identifiers.
+   that cannot be recalled, and any recipient notifications. Every
+   emitted receipt file is enumerated and scanned by the executable
+   specification — filename and bytes — for seeded identifiers; an
+   extra receipt file is scanned too, never skipped because its path
+   was not expected.
 4. Reports status honestly in three states: `active_deleted` (active
    copies verified absent at deletion; inventoried backup copies still
    exist), `backup_pending` (a later status check confirms active
@@ -361,11 +405,18 @@ production room machinery. No human data is involved.
    consent-and-label gate into the real production handoff: consent
    refusal and a non-vocabulary label each stop the build before any
    handoff exists, and the approved build's files verify against the
-   §5 allowlist. Release is exercised directly: an explicit one-seat
-   refusal refuses; one seat re-consenting to a new scope refuses; both
-   seats re-consenting to the new scope still refuse while the
-   artifact is bound to the old scope; rebuilding under the new scope
-   allows release. A missing scope refuses throughout.
+   §5 allowlist. The approved handoff is built from the consented
+   recording itself (its `trace_sha256` equals the consented trial's
+   trace digest), and two divergent builds refuse before publishing:
+   a builder using a non-vocabulary label despite the validated
+   context, and a builder capturing a second trial and building from
+   that recording instead. Release is exercised directly: an explicit
+   one-seat refusal refuses; one seat re-consenting to a new scope
+   refuses; both seats re-consenting to the new scope still refuse
+   while the artifact is bound to the old scope; rebuilding under the
+   new scope allows release. A missing scope refuses throughout. A
+   build attempted after the raw deadline refuses because the
+   consented sources are gone.
 4. **Withdrawal before release.** Either seat withdraws: the session is
    revoked, the export gate refuses, raw + derived active copies are
    deleted with status `active_deleted`, a later check reports
@@ -384,7 +435,19 @@ production room machinery. No human data is involved.
    deleted, the receipt records that released copies cannot be
    recalled, and a notification is recorded for every named recipient
    of every release — including after two releases under different
-   scopes to different recipients.
+   scopes to different recipients. Withdrawal through the real
+   production build path reaches `fully_expired` at the horizon with
+   no handoff copy surviving in the session or backup inventory,
+   staging and scratch included.
+7. **Failed rebuild and incomplete artifacts.** A rebuild that fails
+   partway leaves the prior complete artifact byte-identical and
+   still bound to its scope, with staging and scratch removed;
+   release under the new scope refuses as a scope mismatch, and
+   release under the prior scope succeeds only after both seats
+   re-consent to it. Release refuses a derived directory containing
+   no handoff files (for example only an empty subdirectory), a
+   directory missing a handoff file, and a directory whose file
+   bytes were altered after publishing.
 
 The test also seeds a fake secret and identifying strings (participant
 name and label, voice transcript, location, account ID, seat token)
@@ -393,11 +456,15 @@ record and a seat-invite sidecar beside the real recording artifacts —
 builds the export and support summary through the actual production
 paths, and asserts that one shared forbidden set (the seeded values,
 the real actor IDs and seat tokens, and the recording ID) appears in
-no emitted file name or byte stream: handoff files, support summary,
-and deletion receipts (filename and bytes) are all scanned against the
-same set. A structural-path regression additionally proves an added
-literal `"source.tick"` key fails the allowlist instead of collapsing
-into the nested `source → tick` path.
+no emitted file name or byte stream: handoff files, the support
+summary and its stdout bytes, and every emitted deletion receipt
+(filename and bytes, enumerated rather than read from one expected
+path) are all scanned against the same set. A planted-recording-ID
+regression proves an extra receipt file carrying the recording ID in
+its filename (or bytes) is caught by that enumeration. A
+structural-path regression additionally proves an added literal
+`"source.tick"` key fails the allowlist instead of collapsing into
+the nested `source → tick` path.
 
 ## 9. Gates that remain closed
 
