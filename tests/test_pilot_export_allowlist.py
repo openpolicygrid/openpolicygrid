@@ -11,6 +11,8 @@ to the same named sharing scope before derived data may be released, and
 deletion is verified against inventoried active and backup copies.
 """
 import contextlib
+import ctypes
+import errno
 import fcntl
 import hashlib
 import io
@@ -18,6 +20,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import resource
 import select
@@ -2301,6 +2304,23 @@ class ConsentFixture:
         observation, because a buffered listing can
         supply the old inode while the receipt is
         replaced before enumeration finishes.
+
+        Round 22 (Sol r21): the round-21 scan read all
+        path signatures before the held checks, so a
+        witness replaced after its final fstat, while
+        the receipt was still being checked, confirmed
+        against stale signatures. Verification is now
+        interleaved per file (entry signature, held
+        fstat cross-check, entry re-read as that
+        file's last observation) across three agreeing
+        scans, and the whole closing verification is
+        bracketed by the state directory's identity
+        signature: any entry creation, removal, or
+        rename during the bracket changes the
+        directory signature and fails confirmation, so
+        a replacement landing after its file's unit in
+        the last scan is still caught. An fstat error
+        fails closed.
         """
         marker, witness, receipt = self._evidence_paths(session_id, role)
         held = {}
@@ -2371,19 +2391,46 @@ class ConsentFixture:
                 # while a buffered listing enumerates
                 # still fails.
                 def scan(order):
+                    # Round 22 (Sol r21 defect 3): the
+                    # round-21 scan read every path
+                    # signature before checking any held
+                    # descriptor, so a witness replaced
+                    # after its held check — while the
+                    # receipt descriptor was still being
+                    # checked — left every comparison
+                    # equal against the stale signatures
+                    # and confirmed an unsynced inode.
+                    # Each file is therefore verified
+                    # interleaved as one unit: its entry
+                    # signature, its held descriptor's
+                    # fstat signature and identity
+                    # cross-check, then its entry
+                    # signature again — the per-file
+                    # re-read is that file's last
+                    # observation in the scan, and a
+                    # replacement landing anywhere inside
+                    # the unit changes one of the three
+                    # observations. An fstat error (EIO
+                    # included) propagates and fails
+                    # confirmation closed.
                     signatures = {}
                     for path in order:
-                        signatures[path] = (
-                            self._evidence_entry_signature(path))
-                    for path, fd in held.items():
-                        held_stat = os.fstat(fd)
-                        if (self._evidence_signature(held_stat)
-                                != fd_signatures[path]):
-                            return None
-                        entry = signatures[path]
-                        if entry is None or entry[:2] != (
-                                held_stat.st_dev, held_stat.st_ino):
-                            return None
+                        entry = self._evidence_entry_signature(path)
+                        if path in held:
+                            held_stat = os.fstat(held[path])
+                            if (self._evidence_signature(held_stat)
+                                    != fd_signatures[path]):
+                                return None
+                            if entry is None or entry[:2] != (
+                                    held_stat.st_dev,
+                                    held_stat.st_ino):
+                                return None
+                            if held_stat.st_ino == 0:
+                                return None
+                            if (self._evidence_entry_signature(path)
+                                    != entry):
+                                return None
+                        signatures[path] = entry
                     return signatures
 
                 def matches(signatures):
@@ -2391,6 +2438,31 @@ class ConsentFixture:
                         signatures[path] == presence.get(path)
                         for path in (marker, witness, receipt))
 
+                # Round 22: interleaving alone still
+                # leaves the window after a file's unit
+                # in the final scan, while a later file
+                # is checked. The closing verification
+                # is therefore bracketed by the state
+                # directory's own identity signature
+                # (device, inode, mtime, ctime): any
+                # entry creation, removal, or rename
+                # inside the directory during the
+                # bracket — including a replacement
+                # landing after its file's unit in the
+                # last scan — changes the directory
+                # signature and fails confirmation. An
+                # in-place rewrite keeps the entry but
+                # changes the file's own signature,
+                # which the interleaved units and the
+                # agreeing scans compare. The bracket
+                # read after the closing scan is the
+                # literal last observation.
+                def directory_signature():
+                    entry = os.stat(self._state_dir())
+                    return (entry.st_dev, entry.st_ino,
+                            entry.st_mtime_ns, entry.st_ctime_ns)
+
+                bracket_start = directory_signature()
                 first = scan((marker, witness, receipt))
                 if not matches(first):
                     return False
@@ -2428,8 +2500,18 @@ class ConsentFixture:
                 # during enumeration changes an entry
                 # signature or a held-identity cross-check
                 # and fails confirmation.
-                closing = scan((marker, witness, receipt))
+                closing = scan((receipt, witness, marker))
                 if closing != second or not matches(closing):
+                    return False
+                # Round 22: close the bracket. The
+                # directory signature must be identical
+                # to the one taken before the first
+                # scan, so no entry was created,
+                # removed, or renamed at any point
+                # during the closing verification —
+                # including after a file's interleaved
+                # unit in the closing scan.
+                if directory_signature() != bracket_start:
                     return False
                 return True
 
@@ -2935,30 +3017,96 @@ class ConsentFixture:
         except OSError:
             return False
 
-    @staticmethod
-    def _quarantine_name(backup, token):
-        """An attempt-unique trash name verified absent.
+    # renameat2 syscall numbers by machine; RENAME_NOREPLACE
+    # makes the rename itself atomic against a concurrent
+    # creator of the destination name.
+    _RENAMEAT2_SYSCALL = {"x86_64": 316, "amd64": 316,
+                          "aarch64": 276, "arm64": 276,
+                          "i386": 353, "i686": 353, "armv7l": 382}
 
-        Round 21 (Sol r20B defect 2): renaming onto a
-        pre-existing empty quarantine directory silently
-        replaced it. The trash name is therefore
-        verified absent immediately before the rename;
-        a name already present is never overwritten —
-        the next candidate is tried, and when no
-        candidate verifies absent the discard fails
-        closed without renaming.
+    @classmethod
+    def _rename_noreplace(cls, source, destination):
+        """Rename without ever replacing an existing destination.
+
+        Round 22 (Sol r21 defect 2): the round-21
+        verified-absent check followed by ``os.rename``
+        left a check-then-rename race — a concurrent
+        creator's empty directory landing at the
+        candidate name after the ``lstat`` was silently
+        replaced by the rename, on both the quarantine
+        move and the restore. The rename is therefore
+        atomic no-replace: ``renameat2`` with
+        ``RENAME_NOREPLACE`` where the kernel offers it
+        (destination present → ``FileExistsError``,
+        nothing moved). Where renameat2 is unavailable
+        the destination name is claimed atomically by
+        creating it exclusively (``mkdir`` fails when a
+        concurrent creator wins the name) and the tree
+        is renamed onto the attempt's own empty claim;
+        a failed rename removes the claim again so no
+        placeholder is left behind. When neither
+        mechanism is available the rename fails closed
+        without moving anything.
+        """
+        source = os.fspath(source)
+        destination = os.fspath(destination)
+        syscall_number = cls._RENAMEAT2_SYSCALL.get(platform.machine())
+        if syscall_number is not None:
+            libc = ctypes.CDLL(None, use_errno=True)
+            result = libc.syscall(
+                syscall_number, -100, os.fsencode(source),
+                -100, os.fsencode(destination), 1)
+            if result == 0:
+                return
+            error_number = ctypes.get_errno()
+            if error_number not in (errno.ENOSYS, errno.EINVAL,
+                                    errno.EPERM):
+                raise OSError(error_number,
+                              os.strerror(error_number),
+                              destination)
+            # renameat2 unavailable: fall through to the
+            # atomic-claim rename below.
+        try:
+            os.mkdir(destination, 0o700)
+        except FileExistsError:
+            raise
+        except OSError as error:
+            raise OSError(
+                f"no-replace rename unavailable for {destination}: "
+                f"{error}") from error
+        claim_identity = cls._backup_path_identity(destination)
+        try:
+            os.rename(source, destination)
+        except BaseException:
+            # Remove only this attempt's own empty claim;
+            # a claim whose identity changed is another
+            # writer's directory and is preserved.
+            if cls._backup_path_identity(destination) == claim_identity:
+                try:
+                    os.rmdir(destination)
+                except OSError:
+                    pass
+            raise
+
+    @staticmethod
+    def _quarantine_candidates(backup, token):
+        """Attempt-unique trash names, in preference order.
+
+        Round 22: absence is no longer pre-verified by
+        ``lstat`` — that check raced the rename. Each
+        candidate is instead claimed by the atomic
+        no-replace rename itself: a candidate a
+        concurrent creator already took raises
+        ``FileExistsError`` and the next candidate is
+        tried; when every candidate is taken the
+        discard fails closed without renaming.
         """
         base = f".opg-discard-{token[:16]}"
         for suffix in ("", *(f"-{n}" for n in range(1, 33))):
-            candidate = backup.with_name(base + suffix)
-            try:
-                os.lstat(candidate)
-            except FileNotFoundError:
-                return candidate
-        raise OSError("no free quarantine name for raw backup discard")
+            yield backup.with_name(base + suffix)
 
-    @staticmethod
-    def _restore_quarantine(trash, backup, cause=None):
+    @classmethod
+    def _restore_quarantine(cls, trash, backup, cause=None):
         """Rename a quarantined tree back, surfacing failure.
 
         Round 21: a failed restore was swallowed and only
@@ -2970,21 +3118,18 @@ class ConsentFixture:
         canonical path blocks the restore — renaming
         back would overwrite another writer's tree — and
         likewise reports the quarantine location.
+        Round 22: the restore rename is atomic
+        no-replace, so a canonical path a concurrent
+        creator takes after any absence observation is
+        never overwritten; the occupation is reported
+        with the tree's quarantine location instead.
         """
         try:
-            os.lstat(backup)
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            raise OSError(
-                f"quarantine restore blocked; tree remains at "
-                f"{trash}: {error}") from (cause or error)
-        else:
+            cls._rename_noreplace(trash, backup)
+        except FileExistsError:
             raise OSError(
                 f"quarantine restore blocked; canonical path "
                 f"occupied; tree remains at {trash}") from cause
-        try:
-            os.rename(trash, backup)
         except OSError as error:
             raise OSError(
                 f"quarantine restore failed; tree remains at "
@@ -3063,12 +3208,34 @@ class ConsentFixture:
         preservation is reported; and a failed restore
         surfaces its own error naming the tree's actual
         location instead of being swallowed.
+
+        Round 22 (Sol r21 defect 2): absence
+        pre-verification raced the rename — a
+        concurrent creator's empty directory landing
+        at the candidate name after the check was
+        overwritten. The quarantine move is therefore
+        an atomic no-replace rename per candidate
+        (``_rename_noreplace``): a taken candidate
+        moves nothing and the next candidate is tried,
+        so no concurrent creator's directory is ever
+        replaced, and exhaustion of candidates fails
+        closed with the tree still at the canonical
+        path.
         """
         if not self._backup_owned_by_attempt(backup, proof):
             return
         _identity, token, _marker_removed, created_entries = proof
-        trash = self._quarantine_name(backup, token)
-        os.rename(backup, trash)
+        trash = None
+        for candidate in self._quarantine_candidates(backup, token):
+            try:
+                self._rename_noreplace(backup, candidate)
+            except FileExistsError:
+                continue
+            trash = candidate
+            break
+        if trash is None:
+            raise OSError(
+                "no free quarantine name for raw backup discard")
         try:
             if not self._backup_owned_by_attempt(trash, proof):
                 self._restore_quarantine(trash, backup)
@@ -3457,9 +3624,99 @@ class ConsentFixture:
                     # foreign ones — including an entry
                     # added to an adopted empty shell after
                     # the emptiness check.
-                    for entry in raw_active.rglob("*"):
-                        created_entries.add(
-                            entry.relative_to(raw_active).as_posix())
+                    #
+                    # Round 22 creation-derived ownership
+                    # (Sol r21 defect 1): the round-21
+                    # record was source-derived — every
+                    # source entry was recorded as
+                    # attempt-created before the copy ran.
+                    # A foreign ``nested/`` directory added
+                    # after the emptiness check was reused
+                    # by ``copytree(dirs_exist_ok=True)``,
+                    # recorded as attempt-created, and
+                    # removed by abort cleanup once its
+                    # copied children were gone. Ownership
+                    # is therefore derived from creation,
+                    # not from the source listing: before
+                    # the copy, the attempt creates every
+                    # destination entry itself —
+                    # directories with ``exist_ok=False``
+                    # and files as exclusive placeholders
+                    # the copy then fills — and records an
+                    # entry
+                    # only when its own creation succeeds.
+                    # A destination entry that already
+                    # exists at its creation moment is
+                    # foreign: a foreign directory is
+                    # copied into but never recorded (so
+                    # abort cleanup preserves it even when
+                    # it holds only attempt files at
+                    # cleanup time), and a foreign file or
+                    # symlink at a source entry's path
+                    # fails the copy closed instead of
+                    # being overwritten. Creation is
+                    # atomic per entry, so a foreign entry
+                    # landing at any point before its
+                    # creation moment is detected, never
+                    # adopted.
+                    for root, dirs, files in os.walk(raw_active):
+                        root = Path(root)
+                        kept_dirs = []
+                        for name in dirs:
+                            source_entry = root / name
+                            rel = source_entry.relative_to(
+                                raw_active).as_posix()
+                            destination = backup / rel
+                            if source_entry.is_symlink():
+                                # Recording trees hold regular
+                                # files and directories only; a
+                                # symlink source entry is
+                                # outside the recording
+                                # contract and fails closed
+                                # rather than being copied
+                                # through.
+                                raise OSError(
+                                    "raw backup source entry is a "
+                                    f"symlink: {rel}")
+                            else:
+                                kept_dirs.append(name)
+                                try:
+                                    destination.mkdir(exist_ok=False)
+                                except FileExistsError:
+                                    entry_stat = os.lstat(destination)
+                                    if not stat.S_ISDIR(
+                                            entry_stat.st_mode):
+                                        raise OSError(
+                                            "raw backup destination "
+                                            "entry is not a directory: "
+                                            f"{rel}")
+                                    # Foreign directory: the copy
+                                    # may fill it, but it is
+                                    # never recorded as
+                                    # attempt-created.
+                                else:
+                                    created_entries.add(rel)
+                        dirs[:] = kept_dirs
+                        for name in files:
+                            source_entry = root / name
+                            rel = source_entry.relative_to(
+                                raw_active).as_posix()
+                            destination = backup / rel
+                            if source_entry.is_symlink():
+                                raise OSError(
+                                    "raw backup source entry is a "
+                                    f"symlink: {rel}")
+                            try:
+                                placeholder = os.open(
+                                    destination,
+                                    os.O_WRONLY | os.O_CREAT
+                                    | os.O_EXCL, 0o600)
+                            except FileExistsError:
+                                raise OSError(
+                                    "raw backup destination entry "
+                                    f"already exists: {rel}")
+                            os.close(placeholder)
+                            created_entries.add(rel)
                     proof = (backup, (identity, owner_token, False,
                                       frozenset(created_entries)))
                     shutil.copytree(raw_active, backup, dirs_exist_ok=True)
@@ -3540,13 +3797,17 @@ class ConsentFixture:
                 # landing during or after the evidence
                 # read fails the identity re-verification
                 # and fails closed, preserving the
-                # substitute. Changes landing after these
-                # final observations (the evidence re-read
-                # followed by the identity
-                # re-verification) are post-completion
-                # events: a later withdrawal is governed
-                # by §7 deletion of retained data, and a
-                # later substitution is outside the
+                # substitute. Round 22 cutoffs (Sol r21
+                # defect 4, contract §3 states the same
+                # bounds): the withdrawal cutoff is this
+                # final evidence read — a withdrawal
+                # landing after it does not abort the
+                # trial and is instead a post-completion
+                # withdrawal governed by §7 deletion of
+                # retained data; the substitution cutoff
+                # is the identity sample immediately
+                # below — a substitution landing after
+                # that sample is outside the
                 # cooperating-writer model.
                 if self._revoked_for_trial(record, session_id):
                     self._abort_attempt_capture(
@@ -10143,7 +10404,7 @@ class ConsentDryRunTest(unittest.TestCase):
         self.consent_both_a()
         backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
         real_remove_tree = ConsentFixture._remove_tree
-        real_rename = os.rename
+        real_rename_noreplace = ConsentFixture._rename_noreplace
         refused = []
 
         def remove_tree_refusing_quarantine(path):
@@ -10153,11 +10414,13 @@ class ConsentDryRunTest(unittest.TestCase):
                 raise PermissionError("deletion refused")
             return real_remove_tree(path)
 
-        def rename_refusing_restore(src, dst, *args, **kwargs):
+        def rename_refusing_restore(src, dst):
+            # Round 22: the restore move is the atomic
+            # no-replace rename; refuse that primitive.
             if Path(src).name.startswith(".opg-discard-") and \
                     Path(dst) == backup:
                 raise PermissionError("restore refused")
-            return real_rename(src, dst, *args, **kwargs)
+            return real_rename_noreplace(src, dst)
 
         def copytree_partial_then_fails(src, dst, *args, **kwargs):
             (Path(dst) / "trace.jsonl").write_bytes(b"partial-bytes")
@@ -10168,7 +10431,10 @@ class ConsentDryRunTest(unittest.TestCase):
 
         with mock.patch.object(ConsentFixture, "_remove_tree",
                                staticmethod(remove_tree_refusing_quarantine)), \
-                mock.patch.object(os, "rename", rename_refusing_restore), \
+                mock.patch.object(ConsentFixture, "_rename_noreplace",
+                                  classmethod(
+                                      lambda cls, src, dst:
+                                      rename_refusing_restore(src, dst))), \
                 mock.patch.object(shutil, "copytree",
                                   copytree_partial_then_fails):
             with self.assertRaises(PermissionError) as caught:
@@ -10436,6 +10702,368 @@ class ConsentDryRunTest(unittest.TestCase):
                 f"{mode}: backup descriptor leaked on early failure")
             self.assertFalse(self.fx.records[session_id]["completed"])
             self._assert_attempt_bindings_cleared(session_id)
+
+    def test_foreign_nested_directory_preserved_on_abort(self):
+        # Round 22 (Sol r21 defect 1): a foreign nested/
+        # directory lands in the backup destination after
+        # the emptiness check, and the source also has
+        # nested/. Ownership is creation-derived: the
+        # attempt's exclusive creation of nested/ fails
+        # against the foreign directory, so nested/ is
+        # never recorded as attempt-created. Abort
+        # cleanup removes the copied children but
+        # preserves the foreign directory itself, even
+        # though it holds only attempt files at cleanup
+        # time. (Round 21 recorded nested/ from the
+        # source listing and rmdir'd the foreign
+        # directory once its children were removed.)
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        nested = backup / "nested"
+        real_write_marker = ConsentFixture._write_backup_owner_marker
+        real_copytree = shutil.copytree
+        planted = []
+
+        def plant_foreign_nested(fixture, backup_fd, token):
+            result = real_write_marker(fixture, backup_fd, token)
+            nested.mkdir()
+            planted.append((nested.stat().st_dev, nested.stat().st_ino))
+            return result
+
+        def copytree_then_marker(src, dst, *args, **kwargs):
+            result = real_copytree(src, dst, *args, **kwargs)
+            self._plant_pending_marker(SESSION_ID, "car")
+            raise PermissionError("copy refused after nested copy")
+
+        def runner(path):
+            sources = capture_inputs(path)
+            extra_dir = Path(path) / "nested"
+            extra_dir.mkdir()
+            (extra_dir / "extra.txt").write_bytes(b"nested-bytes")
+            return sources
+
+        with mock.patch.object(ConsentFixture,
+                               "_write_backup_owner_marker",
+                               plant_foreign_nested), \
+                mock.patch.object(shutil, "copytree",
+                                  copytree_then_marker):
+            with self.assertRaises(OSError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(planted, "foreign nested directory not planted")
+        self.assertTrue(nested.is_dir(),
+                        "abort cleanup removed the foreign "
+                        "nested directory")
+        self.assertEqual((nested.stat().st_dev, nested.stat().st_ino),
+                         planted[0],
+                         "foreign nested directory was replaced")
+        self.assertFalse((nested / "extra.txt").exists(),
+                         "attempt-created nested file survived abort")
+        self.assertFalse((backup / "trace.jsonl").exists(),
+                         "attempt-created partial copy survived abort")
+        self.assertFalse((backup / ".opg-attempt-owner").exists(),
+                         "attempt owner marker survived abort")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_quarantine_rename_never_replaces_concurrent_creator(self):
+        # Round 22 (Sol r21 defect 2): a concurrent
+        # creator's empty directory lands at the
+        # quarantine candidate name at the last moment
+        # before the quarantine rename. The rename is
+        # atomic no-replace: the taken candidate moves
+        # nothing, the next candidate carries the
+        # discard, and the creator's directory survives
+        # with its identity intact. (Round 21 verified
+        # the name absent by lstat and then renamed,
+        # overwriting a creator landing in between.)
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        real_sha256 = hashlib.sha256
+        real_lstat = os.lstat
+        planted = []
+
+        class FixedDigest:
+            def hexdigest(self):
+                return "b" * 64
+
+        def fixed_token_digest(data=b"", *args, **kwargs):
+            if isinstance(data, (bytes, bytearray)) and \
+                    bytes(data).startswith(SESSION_ID.encode()) and \
+                    bytes(data).count(b"|") == 3:
+                return FixedDigest()
+            return real_sha256(data, *args, **kwargs)
+
+        def plant_creator(candidate):
+            if not planted:
+                candidate.mkdir()
+                planted.append(
+                    (candidate.stat().st_dev, candidate.stat().st_ino))
+
+        def lstat_racing_creator(path, *args, **kwargs):
+            try:
+                return real_lstat(path, *args, **kwargs)
+            except FileNotFoundError:
+                if Path(path).name.startswith(".opg-discard-"):
+                    # The creator lands after the absence
+                    # observation, before the rename.
+                    plant_creator(Path(path))
+                raise
+
+        def copytree_partial_then_fails(src, dst, *args, **kwargs):
+            (Path(dst) / "trace.jsonl").write_bytes(b"partial-bytes")
+            raise PermissionError("copy refused mid-copy")
+
+        def runner(path):
+            return capture_inputs(path)
+
+        patches = [mock.patch.object(hashlib, "sha256",
+                                     fixed_token_digest),
+                   mock.patch.object(os, "lstat", lstat_racing_creator),
+                   mock.patch.object(shutil, "copytree",
+                                     copytree_partial_then_fails)]
+        real_rename_noreplace = getattr(
+            ConsentFixture, "_rename_noreplace", None)
+        if real_rename_noreplace is not None:
+            def rename_racing_creator(cls, src, dst):
+                if Path(dst).name.startswith(".opg-discard-"):
+                    plant_creator(Path(dst))
+                return real_rename_noreplace(src, dst)
+            patches.append(mock.patch.object(
+                ConsentFixture, "_rename_noreplace",
+                classmethod(rename_racing_creator)))
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            with self.assertRaises(PermissionError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(planted, "concurrent creator not planted")
+        creator_dir = backup.with_name(".opg-discard-" + "b" * 16)
+        self.assertTrue(creator_dir.is_dir(),
+                        "quarantine rename overwrote the "
+                        "concurrent creator's directory")
+        self.assertEqual(
+            (creator_dir.stat().st_dev, creator_dir.stat().st_ino),
+            planted[0],
+            "concurrent creator's directory was replaced")
+        self.assertFalse(backup.exists(),
+                         "attempt backup survived its discard")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_restore_rename_never_replaces_concurrent_creator(self):
+        # Round 22 (Sol r21 defect 2, restore arm): a
+        # concurrent creator takes the canonical path at
+        # the last moment before the quarantine restore
+        # rename. The restore is atomic no-replace: the
+        # creator's directory is preserved, the restore
+        # reports blocked with the tree's quarantine
+        # location, and the quarantined tree survives.
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        real_remove_tree = ConsentFixture._remove_tree
+        real_lstat = os.lstat
+        refused = []
+        planted = []
+
+        def remove_tree_refusing_quarantine(path):
+            if any(part.startswith(".opg-discard-")
+                   for part in Path(path).parts):
+                refused.append(True)
+                raise PermissionError("deletion refused")
+            return real_remove_tree(path)
+
+        def plant_creator():
+            if not planted:
+                backup.mkdir()
+                planted.append(
+                    (backup.stat().st_dev, backup.stat().st_ino))
+
+        def lstat_racing_creator(path, *args, **kwargs):
+            try:
+                return real_lstat(path, *args, **kwargs)
+            except FileNotFoundError:
+                if refused and Path(path) == backup:
+                    plant_creator()
+                raise
+
+        def copytree_partial_then_fails(src, dst, *args, **kwargs):
+            (Path(dst) / "trace.jsonl").write_bytes(b"partial-bytes")
+            raise PermissionError("copy refused mid-copy")
+
+        def runner(path):
+            return capture_inputs(path)
+
+        patches = [mock.patch.object(
+                       ConsentFixture, "_remove_tree",
+                       staticmethod(remove_tree_refusing_quarantine)),
+                   mock.patch.object(os, "lstat", lstat_racing_creator),
+                   mock.patch.object(shutil, "copytree",
+                                     copytree_partial_then_fails)]
+        real_rename_noreplace = getattr(
+            ConsentFixture, "_rename_noreplace", None)
+        if real_rename_noreplace is not None:
+            def rename_racing_creator(cls, src, dst):
+                if Path(src).name.startswith(".opg-discard-") and \
+                        Path(dst) == backup:
+                    plant_creator()
+                return real_rename_noreplace(src, dst)
+            patches.append(mock.patch.object(
+                ConsentFixture, "_rename_noreplace",
+                classmethod(rename_racing_creator)))
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            with self.assertRaises(PermissionError) as caught:
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(refused, "deletion refusal not exercised")
+        self.assertTrue(planted, "concurrent creator not planted")
+        self.assertTrue(backup.is_dir(),
+                        "restore rename overwrote the concurrent "
+                        "creator's directory")
+        self.assertEqual((backup.stat().st_dev, backup.stat().st_ino),
+                         planted[0],
+                         "concurrent creator's directory was replaced")
+        chain = []
+        seen = set()
+        error = caught.exception
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            chain.append(str(error))
+            error = error.__cause__ or error.__context__
+        self.assertTrue(
+            any("tree remains at" in message and ".opg-discard-" in message
+                for message in chain),
+            f"blocked restore did not surface the tree location: {chain}")
+        quarantined = [path for path in backup.parent.iterdir()
+                       if path.name.startswith(".opg-discard-")]
+        self.assertEqual(len(quarantined), 1)
+        self.assertEqual((quarantined[0] / "trace.jsonl").read_bytes(),
+                         b"partial-bytes")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_witness_replaced_after_final_fstat_fails_confirmation(self):
+        # Round 22 (Sol r21 defect 3): a byte-identical
+        # witness replacement lands after the witness's
+        # held check in the closing scan, while the
+        # receipt descriptor is still being checked.
+        # Interleaved per-file verification plus the
+        # directory-signature bracket catch it: the
+        # replacement inode was never synced, so
+        # confirmation fails. (Round 21 read every path
+        # signature before the held checks, so the
+        # replacement confirmed against stale
+        # signatures.)
+        self.complete_trial()
+        self.fx._record_revocation_marker(SESSION_ID, "car")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        state_dir = self.root / "pilot" / "state"
+        witness = state_dir / f"{SESSION_ID}.revoked-car.durable"
+        receipt = state_dir / f"{SESSION_ID}.revoked-car.durable.synced"
+        witness_bytes = witness.read_bytes()
+        old_ino = witness.stat().st_ino
+        staging = witness.with_name(witness.name + ".replacement")
+        _write_private(staging, witness_bytes)
+        real_fsync_dir = ConsentFixture._fsync_dir
+        real_open = os.open
+        real_fstat = os.fstat
+        receipt_fds = set()
+        armed = []
+        receipt_fstats = []
+        replaced = []
+
+        def arming_fsync_dir(path):
+            result = real_fsync_dir(path)
+            if Path(path) == state_dir:
+                armed.append(True)
+            return result
+
+        def recording_open(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if Path(path) == receipt:
+                receipt_fds.add(fd)
+            return fd
+
+        def replacing_fstat(fd):
+            if armed and fd in receipt_fds:
+                receipt_fstats.append(True)
+                # Closing verification after the directory
+                # sync runs three scans; the receipt's
+                # third fstat is the closing scan's,
+                # after the witness's held check there.
+                if len(receipt_fstats) == 3 and not replaced:
+                    replaced.append(True)
+                    os.rename(staging, witness)
+            return real_fstat(fd)
+
+        with mock.patch.object(ConsentFixture, "_fsync_dir",
+                               staticmethod(arming_fsync_dir)), \
+                mock.patch.object(os, "open", recording_open), \
+                mock.patch.object(os, "fstat", replacing_fstat):
+            self.assertFalse(
+                self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+                "witness replaced after its final fstat "
+                "still confirmed")
+        self.assertTrue(armed, "directory sync arming not exercised")
+        self.assertTrue(replaced, "witness replacement not exercised")
+        self.assertNotEqual(witness.stat().st_ino, old_ino)
+        self.assertTrue(
+            self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+            "fresh confirmation covering the replacement did not confirm")
+
+    def test_withdrawal_after_final_evidence_read_is_post_completion(self):
+        # Round 22 (Sol r21 defect 4): §3's withdrawal
+        # cutoff is the completion gate's final evidence
+        # read. A withdrawal landing after that read —
+        # injected at the identity sample that follows
+        # it — does not abort the trial: completion is
+        # marked on the evidence as read, and the
+        # withdrawal is a post-completion withdrawal
+        # governed by §7 deletion (the marker is
+        # recorded and refuses later export).
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        real_identity = ConsentFixture._backup_path_identity
+        real_revoked = ConsentFixture._revoked_for_trial
+        planted = []
+        past_cutoff = []
+
+        def revoked_arming_cutoff(fixture, record, session_id):
+            # The final evidence read is the first gate
+            # read with the owner marker already removed;
+            # once it returns, the withdrawal cutoff has
+            # passed.
+            result = real_revoked(fixture, record, session_id)
+            if backup.is_dir() and not (
+                    backup / ".opg-attempt-owner").exists():
+                past_cutoff.append(True)
+            return result
+
+        def identity_planting_marker(path):
+            # Plant the withdrawal at the identity sample
+            # that follows the final evidence read — past
+            # the withdrawal cutoff.
+            if past_cutoff and not planted and Path(path) == backup:
+                planted.append(True)
+                self._plant_pending_marker(SESSION_ID, "car")
+            return real_identity(path)
+
+        def runner(path):
+            return capture_inputs(path)
+
+        with mock.patch.object(ConsentFixture, "_revoked_for_trial",
+                               revoked_arming_cutoff), \
+                mock.patch.object(ConsentFixture,
+                                  "_backup_path_identity",
+                                  staticmethod(identity_planting_marker)):
+            self.assertEqual(self.fx.start_trial(SESSION_ID, runner),
+                             "trial_completed")
+        self.assertTrue(planted, "post-cutoff withdrawal not planted")
+        self.assertTrue(self.fx.records[SESSION_ID]["completed"])
+        self.assertTrue(self.fx._revocation_recorded(SESSION_ID),
+                        "post-completion withdrawal was not recorded")
+        self.assertEqual(self.fx.export_gate(SESSION_ID, "scope-x"),
+                         "refused_revoked")
 
     def test_marker_removed_after_first_validation_fails_confirmation(self):
         # Round 18 (Sol r17 defect 3): the marker is
@@ -10992,23 +11620,29 @@ class DocumentTieInTest(unittest.TestCase):
                        "identity-bound",
                        "rename quarantine",
                        "attempt-unique trash",
-                       "after the owner marker is removed",
+                       "owner marker is removed",
                        "full identity",
                        "inode number",
-                       "two consecutive identical",
+                       "consecutive identical",
                        "directory listing",
                        "literal last observation",
                        "reverse order",
                        "backup destination is never",
                        "entry-scoped",
                        "foreign entries are preserved",
-                       "verified absent",
+                       "atomic no-replace",
+                       "RENAME_NOREPLACE",
                        "tree remains at",
                        "Inode zero means unknown",
-                       "the listing as the literal last observation",
-                       "literal last check",
+                       "interleaved",
+                       "identity signature",
+                       "last check before completion",
                        "closed on every exit path",
                        "substituted during the final evidence read",
+                       "creation-derived",
+                       "withdrawal cutoff",
+                       "identity sample taken immediately after",
+                       "post-completion withdrawal",
                        "byte-identical rebuild leaves"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)
