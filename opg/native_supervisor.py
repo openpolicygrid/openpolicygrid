@@ -1743,12 +1743,20 @@ class NativeSupervisor:
             return
         side = getattr(cls._mutation_side_local, "side", None)
         if side == "denial":
-            sink["denial_landed"] = True
-            sink["grant_overwrite_verified"] = False
-            sink["grant_avenues"] = set()
-            sink["grant_overwrite_landed"] = False
-            sink["grant_fsync_completed"] = False
-            sink["grant_fsync_box"] = {}
+            # One update swaps in the invalidated proof
+            # state: an interrupt delivered between
+            # separate assignments could otherwise leave
+            # denial_landed set beside grant proofs the
+            # landing already superseded, and a later
+            # classification would read the stale proofs.
+            sink.update({
+                "denial_landed": True,
+                "grant_overwrite_verified": False,
+                "grant_avenues": set(),
+                "grant_overwrite_landed": False,
+                "grant_fsync_completed": False,
+                "grant_fsync_box": {},
+            })
         elif side == "grant" and avenue is not None:
             avenues = sink.setdefault("grant_avenues", set())
             avenues.add(avenue)
@@ -1770,25 +1778,69 @@ class NativeSupervisor:
         classification until a re-read verifies the grant
         trio again. Only a mutation proven not landed (a
         clean failure with the destination proven unchanged)
-        leaves grant proof intact. Grant-side uncertainty
-        needs no record: grant proofs are built solely from
-        positive landings, so an unproven grant mutation
-        simply never completes them.
+        leaves grant proof intact.
+
+        Grant-side uncertainty is symmetric: an unproven
+        grant mutation may have changed the visible state
+        while an earlier durable denial still governs
+        replay, so it likewise invalidates every grant
+        proof built before it — avenues, verified
+        overwrite, and any completed-fsync record — and
+        sets ``grant_mutation_uncertain``, which blocks
+        every classification shortcut (landing-proof,
+        seal-standing, fsync-completion recovery) until
+        fresh evidence — a re-read verifying the sealed
+        trio visible — rebuilds the proof. An unproven
+        grant mutation never completes a proof; it
+        revokes the ones standing.
+
+        The invalidation is interrupt-atomic: the first
+        effect on shared state is a single ``update``
+        swapping in the invalidated proof state, so no
+        interrupt point exists between "mutation
+        uncertain" and "proofs invalid" inside the
+        recording itself — an interrupt delivered at any
+        later statement finds the proofs already gone,
+        and one delivered at the update itself is
+        covered by the callers' re-derivation (the
+        fail-closed fallback re-derives uncertainty from
+        its own mutation attempts and from marker
+        visibility, independently of this record). The
+        durability box is marked on every call, sink or
+        no sink: box-folding callers (rollback, the
+        fallback) must see the uncertainty even when no
+        decision outcome is installed as the sink.
         """
-        sink = cls._active_ambiguity_sink()
-        if sink is None:
-            return
         side = getattr(cls._mutation_side_local, "side", None)
+        sink = cls._active_ambiguity_sink()
+        durability_box = cls._active_durability_box()
         if side == "denial":
-            sink["denial_landed"] = True
-            sink["grant_overwrite_verified"] = False
-            sink["grant_avenues"] = set()
-            sink["grant_overwrite_landed"] = False
-            sink["grant_fsync_completed"] = False
-            sink["grant_fsync_box"] = {}
-            durability_box = cls._active_durability_box()
+            if sink is not None:
+                sink.update({
+                    "denial_landed": True,
+                    "grant_overwrite_verified": False,
+                    "grant_avenues": set(),
+                    "grant_overwrite_landed": False,
+                    "grant_fsync_completed": False,
+                    "grant_fsync_box": {},
+                })
             if durability_box is not None:
-                durability_box["landed"] = True
+                durability_box.update(
+                    {"landed": True, "uncertain": True})
+        elif side == "grant":
+            if sink is not None:
+                sink.update({
+                    "grant_overwrite_verified": False,
+                    "grant_avenues": set(),
+                    "grant_overwrite_landed": False,
+                    "grant_fsync_completed": False,
+                    "grant_fsync_box": {},
+                    "grant_mutation_uncertain": True,
+                })
+            if durability_box is not None:
+                durability_box.update({"uncertain": True})
+        elif durability_box is not None:
+            durability_box.update({"uncertain": True})
 
     @classmethod
     def _grant_avenue_of(cls, payload_dict):
@@ -1931,7 +1983,16 @@ class NativeSupervisor:
                             tmp_stat_after.st_ino) == tmp_identity
                     except OSError:
                         not_landed = False
-                    if not not_landed:
+                    if not_landed:
+                        # Proven not landed, recorded in
+                        # the box so callers re-deriving
+                        # uncertainty from a raised mutation
+                        # can tell a proven non-landing from
+                        # an interrupt that preempted this
+                        # classification entirely.
+                        if durability_box is not None:
+                            durability_box["not_landed"] = True
+                    else:
                         cls._record_uncertain_mutation()
                 raise
             if durability_box is not None:
@@ -2070,6 +2131,15 @@ class NativeSupervisor:
                 type(self)._record_landed_mutation(avenue)
             except OSError:
                 type(self)._record_uncertain_mutation()
+            else:
+                # The record is still present: the unlink
+                # provably did not land. Recorded in the
+                # box so callers re-deriving uncertainty
+                # from a raised mutation can tell a
+                # proven non-landing from an interrupt
+                # that preempted this classification.
+                if durability_box is not None:
+                    durability_box["not_landed"] = True
             if isinstance(exc, OSError):
                 return landed_proof, False
             raise
@@ -2645,6 +2715,26 @@ class NativeSupervisor:
         previous_side = getattr(side_local, "side", None)
         side_local.side = "denial"
         type(self)._durability_box_local.box = denial_box
+        # Whether this fallback's own denial mutations
+        # were interrupted. The finally below re-derives
+        # uncertainty from these attempts directly, so
+        # classification never depends solely on the
+        # mutations' own recording having run: an
+        # interrupt inside that recording (or no outcome
+        # installed as the ambiguity sink) cannot leave
+        # stale grant proofs standing over a marker the
+        # confirming fsync persisted. A reported storage
+        # failure (OSError, SupervisorError) is not
+        # re-derived here: the mutation layer classifies
+        # reported failures itself — landing, proven
+        # non-landing, and uncertainty are recorded in
+        # the box at the rename/unlink boundary, and a
+        # failure before the rename is attempted (temp
+        # creation, temp write) provably never landed.
+        # Only an interrupt can preempt that
+        # classification, so only interrupts re-derive.
+        marker_interrupted = False
+        unlink_interrupted = False
         try:
             try:
                 self._write_quarantine_marker(
@@ -2652,16 +2742,20 @@ class NativeSupervisor:
                     "quarantine evidence; world remains "
                     "quarantined",
                     generation=generation, attempt=attempt)
-            except BaseException:
+            except (OSError, SupervisorError):
                 pass
+            except BaseException:
+                marker_interrupted = True
             landed = bool(denial_box["landed"])
             try:
                 if self._evidence_record_count() > 1:
                     unlink_landed, _ = self._unlink_record(
                         self._commit_record_path)
                     landed = landed or unlink_landed
-            except BaseException:
+            except (OSError, SupervisorError):
                 pass
+            except BaseException:
+                unlink_interrupted = True
             landed = landed or bool(denial_box["landed"])
             # Confirming fsyncs: denial counts durable only
             # when one completes after the mutations above.
@@ -2679,6 +2773,40 @@ class NativeSupervisor:
                     if denial_box["durable"]:
                         break
         finally:
+            # Re-derive this fallback's own mutation
+            # uncertainty before anything else: a denial
+            # mutation interrupted without a proven
+            # non-landing recorded in the box may have
+            # taken effect, and a quarantine marker
+            # visible now is denial standing in the
+            # directory state the confirming fsync just
+            # persisted, whatever the mutations' own
+            # recording managed to record. Either fact
+            # counts the denial landed and invalidates
+            # the outcome's grant proofs in one update,
+            # before the accounting below reads them.
+            mutation_uncertain = bool(
+                denial_box.get("uncertain")
+                or ((marker_interrupted or unlink_interrupted)
+                    and not denial_box.get("not_landed")))
+            try:
+                os.stat(self._quarantine_marker_path)
+                marker_visible = True
+            except FileNotFoundError:
+                marker_visible = False
+            except OSError:
+                marker_visible = True
+            if mutation_uncertain or marker_visible:
+                landed = True
+                if outcome_box is not None:
+                    outcome_box.update({
+                        "denial_landed": True,
+                        "grant_overwrite_verified": False,
+                        "grant_avenues": set(),
+                        "grant_overwrite_landed": False,
+                        "grant_fsync_completed": False,
+                        "grant_fsync_box": {},
+                    })
             type(self)._durability_box_local.box = None
             side_local.side = previous_side
             # Denial accounting is attempt-wide: a denial
@@ -2753,6 +2881,17 @@ class NativeSupervisor:
                 and self._generation == generation \
                 and self._attempt == attempt
             break
+        if grant_verified and outcome_box is not None:
+            # Fresh evidence: this re-read verifies the
+            # sealed trio visible now, after any uncertain
+            # grant mutation, so grant-uncertainty
+            # resolves and the verified overwrite stands
+            # again. Recorded before any classification
+            # below reads the flags.
+            outcome_box.update({
+                "grant_overwrite_verified": True,
+                "grant_mutation_uncertain": False,
+            })
         if denial_box["durable"] and (
                 landed or denial_outstanding
                 or classification_pending_entry
@@ -2798,6 +2937,8 @@ class NativeSupervisor:
                     target_detail, outcome_box)
             if verified is None and not landed \
                     and outcome_box is not None \
+                    and not outcome_box.get(
+                        "grant_mutation_uncertain") \
                     and (outcome_box.get(
                             "grant_overwrite_landed")
                          or outcome_box.get(
@@ -2863,8 +3004,18 @@ class NativeSupervisor:
             # here to supersede it.
             if outcome_box is not None \
                     and outcome_box.get("state") == "landed" \
+                    and not marker_visible \
                     and not self._classification_unresolved(
                         outcome_box):
+                # Standing on the seal additionally
+                # requires the marker freshly absent: an
+                # uncertain grant-side marker unlink may
+                # have left denial visible over the trio
+                # the seal governs, and recording success
+                # then would report a grant live claims
+                # deny. Marker visibility was re-derived
+                # in the finally above, after the
+                # confirming fsyncs.
                 return self._record_commit_stands(
                     generation, attempt, target_state,
                     target_detail, outcome_box)
@@ -2986,6 +3137,24 @@ class NativeSupervisor:
                             "quarantine evidence; world remains "
                             "quarantined")
             return False
+        if outcome_box is not None \
+                and outcome_box.get("grant_mutation_uncertain"):
+            # An uncertain grant mutation changed (or may
+            # have changed) visibility after the proofs
+            # were built, and no re-read since has
+            # verified the sealed trio: the visible grant
+            # cannot prove replay grants while an earlier
+            # durable denial may still govern it. Fail
+            # closed without granting, keeping the flag
+            # for a decision retry whose re-read can
+            # supply the fresh evidence.
+            outcome_box["denial_unknown"] = True
+            self._reassert_denial_visibly(generation, attempt)
+            self._state = "quarantined"
+            self._detail = ("operator reset could not durably clear "
+                            "quarantine evidence; world remains "
+                            "quarantined")
+            return False
         # Denial could not land visibly: the sealed trio
         # grants live and its durable seal grants on replay,
         # so the commit stands.
@@ -3002,7 +3171,14 @@ class NativeSupervisor:
         was interrupted) or a proven durable denial both
         block recording a commit: the durable state may
         deny, and committed=True must never coexist with
-        either flag.
+        either flag. An uncertain grant mutation is
+        tracked separately (``grant_mutation_uncertain``):
+        it revokes the grant proofs (avenues, verified
+        overwrite, fsync completion) and blocks every
+        shortcut that records a commit on those proofs,
+        but seal-standing rests on the seal's own
+        classification, so it is gated by fresh marker
+        visibility instead of by this predicate.
         """
         return bool(outcome_box and (
             outcome_box.get("denial_classification_pending")
@@ -3044,7 +3220,12 @@ class NativeSupervisor:
         fsync plus re-read decides grant vs denial);
         callers that already resolved the classification
         clear the pending flag first, so delegation
-        cannot loop. While denial stands proven durable
+        cannot loop. Callers recording on grant proofs
+        (landing-proof, fsync completion) gate on
+        ``grant_mutation_uncertain`` themselves: an
+        uncertain grant mutation revokes those proofs,
+        so no caller may record on them until a fresh
+        re-read verifies the trio. While denial stands proven durable
         with no classification pending, the durable
         state denies and no completed fsync has
         superseded it, so recording is refused
@@ -3123,7 +3304,17 @@ class NativeSupervisor:
                             generation, attempt=attempt, sealed=True)):
                     try:
                         write()
+                    except (OSError, SupervisorError):
+                        pass
                     except BaseException:
+                        # An interrupt may have preempted
+                        # the write's own uncertain-mutation
+                        # recording; re-record here so the
+                        # revocation cannot be lost between
+                        # the mutation and its record. A
+                        # second interrupt propagates and
+                        # aborts the round instead.
+                        type(self)._record_uncertain_mutation()
                         pass
                 for _ in range(2):
                     try:
@@ -3136,6 +3327,12 @@ class NativeSupervisor:
                             "marker_absent")
                         break
                     except BaseException:
+                        # The unlink's landing is unproven:
+                        # the marker may or may not be
+                        # gone, so grant proof built
+                        # before it is revoked until a
+                        # re-read verifies the trio.
+                        type(self)._record_uncertain_mutation()
                         pass
             finally:
                 deferred.depth -= 1
@@ -3150,10 +3347,16 @@ class NativeSupervisor:
                     and not self._records_unreadable:
                 # Proven grant overwrite (see
                 # _reassert_sealed_commit): record it in
-                # the decision's shared box.
+                # the decision's shared box. The re-read
+                # is fresh evidence after any uncertain
+                # grant mutation, so it also clears that
+                # uncertainty.
                 sink = type(self)._active_ambiguity_sink()
                 if sink is not None:
-                    sink["grant_overwrite_verified"] = True
+                    sink.update({
+                        "grant_overwrite_verified": True,
+                        "grant_mutation_uncertain": False,
+                    })
                 box = {"landed": False, "durable": False}
                 # The fsync box is shared into the outcome
                 # before the fsync runs: _fsync_dir records
@@ -3320,7 +3523,17 @@ class NativeSupervisor:
                             generation, attempt=attempt, sealed=True)):
                     try:
                         write()
+                    except (OSError, SupervisorError):
+                        pass
                     except BaseException:
+                        # An interrupt may have preempted
+                        # the write's own uncertain-mutation
+                        # recording; re-record here so the
+                        # revocation cannot be lost between
+                        # the mutation and its record. A
+                        # second interrupt propagates and
+                        # aborts the round instead.
+                        type(self)._record_uncertain_mutation()
                         pass
                 for _ in range(2):
                     try:
@@ -3333,6 +3546,12 @@ class NativeSupervisor:
                             "marker_absent")
                         break
                     except BaseException:
+                        # The unlink's landing is unproven:
+                        # the marker may or may not be
+                        # gone, so grant proof built
+                        # before it is revoked until a
+                        # re-read verifies the trio.
+                        type(self)._record_uncertain_mutation()
                         pass
             finally:
                 deferred.depth -= 1
@@ -3351,8 +3570,14 @@ class NativeSupervisor:
                 # accounting stops charging denial mutations
                 # landed before this verification (a denial
                 # landing after it clears the flag again).
+                # The re-read is fresh evidence after any
+                # uncertain grant mutation, so it also
+                # clears that uncertainty.
                 if outcome_box is not None:
-                    outcome_box["grant_overwrite_verified"] = True
+                    outcome_box.update({
+                        "grant_overwrite_verified": True,
+                        "grant_mutation_uncertain": False,
+                    })
                 # The sealed trio is verified visible; only now
                 # may a directory fsync run, so its success
                 # persists the grant. Success requires that
@@ -3534,6 +3759,27 @@ class NativeSupervisor:
                 generation, attempt, target_state,
                 target_detail, outcome_box,
                 denial_unknown=denial_unknown)
+        try:
+            os.stat(self._quarantine_marker_path)
+            marker_visible = True
+        except FileNotFoundError:
+            marker_visible = False
+        except OSError:
+            marker_visible = True
+        if marker_visible:
+            # Rounds exhausted with denial still visible:
+            # an uncertain grant-side marker unlink may
+            # have left the marker standing over the trio
+            # the landed seal governs, so standing on the
+            # seal would report success while live claims
+            # deny. The fallback classification decides
+            # by the durable state instead (its fsync
+            # persists the visible marker, and its re-read
+            # classifies exactly that state).
+            return self._fail_closed_after_unproven_commit(
+                generation, attempt, target_state,
+                target_detail, outcome_box,
+                denial_unknown=denial_unknown)
         if outcome_box is None \
                 or outcome_box.get("state") != "landed":
             # Rounds exhausted without ever verifying the
@@ -3621,8 +3867,11 @@ class NativeSupervisor:
                         return True
                     grant_box = outcome_box.get(
                         "grant_fsync_box") or {}
-                    if outcome_box.get("grant_fsync_completed") \
-                            or grant_box.get("durable"):
+                    if not outcome_box.get(
+                            "grant_mutation_uncertain") \
+                            and (outcome_box.get(
+                                    "grant_fsync_completed")
+                                 or grant_box.get("durable")):
                         # A grant fsync completed over the
                         # verified trio — recorded into
                         # shared state at the fsync itself —
@@ -3686,6 +3935,7 @@ class NativeSupervisor:
         outcome_box.setdefault("grant_avenues", set())
         outcome_box.setdefault("grant_overwrite_landed", False)
         outcome_box.setdefault("grant_fsync_completed", False)
+        outcome_box.setdefault("grant_mutation_uncertain", False)
         outcome_box["denial_unknown"] = bool(
             outcome_box.get("denial_unknown")
             or outcome_box["denial_unknown_dirs"])
