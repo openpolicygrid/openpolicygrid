@@ -74,7 +74,7 @@ limits in the table and in "Known gaps and out of scope".
 | Seed | Scenario seed; per-role policy seeds derive from it | Plan `seed` must equal the arm outcome's scenario seed; `evaluate._prepare_policy` derives each role's policy seed deterministically as SHA-256 of `opg.reactive.local.v1:{seed}:{role}` (common random numbers across arms), and `policy_compare` recomputes the expected external-pipe seed | The shared seed gives reproducibility for a generator seeded by it; fairness under differing random-draw consumption between arms is **not established** — if the arms consume different numbers of draws, subsequent draws can diverge (see "Seed behaviour") |
 | Horizon | Offline tick horizon, identical for both arms | Plan `horizon_ticks`; arm `steps` must equal it, `decisions` must equal it, and metric counts are bounded by it (overlap episodes ≤ ticks+1, co-occupancy ≤ ticks, completion time ≤ ticks × 0.05 s) in `policy_compare._metrics` | None |
 | Observation capabilities | What each controller may observe: capability class per role, including any scoped projection (radius, adapter translation) | The wire schema (`opg.policy-stdio.v1`) is bound in plan and arm result; the external role's scoped projection (nearby peer within `NEARBY_RADIUS_M = 22` m) is fixed in `policy_offline._project` | The capability class itself is not a bound field: the evaluator's full numeric pre-step observation class is named in no artifact, and a changed projection radius or adapter would not be detected. T03 Appendix A.3 freezes the 22 m adapter text for protocol stages; T17 makes the class an explicit key field (`full_numeric_prestep`, `scoped_nearby_22m`, …) |
-| Latency mode | Timing class: synchronous, or a declared simulated delay (role, observation ticks, actuation ticks) including its warm-up behaviour | `evaluate.TimingDelay` models per-role observation/actuation delay (≤ 20 ticks) on two separate clocks (see Warm-up below) and a delayed run emits a `timing_delay` record; actuation warm-up applies the neutral fallback until the queue fills, while the observation clock lags independently. The plan/compare path refuses delayed outcomes by shape (the arm outcome key set is exact), and the external-crossing workflow enforces a 30 ms reply deadline with next-tick eligibility, invalidating stale arms | Latency is not bound as a class in plan or comparison artifacts, so a delayed-timing experiment cannot be distinguished from a synchronous one by its runtime artifacts alone. Per protocol §2, delayed timing is a different experiment and is never pooled with synchronous results. The T17 fixture binds the class at the test layer from executed evidence, not from a label: each arm's capture carries per-role timing streams (observation tick seen, action generated, generated tick applied; a synchronous run records generated-equals-applied at lag 0, never an empty log), and replay **reconstructs** the executed observation/actuation lags from those streams and requires them to match both the key's declared latency mode and the execution timing label — a genuinely delayed arm under a synchronous key refuses, and relabeling only the execution timing entry to synchronous refuses because the capture streams still reconstruct the delay. The changed-class fixture exercises the evaluator's **modeled** delay semantics (`TimingDelay`); it is not evidence about real latency behaviour |
+| Latency mode | Timing class: synchronous, or a declared simulated delay (role, observation ticks, actuation ticks) including its warm-up behaviour | `evaluate.TimingDelay` models per-role observation/actuation delay (≤ 20 ticks) on two separate clocks (see Warm-up below) and a delayed run emits a `timing_delay` record; actuation warm-up applies the neutral fallback until the queue fills, while the observation clock lags independently. The plan/compare path refuses delayed outcomes by shape (the arm outcome key set is exact), and the external-crossing workflow enforces a 30 ms reply deadline with next-tick eligibility, invalidating stale arms | Latency is not bound as a class in plan or comparison artifacts, so a delayed-timing experiment cannot be distinguished from a synchronous one by its runtime artifacts alone. Per protocol §2, delayed timing is a different experiment and is never pooled with synchronous results. The T17 fixture binds the class at the test layer from executed evidence, not from a label: each arm's capture carries per-role timing streams (observation tick seen, action generated, generated tick applied; a synchronous run records generated-equals-applied at lag 0, never an empty log), and replay **reconstructs** the executed timing class from those streams by enumerating every compatible lag setting and requiring exactly one, matching both the key's declared latency mode and the execution timing label — a genuinely delayed arm under a synchronous key refuses, relabeling only the execution timing entry to synchronous refuses because the capture streams still reconstruct the delay, and boundary streams compatible with several lag settings refuse `latency_class_not_established` (boundary pairs whose class is not uniquely established, including every horizon-1 pair, are non-evaluable by design). The changed-class fixture exercises the evaluator's **modeled** delay semantics (`TimingDelay`); it is not evidence about real latency behaviour |
 | Full run settings | Everything else that could differ between arms: warm-up, abstention handling, arm order, external stochasticity disclosure | Abstention mode (`neutral_brake_or_stop`) and scope string are bound in the arm result; arm order is baseline then candidate in `evaluate.compare` / `compare_walkers` and protocol §5.4; synchronous mode has zero warm-up (first action comes from the tick-0 observation) | External stochasticity disclosure is not bound anywhere (see below); warm-up is implicit in the latency class rather than declared |
 
 ## Controller identity: digest, not label
@@ -119,6 +119,19 @@ and identity is executable, not nominal:
   capture, action-stream, or receipt comparison. Identity and
   timing label strings (mode, execution kind, latency
   mode/role) likewise compare as plain strings only.
+- Structured inputs are **snapshotted before validation and
+  hashing read them**. Both arm records are rebuilt as plain
+  built-in structures through base-class access
+  (`dict.keys`/`dict.__getitem__`, `list.__getitem__`) at gate
+  entry, and receipts, identities, pair keys, and action
+  streams are snapshotted again at their checks, so a
+  `dict`/`list` subclass overriding `items()`/`get()`/
+  `__iter__` cannot make validation read stored values while
+  hashing reads presented ones (or vice versa): validation
+  and hashing always read the same stored values. Snapshot
+  and canonical-JSON encoding are iterative, so deeply
+  nested or cyclic forged records refuse cleanly instead of
+  raising `RecursionError`.
 - For rule tables the code digest is `opg.policy_spec.spec_digest`
   (canonical normalized spec); changing one rule value changes the
   digest and the compiled policy name. For Python controllers the
@@ -160,7 +173,12 @@ later card with `opg/` write scope.
   identity digest. No receipt, or a receipt that does not bind
   the arm, seed, controller digest, and fresh state, makes the
   pair non-evaluable. There is no receipt mechanism in the runtime
-  today; the receipt is a T17 contract requirement.
+  today; the receipt is a T17 contract requirement. Receipts
+  are snapshotted to plain dicts through base-class access
+  before shape validation and digest comparison, so a
+  receipt subclass storing wrong digests while presenting
+  expected fields through overridden `items()`/`get()`
+  refuses as a mismatch.
 
   Receipts are **self-asserted records checked for field
   consistency only**. No mechanism in this gate verifies that a
@@ -231,20 +249,38 @@ that code, and a factory rebuilt with a swapped
 identical bytecode; module and qualified-name strings are
 excluded because a spoof can copy them) plus a digest of the
 produced policy's outputs over a fixed probe-observation set;
-for a builtin, its builtin identity. The code digest recursion
-is **not depth-capped**: the reachable executable graph binds
-in full (functions, containers, modules' defined members,
-class methods, callable-object `__call__` code and state),
-with cycle detection on object ids, so a global read only by a
+for a builtin, its builtin identity. The code digest traversal
+is **iterative and not depth-capped**: the reachable executable
+graph binds in full (functions, containers element-wise,
+**every module member value** — a self-referential module
+binds its members at the first expansion and only the
+back-edge is a cycle marker — **every class member**,
+including property getters by their `fget`/`fset`/`fdel`
+code, descriptors, and plain class attributes, and objects
+by type form plus raw instance state), with cycle detection
+on object ids on every path, so a global read only by a
 helper several calls deep (factory → act → helper → leaf)
 still changes the digest; depth and work are bounded by the
-graph size, not by an arbitrary cutoff that could hide an
-executable change. One trust boundary applies: dict/object
-values reached from stdlib code (interpreter registries and
-caches such as `copyreg.dispatch_table`) bind by type, while
-stdlib executables and scalars bind exactly — otherwise
-unrelated runs populating a stdlib cache would rewrite a
-policy's identity. The executed identity is derived from the
+graph size, not by an arbitrary cutoff or the Python
+recursion limit that could hide an executable change or
+raise on a deep container. Traversal **never executes policy
+code**: instance state is read through genuine
+`getset`/member descriptors called directly (bypassing
+`__getattribute__` overrides), a Python `__repr__` is never
+called, and state that cannot be read without running a
+user descriptor (for example a `__dict__` property) refuses
+the identity outright instead of being derived by executing
+it. One trust boundary applies: dict/object values reached
+from **genuine** stdlib globals — a function's globals dict
+that is its stdlib module's own dict (interpreter registries
+and caches such as `copyreg.dispatch_table`) — bind by type,
+while stdlib executables and scalars bind exactly, so
+unrelated runs populating a stdlib cache cannot rewrite a
+policy's identity. A **cloned** stdlib function whose
+globals are a policy-local copy (a separate lookup table,
+or code compiled under a forged `<frozen ...>` filename) is
+policy code: its tables bind in full, so two clones with
+different injected tables carry different identities. The executed identity is derived from the
 policy as presented, before the run, symmetrically with the
 declared identity. The probe set includes tick 0 at car speed
 0 (the scenario start itself) as defense in depth; identity
@@ -267,15 +303,27 @@ digest (an absent or subclass digest on either side refuses
 by name; two absent digests are not a match, and unequal
 digests cannot compare equal through overridden equality),
 **reconstructs the arm's actual timing class from the
-capture streams** — observation lag from the recorded
-observation ticks under the two-clock warm-up formula,
-actuation lag from the applied generated ticks, applied
-actions checked against fallback-then-generated — and
-requires the reconstructed class to match both the pair
-key's declared latency mode and the execution timing label:
-a genuinely delayed arm under a synchronous key refuses, and
-relabeling only the execution timing entry to synchronous
-refuses because the streams still reconstruct the delay.
+capture streams** — every observation/actuation lag pair
+compatible with the recorded observation ticks (two-clock
+warm-up formula), applied generated ticks, and
+fallback-then-generated applied actions is enumerated, and
+the executed class must be the **unique** compatible class
+and match both the pair key's declared latency mode and the
+execution timing label: a genuinely delayed arm under a
+synchronous key refuses, and relabeling only the execution
+timing entry to synchronous refuses because the streams
+still reconstruct the delay. At horizon boundaries several
+lag settings produce identical streams (horizon 1 cannot
+distinguish observation lag 0 from lag 1; a fallback-only
+horizon-2 stream cannot distinguish actuation lag 2 from
+lag 3): the executed class is then not established by the
+evidence and the pair refuses
+`latency_class_not_established` rather than accepting the
+declared label — boundary pairs whose streams do not
+uniquely establish their class (including every horizon-1
+pair) are non-evaluable by design, while a boundary pair
+whose streams do uniquely establish its class (horizon 21,
+observation lag 20) evaluates.
 It validates the capture manifest against the exact
 scenario schema (extra or non-finite fields refuse before any
 digest is computed), requires complete action coverage (both
@@ -312,9 +360,14 @@ relabeled synchronous. Residual boundaries, stated plainly:
 the behavior digest covers only probed inputs (identity on
 unprobed inputs rests on the fully recursive code digest);
 C-level builtin callables bind by qualified name and
-dict/object state reached from stdlib code binds by type, so
-stdlib monkeypatching is interpreter-build tampering this
-digest does not claim to catch; behavior driven by external
+dict/object state reached from genuine stdlib globals binds
+by type, so stdlib monkeypatching is interpreter-build
+tampering this digest does not claim to catch (cloned
+stdlib functions with policy-local globals are not
+monkeypatching and bind in full); opaque C objects bind by
+their C-level descriptors and, where no other state is
+readable, a C-level repr, while state readable only by
+executing policy code refuses the identity; behavior driven by external
 mutable state (files, clocks, global mutation during the
 run) is not bound by a digest taken from the policy as
 presented; a clone with identical code, closure values,
@@ -461,10 +514,10 @@ order (the order fixes the reported reason when several fail):
 | # | Check | Refusal |
 | --- | --- | --- |
 | 1 | Missing slots collected first (absent or non-complete arms), then present arms validated; both arms distinctly named | `missing_pair` (`arm_missing:<arm>` / `arm_error:<arm>`), all missing slots in the denominator with present-arm invalidity in `invalid`; a record claiming the other slot's name leaves its slot missing and refuses `duplicate_arm:<slot>` (foreign names: `arm_name_mismatch:<slot>`) |
-| 2 | Each arm's steps equal its pair-key horizon; every digest the gate compares is present and well-formed (plain-`str` SHA-256 hex; subclass digests refuse as missing) — controller identity, counterpart code+config, scenario, build (bound to the actual `opg/evaluate.py` bytes) — and metrics satisfy the evaluator schema bounds (real fields, mirroring `policy_compare._metrics`; safe numeric conversion — huge integers refuse, never raise) | `denominator_mismatch:<arm>` / `missing_controller_identity:<arm>` / `missing_counterpart_identity:<arm>` / `missing_scenario_digest:<arm>` / `missing_build_digest:<arm>` / `backend_build_mismatch:<arm>` / `metric_out_of_bounds:<arm>:<field>` |
-| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest present and recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (fully recursive factory code incl. nested-code and deep-helper globals + probe behavior incl. tick 0 at car speed 0, derived from the policy object as presented) present and exactly equals the key's declared digest, executed timing class **reconstructed from the capture timing streams** (observation/actuation lags derived from the recorded streams; synchronous reconstructed positively at lag 0) matches both the declared latency mode and the execution timing label, capture digest present and recomputes, the capture manifest matches the exact scenario schema and the key, action coverage is complete (both roles, every tick, applied form), both action streams replay from the keyed manifest to exactly the supplied observations, and the scored metrics recompute exactly from the replayed observations | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `missing_action_stream_digest:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `missing_executed_counterpart_identity:<arm>` / `counterpart_identity_mismatch:<arm>` / `missing_timing_evidence:<arm>` / `invalid_latency_mode:<arm>` / `latency_execution_mismatch:<arm>` / `timing_log_mismatch:<arm>` / `missing_capture_digest:<arm>` / `capture_replay_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
+| 2 | Each arm record matches the exact record schema (records are snapshotted to plain structures at gate entry, so subclass overrides cannot split validation from hashing); each arm's steps equal its pair-key horizon; every digest the gate compares is present and well-formed (plain-`str` SHA-256 hex; subclass digests refuse as missing) — controller identity, counterpart code+config, scenario, build (bound to the actual `opg/evaluate.py` bytes) — and metrics satisfy the evaluator schema bounds (real fields, mirroring `policy_compare._metrics`; safe numeric conversion — huge integers and deeply nested forgeries refuse, never raise) | `malformed_arm_record:<arm>` / `denominator_mismatch:<arm>` / `missing_controller_identity:<arm>` / `missing_counterpart_identity:<arm>` / `missing_scenario_digest:<arm>` / `missing_build_digest:<arm>` / `backend_build_mismatch:<arm>` / `metric_out_of_bounds:<arm>:<field>` |
+| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest present and recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (iterative full-graph factory code incl. nested-code and deep-helper globals, module member values, property getter code, and cloned-stdlib lookup tables + probe behavior incl. tick 0 at car speed 0, derived from the policy object as presented without executing its descriptors) present and exactly equals the key's declared digest, executed timing class **uniquely reconstructed from the capture timing streams** (every compatible observation/actuation lag setting enumerated; exactly one class must be compatible — boundary streams admitting several settings refuse — and synchronous is reconstructed positively at lag 0) matches both the declared latency mode and the execution timing label, capture digest present and recomputes, the capture manifest matches the exact scenario schema and the key, action coverage is complete (both roles, every tick, applied form), both action streams replay from the keyed manifest to exactly the supplied observations, and the scored metrics recompute exactly from the replayed observations | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `missing_action_stream_digest:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `missing_executed_counterpart_identity:<arm>` / `counterpart_identity_mismatch:<arm>` / `missing_timing_evidence:<arm>` / `invalid_latency_mode:<arm>` / `latency_execution_mismatch:<arm>` / `latency_class_not_established:<arm>` / `timing_log_mismatch:<arm>` / `missing_capture_digest:<arm>` / `capture_replay_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
 | 4 | External stochasticity disclosed in both keys | `undisclosed_stochasticity:<arm>` |
-| 5 | Stateful controllers and stateful counterparts declare a well-formed fresh-state digest and present a matching reset/reseed receipt (exact receipt shape; digest fields plain digests) | `undeclared_fresh_state_digest:<arm>` / `missing_reset_receipt:<arm>` / `reset_receipt_mismatch:<arm>` / `missing_counterpart_reset_receipt:<arm>` / `counterpart_reset_receipt_mismatch:<arm>` |
+| 5 | Stateful controllers and stateful counterparts declare a well-formed fresh-state digest and present a matching reset/reseed receipt (exact receipt shape; digest fields plain digests; receipt snapshotted through base-class access so validation and hashing read the same stored values) | `undeclared_fresh_state_digest:<arm>` / `missing_reset_receipt:<arm>` / `reset_receipt_mismatch:<arm>` / `missing_counterpart_reset_receipt:<arm>` / `counterpart_reset_receipt_mismatch:<arm>` |
 | 6 | Pair keys identical, field by field (counterpart compared on code+config digests and mode, never label) | `counterpart_identity_mismatch`, `latency_mode_mismatch`, `observation_capability_mismatch`, or `pair_key_mismatch:<field>` — a changed counterpart version or timing class refuses the contrast outright |
 | 7 | Baseline and candidate identity digests are present and differ | `missing_controller_identity:<arm>` / `non_distinct_identity` |
 
@@ -544,7 +597,12 @@ reported as such.
   generator; fairness under differing random-draw consumption
   between arms is not established.
 - The latency-class fixture supports the evaluator's modeled
-  delay semantics, not real latency behaviour.
+  delay semantics, not real latency behaviour. Timing-class
+  reconstruction requires the capture streams to establish
+  exactly one lag setting: boundary pairs whose streams are
+  compatible with several settings (including every
+  horizon-1 pair) are non-evaluable by design, honest or
+  relabeled alike.
 - Denominators are verified at single-pair level only, plus
   the T19 handoff row shape and reason format above
   (fixture-simulated); correct consumption of missing-pair
@@ -557,7 +615,7 @@ reported as such.
 
 ## Verification
 
-`tests/test_matched_responsive_comparison.py` (50 tests) covers:
+`tests/test_matched_responsive_comparison.py` (56 tests) covers:
 the local reaction witness and fresh-trajectory property (the
 gate itself requires no witness); the valid pair contrast,
 including a witness-free pair of two genuinely fresh runs the
@@ -605,18 +663,39 @@ matching); override-proof digest equality (a `str` subclass
 with lying `__eq__`/`__ne__` refused as missing at the
 executed, declared, build, scenario, capture, and
 action-stream comparisons and in a receipt, including a
-subclass holding the genuine characters); fully recursive
-executed identity (a global read only by a deep helper at
+subclass holding the genuine characters); snapshot
+discipline for structured inputs (a receipt `dict` subclass
+storing wrong digests while presenting expected fields
+through overridden `items()`/`get()` refused as a mismatch,
+the genuine receipt admitted); fully recursive executed
+identity (a global read only by a deep helper at
 tick 0 with car speed 0 refused with the first action
 changed, function/container cycles terminating, deeply
-nested containers and callable-object state bound); actual
+nested containers and callable-object state bound);
+distinct counterparts that must not share an identity (two
+self-referential modules differing only in a member value,
+two property getters returning different values, and two
+cloned `html.unescape` functions with separate lookup
+tables — each refused on executed identity with recorded
+actions differing at an unprobed tick; container subclasses
+hiding stored values behind overridden `items()`/`__iter__`
+bound by stored content); iterative, non-mutating identity
+traversal (a 600-deep container deriving without
+`RecursionError`, a self-referential container terminating
+on the stdlib sequence path, a `__dict__`-property counter
+never incremented with the identity refused instead, and a
+counting `__repr__` never invoked); actual
 timing class reconstructed from the capture streams (a
 delayed execution under a synchronous key refused, a
 declared delayed pair admitted, deleted or tampered timing
 evidence refused, a label-only relabel to synchronous
 refused under both synchronous and delayed keys, capture
 streams forged synchronous refused, deleted capture streams
-refused); blank and malformed fresh-state digests refused;
+refused, horizon-boundary relabels refused
+`latency_class_not_established` — horizon-1 observation-lag
+relabel and honest pair, horizon-2 actuation-lag relabel —
+with a uniquely-establishing horizon-21 boundary pair
+admitted); blank and malformed fresh-state digests refused;
 and clean refusal on forged
 captures (NaN in an extra or legitimate manifest field, an
 omitted action-stream digest paired with a malformed stream,
