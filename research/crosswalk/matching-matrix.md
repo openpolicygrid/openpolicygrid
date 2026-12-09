@@ -280,7 +280,21 @@ that differ (a self-loop `y → y` versus a 2-cycle
 `a → b → a`, distinguished by a walker branching on
 `G[0][0] is G`; `[shared, shared]` versus `[[], []]`,
 distinguished by a walker branching on
-`graph[0] is graph[1]`) carry different identities —
+`graph[0] is graph[1]`; `{"a": x, "b": y, "c": x}` versus
+`{"b": y, "a": x, "c": y}`, distinguished by a walker
+branching on `G["a"] is G["c"]` — dict and proxy pairs
+bind in stored order with ordinals assigned in
+stored-pair order, so insertion order and each
+reference's alias target bind together and are never
+sorted away; referenced globals, module members, and
+class members likewise bind as stored-order pairs, and
+code reaching its globals mapping dynamically
+(`globals()`/`vars()`/`eval`/`__globals__`) binds every
+stored pair, `__builtins__` by kind only; `[x, x]` versus `[x, y]` for distinct but
+equal floats, distinguished by `G[0] is G[1]` — exact
+scalars take first-encounter ordinals too, because
+scalar identity is observable through `is`) carry
+different identities —
 **every class member**, including property getters by
 their `fget`/`fset`/`fdel` code, descriptors, and plain
 class attributes, and objects by type form plus raw
@@ -310,7 +324,13 @@ it. Mapping reads never dispatch to Python-level
 overrides: dicts and function globals are read through
 base-class items iteration (never key lookup, so a
 `__missing__` substitution cannot present a value the
-mapping does not store), and a `MappingProxyType`'s
+mapping does not store; a globals mapping holding a
+non-exact-`str` key refuses the identity outright,
+because whether a runtime lookup would find or be
+hijacked by that key cannot be determined without
+executing its `__hash__`/`__eq__` — a counting `str`
+subclass global key stays uncalled), and a
+`MappingProxyType`'s
 wrapped dict is reached at C level (`gc.get_referents`)
 and read the same way, because every public proxy read
 dispatches to the wrapped mapping (a dict subclass
@@ -335,7 +355,12 @@ the last factory the runner invokes. An identity
 fingerprint of the live callable (code, referenced
 globals, closure contents, configuration state) is
 rechecked immediately before and after every counterpart
-invocation: a change across the counterpart's own
+invocation: repeat occurrences bind reference ordinals
+naming their alias target and dict pairs keep stored
+order, so a between-invocation alias switch
+(`[x, y, x]` to `[x, y, y]`) or dict reorder — even one
+restored before the run ends — changes the fingerprint;
+a change across the counterpart's own
 invocation is its state evolution and re-baselines the
 fingerprint, while a change **between** invocations is
 external mutation. After the run the identity is
@@ -594,7 +619,7 @@ order (the order fixes the reported reason when several fail):
 | --- | --- | --- |
 | 1 | Missing slots collected first (absent or non-complete arms), then present arms validated; both arms distinctly named | `missing_pair` (`arm_missing:<arm>` / `arm_error:<arm>`), all missing slots in the denominator with present-arm invalidity in `invalid`; a record claiming the other slot's name leaves its slot missing and refuses `duplicate_arm:<slot>` (foreign names: `arm_name_mismatch:<slot>`) |
 | 2 | Each arm record matches the exact record schema (records are snapshotted to plain structures at gate entry, so subclass overrides cannot split validation from hashing); each arm's steps equal its pair-key horizon; every digest the gate compares is present and well-formed (plain-`str` SHA-256 hex; subclass digests refuse as missing) — controller identity, counterpart code+config, scenario, build (bound to the actual `opg/evaluate.py` bytes) — and metrics satisfy the evaluator schema bounds (real fields, mirroring `policy_compare._metrics`; safe numeric conversion — huge integers and deeply nested forgeries refuse, never raise) | `malformed_arm_record:<arm>` / `denominator_mismatch:<arm>` / `missing_controller_identity:<arm>` / `missing_counterpart_identity:<arm>` / `missing_scenario_digest:<arm>` / `missing_build_digest:<arm>` / `backend_build_mismatch:<arm>` / `metric_out_of_bounds:<arm>:<field>` |
-| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest present and recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (iterative full-graph factory and live-callable code incl. nested-code and deep-helper globals, module member values, property getter code, cloned-stdlib lookup tables, cycle tokens carrying back-reference distance and first-encounter ordinals, and repeat-occurrence reference tokens so sharing structure binds + probe behavior incl. tick 0 at car speed 0, binding the live callable after both factories initialize, fingerprint-rechecked between counterpart invocations, and re-derived after the run — any divergence records a poisoned digest no later derivation overwrites — without executing policy descriptors or mapping overrides: member descriptors and allowlisted pure getsets read, any other getset refuses the identity unread, mapping reads through base-class items iteration and C-level proxy unwrapping) present and exactly equals the key's declared digest, executed timing class **uniquely reconstructed from the capture timing streams** (every compatible observation/actuation lag setting enumerated; exactly one class must be compatible — boundary streams admitting several settings refuse — and synchronous is reconstructed positively at lag 0) matches both the declared latency mode and the execution timing label, capture digest present and recomputes, the capture manifest matches the exact scenario schema and the key, action coverage is complete (both roles, every tick, applied form), both action streams replay from the keyed manifest to exactly the supplied observations, and the scored metrics recompute exactly from the replayed observations | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `missing_action_stream_digest:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `missing_executed_counterpart_identity:<arm>` / `counterpart_identity_mismatch:<arm>` / `missing_timing_evidence:<arm>` / `invalid_latency_mode:<arm>` / `latency_execution_mismatch:<arm>` / `latency_class_not_established:<arm>` / `timing_log_mismatch:<arm>` / `missing_capture_digest:<arm>` / `capture_replay_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
+| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest present and recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (iterative full-graph factory and live-callable code incl. nested-code and deep-helper globals, module member values, property getter code, cloned-stdlib lookup tables, cycle tokens carrying back-reference distance and first-encounter ordinals, repeat-occurrence reference tokens (exact scalars included) so sharing structure binds, and stored-order dict/proxy pairs so insertion order and alias targets bind + probe behavior incl. tick 0 at car speed 0, binding the live callable after both factories initialize, fingerprint-rechecked between counterpart invocations, and re-derived after the run — any divergence records a poisoned digest no later derivation overwrites — without executing policy descriptors or mapping overrides: member descriptors and allowlisted pure getsets read, any other getset refuses the identity unread, mapping reads through base-class items iteration and C-level proxy unwrapping) present and exactly equals the key's declared digest, executed timing class **uniquely reconstructed from the capture timing streams** (every compatible observation/actuation lag setting enumerated; exactly one class must be compatible — boundary streams admitting several settings refuse — and synchronous is reconstructed positively at lag 0) matches both the declared latency mode and the execution timing label, capture digest present and recomputes, the capture manifest matches the exact scenario schema and the key, action coverage is complete (both roles, every tick, applied form), both action streams replay from the keyed manifest to exactly the supplied observations, and the scored metrics recompute exactly from the replayed observations | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `missing_action_stream_digest:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `missing_executed_counterpart_identity:<arm>` / `counterpart_identity_mismatch:<arm>` / `missing_timing_evidence:<arm>` / `invalid_latency_mode:<arm>` / `latency_execution_mismatch:<arm>` / `latency_class_not_established:<arm>` / `timing_log_mismatch:<arm>` / `missing_capture_digest:<arm>` / `capture_replay_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
 | 4 | External stochasticity disclosed in both keys | `undisclosed_stochasticity:<arm>` |
 | 5 | Stateful controllers and stateful counterparts declare a well-formed fresh-state digest and present a matching reset/reseed receipt (exact receipt shape; digest fields plain digests; receipt snapshotted through base-class access so validation and hashing read the same stored values) | `undeclared_fresh_state_digest:<arm>` / `missing_reset_receipt:<arm>` / `reset_receipt_mismatch:<arm>` / `missing_counterpart_reset_receipt:<arm>` / `counterpart_reset_receipt_mismatch:<arm>` |
 | 6 | Pair keys identical, field by field (counterpart compared on code+config digests and mode, never label) | `counterpart_identity_mismatch`, `latency_mode_mismatch`, `observation_capability_mismatch`, or `pair_key_mismatch:<field>` — a changed counterpart version or timing class refuses the contrast outright |
@@ -766,7 +791,26 @@ shared-reference identity (graphs `[shared, shared]` and
 `[[], []]` carrying different identities, a walker
 branching on `graph[0] is graph[1]` refused with step-14
 speeds differing, the same aliased policy on both arms
-admitted); receipt lookup substitution (a receipt
+admitted); dict order and alias targets (dicts
+`{"a": x, "b": y, "c": x}` and `{"b": y, "a": x, "c": y}`
+carrying different identities with a walker branching on
+`G["a"] is G["c"]` refused, an insertion-order-only
+change refused through a walker branching on the first
+key, mapping proxies likewise); scalar alias identity
+(`[x, x]` and `[x, y]` with distinct but equal floats
+carrying different identities, a walker branching on
+`G[0] is G[1]` refused with step-14 speeds differing,
+the same policy on both arms admitted); fingerprint
+alias and order binding (a between-invocation switch of
+`[x, y, x]` to `[x, y, y]` restored after step 14 and a
+temporary dict reorder restored before the run ends each
+refused with the restored state in place, fingerprints
+stable when nothing changes); globals key callbacks (a
+counting `str` subclass as a factory's global key
+refusing the identity with `__hash__`/`__eq__` counters
+at 0, the exact-`str` factory deriving, a stateful
+subclass dict key binding its instance state without its
+`__hash__` running); receipt lookup substitution (a receipt
 subclass whose stored key's hash changed after insertion
 with `__missing__` returning the expected digest refused
 as malformed with `__missing__` never invoked, stored
