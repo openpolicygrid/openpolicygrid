@@ -256,11 +256,17 @@ is registered in an in-flight registry immediately after it is
 opened — before `flock` and before the inode checks — on both
 acquisition paths (build and consent) and in the best-effort
 preload, and registration transfers to the build registry or the
-fixture's consent fd only after acquisition succeeds. A fork
-anywhere inside that window therefore inherits a tracked
-duplicate, which the child's reset closes; no untracked locked
-duplicate can strand the lock after the parent dies and block
-the child's own acquisition. Fork safety does not depend on hook ordering: every entry
+fixture's consent fd only after acquisition succeeds. The
+open-to-register window itself is closed by a pending-open
+record taken before the open: each lock path whose open is in
+flight is recorded with the inode it names, and the child's
+fork reset sweeps its fd table and closes every fd referencing
+a pending lock inode, so a fork after the kernel opens the fd
+but before Python registers it inherits a duplicate the reset
+still closes. A fork anywhere inside that window therefore
+inherits a tracked duplicate, which the child's reset closes;
+no untracked locked duplicate can strand the lock after the
+parent dies and block the child's own acquisition. Fork safety does not depend on hook ordering: every entry
 point (temp routing, build lock, consent lock, state load) checks
 the pid first and self-resets if the process forked since state
 was initialized — a lazy pid-check reset at entry, in addition to
@@ -291,68 +297,89 @@ Publishing is a journaled commit serialized against withdrawal.
 Locking follows one global order — build lock, then consent flock,
 then the temp-routing install lock (a leaf, held only while routing
 wrappers install or remove) — so no lock inversion can deadlock a
-build against a fixture operation. The build lock is held for the
+build against a fixture operation. The revocation flock is a
+leaf in the same order: held only during marker
+decision+write, never while acquiring the consent or build
+locks, and the consent/build holders never take it while
+mutating state (they only re-read the marker evidence). The build lock is held for the
 whole build; the consent flock is held only for the gate/prepare
 phase and again for commit, and the builder runs outside the
 consent flock. Withdrawal therefore preempts an in-flight build:
-before taking any lock it durably records a revocation marker.
+before taking the consent or build lock it durably records a
+revocation marker.
 The role is validated first (an invalid role creates no marker);
-then a complete marker record (session, role, day, checksum) is
-created and written, the marker file is fsynced, and its
-directory is fsynced; only after that directory fsync succeeds
-is a durability witness written and fsynced the same way. The
-witness is itself a complete record carrying the session, role,
-and day plus the SHA-256 of the exact marker bytes it attests
-and a checksum over all of them. A
-directory fsync failure fails the withdrawal closed (it raises,
-deletes nothing, and must be retried) instead of proceeding as
-if durable. The durability guarantee is bounded by storage
-honoring fsync. Repeat withdrawal is crash-monotonic: a retry
-never downgrades durable evidence. If the existing
-marker+witness already validate as durable, the retry rewrites
-nothing; otherwise it preserves the validated witness's day (or
-a complete marker's day) instead of stamping a new day, and
-rewrites only bytes that actually differ — a byte-identical
-marker or witness is fsynced in place, never truncated — so a
-crash anywhere in the retry leaves evidence at least as strong
-as it found it: durable stays durable, and pending stays
-pending until the witness fsync lands. Reader contract: a visible marker is not yet
+then, under a dedicated revocation flock (the state-directory
+flock, never the consent flock, so the marker still lands
+while a publisher holds the consent flock), a complete marker
+record (session, role, day, checksum) is created and written,
+the marker file is fsynced, and its directory is fsynced; only
+after that directory fsync succeeds is a durability witness
+written and fsynced the same way, and only after the witness
+fsync succeeds is a sync receipt written and fsynced the same
+way. The witness is itself a complete record carrying the
+session, role, and day plus the SHA-256 of the exact marker
+bytes it attests and a checksum over all of them; the receipt
+carries the session, role, and day plus the SHA-256 of the
+exact witness bytes and a checksum over all of them, so
+sync success is tracked explicitly. A fsync failure at any step
+fails the withdrawal closed (it raises, deletes nothing, and
+must be retried) instead of proceeding as if durable. The
+durability guarantee is bounded by storage honoring fsync.
+Repeat withdrawal is crash-monotonic, including under
+overlapping cooperating retries: the retry decision and write
+serialize under the revocation flock and re-validate the
+evidence state after acquiring it, before any truncation, so a
+retry never truncates evidence another writer just made
+durable. If the existing evidence already validates as
+durable, the retry only re-syncs it in place; otherwise it
+preserves the validated receipt's day (or witness's, or a
+complete marker's) instead of stamping a new day, and rewrites
+only bytes that actually differ — a byte-identical marker,
+witness, or receipt is fsynced in place, never truncated — so
+a crash anywhere in the retry leaves evidence at least as
+strong as it found it: durable stays durable, and pending
+stays pending until the witness fsync and its receipt land. Reader contract: a visible marker is not yet
 durability, and a witness file's mere existence is not
 durability either — the witness is read and validated. A marker
 whose writer's directory fsync is pending or failed (no
-validated witness) is *pending* — every gate, commit
+validated witness and receipt) is *pending* — every gate, commit
 recheck, and release refuses on it (the safe direction), but no
 reader may take destructive or irreversible action on it: no
 publish undo destroying copies, no deletion, no persisted
 revocation, no notifications, because a storage crash can
 still lose the marker entry. *Durable* means a validated
-witness: a complete witness record whose checksum binds the
-marker content it attests, with a present marker's actual bytes
-hashing to the attested digest — an empty, torn, or mismatched
-witness is pending at most, never durable. A validated witness
-alone (marker file deleted afterwards) is durable, because the
-witness carries the full record and is created only after the
-marker entry is durable, so marker deletion cannot un-revoke
-the seat. Threat-model bound, stated honestly: the public
-checksum detects corruption and tearing; it is not a MAC and
-cannot authenticate the writer. A correctly checksummed witness
-fabricated on its own validates as durable even if the marker
-fsync sequence never ran, and it cannot stop a
-malicious writer fabricating both files consistently either. The witness
-therefore proves the writer completed the fsync sequence only
-against crash/tear failures among cooperating processes;
-fabrication of the witness alone (or of both files) is excluded
-from the bound, which is the modeled threat. Destructive actions require a
+witness plus its sync receipt: a complete witness record whose
+checksum binds the marker content it attests, with a present
+marker's actual bytes hashing to the attested digest, and a
+validated receipt binding the witness's actual bytes, written
+only after the witness fsync succeeded — an empty, torn, or
+mismatched witness or receipt is pending at most, never
+durable, and a complete witness whose fsync failed (no
+receipt) stays pending until a retry re-syncs it. A validated
+witness and receipt alone (marker file deleted afterwards) are
+durable, because the witness carries the full record and is
+created only after the marker entry is durable, so marker
+deletion cannot un-revoke the seat. Threat-model bound, stated
+honestly: the public checksums detect corruption and tearing;
+they are not MACs and cannot authenticate the writer.
+Correctly checksummed witness and receipt records fabricated
+on their own validate as durable even if the fsync sequence
+never ran, and they cannot stop a malicious writer fabricating
+all files consistently either. The evidence therefore proves
+the writer completed the fsync sequence only against
+crash/tear failures among cooperating processes;
+fabrication of the witness alone (or of all files) is
+excluded from the bound, which is the modeled threat. Destructive actions require a
 durable marker re-read under the consent flock. Withdrawal
 then publishes durability under the consent flock: it
-re-validates marker and witness, allocates the revocation
+re-validates marker, witness, and receipt, allocates the revocation
 sequence durably before use (the counter is persisted first, so
 a crash can burn a number but never reuse a published one),
 and persists the revocation and notifications to disk state
 write-ahead, before deleting anything (§7.1). That flock-held
-publication — not the lock-free witness write — is what orders
+publication — not the witness write under the revocation flock — is what orders
 revocation against release confirmation.
-Because the marker needs no flock, it lands while the builder is
+Because the marker needs no consent flock, it lands while the builder is
 still running and also while a commit holds the flock; the commit
 re-reads consent from disk and **rechecks consent at commit**,
 and rechecks the marker at every journal phase (after
@@ -384,7 +411,7 @@ allocation burns the number and no published sequence is ever
 reused. The release entry is first persisted unconfirmed with
 its sequence; the copy snapshot is rechecked; and as the last
 step immediately before the confirmation persist the
-revocation state (marker plus validated witness, pending
+revocation state (marker plus validated witness and receipt, pending
 counting as preemption) is re-read under the flock — a marker
 or witness landing anywhere before that read voids the
 release. The one remaining gap (a witness file landing
@@ -404,7 +431,12 @@ the next load voids any confirmed-but-unfinalized entry — so a
 releaser killed after detecting the swap but before the void
 replacement lands still leaves an entry the next load voids,
 and withdrawal records preemption rather than a
-committed-release notification. A
+committed-release notification. A missing `finalized` field
+counts as unfinalized: a legacy record persisted after
+confirmation but before the finalization flag existed never
+proved its re-verification passed, so it voids on load like
+any confirmed-but-unfinalized entry; no legacy exception is
+honored. A
 non-cooperating writer is outside the advisory-lock model;
 the post-confirmation check detects the swap before the
 release is reported, and a swap landing between that check
@@ -507,13 +539,19 @@ verification); shape validity alone never suffices, and
 restored copies that do not verify are removed with the
 binding cleared instead of persisting a binding over
 unverified bytes. Undo is replay-safe: before restoring
-anything it durably marks the journal `undo_started`, so a
-kill mid-restore, after the binding persist, or at the
-journal unlink replays into an undo that treats a missing
-superseded copy as already restored only when `undo_started`
-was already durable and the canonical copy verifies — byte
-equality alone never proves restoration, because cleanup
-destroying a superseded copy leaves the same absence. A binding
+anything it durably marks the journal `undo_started`, and
+before each copy's restore it durably marks that copy's
+`undo_restoring_<copy>` journal flag, so a kill mid-restore,
+after the binding persist, or at the journal unlink replays
+into an undo that treats a missing superseded copy as
+already restored only when that copy's restoring marker was already
+durable and the canonical copy verifies — byte equality alone
+never proves restoration, because cleanup destroying a
+superseded copy in a byte-identical rebuild leaves the same
+absence beside a replacement whose bytes coincide with the
+prior digests. A stop after `undo_started` but before a copy's
+restoring marker therefore clears the binding when cleanup
+destroyed that copy, exactly as the first attempt would have. A binding
 application killed after its persist with the copies then
 mismatched is therefore repaired as copies plus prior binding
 together, never copies restored under the stale persisted
@@ -668,12 +706,12 @@ deletion status.
   re-reads it: a withdrawal that began never leaves releasable
   consent behind, even if its deletions were interrupted.
   Withdrawal then publishes durability under the consent flock
-  (re-validated marker and witness, sequence allocated durably
+  (re-validated marker, witness, and receipt, sequence allocated durably
   before use, revocation persisted), which orders it against
   release confirmation (§5). A marker still pending durability
-  — including an empty, torn, or mismatched witness — refuses
+  — including an empty, torn, or mismatched witness or receipt — refuses
   releases and publishes but triggers no deletion or persisted
-  revocation until a validated witness lands (§5 reader
+  revocation until a validated witness and receipt land (§5 reader
   contract). Withdrawal preempts an in-flight build the same
   way (§5).
 - **After release:** revocation stops all future distribution and
@@ -881,7 +919,10 @@ production room machinery. No human data is involved.
    the inode checks complete, on the consent path, the build
    path, and the preload: the in-flight registration makes the
    duplicate tracked, the child's reset closes it, and the
-   child acquires its own flock once the parent dies.
+   child acquires its own flock once the parent dies. It also
+   holds for a fork between the open and the registration
+   itself: the pending-open sweep closes the untracked
+   duplicate by inode on all three paths.
    Fork safety does not depend on hook ordering:
    a child entering routing, the build lock, the consent lock, or
    state load before this module's at-fork handler runs (stale
@@ -930,15 +971,25 @@ production room machinery. No human data is involved.
     standalone witness, a wrong-checksum witness, and a witness
     attesting a different marker record are all pending, never
     durable (release refuses, nothing is destroyed or
-    persisted as revoked), while a validated witness alone
-    after marker deletion is durable and cannot be un-revoked.
+    persisted as revoked), while a validated witness and receipt alone
+    after marker deletion are durable and cannot be un-revoked.
     Repeat withdrawal is crash-monotonic: a later-day retry
     killed at the witness step leaves durable evidence intact
     (marker and witness bytes unchanged, still durable), a
     torn marker beside a validated witness is repaired to the
     witness's day, and a complete marker beside an empty
     witness keeps its original day when the retry lands the
-    witness.
+    witness. Overlapping cooperating retries serialize under
+    the revocation flock: a second writer blocks while the
+    first is paused at truncation, then re-validates durable
+    evidence without truncating it, and a first writer stopped
+    immediately after truncation still leaves the evidence
+    durable once the second completes — never a
+    durable-to-pending downgrade. A witness whose file fsync
+    fails stays pending with no sync receipt, the retry fails
+    closed without deleting copies while the fsync keeps
+    failing, and durability lands only after a healthy retry
+    re-syncs the witness and writes its receipt.
     Release ordering is exercised at both sides of the commit
     point: marker and witness landing after the unconfirmed
     persist void the release at its final revocation re-read
@@ -956,9 +1007,13 @@ production room machinery. No human data is involved.
     after confirmation but before finalization — leaves a
     confirmed-but-unfinalized entry the next load voids, and
     withdrawal records preemption, never a committed-release
-    notification. Publish undo after cleanup destroyed exactly
-    one superseded copy clears the binding instead of reapplying
-    the prior binding over mixed copies. A copy swapped during
+    notification; a legacy confirmed record with no
+    `finalized` field voids on load the same way. Publish undo
+    after cleanup destroyed exactly one superseded copy clears
+    the binding instead of reapplying the prior binding over
+    mixed copies, including when undo stops after
+    `undo_started` persists in a byte-identical rebuild and
+    replays without that copy's restoring marker. A copy swapped during
     journal verification of the other copy never reaches binding
     persistence; the prior binding stands. A binding
     application killed after its persist with a copy then
@@ -970,7 +1025,7 @@ production room machinery. No human data is involved.
     the restored copies and the repaired binding instead of
     deleting them. A kill mid-undo-restore (first copy
     restored, second not yet) replays to completion under
-    the durable `undo_started` marker, and mismatch rollback
+    the durable per-copy restoring markers, and mismatch rollback
     over a tampered superseded copy removes the copies and
     clears the binding rather than persisting the prior
     binding over unverified bytes.
