@@ -5841,6 +5841,228 @@ class NativeSupervisorTest(unittest.TestCase):
                     supervisor.status()["state"], "idle")
                 self.clean_run(supervisor)
 
+    def test_third_interrupt_never_skips_rollback_avenues(self):
+        # Sol r25 defect 1: the marker write is
+        # interrupted, the recovery's _box_landed fold is
+        # interrupted, and the outer guard's fold is
+        # interrupted at its first line. The remaining
+        # independent avenues must still run: the state
+        # write lands durably and the rollback outcome
+        # records denial_unknown instead of escaping
+        # after one marker attempt with zero state
+        # writes.
+        import linecache
+        import sys
+        supervisor = self._fresh_supervisor()
+        writes = {"marker": 0, "state": 0}
+        real_marker_write = supervisor._write_quarantine_marker
+        real_state_write = supervisor._write_state_record
+        real_box_landed = NativeSupervisor._box_landed.__func__
+        state = {"box_raised": False, "fold_raised": False}
+
+        def marker_write_interrupt_once(*args, **kwargs):
+            writes["marker"] += 1
+            if writes["marker"] == 1:
+                raise KeyboardInterrupt(
+                    "interrupt at marker write (injected)")
+            return real_marker_write(*args, **kwargs)
+
+        def counting_state_write(*args, **kwargs):
+            writes["state"] += 1
+            return real_state_write(*args, **kwargs)
+
+        def box_landed_interrupt_once(cls, box):
+            if not state["box_raised"]:
+                state["box_raised"] = True
+                raise KeyboardInterrupt(
+                    "interrupt at recovery fold (injected)")
+            return real_box_landed(cls, box)
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name in (
+                    "_restore_quarantine_visibility",
+                    "_rollback_write_avenue"):
+                if event == "line" and state["box_raised"] \
+                        and not state["fold_raised"] \
+                        and linecache.getline(
+                            frame.f_code.co_filename,
+                            frame.f_lineno).strip() == \
+                        'if box.get("durable"):':
+                    state["fold_raised"] = True
+                    raise KeyboardInterrupt(
+                        "interrupt at outer fold (injected)")
+                return tracer
+            return None
+
+        restore_box = {}
+        escaped = None
+        with mock.patch.object(
+                supervisor, "_write_quarantine_marker",
+                marker_write_interrupt_once), \
+                mock.patch.object(
+                    supervisor, "_write_state_record",
+                    counting_state_write), \
+                mock.patch.object(
+                    NativeSupervisor, "_box_landed",
+                    classmethod(box_landed_interrupt_once)):
+            sys.settrace(tracer)
+            try:
+                restored, durable = supervisor \
+                    ._restore_quarantine_visibility(
+                        "probe", 1, "a" * 32,
+                        supervisor._attempt,
+                        restore_box=restore_box)
+            except BaseException as exc:
+                escaped = exc
+            finally:
+                sys.settrace(None)
+        self.assertTrue(state["box_raised"])
+        self.assertTrue(state["fold_raised"])
+        self.assertIsNone(escaped)
+        self.assertGreaterEqual(writes["state"], 1)
+        self.assertTrue(restored)
+        self.assertTrue(durable)
+        self.assertTrue(restore_box["denial_unknown"])
+        self.assertTrue(restore_box["completed"])
+        self.assertTrue(restore_box["durable_denial"])
+
+    def test_interrupt_before_first_avenue_never_completed(self):
+        # Sol r25 defect 2: an interrupt delivered before
+        # any avenue's write is attempted — at the
+        # durability-box creation of every avenue — runs
+        # zero writes, so the rollback must not report
+        # completed. The reset decision still reaches
+        # the post-seal reassertion branch and commits
+        # when reassertion records the commit.
+        supervisor = self._fresh_supervisor()
+        writes = {"marker": 0, "state": 0}
+        real_marker_write = supervisor._write_quarantine_marker
+        real_state_write = supervisor._write_state_record
+
+        def counting_marker_write(*args, **kwargs):
+            writes["marker"] += 1
+            return real_marker_write(*args, **kwargs)
+
+        def counting_state_write(*args, **kwargs):
+            writes["state"] += 1
+            return real_state_write(*args, **kwargs)
+
+        class RaisingBoxLocal:
+            # Interrupts every avenue at its durability
+            # box registration, before any write is
+            # attempted; clearing the box stays allowed.
+            def __init__(self):
+                self._box = None
+
+            @property
+            def box(self):
+                return self._box
+
+            @box.setter
+            def box(self, value):
+                if value is not None:
+                    raise KeyboardInterrupt(
+                        "interrupt before avenue write "
+                        "(injected)")
+                self._box = value
+
+        restore_box = {}
+        escaped = None
+        with mock.patch.object(
+                supervisor, "_write_quarantine_marker",
+                counting_marker_write), \
+                mock.patch.object(
+                    supervisor, "_write_state_record",
+                    counting_state_write), \
+                mock.patch.object(
+                    NativeSupervisor,
+                    "_durability_box_local",
+                    RaisingBoxLocal()):
+            try:
+                restored, durable = supervisor \
+                    ._restore_quarantine_visibility(
+                        "probe", 1, "a" * 32,
+                        supervisor._attempt,
+                        restore_box=restore_box)
+            except BaseException as exc:
+                escaped = exc
+        self.assertIsNone(escaped)
+        self.assertEqual(writes, {"marker": 0, "state": 0})
+        self.assertFalse(restored)
+        self.assertFalse(durable)
+        self.assertFalse(restore_box["completed"])
+
+        attempt, outcome = \
+            self._grant_proven_by_landings_outcome(supervisor)
+
+        def fake_reassert_recorded(generation, attempt_,
+                                   target_state, target_detail,
+                                   outcome_box=None,
+                                   denial_unknown=False):
+            outcome_box["committed"] = True
+            outcome_box["denial_classification_pending"] = \
+                False
+            return True
+
+        with mock.patch.object(
+                supervisor, "_reassert_recorded",
+                fake_reassert_recorded), \
+                mock.patch.object(
+                    NativeSupervisor,
+                    "_durability_box_local",
+                    RaisingBoxLocal()):
+            result = supervisor._decide_reset_failure(
+                outcome)
+        self.assertTrue(result)
+        self.assertEqual(outcome["decision"], "commit")
+
+    def test_marker_unlink_enoent_recording_interrupt(self):
+        # Sol r25 defect 3: the grant marker unlink
+        # returns ENOENT (marker already absent) and
+        # recording the marker_absent avenue is
+        # interrupted inside the FileNotFoundError
+        # handler. The adjacent BaseException handler
+        # cannot catch exceptions raised inside that
+        # handler, so the recording must be guarded:
+        # uncertainty is recorded, the loop retries,
+        # and the trio still lands durably.
+        supervisor = self._fresh_supervisor()
+        attempt, outcome = \
+            self._grant_proven_by_landings_outcome(supervisor)
+        outcome["grant_avenues"] = {
+            "init", "state", "commit"}
+        outcome["grant_overwrite_landed"] = False
+        real_record = NativeSupervisor \
+            ._record_landed_mutation.__func__
+        fired = []
+
+        def record_interrupt_once(cls, avenue=None):
+            if avenue == "marker_absent" and not fired:
+                fired.append(True)
+                raise KeyboardInterrupt(
+                    "interrupt at marker_absent recording "
+                    "(injected)")
+            return real_record(cls, avenue)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    NativeSupervisor,
+                    "_record_landed_mutation",
+                    classmethod(record_interrupt_once)):
+                trio = supervisor._reassert_trio_durably(
+                    1, attempt, "idle", "")
+        finally:
+            sink_local.box = None
+        self.assertTrue(fired)
+        self.assertEqual(trio, "durable")
+        self.assertIn("marker_absent",
+                      outcome["grant_avenues"])
+        self.assertFalse(outcome["grant_mutation_uncertain"])
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.clean_run(supervisor)
+
     def _grant_proven_by_landings_outcome(self, supervisor):
         # Records for Sol r19's probes, on a real
         # supervisor: the attempt trio (init, idle state,

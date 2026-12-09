@@ -664,7 +664,23 @@ Transitions to quarantine:
   failure never skips the remaining independent
   rollback avenues or grant mutations, and the
   recorded rollback outcome reports completion only
-  when denial avenues actually ran.
+  when denial avenues actually ran. Each rollback
+  avenue additionally runs behind its own guard: an
+  interrupt that preempts an avenue's re-derivation
+  or fold — and a further interrupt that preempts
+  even that fold — records denial_unknown and the
+  remaining avenues still run, so no sequence of
+  interrupts inside one avenue skips the rest. An
+  avenue counts as attempted only once its write or
+  unlink is actually attempted, and the recorded
+  outcome reports completion only when at least one
+  avenue was attempted and the avenue loops
+  finished. The grant marker unlink's
+  proven-absence recording is likewise guarded: an
+  interrupt while recording the marker-absent
+  avenue inside its FileNotFoundError handler
+  records uncertainty and the unlink loop retries
+  instead of escaping.
   Grant-side uncertainty is symmetric: an unproven
   grant mutation revokes the grant proofs built
   before it (avenues, verified overwrite, completed
