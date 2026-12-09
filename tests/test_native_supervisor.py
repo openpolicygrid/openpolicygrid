@@ -1632,7 +1632,7 @@ class NativeSupervisorTest(unittest.TestCase):
         fired = {"count": 0}
 
         def flaky_read_text(path, *args, **kwargs):
-            if str(path) == self.commit_record_path and not fired["count"]:
+            if self._arg_is(path, self.commit_record_path) and not fired["count"]:
                 fired["count"] += 1
                 raise OSError("injected EIO")
             return real_read_text(path, *args, **kwargs)
@@ -1640,7 +1640,7 @@ class NativeSupervisorTest(unittest.TestCase):
         real_write = NativeSupervisor._write_json_atomic
 
         def fail_commit_write(path, payload):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError("commit record write failed (injected)")
             return real_write(path, payload)
 
@@ -1675,7 +1675,7 @@ class NativeSupervisorTest(unittest.TestCase):
         fired = {"count": 0}
 
         def flaky_read_text(path, *args, **kwargs):
-            if str(path) == self.state_path and not fired["count"]:
+            if self._arg_is(path, self.state_path) and not fired["count"]:
                 fired["count"] += 1
                 raise OSError("injected EIO")
             return real_read_text(path, *args, **kwargs)
@@ -1782,7 +1782,7 @@ class NativeSupervisorTest(unittest.TestCase):
         real_write = NativeSupervisor._write_json_atomic
 
         def fail_all_but_commit_write(path, payload):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 return real_write(path, payload)
             raise OSError("write failed (injected)")
 
@@ -1814,14 +1814,14 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.init_marker_path}
 
         def fail_marker_and_state_writes(path, payload):
-            if str(path) in (self.quarantine_marker_path, self.state_path):
+            if self._arg_in(path, (self.quarantine_marker_path, self.state_path)):
                 raise OSError("write failed (injected)")
             return real_write(path, payload)
 
         def fail_record_unlinks(path):
-            if str(path) in record_paths:
+            if self._arg_in(path, record_paths):
                 raise OSError("unlink failed (injected)")
-            return real_unlink(path)
+            return real_unlink(path, *args, **kwargs)
 
         with mock.patch.object(NativeSupervisor, "_write_json_atomic",
                                staticmethod(fail_marker_and_state_writes)), \
@@ -1861,7 +1861,7 @@ class NativeSupervisorTest(unittest.TestCase):
             return real_fsync_dir(parent)
 
         def interrupt_verification_read(path, *args, **kwargs):
-            if fsyncs["count"] >= 6 and str(path) == self.state_path \
+            if fsyncs["count"] >= 6 and self._arg_is(path, self.state_path) \
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
@@ -1949,10 +1949,10 @@ class NativeSupervisorTest(unittest.TestCase):
                 raise OSError("filesystem frozen (injected)")
             return real_write(path, payload)
 
-        def frozen_unlink(path):
-            if frozen["on"] and str(path) in record_paths:
+        def frozen_unlink(path, *args, **kwargs):
+            if frozen["on"] and self._arg_in(path, record_paths):
                 raise OSError("filesystem frozen (injected)")
-            return real_unlink(path)
+            return real_unlink(path, *args, **kwargs)
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(fail_unlink_fsync_and_freeze)), \
@@ -1999,7 +1999,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 def interrupt_post_seal_read(path, *args, **kwargs):
                     if fsyncs["count"] >= 7 \
-                            and str(path) == self.state_path \
+                            and self._arg_is(path, self.state_path) \
                             and not fired["count"]:
                         fired["count"] += 1
                         raise KeyboardInterrupt
@@ -2010,11 +2010,11 @@ class NativeSupervisorTest(unittest.TestCase):
                         raise OSError("filesystem frozen (injected)")
                     return real_write(path, payload)
 
-                def maybe_frozen_unlink(path):
+                def maybe_frozen_unlink(path, *args, **kwargs):
                     if frozen and fsyncs["count"] >= 7 \
-                            and str(path) in record_paths:
+                            and self._arg_in(path, record_paths):
                         raise OSError("filesystem frozen (injected)")
-                    return real_unlink(path)
+                    return real_unlink(path, *args, **kwargs)
 
                 with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                        staticmethod(arm_after_seal_fsync)), \
@@ -2107,7 +2107,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def eio_commit_reads(path, *args, **kwargs):
             if fsyncs["count"] >= 7 \
-                    and str(path) == self.commit_record_path:
+                    and self._arg_is(path, self.commit_record_path):
                 raise OSError("transient EIO (injected)")
             return real_read_text(path, *args, **kwargs)
 
@@ -2116,10 +2116,10 @@ class NativeSupervisorTest(unittest.TestCase):
                 raise OSError("filesystem frozen (injected)")
             return real_write(path, payload)
 
-        def frozen_unlink(path):
-            if fsyncs["count"] >= 7 and str(path) in record_paths:
+        def frozen_unlink(path, *args, **kwargs):
+            if fsyncs["count"] >= 7 and self._arg_in(path, record_paths):
                 raise OSError("filesystem frozen (injected)")
-            return real_unlink(path)
+            return real_unlink(path, *args, **kwargs)
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(count_fsync)), \
@@ -2184,10 +2184,10 @@ class NativeSupervisorTest(unittest.TestCase):
                 raise OSError("filesystem frozen (injected)")
             return real_write(path, payload)
 
-        def frozen_unlink(path):
-            if fired["count"] and str(path) in record_paths:
+        def frozen_unlink(path, *args, **kwargs):
+            if fired["count"] and self._arg_in(path, record_paths):
                 raise OSError("filesystem frozen (injected)")
-            return real_unlink(path)
+            return real_unlink(path, *args, **kwargs)
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(tracking_fsync)), \
@@ -2225,7 +2225,7 @@ class NativeSupervisorTest(unittest.TestCase):
             armed["on"] = True
 
         def interrupt_status_read(path, *args, **kwargs):
-            if armed["on"] and str(path) == self.state_path \
+            if armed["on"] and self._arg_is(path, self.state_path) \
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
@@ -2278,7 +2278,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 def interrupt_post_seal_read(path, *args, **kwargs):
                     if fsyncs["count"] >= 7 \
-                            and str(path) == self.state_path \
+                            and self._arg_is(path, self.state_path) \
                             and not fired["count"]:
                         fired["count"] += 1
                         raise KeyboardInterrupt
@@ -2426,7 +2426,7 @@ class NativeSupervisorTest(unittest.TestCase):
             return result
 
         def interrupt_verify_read(path, *args, **kwargs):
-            if syncs["count"] == 7 and str(path) == self.state_path \
+            if syncs["count"] == 7 and self._arg_is(path, self.state_path) \
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
@@ -2642,7 +2642,7 @@ class NativeSupervisorTest(unittest.TestCase):
             return result
 
         def interrupt_verify_read(path, *args, **kwargs):
-            if syncs["count"] == 7 and str(path) == self.state_path \
+            if syncs["count"] == 7 and self._arg_is(path, self.state_path) \
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
@@ -2695,7 +2695,7 @@ class NativeSupervisorTest(unittest.TestCase):
             return result
 
         def interrupt_verify_read(path, *args, **kwargs):
-            if syncs["count"] == 7 and str(path) == self.state_path \
+            if syncs["count"] == 7 and self._arg_is(path, self.state_path) \
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
@@ -2981,7 +2981,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def interrupt_verification_read(path, *args, **kwargs):
             if syncs["count"] >= 7 \
-                    and str(path) == self.state_path \
+                    and self._arg_is(path, self.state_path) \
                     and not interrupt_verification_read.fired:
                 interrupt_verification_read.fired = True
                 raise KeyboardInterrupt
@@ -3046,7 +3046,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def interrupt_verification_read(path, *args, **kwargs):
             if syncs["count"] >= 7 \
-                    and str(path) == self.state_path \
+                    and self._arg_is(path, self.state_path) \
                     and not interrupt_verification_read.fired:
                 interrupt_verification_read.fired = True
                 raise KeyboardInterrupt
@@ -3109,7 +3109,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def interrupt_verification_read(path, *args, **kwargs):
             if calls["count"] >= 7 \
-                    and str(path) == self.state_path \
+                    and self._arg_is(path, self.state_path) \
                     and not interrupt_verification_read.fired:
                 interrupt_verification_read.fired = True
                 raise KeyboardInterrupt
@@ -3167,10 +3167,10 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def eio_verification_read(path, *args, **kwargs):
             if calls["count"] >= 18 \
-                    and str(path) == self.state_path:
+                    and self._arg_is(path, self.state_path):
                 raise OSError("state read EIO (injected)")
             if calls["count"] >= 7 \
-                    and str(path) == self.state_path \
+                    and self._arg_is(path, self.state_path) \
                     and not eio_verification_read.fired:
                 eio_verification_read.fired = True
                 raise KeyboardInterrupt
@@ -3398,6 +3398,24 @@ class NativeSupervisorTest(unittest.TestCase):
         return [self.init_marker_path, self.quarantine_marker_path,
                 self.commit_record_path, self.state_path]
 
+    @staticmethod
+    def _arg_is(arg, record_path):
+        """Whether a syscall argument names ``record_path``.
+
+        Record mutations are descriptor-relative: rename
+        and unlink arguments carry the record's bare name
+        with a dir_fd, while reads and stats by path
+        carry the full path. Fault guards match either
+        spelling of the same record.
+        """
+        return str(arg) == str(record_path) \
+            or os.path.basename(str(record_path)) == str(arg)
+
+    @classmethod
+    def _arg_in(cls, arg, record_paths):
+        return any(cls._arg_is(arg, record_path)
+                   for record_path in record_paths)
+
     def _scripted_reset_faults(self, fsync_script):
         """Phase-scripted storage faults for reset outcome tests.
 
@@ -3469,11 +3487,11 @@ class NativeSupervisorTest(unittest.TestCase):
             return real_fsync_dir(parent)
 
         def scripted_read_text(path, *args, **kwargs):
-            if str(path) == self.commit_record_path \
+            if self._arg_is(path, self.commit_record_path) \
                     and ctl["commit_read_eio"]:
                 raise OSError(errno.EIO,
                               "commit read EIO (injected)")
-            if str(path) == self.state_path \
+            if self._arg_is(path, self.state_path) \
                     and ctl["phase"] == "sealed":
                 ctl["phase"] = "restore"
                 if ctl["reject_mutations_on_restore"]:
@@ -3999,7 +4017,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def guarded_unlink(path, *args, **kwargs):
             if ctl["mutations_rejected"] \
-                    and str(path) == self.quarantine_marker_path:
+                    and self._arg_is(path, self.quarantine_marker_path):
                 raise OSError("marker unlink rejected (injected)")
             return real_unlink(path, *args, **kwargs)
 
@@ -4117,7 +4135,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def guarded_unlink(path, *args, **kwargs):
             if ctl["phase"] in ("reassert", "fallback") \
-                    and str(path) == self.quarantine_marker_path:
+                    and self._arg_is(path, self.quarantine_marker_path):
                 raise OSError("marker unlink rejected (injected)")
             return real_unlink(path, *args, **kwargs)
 
@@ -4191,12 +4209,12 @@ class NativeSupervisorTest(unittest.TestCase):
         real_unlink = os.unlink
 
         def commit_eio(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(errno.EIO, "commit read EIO (injected)")
             return real_read_text(path, *args, **kwargs)
 
         def marker_unlink_eio(path, *args, **kwargs):
-            if str(path) == self.quarantine_marker_path:
+            if self._arg_is(path, self.quarantine_marker_path):
                 raise OSError(errno.EIO, "marker unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
 
@@ -4278,24 +4296,37 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def marker_rename_then_interrupt(src, dst, *args, **kwargs):
             result = real_replace(src, dst, *args, **kwargs)
-            if str(dst) == self.quarantine_marker_path:
+            if self._arg_is(dst, self.quarantine_marker_path):
                 raise KeyboardInterrupt(
                     "interrupt after marker rename (injected)")
             return result
 
         def marker_read_eio(path, mode="r", *args, **kwargs):
-            if str(path) == self.quarantine_marker_path \
+            if self._arg_is(path, self.quarantine_marker_path) \
                     and "b" in mode:
                 raise OSError(errno.EIO, "marker read EIO (injected)")
             return real_open(path, mode, *args, **kwargs)
 
+        real_os_open = os.open
+
+        def marker_readback_eio(path, flags, *args, **kwargs):
+            # The rename classification reads the
+            # destination back through os.open inside
+            # the pinned directory; EIO there leaves
+            # the landing unproven, exactly like the
+            # builtins.open read EIO above.
+            if self._arg_is(path, self.quarantine_marker_path) \
+                    and flags & os.O_ACCMODE == os.O_RDONLY:
+                raise OSError(errno.EIO, "marker read EIO (injected)")
+            return real_os_open(path, flags, *args, **kwargs)
+
         def commit_unlink_eio(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
 
         def record_read_eio(path, *args, **kwargs):
-            if str(path) in record_paths:
+            if self._arg_in(path, record_paths):
                 raise OSError(errno.EIO, "record read EIO (injected)")
             return real_read_text(path, *args, **kwargs)
 
@@ -4437,19 +4468,32 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def marker_rename_then_interrupt(src, dst, *args, **kwargs):
             result = real_replace(src, dst, *args, **kwargs)
-            if str(dst) == self.quarantine_marker_path:
+            if self._arg_is(dst, self.quarantine_marker_path):
                 raise KeyboardInterrupt(
                     "interrupt after marker rename (injected)")
             return result
 
         def marker_read_eio(path, mode="r", *args, **kwargs):
-            if str(path) == self.quarantine_marker_path \
+            if self._arg_is(path, self.quarantine_marker_path) \
                     and "b" in mode:
                 raise OSError(errno.EIO, "marker read EIO (injected)")
             return real_open(path, mode, *args, **kwargs)
 
+        real_os_open = os.open
+
+        def marker_readback_eio(path, flags, *args, **kwargs):
+            # The rename classification reads the
+            # destination back through os.open inside
+            # the pinned directory; EIO there leaves
+            # the landing unproven, exactly like the
+            # builtins.open read EIO above.
+            if self._arg_is(path, self.quarantine_marker_path) \
+                    and flags & os.O_ACCMODE == os.O_RDONLY:
+                raise OSError(errno.EIO, "marker read EIO (injected)")
+            return real_os_open(path, flags, *args, **kwargs)
+
         def commit_unlink_eio(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
 
@@ -4509,6 +4553,8 @@ class NativeSupervisorTest(unittest.TestCase):
                             mock.patch.object(
                                 builtins, "open", marker_read_eio), \
                             mock.patch.object(
+                                os, "open", marker_readback_eio), \
+                            mock.patch.object(
                                 os, "unlink", commit_unlink_eio), \
                             mock.patch.object(
                                 Path, "read_text", record_read_eio):
@@ -4557,24 +4603,37 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def marker_rename_then_interrupt(src, dst, *args, **kwargs):
             result = real_replace(src, dst, *args, **kwargs)
-            if str(dst) == self.quarantine_marker_path:
+            if self._arg_is(dst, self.quarantine_marker_path):
                 raise KeyboardInterrupt(
                     "interrupt after marker rename (injected)")
             return result
 
         def marker_read_eio(path, mode="r", *args, **kwargs):
-            if str(path) == self.quarantine_marker_path \
+            if self._arg_is(path, self.quarantine_marker_path) \
                     and "b" in mode:
                 raise OSError(errno.EIO, "marker read EIO (injected)")
             return real_open(path, mode, *args, **kwargs)
 
+        real_os_open = os.open
+
+        def marker_readback_eio(path, flags, *args, **kwargs):
+            # The rename classification reads the
+            # destination back through os.open inside
+            # the pinned directory; EIO there leaves
+            # the landing unproven, exactly like the
+            # builtins.open read EIO above.
+            if self._arg_is(path, self.quarantine_marker_path) \
+                    and flags & os.O_ACCMODE == os.O_RDONLY:
+                raise OSError(errno.EIO, "marker read EIO (injected)")
+            return real_os_open(path, flags, *args, **kwargs)
+
         def commit_unlink_eio(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
 
         def record_read_eio(path, *args, **kwargs):
-            if str(path) in record_paths:
+            if self._arg_in(path, record_paths):
                 raise OSError(errno.EIO, "record read EIO (injected)")
             return real_read_text(path, *args, **kwargs)
 
@@ -4634,17 +4693,17 @@ class NativeSupervisorTest(unittest.TestCase):
         real_read_text = Path.read_text
 
         def scripted_replace(src, dst, *args, **kwargs):
-            if str(dst) == self.state_path:
+            if self._arg_is(dst, self.state_path):
                 result = real_replace(src, dst, *args, **kwargs)
                 raise KeyboardInterrupt(
                     "interrupt after state rename (injected)")
-            if str(dst) == self.quarantine_marker_path:
+            if self._arg_is(dst, self.quarantine_marker_path):
                 raise OSError(
                     errno.EIO, "marker rename EIO (injected)")
             return real_replace(src, dst, *args, **kwargs)
 
         def state_read_eio(path, mode="r", *args, **kwargs):
-            if str(path) == self.state_path and "b" in mode:
+            if self._arg_is(path, self.state_path) and "b" in mode:
                 raise OSError(errno.EIO, "state read EIO (injected)")
             return real_open(path, mode, *args, **kwargs)
 
@@ -4658,12 +4717,12 @@ class NativeSupervisorTest(unittest.TestCase):
             # genuinely unproven, which is this test's
             # premise. (Identity-proven landings are
             # covered by the re-derivation regressions.)
-            if str(path) == self.state_path:
+            if self._arg_is(path, self.state_path):
                 raise OSError(errno.EIO, "state stat EIO (injected)")
             return real_stat(path, *args, **kwargs)
 
         def commit_unlink_eio(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
 
@@ -4801,10 +4860,15 @@ class NativeSupervisorTest(unittest.TestCase):
         import inspect
         source_lines, start = inspect.getsourcelines(
             NativeSupervisor._unlink_record)
+        # The landed mark is the successful-path landed
+        # classification: the last classification call
+        # whose argument is "landed" (later classification
+        # calls record uncertainty for other outcomes).
         candidates = [
             start + index for index, line in enumerate(source_lines)
             if '_record_mutation_classification(' in line
-            or 'durability_box["landed"] = True' in line]
+            and '"landed")' in "".join(
+                source_lines[index:index + 3])]
         self.assertTrue(candidates)
         return candidates[-1]
 
@@ -4828,7 +4892,7 @@ class NativeSupervisorTest(unittest.TestCase):
         fired = []
 
         def marker_rename_rejected(src, dst, *args, **kwargs):
-            if str(dst) == self.quarantine_marker_path:
+            if self._arg_is(dst, self.quarantine_marker_path):
                 raise OSError(
                     errno.EIO, "marker rename EIO (injected)")
             return real_replace(src, dst, *args, **kwargs)
@@ -4921,17 +4985,22 @@ class NativeSupervisorTest(unittest.TestCase):
             supervisor)
         source_lines, start = inspect.getsourcelines(
             NativeSupervisor._write_json_atomic)
+        # The landed mark is the successful-path landed
+        # classification: the last classification call
+        # whose argument is "landed" (later classification
+        # calls record uncertainty for other outcomes).
         candidates = [
             start + index for index, line in enumerate(source_lines)
             if '_record_mutation_classification(' in line
-            or 'durability_box["landed"] = True' in line]
+            and '"landed")' in "".join(
+                source_lines[index:index + 3])]
         self.assertTrue(candidates)
         target_line = candidates[-1]
         real_unlink = os.unlink
         fired = []
 
         def commit_unlink_rejected(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(
                     errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
@@ -5001,13 +5070,13 @@ class NativeSupervisorTest(unittest.TestCase):
         real_unlink = os.unlink
 
         def state_rename_rejected(src, dst, *args, **kwargs):
-            if str(dst) == self.state_path:
+            if self._arg_is(dst, self.state_path):
                 raise OSError(
                     errno.EIO, "state rename EIO (injected)")
             return real_replace(src, dst, *args, **kwargs)
 
         def commit_unlink_rejected(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(
                     errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
@@ -5018,7 +5087,8 @@ class NativeSupervisorTest(unittest.TestCase):
                 start + index
                 for index, line in enumerate(source_lines)
                 if '_record_mutation_classification(' in line
-                or 'durability_box["landed"] = True' in line]
+                and '"landed")' in "".join(
+                    source_lines[index:index + 3])]
             self.assertTrue(candidates)
             return candidates[-1]
 
@@ -5197,13 +5267,13 @@ class NativeSupervisorTest(unittest.TestCase):
         real_unlink = os.unlink
 
         def marker_rename_rejected(src, dst, *args, **kwargs):
-            if str(dst) == self.quarantine_marker_path:
+            if self._arg_is(dst, self.quarantine_marker_path):
                 raise OSError(
                     errno.EIO, "marker rename EIO (injected)")
             return real_replace(src, dst, *args, **kwargs)
 
         def commit_unlink_rejected(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(
                     errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
@@ -5290,7 +5360,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 def commit_unlink_rejected(path, *args,
                                            **kwargs):
-                    if str(path) == self.commit_record_path:
+                    if self._arg_is(path, self.commit_record_path):
                         raise OSError(
                             errno.EIO,
                             "commit unlink EIO (injected)")
@@ -5350,7 +5420,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 def marker_rename_rejected(src, dst, *args,
                                            **kwargs):
-                    if str(dst) == self.quarantine_marker_path:
+                    if self._arg_is(dst, self.quarantine_marker_path):
                         raise OSError(
                             errno.EIO,
                             "marker rename EIO (injected)")
@@ -5410,7 +5480,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 def marker_rename_rejected(src, dst, *args,
                                            **kwargs):
-                    if str(dst) == self.quarantine_marker_path:
+                    if self._arg_is(dst, self.quarantine_marker_path):
                         raise OSError(
                             errno.EIO,
                             "marker rename EIO (injected)")
@@ -5418,14 +5488,14 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 def commit_unlink_rejected(path, *args,
                                            **kwargs):
-                    if str(path) == self.commit_record_path:
+                    if self._arg_is(path, self.commit_record_path):
                         raise OSError(
                             errno.EIO,
                             "commit unlink EIO (injected)")
                     return real_unlink(path, *args, **kwargs)
 
                 def marker_stat_eio(path, *args, **kwargs):
-                    if str(path) == self.quarantine_marker_path \
+                    if self._arg_is(path, self.quarantine_marker_path) \
                             or ".quarantine.json.tmp" in str(path):
                         raise OSError(
                             errno.EIO, "marker stat EIO (injected)")
@@ -5490,22 +5560,22 @@ class NativeSupervisorTest(unittest.TestCase):
         real_read_text = Path.read_text
 
         def scripted_replace(src, dst, *args, **kwargs):
-            if str(dst) == self.state_path:
+            if self._arg_is(dst, self.state_path):
                 result = real_replace(src, dst, *args, **kwargs)
                 raise KeyboardInterrupt(
                     "interrupt after state rename (injected)")
-            if str(dst) == self.quarantine_marker_path:
+            if self._arg_is(dst, self.quarantine_marker_path):
                 raise OSError(
                     errno.EIO, "marker rename EIO (injected)")
             return real_replace(src, dst, *args, **kwargs)
 
         def state_read_eio(path, mode="r", *args, **kwargs):
-            if str(path) == self.state_path and "b" in mode:
+            if self._arg_is(path, self.state_path) and "b" in mode:
                 raise OSError(errno.EIO, "state read EIO (injected)")
             return real_open(path, mode, *args, **kwargs)
 
         def commit_unlink_eio(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
 
@@ -5564,7 +5634,7 @@ class NativeSupervisorTest(unittest.TestCase):
                 real_unlink = os.unlink
 
                 def only_marker_lands(src, dst, *args, **kwargs):
-                    if str(dst) == self.quarantine_marker_path:
+                    if self._arg_is(dst, self.quarantine_marker_path):
                         return real_replace(
                             src, dst, *args, **kwargs)
                     raise OSError(
@@ -5621,7 +5691,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 def marker_rename_rejected(src, dst, *args,
                                            **kwargs):
-                    if str(dst) == self.quarantine_marker_path:
+                    if self._arg_is(dst, self.quarantine_marker_path):
                         raise OSError(
                             errno.EIO,
                             "marker rename EIO (injected)")
@@ -5629,7 +5699,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 def commit_unlink_rejected(path, *args,
                                            **kwargs):
-                    if str(path) == self.commit_record_path:
+                    if self._arg_is(path, self.commit_record_path):
                         raise OSError(
                             errno.EIO,
                             "commit unlink EIO (injected)")
@@ -5642,7 +5712,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         "commit": self.commit_record_path,
                     }.get(stat_fault)
                     if fault_path is not None and fsync_done \
-                            and str(path) == fault_path:
+                            and self._arg_is(path, fault_path):
                         raise OSError(
                             errno.EIO,
                             "destination stat EIO (injected)")
@@ -5709,8 +5779,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 def stat_interrupt_once(path, *args, **kwargs):
                     if injection != "snapshot" \
-                            and str(path) == \
-                            self.quarantine_marker_path \
+                            and self._arg_is(path, self.quarantine_marker_path) \
                             and not fired:
                         fired.append(True)
                         raise KeyboardInterrupt(
@@ -5732,8 +5801,7 @@ class NativeSupervisorTest(unittest.TestCase):
                 def marker_write_interrupt(src, dst, *args,
                                            **kwargs):
                     if injection == "stat+write" \
-                            and str(dst) == \
-                            self.quarantine_marker_path:
+                            and self._arg_is(dst, self.quarantine_marker_path):
                         raise KeyboardInterrupt(
                             "interrupt at marker write "
                             "(injected)")
@@ -5810,7 +5878,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 def stat_interrupt_once(path, *args, **kwargs):
                     if injection == "stat" \
-                            and str(path) == self.state_path \
+                            and self._arg_is(path, self.state_path) \
                             and not fired:
                         fired.append(True)
                         raise KeyboardInterrupt(
@@ -6136,7 +6204,7 @@ class NativeSupervisorTest(unittest.TestCase):
                 def interrupt_verification_read(path, *args,
                                                 **kwargs):
                     if syncs["count"] >= 7 \
-                            and str(path) == self.state_path \
+                            and self._arg_is(path, self.state_path) \
                             and not fired["verification"]:
                         fired["verification"] = True
                         raise KeyboardInterrupt
@@ -6528,7 +6596,7 @@ class NativeSupervisorTest(unittest.TestCase):
                     return result
 
                 def commit_unlink_eio(path, *args, **kwargs):
-                    if str(path) == self.commit_record_path:
+                    if self._arg_is(path, self.commit_record_path):
                         raise OSError(
                             errno.EIO,
                             "commit unlink EIO (injected)")
@@ -6659,7 +6727,7 @@ class NativeSupervisorTest(unittest.TestCase):
             return real_fsync(fd)
 
         def commit_unlink_eio(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(
                     errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
@@ -6751,7 +6819,7 @@ class NativeSupervisorTest(unittest.TestCase):
             return result
 
         def commit_unlink_eio(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(
                     errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
@@ -7072,13 +7140,13 @@ class NativeSupervisorTest(unittest.TestCase):
         real_stat = os.stat
 
         def commit_unlink_eio(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(
                     errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
 
         def marker_stat_eio(path, *args, **kwargs):
-            if str(path) == self.quarantine_marker_path:
+            if self._arg_is(path, self.quarantine_marker_path):
                 raise OSError(
                     errno.EIO, "marker stat EIO (injected)")
             return real_stat(path, *args, **kwargs)
@@ -7401,7 +7469,7 @@ class NativeSupervisorTest(unittest.TestCase):
         real_unlink = os.unlink
 
         def commit_unlink_eio(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
 
@@ -7447,7 +7515,7 @@ class NativeSupervisorTest(unittest.TestCase):
         real_unlink = os.unlink
 
         def commit_unlink_eio(path, *args, **kwargs):
-            if str(path) == self.commit_record_path:
+            if self._arg_is(path, self.commit_record_path):
                 raise OSError(errno.EIO, "commit unlink EIO (injected)")
             return real_unlink(path, *args, **kwargs)
 
@@ -7644,11 +7712,12 @@ class NativeSupervisorTest(unittest.TestCase):
         reused = {"stat": None}
 
         def guarded_replace(src, dst, *args, **kwargs):
-            if str(dst) == self.commit_record_path:
+            if self._arg_is(dst, self.commit_record_path):
                 commit_replaces["count"] += 1
                 if commit_replaces["count"] == 2:
                     reused["stat"] = real_stat(src)
-                    real_unlink(src)
+                    real_unlink(src, dir_fd=kwargs["src_dir_fd"]) \
+                        if "src_dir_fd" in kwargs else real_unlink(src)
                     ctl["commit_read_eio"] = True
                     ctl["mutations_rejected"] = True
                     raise KeyboardInterrupt
@@ -7656,7 +7725,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def guarded_stat(path, *args, **kwargs):
             if reused["stat"] is not None \
-                    and str(path) == self.commit_record_path:
+                    and self._arg_is(path, self.commit_record_path):
                 return reused["stat"]
             return real_stat(path, *args, **kwargs)
 
@@ -7753,7 +7822,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def guarded_unlink(path, *args, **kwargs):
             if ctl["block_marker_unlink"] \
-                    and str(path) == self.quarantine_marker_path:
+                    and self._arg_is(path, self.quarantine_marker_path):
                 raise OSError("marker unlink blocked (injected)")
             return real_unlink(path, *args, **kwargs)
 
@@ -7809,10 +7878,11 @@ class NativeSupervisorTest(unittest.TestCase):
         commit_replaces = {"count": 0}
 
         def guarded_replace(src, dst, *args, **kwargs):
-            if str(dst) == self.commit_record_path:
+            if self._arg_is(dst, self.commit_record_path):
                 commit_replaces["count"] += 1
                 if commit_replaces["count"] == 2:
-                    real_unlink(src)
+                    real_unlink(src, dir_fd=kwargs["src_dir_fd"]) \
+                        if "src_dir_fd" in kwargs else real_unlink(src)
                     ctl["commit_read_eio"] = True
                     ctl["mutations_rejected"] = True
                     raise KeyboardInterrupt
@@ -7856,7 +7926,7 @@ class NativeSupervisorTest(unittest.TestCase):
         armed = {"on": False}
 
         def guarded_replace(src, dst, *args, **kwargs):
-            if str(dst) == self.commit_record_path:
+            if self._arg_is(dst, self.commit_record_path):
                 commit_replaces["count"] += 1
                 if commit_replaces["count"] == 2:
                     armed["on"] = True
@@ -7867,7 +7937,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         def guarded_stat(path, *args, **kwargs):
             if armed["on"] and (
-                    str(path) == self.commit_record_path
+                    self._arg_is(path, self.commit_record_path)
                     or ".tmp" in str(path)):
                 raise OSError(errno.EIO, "stat EIO (injected)")
             return real_stat(path, *args, **kwargs)
@@ -8235,7 +8305,7 @@ class NativeSupervisorTest(unittest.TestCase):
         real_read_text = Path.read_text
 
         def eio_state_reads(path, *args, **kwargs):
-            if str(path) == self.state_path:
+            if self._arg_is(path, self.state_path):
                 raise OSError("transient EIO (injected)")
             return real_read_text(path, *args, **kwargs)
 
@@ -8343,29 +8413,29 @@ class NativeSupervisorTest(unittest.TestCase):
                         def fault_read(path, *args, **kwargs):
                             if interrupt == "verify_ki" \
                                     and fsyncs["count"] >= 7 \
-                                    and str(path) == state_path \
+                                    and self._arg_is(path, state_path) \
                                     and not fired["count"]:
                                 fired["count"] += 1
                                 raise KeyboardInterrupt
                             if interrupt == "commit_eio" \
                                     and fsyncs["count"] >= 7 \
-                                    and str(path) == commit_path:
+                                    and self._arg_is(path, commit_path):
                                 raise OSError("transient EIO (injected)")
                             return real_read_text(path, *args, **kwargs)
 
-                        def fault_replace(src, dst):
-                            if str(dst) == commit_path:
+                        def fault_replace(src, dst, *args, **kwargs):
+                            if self._arg_is(dst, commit_path):
                                 commit_replaces["count"] += 1
                                 if commit_replaces["count"] == 2:
                                     if interrupt == "replace_ki_before":
                                         raise KeyboardInterrupt
                                     if interrupt == "replace_ki_after":
-                                        real_replace(src, dst)
+                                        real_replace(src, dst, *args, **kwargs)
                                         raise KeyboardInterrupt
-                            return real_replace(src, dst)
+                            return real_replace(src, dst, *args, **kwargs)
 
                         def fault_write(path, payload):
-                            if str(path) == init_path \
+                            if self._arg_is(path, init_path) \
                                     and fsyncs["count"] >= 7:
                                 post_seal_init_writes["count"] += 1
                             if restore_mode == "frozen" \
@@ -8374,13 +8444,13 @@ class NativeSupervisorTest(unittest.TestCase):
                                     "filesystem frozen (injected)")
                             return real_write(path, payload)
 
-                        def fault_unlink(path):
+                        def fault_unlink(path, *args, **kwargs):
                             if restore_mode == "frozen" \
                                     and fsyncs["count"] >= 7 \
-                                    and str(path) in record_paths:
+                                    and self._arg_in(path, record_paths):
                                 raise OSError(
                                     "filesystem frozen (injected)")
-                            return real_unlink(path)
+                            return real_unlink(path, *args, **kwargs)
 
                         reset_succeeded = False
                         with mock.patch.object(
@@ -8448,28 +8518,28 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 def eio_commit_reads(path, *args, **kwargs):
                     if commit_replaces["count"] >= 2 \
-                            and str(path) == self.commit_record_path:
+                            and self._arg_is(path, self.commit_record_path):
                         raise OSError("transient EIO (injected)")
                     return real_read_text(path, *args, **kwargs)
 
-                def interrupt_seal_replace(src, dst):
-                    if str(dst) == self.commit_record_path:
+                def interrupt_seal_replace(src, dst, *args, **kwargs):
+                    if self._arg_is(dst, self.commit_record_path):
                         commit_replaces["count"] += 1
                         if commit_replaces["count"] == 2:
-                            real_replace(src, dst)
+                            real_replace(src, dst, *args, **kwargs)
                             raise KeyboardInterrupt
-                    return real_replace(src, dst)
+                    return real_replace(src, dst, *args, **kwargs)
 
                 def maybe_frozen_write(path, payload):
                     if frozen and commit_replaces["count"] >= 2:
                         raise OSError("filesystem frozen (injected)")
                     return real_write(path, payload)
 
-                def maybe_frozen_unlink(path):
+                def maybe_frozen_unlink(path, *args, **kwargs):
                     if frozen and commit_replaces["count"] >= 2 \
-                            and str(path) in record_paths:
+                            and self._arg_in(path, record_paths):
                         raise OSError("filesystem frozen (injected)")
-                    return real_unlink(path)
+                    return real_unlink(path, *args, **kwargs)
 
                 with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                        staticmethod(count_fsync)), \
@@ -9204,7 +9274,7 @@ class NativeSupervisorTest(unittest.TestCase):
         with open(state_in_a, "rb") as stream:
             before = stream.read()
         real_replace = os.replace
-        real_mkstemp = tempfile.mkstemp
+        real_open = os.open
 
         def flip(target):
             tmp = link + ".flip"
@@ -9215,32 +9285,204 @@ class NativeSupervisorTest(unittest.TestCase):
             os.symlink(target, tmp)
             real_replace(tmp, link)
 
-        def flipping_mkstemp(*args, **kwargs):
+        def flipping_open(path, *args, **kwargs):
             # The write pinned A on entry; flip the path
-            # to B before the temp file is created, so
-            # the temp file and the rename land in B.
-            flip(dir_b)
-            return real_mkstemp(*args, **kwargs)
+            # to B before the temp file is created. The
+            # mutation is descriptor-relative, so the
+            # temp file and the rename still land in A;
+            # the write then fails closed because the
+            # path no longer names the directory its
+            # fsync made durable.
+            if ".tmp" in str(path):
+                flip(dir_b)
+            return real_open(path, *args, **kwargs)
 
-        def flipping_replace(src, dst, *args, **kwargs):
-            try:
-                return real_replace(src, dst, *args, **kwargs)
-            finally:
-                flip(dir_a)
-
-        with mock.patch.object(
-                tempfile, "mkstemp", flipping_mkstemp), \
-                mock.patch.object(
-                    os, "replace", flipping_replace):
+        with mock.patch.object(os, "open", flipping_open):
             with self.assertRaises(SupervisorError):
                 supervisor._write_state_record(
                     "quarantined", "flip probe")
-        # The rename landed in B; A's record is untouched
-        # and the write reported no landing.
+        # The rename landed in the pinned directory A,
+        # never in the replacement B, and the write
+        # reported no success for a path replay does
+        # not follow.
         with open(state_in_a, "rb") as stream:
-            self.assertEqual(stream.read(), before)
-        self.assertTrue(
+            self.assertNotEqual(stream.read(), before)
+        self.assertFalse(
             os.path.exists(os.path.join(dir_b, "state.json")))
+
+    # --- Descriptor-relative mutation regressions (red-team r2) ---
+    #
+    # Fix32 pinned the fsync and verified landings inside
+    # the pinned directory, but the mutations themselves
+    # (temp creation, rename, unlink) still resolved by
+    # path: a symlink flipped between the pin and the
+    # mutation diverted the mutation into the replacement
+    # directory. Detection did not undo the side effect —
+    # a marker removed in the replacement, or a sealed
+    # commit written there, made the replacement
+    # claimable while the step failed closed for the
+    # pinned directory. Plain persistence also reported
+    # success after a permanent replacement, claiming a
+    # durability replay does not follow. Mutations are
+    # now descriptor-relative, and every step re-verifies
+    # that the record path still names the pinned
+    # directory before reporting success.
+
+    def _flip_to(self, link, target):
+        tmp = link + ".flip"
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        os.symlink(target, tmp)
+        os.replace(tmp, link)
+
+    def _copy_records(self, source, dest):
+        import shutil
+        for name in os.listdir(source):
+            shutil.copy2(os.path.join(source, name),
+                         os.path.join(dest, name))
+
+    def test_marker_unlink_flip_cannot_remove_replacement_marker(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        supervisor._write_quarantine_marker("quarantine")
+        self._copy_records(dir_a, dir_b)
+        marker_b = os.path.join(
+            dir_b, "state.json.quarantine.json")
+        real_unlink = os.unlink
+
+        def flipping_unlink(path, *args, **kwargs):
+            if "quarantine.json" in str(path):
+                self._flip_to(link, dir_b)
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(os, "unlink", flipping_unlink):
+            landed, durable = supervisor._unlink_record(
+                supervisor._quarantine_marker_path)
+        # The removal acted on the pinned directory A;
+        # the replacement B keeps its marker, so claims
+        # through the flipped path still deny, and the
+        # unlink reports no landing for a path that no
+        # longer names the pinned directory.
+        self.assertFalse(
+            os.path.exists(os.path.join(
+                dir_a, "state.json.quarantine.json")))
+        self.assertTrue(os.path.exists(marker_b))
+        self.assertEqual((landed, durable), (False, False))
+        fresh = self._flip_supervisor(link)
+        self.assertEqual(fresh.status()["state"], "quarantined")
+
+    def test_sealed_write_flip_cannot_complete_replacement_trio(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        supervisor._write_commit_record(
+            supervisor._generation, sealed=False)
+        self._copy_records(dir_a, dir_b)
+        real_open = os.open
+
+        def flipping_open(path, *args, **kwargs):
+            if ".tmp" in str(path):
+                self._flip_to(link, dir_b)
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(os, "open", flipping_open):
+            with self.assertRaises(SupervisorError):
+                supervisor._write_commit_record(
+                    supervisor._generation, sealed=True)
+        # The sealed commit landed in the pinned
+        # directory A only; B's commit is still
+        # unsealed and claims through the flipped path
+        # still deny.
+        with open(os.path.join(
+                dir_b, "state.json.commit.json")) as stream:
+            self.assertFalse(json.load(stream)["sealed"])
+        with open(os.path.join(
+                dir_a, "state.json.commit.json")) as stream:
+            self.assertTrue(json.load(stream)["sealed"])
+        fresh = self._flip_supervisor(link)
+        self.assertEqual(fresh.status()["state"], "quarantined")
+
+    def test_quarantine_write_permanent_flip_fails_closed(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        real_fsync_dir = NativeSupervisor._fsync_dir
+
+        def flipping_fsync_dir(parent):
+            self._flip_to(link, dir_b)
+            return real_fsync_dir(parent)
+
+        with mock.patch.object(
+                NativeSupervisor, "_fsync_dir",
+                staticmethod(flipping_fsync_dir)):
+            with self.assertRaises(SupervisorError):
+                supervisor._write_quarantine_marker("quarantine")
+        # The marker is durable in the pinned directory
+        # A, but the write reported no success: the
+        # record path no longer names A.
+        self.assertTrue(os.path.exists(os.path.join(
+            dir_a, "state.json.quarantine.json")))
+
+    def test_marker_unlink_permanent_flip_reports_no_landing(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        supervisor._write_quarantine_marker("quarantine")
+        self._copy_records(dir_a, dir_b)
+        real_fsync_dir = NativeSupervisor._fsync_dir
+
+        def flipping_fsync_dir(parent):
+            self._flip_to(link, dir_b)
+            return real_fsync_dir(parent)
+
+        with mock.patch.object(
+                NativeSupervisor, "_fsync_dir",
+                staticmethod(flipping_fsync_dir)):
+            landed, durable = supervisor._unlink_record(
+                supervisor._quarantine_marker_path)
+        self.assertEqual((landed, durable), (False, False))
+        self.assertTrue(os.path.exists(os.path.join(
+            dir_b, "state.json.quarantine.json")))
+
+    def test_pin_creation_interrupt_leaks_no_pin(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+
+        class InterruptingList(list):
+            def append(self, item):
+                super().append(item)
+                raise KeyboardInterrupt("injected at pin append")
+
+        stack = InterruptingList()
+        NativeSupervisor._pinned_dir_local.stack = stack
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                supervisor._write_quarantine_marker("quarantine")
+        finally:
+            NativeSupervisor._pinned_dir_local.stack = []
+        # The interrupted pin creation removed its entry
+        # and closed its descriptor: no stale pin
+        # governs later fsyncs of this path.
+        self.assertEqual(stack, [])
+
+    def test_dest_identity_in_dir_fifo_does_not_block(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        fifo = os.path.join(dir_a, "fifo-rec")
+        os.mkfifo(fifo)
+        dir_fd = os.open(dir_a, os.O_RDONLY)
+        self.addCleanup(os.close, dir_fd)
+        outcome = {}
+
+        def probe():
+            outcome["identity"] = NativeSupervisor \
+                ._dest_identity_in_dir(dir_fd, "fifo-rec")
+
+        thread = threading.Thread(target=probe, daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        stat = os.lstat(fifo)
+        self.assertEqual(
+            outcome["identity"], (stat.st_dev, stat.st_ino))
 
 
 if __name__ == "__main__":

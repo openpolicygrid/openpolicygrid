@@ -46,7 +46,16 @@ Ownership model, stated plainly:
   completed reset actually re-enables claims. A persistence step whose
   fsync fails is never treated as durable: the transition fails closed
   into quarantine, and the host flock is released on every failure
-  path — a persistence failure can never strand the lock. Lock
+  path — a persistence failure can never strand the lock. Record
+  mutations are descriptor-relative to a pinned record directory
+  (temp creation, rename, and unlink all act through the pinned
+  descriptor, and the directory fsync syncs that same descriptor),
+  so a directory replaced mid-step cannot divert a mutation into
+  the replacement or make its fsync persist the wrong directory;
+  a step additionally reports success only while the record path
+  still names the pinned directory, failing closed when a
+  permanent replacement has diverged the durable state from the
+  state replay follows. Lock
   release is ownership-checked by token, so closing a stale lease
   cannot free a newer lease's flock, and the run-started flag is set
   under the close mutex before invocation, so a racing close cannot
@@ -165,7 +174,6 @@ import math
 import os
 from pathlib import Path
 import sys
-import tempfile
 import threading
 from time import monotonic
 import uuid
@@ -1871,20 +1879,45 @@ class NativeSupervisor:
         the temp creation or unlink that would follow.
         """
         fd = os.open(parent, os.O_RDONLY)
-        stack = getattr(cls._pinned_dir_local, "stack", None)
-        if stack is None:
-            stack = []
-            cls._pinned_dir_local.stack = stack
-        # The pin is keyed by the path's lexical
-        # absolute form, never its resolved form: the
-        # lookup in _fsync_dir must find this pin even
-        # when the path has been replaced (a flipped
-        # symlink resolves elsewhere), because syncing
-        # the pinned descriptor is exactly what makes
-        # the replacement irrelevant.
-        entry = {"key": os.path.abspath(str(parent)),
-                 "fd": fd}
-        stack.append(entry)
+        try:
+            stack = getattr(cls._pinned_dir_local, "stack", None)
+            if stack is None:
+                stack = []
+                cls._pinned_dir_local.stack = stack
+            # The pin is keyed by the path's lexical
+            # absolute form, never its resolved form: the
+            # lookup in _fsync_dir must find this pin even
+            # when the path has been replaced (a flipped
+            # symlink resolves elsewhere), because syncing
+            # the pinned descriptor is exactly what makes
+            # the replacement irrelevant.
+            entry = {"key": os.path.abspath(str(parent)),
+                     "fd": fd}
+            stack.append(entry)
+        except BaseException:
+            # An interrupt between the open and the
+            # caller's receipt of the entry must not
+            # leak the pin: a leaked entry would govern
+            # later fsyncs of this path with a stale
+            # descriptor and strand its fd. Remove the
+            # entry if it landed, close the descriptor,
+            # and propagate.
+            try:
+                stack = getattr(
+                    cls._pinned_dir_local, "stack", None)
+                if stack is not None:
+                    for index in range(
+                            len(stack) - 1, -1, -1):
+                        if stack[index].get("fd") == fd:
+                            del stack[index]
+                            break
+            except BaseException:
+                pass
+            try:
+                os.close(fd)
+            except BaseException:
+                pass
+            raise
         return entry
 
     @classmethod
@@ -1928,22 +1961,47 @@ class NativeSupervisor:
         mutation was pinned to even when the path now
         resolves elsewhere.
         """
+        # Sampled with stat, never open: opening the
+        # destination would block on a FIFO planted at
+        # the record name and would follow a symlink to
+        # some other file's identity. The link itself
+        # is what a rename replaces and what an unlink
+        # removes, so its own identity is the landing
+        # evidence.
         try:
-            fd = os.open(name, os.O_RDONLY, dir_fd=dir_fd)
+            stat = os.stat(name, dir_fd=dir_fd,
+                           follow_symlinks=False)
         except FileNotFoundError:
             return None
         except BaseException:
             return "unknown"
+        return (stat.st_dev, stat.st_ino)
+
+    @classmethod
+    def _pin_path_identity_matches(cls, pin, parent):
+        """Whether ``parent`` still names the pinned directory.
+
+        The pinned descriptor's identity (sampled from
+        the descriptor) must be proven and equal the
+        identity of the directory now at the path. A
+        mutation made durable in the pinned directory
+        reports success only while the path replay
+        follows still names that directory: a
+        permanent replacement between the mutation and
+        this check means the durable state and the
+        visible state have diverged, and the step
+        fails closed instead of reporting a durability
+        replay will not follow. Any sampling failure
+        proves nothing and matches nothing.
+        """
+        pinned = cls._dir_identity(pin["fd"], parent)
+        if not cls._identity_proven(pinned):
+            return False
         try:
-            stat = os.fstat(fd)
-            return (stat.st_dev, stat.st_ino)
+            stat = os.stat(parent)
         except BaseException:
-            return "unknown"
-        finally:
-            try:
-                os.close(fd)
-            except BaseException:
-                pass
+            return False
+        return (stat.st_dev, stat.st_ino) == pinned
 
     def _box_sync_proven(self, box, sink):
         """Whether a box's fsync completion counts durable here.
@@ -2914,8 +2972,35 @@ class NativeSupervisor:
         pin = None
         try:
             pin = cls._pin_dir(path.parent)
-            fd, tmp = tempfile.mkstemp(
-                prefix=path.name + ".tmp", dir=path.parent)
+            # The temp file is created inside the pinned
+            # directory by descriptor, and the rename
+            # below is descriptor-relative too: a path
+            # replaced between the pin and the rename
+            # can no longer divert the mutation into the
+            # replacement directory. Landing there would
+            # be detected by the pinned verification,
+            # but detection does not undo the side
+            # effect — a sealed commit or a removed
+            # marker in the replacement could make it
+            # claimable while this write fails closed.
+            fd = None
+            tmp = None
+            for _ in range(100):
+                candidate = path.name + ".tmp" \
+                    + os.urandom(6).hex()
+                try:
+                    fd = os.open(
+                        candidate,
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                        0o600, dir_fd=pin["fd"])
+                    tmp = candidate
+                    break
+                except FileExistsError:
+                    continue
+            if fd is None:
+                raise SupervisorError(
+                    "could not create a temp record in "
+                    f"the pinned directory for {path.name}")
             try:
                 os.write(fd, payload)
                 os.fsync(fd)
@@ -2930,7 +3015,9 @@ class NativeSupervisor:
                 tmp_stat = os.fstat(fd)
                 tmp_identity = (tmp_stat.st_dev, tmp_stat.st_ino)
                 try:
-                    os.replace(tmp, path)
+                    os.replace(tmp, path.name,
+                               src_dir_fd=pin["fd"],
+                               dst_dir_fd=pin["fd"])
                 except BaseException:
                     # A failure around the rename — interrupt
                     # or storage error — is classified by
@@ -2962,17 +3049,48 @@ class NativeSupervisor:
                     # classification, because identity without
                     # content cannot distinguish the rename
                     # landing from an inode-number coincidence.
+                    # Classification samples the pinned
+                    # directory by descriptor, exactly
+                    # like the rename: the destination
+                    # at a replaced path describes some
+                    # other directory's record and proves
+                    # nothing about this rename. The
+                    # read-back opens nonblocking and
+                    # re-verifies identity and regularity
+                    # from the descriptor, so a FIFO or
+                    # symlink swapped into the window
+                    # cannot block or redirect the proof.
                     landed = False
                     try:
-                        dest_stat = os.stat(path)
+                        dest_stat = os.stat(
+                            path.name, dir_fd=pin["fd"],
+                            follow_symlinks=False)
                     except OSError:
                         dest_stat = None
                     if dest_stat is not None and (
                             dest_stat.st_dev, dest_stat.st_ino) \
                             == tmp_identity:
                         try:
-                            with open(path, "rb") as stream:
-                                landed = stream.read() == payload
+                            read_fd = os.open(
+                                path.name,
+                                os.O_RDONLY | os.O_NONBLOCK,
+                                dir_fd=pin["fd"])
+                            try:
+                                read_stat = os.fstat(read_fd)
+                                if (read_stat.st_dev,
+                                        read_stat.st_ino) \
+                                        == tmp_identity:
+                                    chunks = []
+                                    while True:
+                                        chunk = os.read(
+                                            read_fd, 65536)
+                                        if not chunk:
+                                            break
+                                        chunks.append(chunk)
+                                    landed = b"".join(
+                                        chunks) == payload
+                            finally:
+                                os.close(read_fd)
                         except OSError:
                             landed = False
                     if landed:
@@ -2982,7 +3100,9 @@ class NativeSupervisor:
                             cls._grant_avenue_of(payload_dict))
                     else:
                         try:
-                            tmp_stat_after = os.stat(tmp)
+                            tmp_stat_after = os.stat(
+                                tmp, dir_fd=pin["fd"],
+                                follow_symlinks=False)
                             not_landed = (
                                 tmp_stat_after.st_dev,
                                 tmp_stat_after.st_ino) == tmp_identity
@@ -3040,7 +3160,7 @@ class NativeSupervisor:
                 if fd is not None:
                     os.close(fd)
                 try:
-                    os.unlink(tmp)
+                    os.unlink(tmp, dir_fd=pin["fd"])
                 except OSError:
                     pass
             if not getattr(cls._dir_fsync_deferred, "depth", 0):
@@ -3050,6 +3170,28 @@ class NativeSupervisor:
                 # a completed one leaves it true, and the
                 # exception kind never decides durability.
                 cls._fsync_dir(path.parent)
+                # The fsync made the pinned directory
+                # durable; success additionally requires
+                # the path to still name that directory.
+                # A permanent replacement during the
+                # write leaves replay following a
+                # directory this write never touched,
+                # so reporting success would claim a
+                # durability replay does not follow:
+                # record the mutation uncertain and
+                # fail closed, exactly like an
+                # unproven landing.
+                if not cls._pin_path_identity_matches(
+                        pin, path.parent):
+                    cls._record_mutation_classification(
+                        durability_box, mutation_key,
+                        "uncertain")
+                    cls._record_uncertain_mutation(
+                        mutation_key)
+                    raise SupervisorError(
+                        "record directory replaced during "
+                        f"write of {path.name}; durable "
+                        "state not at the record path")
 
         finally:
             if pin is not None:
@@ -3155,7 +3297,14 @@ class NativeSupervisor:
         pin = type(self)._pin_dir(path.parent)
         try:
             try:
-                os.unlink(path)
+                # Descriptor-relative, like the write
+                # rename: a path replaced between the
+                # pin and the unlink cannot divert the
+                # removal into the replacement
+                # directory, where removing a marker
+                # could make it claimable while this
+                # unlink reports not landed.
+                os.unlink(path.name, dir_fd=pin["fd"])
             except FileNotFoundError:
                 pass
             except BaseException as exc:
@@ -3173,15 +3322,19 @@ class NativeSupervisor:
                 # reported storage error keeps the
                 # (False, False) return; an interrupt
                 # re-raises after recording.
+                # Absence is proven inside the pinned
+                # directory, where the unlink acted:
+                # absence at a replaced path describes
+                # some other directory's record.
                 landed_proof = False
-                try:
-                    os.stat(path)
-                except FileNotFoundError:
+                in_dir = type(self)._dest_identity_in_dir(
+                    pin["fd"], path.name)
+                if in_dir is None:
                     landed_proof = True
                     type(self)._record_mutation_classification(
                         durability_box, mutation_key, "landed")
                     type(self)._record_landed_mutation(avenue)
-                except OSError:
+                elif in_dir == "unknown":
                     type(self)._record_uncertain_mutation(
                         mutation_key)
                 else:
@@ -3220,14 +3373,41 @@ class NativeSupervisor:
                     type(self)._record_mutation_classification(
                         durability_box, mutation_key, "not_landed")
                 return False, False
+            # The landing is recorded before the fsync:
+            # the fsync's own denial recording (see
+            # _record_denial_fsync_completion) covers
+            # denial mutations landed in the box, and
+            # the absence just proven inside the pinned
+            # directory is that landing.
             type(self)._record_mutation_classification(
                 durability_box, mutation_key, "landed")
             type(self)._record_landed_mutation(avenue)
             pin_identity = type(self)._dir_identity(
                 pin["fd"], path.parent)
+            fsync_failed = False
             try:
                 self._fsync_dir(path.parent)
             except SupervisorError:
+                fsync_failed = True
+            # Landed and durable describe the directory
+            # replay follows. The unlink landed in the
+            # pinned directory and its fsync synced that
+            # descriptor, but a path replaced during
+            # the unlink means the visible state is
+            # some other directory's: the landing is
+            # uncertain for replay and neither landed
+            # nor durable may be reported. The
+            # uncertain recording revokes grant proofs
+            # the avenue landing above may have built;
+            # identity-gated folds (_box_sync_proven)
+            # already refuse the fsync's durability
+            # while the path names another directory.
+            if not type(self)._pin_path_identity_matches(
+                    pin, path.parent):
+                type(self)._record_uncertain_mutation(
+                    mutation_key)
+                return False, False
+            if fsync_failed:
                 # A reported fsync failure leaves durability
                 # unproven — unless the box shows the fsync
                 # itself completed for the pinned directory
@@ -5187,7 +5367,12 @@ class NativeSupervisor:
                 pin = type(self)._pin_dir(
                     self._state_path.parent)
                 try:
-                    os.unlink(self._quarantine_marker_path)
+                    # Descriptor-relative: the removal
+                    # cannot land in a replacement
+                    # directory (see _unlink_record).
+                    os.unlink(
+                        self._quarantine_marker_path.name,
+                        dir_fd=pin["fd"])
                     in_dir = type(self) \
                         ._dest_identity_in_dir(
                             pin["fd"],
@@ -5239,8 +5424,16 @@ class NativeSupervisor:
                             pass
                 except BaseException:
                     try:
-                        identity = type(self)._dest_identity(
-                            self._quarantine_marker_path)
+                        # Re-derive inside the pinned
+                        # directory: absence at a replaced
+                        # path is some other directory's
+                        # marker state and never completes
+                        # this avenue.
+                        identity = type(self) \
+                            ._dest_identity_in_dir(
+                                pin["fd"],
+                                self._quarantine_marker_path
+                                .name)
                         if identity is None:
                             type(self)._record_landed_mutation(
                                 "marker_absent")
@@ -6366,7 +6559,15 @@ class NativeSupervisor:
                     self._state_path.parent)
                 try:
                     try:
-                        os.unlink(self._quarantine_marker_path)
+                        # Descriptor-relative (see
+                        # _unlink_record): the removal
+                        # lands in the pinned directory
+                        # even when the path is replaced
+                        # before it runs.
+                        os.unlink(
+                            self._quarantine_marker_path
+                            .name,
+                            dir_fd=pin["fd"])
                     except FileNotFoundError:
                         pass
                     self._fsync_dir(self._state_path.parent)

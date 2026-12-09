@@ -349,11 +349,17 @@ Transitions to quarantine:
   files is never a path back to idle.
 - **Persistence failure.** Every state transition is fsynced (file
   and directory). Each mutation pins the record directory with an
-  open descriptor before it lands, verifies its landing inside that
-  pinned directory, and fsyncs the pinned descriptor, so a
-  directory replaced between the mutation and its fsync can never
-  make the fsync persist a different directory while the step
-  reports durable; durability proofs likewise count only when the
+  open descriptor before it lands, acts through that descriptor
+  (temp creation, rename, and unlink are descriptor-relative, so a
+  replaced path cannot divert the mutation into the replacement
+  directory), verifies its landing inside the pinned directory,
+  and fsyncs the pinned descriptor, so a directory replaced
+  between the mutation and its fsync can never make the fsync
+  persist a different directory while the step reports durable.
+  A step also reports success only while the record path still
+  names the pinned directory: a permanent replacement fails the
+  step closed instead of claiming a durability replay does not
+  follow. Durability proofs likewise count only when the
   fsync's directory identity, the decision's pinned identity, and
   the inspected directory's identity all agree. A failed fsync is
   never treated as durable: the
