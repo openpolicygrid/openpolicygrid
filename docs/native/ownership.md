@@ -393,11 +393,53 @@ Transitions to quarantine:
   the seal's rename box is shared into the decision before the
   seal write runs, so a sync that completed before an
   interrupt preempted the classification still proves the
-  durable seal. Re-assertion that exhausts its rounds with
+  durable seal. Completion binding is per mutation, not
+  per box entry: an unlink counts durable only when a
+  completion recorded for its pinned directory reaches
+  the unlink's own landing sequence — a sync that
+  completed after the unlink started but before it
+  landed persisted the pre-unlink state and proves
+  nothing — and an identity sampling failure swallowed
+  as unknown leaves durability unproven rather than
+  zeroing the comparison into a pass. A landing whose
+  directory-identity recheck fails is downgraded in
+  shared state to uncertain, the one case where
+  uncertainty overrides a recorded landing: the landing
+  is a fact about the pinned directory only, so no later
+  sync of a replacement directory may count it as
+  denial made durable there, and covered-denial and
+  sync proofs count a landing only in the directory it
+  landed in. Confirmation reads are descriptor-relative
+  under the pin that governs their confirming sync —
+  seal recovery, trio re-assertion, and sealed-commit
+  re-assertion all pin before they read and read
+  through the pinned descriptor, and a load whose path
+  no longer names the pinned directory fails closed as
+  replaced — so verification evidence and sync evidence
+  can never describe two different directories. Seal
+  classification before rollback retries bounded rounds
+  of rename-box proof and pinned confirmation, so a
+  transient stat error or interrupt converted to
+  unknown cannot hide a durable seal behind rollback;
+  while classification stays inconclusive after the
+  retries, rollback preserves the commit record (the
+  marker, state, and init denial avenues still run) and
+  the decision reclassifies before deciding.
+  Re-assertion that exhausts its rounds with
   readable denial still standing visibly (the marker removal
   kept failing) never records a commit: success requires a
   claimable record, so the reset fails closed with the
-  divergence recorded for a decision retry. Record payloads
+  divergence recorded for a decision retry. Exhaustion
+  with every trio read failing is likewise unresolved,
+  never a clean failure, unless identity-bound landing
+  proof is complete and the marker is proven absent in
+  the stamped directory; and the sealed-commit
+  exhaustion shortcut commits only when the trio is
+  verified — by pinned reads, or by complete landing
+  proof with the commit record proven present — so a
+  rollback commit unlink that re-assertion could not
+  repair never records a commit over a missing commit
+  record. Record payloads
   are written whole or not at all (a short write is completed
   or raised, never fsynced and renamed as a truncated record,
   and the lock sentinel is written the same way so a short

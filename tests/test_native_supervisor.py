@@ -1635,7 +1635,8 @@ class NativeSupervisorTest(unittest.TestCase):
             if self._arg_is(path, self.commit_record_path) and not fired["count"]:
                 fired["count"] += 1
                 raise OSError("injected EIO")
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         real_write = NativeSupervisor._write_json_atomic
 
@@ -1678,7 +1679,8 @@ class NativeSupervisorTest(unittest.TestCase):
             if self._arg_is(path, self.state_path) and not fired["count"]:
                 fired["count"] += 1
                 raise OSError("injected EIO")
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         with mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(flaky_read_text)):
             with self.assertRaises(SupervisorError):
@@ -1865,7 +1867,8 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(arm_after_unlink_fsync)), \
@@ -2002,7 +2005,8 @@ class NativeSupervisorTest(unittest.TestCase):
                             and not fired["count"]:
                         fired["count"] += 1
                         raise KeyboardInterrupt
-                    return real_read_text(path)
+                    return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
                 def maybe_frozen_write(path, payload):
                     if frozen and fsyncs["count"] >= 7:
@@ -2107,7 +2111,8 @@ class NativeSupervisorTest(unittest.TestCase):
             if fsyncs["count"] >= 7 \
                     and self._arg_is(path, self.commit_record_path):
                 raise OSError("transient EIO (injected)")
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         def frozen_write(path, payload):
             if fsyncs["count"] >= 7:
@@ -2175,7 +2180,8 @@ class NativeSupervisorTest(unittest.TestCase):
             if fired["count"] and str(path) in (
                     self.state_path, self.commit_record_path):
                 raise OSError("transient EIO (injected)")
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         def frozen_write(path, payload):
             if fired["count"]:
@@ -2227,7 +2233,8 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         with mock.patch.object(_HostLock, "release", release_then_arm), \
                 mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(interrupt_status_read)):
@@ -2279,7 +2286,8 @@ class NativeSupervisorTest(unittest.TestCase):
                             and not fired["count"]:
                         fired["count"] += 1
                         raise KeyboardInterrupt
-                    return real_read_text(path)
+                    return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
                 with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                        staticmethod(tracking_fsync)), \
@@ -2426,7 +2434,8 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(fault_sync)), \
@@ -2641,7 +2650,8 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(fault_sync)), \
@@ -2693,7 +2703,8 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         def interrupt_at_restore_return(frame, event, arg):
             if frame.f_code is NativeSupervisor \
@@ -2978,7 +2989,8 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not interrupt_verification_read.fired:
                 interrupt_verification_read.fired = True
                 raise KeyboardInterrupt
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
         interrupt_verification_read.fired = False
 
         with mock.patch("os.fsync", injected_fsync), \
@@ -3042,7 +3054,8 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not interrupt_verification_read.fired:
                 interrupt_verification_read.fired = True
                 raise KeyboardInterrupt
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
         interrupt_verification_read.fired = False
 
         with mock.patch("os.fsync", injected_fsync), \
@@ -3104,7 +3117,8 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not interrupt_verification_read.fired:
                 interrupt_verification_read.fired = True
                 raise KeyboardInterrupt
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
         interrupt_verification_read.fired = False
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
@@ -3164,7 +3178,8 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not eio_verification_read.fired:
                 eio_verification_read.fired = True
                 raise KeyboardInterrupt
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
         eio_verification_read.fired = False
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
@@ -3486,7 +3501,8 @@ class NativeSupervisorTest(unittest.TestCase):
                 if ctl["reject_mutations_on_restore"]:
                     ctl["mutations_rejected"] = True
                 raise KeyboardInterrupt
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         def scripted_write_json_atomic(cls, path, payload):
             if ctl["mutations_rejected"]:
@@ -4200,7 +4216,8 @@ class NativeSupervisorTest(unittest.TestCase):
         def commit_eio(path, *args, **kwargs):
             if self._arg_is(path, self.commit_record_path):
                 raise OSError(errno.EIO, "commit read EIO (injected)")
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         def marker_unlink_eio(path, *args, **kwargs):
             if self._arg_is(path, self.quarantine_marker_path):
@@ -4317,7 +4334,8 @@ class NativeSupervisorTest(unittest.TestCase):
         def record_read_eio(path, *args, **kwargs):
             if self._arg_in(path, record_paths):
                 raise OSError(errno.EIO, "record read EIO (injected)")
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         sink_local = NativeSupervisor._ambiguity_sink_local
         sink_local.box = outcome
@@ -4492,7 +4510,8 @@ class NativeSupervisorTest(unittest.TestCase):
                              self.init_marker_path,
                              self.quarantine_marker_path}:
                 raise OSError(errno.EIO, "record read EIO (injected)")
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         for target_line in target_lines:
             with self.subTest(line=target_line):
@@ -4624,7 +4643,8 @@ class NativeSupervisorTest(unittest.TestCase):
         def record_read_eio(path, *args, **kwargs):
             if self._arg_in(path, record_paths):
                 raise OSError(errno.EIO, "record read EIO (injected)")
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         sink_local = NativeSupervisor._ambiguity_sink_local
         sink_local.box = None
@@ -4721,7 +4741,8 @@ class NativeSupervisorTest(unittest.TestCase):
                              self.init_marker_path,
                              self.quarantine_marker_path}:
                 raise OSError(errno.EIO, "record read EIO (injected)")
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         sink_local = NativeSupervisor._ambiguity_sink_local
         side_local = NativeSupervisor._mutation_side_local
@@ -4805,7 +4826,12 @@ class NativeSupervisorTest(unittest.TestCase):
                         finally:
                             sys.settrace(None)
                         self.assertTrue(fired)
-                        self.assertEqual(trio, "clean_failure")
+                        # Sol r35 B1: the trio was never
+                        # verified visible and its avenue
+                        # proof is incomplete, so reads-fail
+                        # exhaustion is unresolved, not a
+                        # clean failure.
+                        self.assertEqual(trio, "unresolved")
                         self.assertTrue(
                             outcome["grant_mutation_uncertain"])
                         self.assertFalse(
@@ -4856,8 +4882,8 @@ class NativeSupervisorTest(unittest.TestCase):
         candidates = [
             start + index for index, line in enumerate(source_lines)
             if '_record_mutation_classification(' in line
-            and '"landed")' in "".join(
-                source_lines[index:index + 3])]
+            and '"landed"' in "".join(
+                source_lines[index:index + 4])]
         self.assertTrue(candidates)
         return candidates[-1]
 
@@ -4981,8 +5007,8 @@ class NativeSupervisorTest(unittest.TestCase):
         candidates = [
             start + index for index, line in enumerate(source_lines)
             if '_record_mutation_classification(' in line
-            and '"landed")' in "".join(
-                source_lines[index:index + 3])]
+            and '"landed"' in "".join(
+                source_lines[index:index + 4])]
         self.assertTrue(candidates)
         target_line = candidates[-1]
         real_unlink = os.unlink
@@ -5076,8 +5102,8 @@ class NativeSupervisorTest(unittest.TestCase):
                 start + index
                 for index, line in enumerate(source_lines)
                 if '_record_mutation_classification(' in line
-                and '"landed")' in "".join(
-                    source_lines[index:index + 3])]
+                and '"landed"' in "".join(
+                    source_lines[index:index + 4])]
             self.assertTrue(candidates)
             return candidates[-1]
 
@@ -5574,7 +5600,8 @@ class NativeSupervisorTest(unittest.TestCase):
                              self.init_marker_path,
                              self.quarantine_marker_path}:
                 raise OSError(errno.EIO, "record read EIO (injected)")
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         sink_local = NativeSupervisor._ambiguity_sink_local
         sink_local.box = outcome
@@ -6199,7 +6226,8 @@ class NativeSupervisorTest(unittest.TestCase):
                             and not fired["verification"]:
                         fired["verification"] = True
                         raise KeyboardInterrupt
-                    return real_read_text(path)
+                    return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
                 def denial_write_rejected(path, payload):
                     side = getattr(
@@ -6477,7 +6505,14 @@ class NativeSupervisorTest(unittest.TestCase):
                                     self.state_path)).st_ino),
                             "mutations": {
                                 ("write", "quarantine",
-                                 attempt): "landed"}}})
+                                 attempt): "landed"},
+                            "mutation_dirs": {
+                                ("write", "quarantine",
+                                 attempt): (
+                                    os.stat(os.path.dirname(
+                                        self.state_path)).st_dev,
+                                    os.stat(os.path.dirname(
+                                        self.state_path)).st_ino)}}})
 
                 def tracking_fsync(parent):
                     result = real_fsync_dir(parent)
@@ -6694,7 +6729,13 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.state_path)).st_ino),
                 "mutations": {
                     ("write", "quarantine", attempt):
-                        "landed"}},
+                        "landed"},
+                "mutation_dirs": {
+                    ("write", "quarantine", attempt): (
+                        os.stat(os.path.dirname(
+                            self.state_path)).st_dev,
+                        os.stat(os.path.dirname(
+                            self.state_path)).st_ino)}},
             "grant_avenues": {"init", "state", "commit",
                               "marker_absent"},
             "grant_overwrite_landed": True,
@@ -6968,7 +7009,8 @@ class NativeSupervisorTest(unittest.TestCase):
             box_local.box = landed_box
             NativeSupervisor._record_mutation_classification(
                 landed_box, ("write", "quarantine", attempt),
-                "landed")
+                "landed",
+                dir_identity=record_dir_identity)
             NativeSupervisor._fsync_dir(
                 os.path.dirname(self.state_path))
             self.assertTrue(
@@ -7090,7 +7132,8 @@ class NativeSupervisorTest(unittest.TestCase):
             box_local.box = denial_box
             NativeSupervisor._record_mutation_classification(
                 denial_box, ("write", "quarantine", attempt),
-                "landed")
+                "landed",
+                dir_identity=record_dir_identity)
             NativeSupervisor._fsync_dir(other_dir)
             self.assertFalse(
                 NativeSupervisor._denial_fsync_proven(
@@ -7218,7 +7261,8 @@ class NativeSupervisorTest(unittest.TestCase):
             side_local.side = "denial"
             NativeSupervisor._record_mutation_classification(
                 box, ("write", "quarantine", attempt),
-                "landed")
+                "landed",
+                dir_identity=record_dir_identity)
             NativeSupervisor._fsync_dir(other_dir)
             self.assertTrue(box["durable"])
             self.assertFalse(
@@ -8297,7 +8341,8 @@ class NativeSupervisorTest(unittest.TestCase):
         def eio_state_reads(path, *args, **kwargs):
             if self._arg_is(path, self.state_path):
                 raise OSError("transient EIO (injected)")
-            return real_read_text(path)
+            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
         with mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(eio_state_reads)):
             with self.assertRaises(QuarantinedError):
@@ -8411,7 +8456,8 @@ class NativeSupervisorTest(unittest.TestCase):
                                     and fsyncs["count"] >= 7 \
                                     and self._arg_is(path, commit_path):
                                 raise OSError("transient EIO (injected)")
-                            return real_read_text(path)
+                            return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
                         def fault_replace(src, dst, *args, **kwargs):
                             if self._arg_is(dst, commit_path):
@@ -8509,7 +8555,8 @@ class NativeSupervisorTest(unittest.TestCase):
                     if commit_replaces["count"] >= 2 \
                             and self._arg_is(path, self.commit_record_path):
                         raise OSError("transient EIO (injected)")
-                    return real_read_text(path)
+                    return real_read_text(
+                path, dir_fd=kwargs.get("dir_fd"))
 
                 def interrupt_seal_replace(src, dst, *args, **kwargs):
                     if self._arg_is(dst, self.commit_record_path):
@@ -9587,8 +9634,8 @@ class NativeSupervisorTest(unittest.TestCase):
         real_load = NativeSupervisor._load_state
         flipped = []
 
-        def flipping_load(instance):
-            result = real_load(instance)
+        def flipping_load(instance, dir_fd=None):
+            result = real_load(instance, dir_fd=dir_fd)
             if not flipped:
                 flipped.append(True)
                 self._flip_to(link, dir_b)
@@ -9610,11 +9657,11 @@ class NativeSupervisorTest(unittest.TestCase):
         real_read_state = NativeSupervisor._read_state_record
         flipped = []
 
-        def flipping_read_state(instance):
+        def flipping_read_state(instance, dir_fd=None):
             if not flipped:
                 flipped.append(True)
                 self._flip_to(link, dir_b)
-            return real_read_state(instance)
+            return real_read_state(instance, dir_fd=dir_fd)
 
         with mock.patch.object(
                 NativeSupervisor, "_read_state_record",
@@ -9873,47 +9920,478 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertFalse(landed)
         self.assertFalse(durable)
 
-    def test_seal_recovery_syncs_confirmed_directory_only(self):
-        # Sol r34 A3: the seal lands in A, its sync
-        # fails, recovery confirms the seal in A, then
-        # the path flips to B before the confirming
-        # sync. Syncing B must not report the seal
-        # durable: B never held it.
-        dir_a, dir_b, link = self._flip_dirs()
-        self.clean_run(self._flip_supervisor(dir_a))
-        supervisor = self._flip_supervisor(link)
-        generation = supervisor._generation
-        attempt = supervisor._attempt
-        seal_box = {}
-        fail_dirs = [True]
+    def test_unlink_completion_binds_own_landing_sequence(self):
+        # Sol r35 A1: a callback sync completing after
+        # the unlink started but before it landed
+        # persisted the pre-unlink state; when the
+        # unlink's own fsyncs then fail, the unlink
+        # must not report durable on that completion.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        box = {"landed": False, "durable": False}
+        NativeSupervisor._durability_box_local.box = box
+        syncs_allowed = {"value": True}
         real_fsync = os.fsync
-        import stat as stat_module
+        real_unlink = os.unlink
+        record_dir_identity = self._identity_of(self.tmp.name)
 
-        def fsync(fd):
-            if fail_dirs[0] and stat_module.S_ISDIR(
-                    os.fstat(fd).st_mode):
-                raise OSError(5, "dir fsync EIO (injected)")
+        def gated_fsync(fd):
+            import stat as stat_module
+            if stat_module.S_ISDIR(os.fstat(fd).st_mode) \
+                    and not syncs_allowed["value"]:
+                raise OSError("dir fsync EIO (injected)")
             return real_fsync(fd)
 
-        def confirming_seal(instance, gen, att, box=None):
-            tmp = link + ".flip"
-            os.symlink(dir_b, tmp)
-            os.replace(tmp, link)
-            fail_dirs[0] = False
-            if box is not None:
-                box["state"] = "landed"
-            return "landed"
+        def callback_unlink(path, *args, **kwargs):
+            # An earlier mutation lands and its sync
+            # completes inside the unlink call, before
+            # the unlink itself lands.
+            try:
+                NativeSupervisor \
+                    ._record_mutation_classification(
+                        box, ("write", "state.json", None),
+                        "landed",
+                        dir_identity=record_dir_identity)
+            except TypeError:
+                NativeSupervisor \
+                    ._record_mutation_classification(
+                        box, ("write", "state.json", None),
+                        "landed")
+            NativeSupervisor._fsync_dir(self.tmp.name)
+            syncs_allowed["value"] = False
+            return real_unlink(path, *args, **kwargs)
 
-        with mock.patch.object(os, "fsync", fsync), \
-                mock.patch.object(
-                    NativeSupervisor, "_confirm_seal",
-                    confirming_seal):
+        try:
+            supervisor._write_quarantine_marker("quarantine")
+            self.assertTrue(box["durable"])
+            with mock.patch.object(os, "fsync", gated_fsync), \
+                    mock.patch.object(os, "unlink",
+                                      callback_unlink):
+                landed, durable = supervisor._unlink_record(
+                    supervisor._commit_record_path)
+        finally:
+            NativeSupervisor._durability_box_local.box = None
+        self.assertTrue(landed)
+        self.assertFalse(durable)
+
+    def test_unlink_unknown_identity_never_durable(self):
+        # Sol r35 A1: an interrupt during the identity
+        # fstat is swallowed as an unknown identity;
+        # that unknown must leave durability unproven,
+        # never zero the comparison into a pass.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        box = {"landed": False, "durable": False}
+        NativeSupervisor._durability_box_local.box = box
+        real_fstat = os.fstat
+        real_fsync = os.fsync
+        fstat_fault = {"armed": False, "fired": False}
+
+        def faulting_fstat(fd):
+            import stat as stat_module
+            result = real_fstat(fd)
+            if fstat_fault["armed"] \
+                    and not fstat_fault["fired"] \
+                    and stat_module.S_ISDIR(result.st_mode):
+                fstat_fault["fired"] = True
+                raise KeyboardInterrupt
+            return result
+
+        def gated_fsync(fd):
+            import stat as stat_module
+            if fstat_fault["armed"] \
+                    and stat_module.S_ISDIR(
+                        real_fstat(fd).st_mode):
+                raise OSError("dir fsync EIO (injected)")
+            return real_fsync(fd)
+
+        try:
+            supervisor._write_quarantine_marker("quarantine")
+            self.assertTrue(box["durable"])
+            fstat_fault["armed"] = True
+            with mock.patch.object(os, "fstat",
+                                   faulting_fstat), \
+                    mock.patch.object(os, "fsync",
+                                      gated_fsync):
+                landed, durable = supervisor._unlink_record(
+                    supervisor._commit_record_path)
+        finally:
+            NativeSupervisor._durability_box_local.box = None
+        self.assertTrue(fstat_fault["fired"])
+        self.assertTrue(landed)
+        self.assertFalse(durable)
+
+    def test_identity_mismatch_downgrades_shared_landing(self):
+        # Sol r35 A2: an unlink whose identity recheck
+        # fails returns (False, False), and the shared
+        # per-mutation record must stop counting the
+        # landing — a later sync of the replacement
+        # directory must not count it as denial made
+        # durable there.
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        supervisor._write_quarantine_marker("quarantine")
+        self._copy_records(dir_a, dir_b)
+        box = {"landed": False, "durable": False}
+        NativeSupervisor._durability_box_local.box = box
+        real_unlink = os.unlink
+
+        def flipping_unlink(path, *args, **kwargs):
+            result = real_unlink(path, *args, **kwargs)
+            self._flip_to(link, dir_b)
+            return result
+
+        try:
+            with mock.patch.object(os, "unlink",
+                                   flipping_unlink):
+                landed, durable = supervisor._unlink_record(
+                    supervisor._quarantine_marker_path)
+        finally:
+            NativeSupervisor._durability_box_local.box = None
+        self.assertFalse(landed)
+        self.assertFalse(durable)
+        classifications = {
+            state for (_op, name, _attempt), state
+            in box.get("mutations", {}).items()
+            if "quarantine" in name}
+        self.assertEqual(classifications, {"uncertain"})
+        # A completing sync of directory B records no
+        # covered denial from the downgraded landing.
+        box["fsync_dir_identity"] = self._identity_of(dir_b)
+        box["durable"] = True
+        sink = {"record_dir_identity":
+                self._identity_of(dir_b)}
+        NativeSupervisor._record_denial_fsync_completion(
+            sink, box)
+        self.assertFalse(sink.get("denial_fsync_completed"))
+        self.assertFalse(
+            NativeSupervisor._box_covered_denial(box))
+
+    def test_seal_recovery_rejects_foreign_landing_evidence(self):
+        # Sol r35 A3: the seal lands in A, its fsync
+        # fails, and the path flips to B before the
+        # recovery pin. Confirmation in B finds no
+        # seal; the rename box's landed evidence from
+        # A must not join a sync of B into a durable
+        # seal B never held.
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        self.clean_run(supervisor)
+        supervisor._write_quarantine_marker("quarantine")
+        supervisor._load_state()
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        self._copy_records(dir_a, dir_b)
+        os.unlink(os.path.join(
+            dir_b, "state.json.commit.json"))
+        real_fsync = os.fsync
+        dir_syncs = {"count": 0}
+
+        def faulting_fsync(fd):
+            import stat as stat_module
+            if stat_module.S_ISDIR(os.fstat(fd).st_mode):
+                dir_syncs["count"] += 1
+                if dir_syncs["count"] == 1:
+                    self._flip_to(link, dir_b)
+                    raise OSError("seal fsync EIO (injected)")
+            return real_fsync(fd)
+
+        seal_box = {}
+        with mock.patch.object(os, "fsync", faulting_fsync):
             state, durable, _error = \
                 supervisor._seal_commit_record(
                     generation, attempt, seal_box)
-        self.assertEqual(state, "landed")
         self.assertFalse(durable)
-        self.assertFalse(seal_box["durable"])
+        self.assertNotEqual(state, "landed")
+
+    def test_trio_confirmation_syncs_inspected_directory(self):
+        # Sol r35 A4: the trio verification inspects A
+        # (the path temporarily names A) while the
+        # decision governs B, whose marker cannot be
+        # unlinked. Syncing B must never report grant
+        # durable from A's verification while B's
+        # marker still denies.
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        attempt = "a" * 32
+        generation = 1
+        supervisor._write_init_marker(
+            generation, attempt=attempt)
+        supervisor._write_state_record(
+            "idle", "", generation=generation,
+            attempt=attempt)
+        supervisor._write_commit_record(
+            generation, attempt=attempt, sealed=True)
+        self._flip_to(link, dir_b)
+        supervisor._write_quarantine_marker("quarantine")
+        identity_b = self._identity_of(dir_b)
+        outcome = {
+            "state": "landed", "generation": generation,
+            "attempt": attempt, "denial_landed": True,
+            "denial_unknown": False,
+            "denial_unknown_dirs": set(),
+            "denial_fsync_completed": False,
+            "denial_classification_pending": False,
+            "denial_durable": False,
+            "grant_avenues": set(),
+            "grant_overwrite_landed": False,
+            "grant_overwrite_verified": False,
+            "committed": False,
+            "record_dir_identity": identity_b}
+        real_load = NativeSupervisor._load_state
+        real_unlink = os.unlink
+
+        def flipping_load(self_, *args, **kwargs):
+            self._flip_to(link, dir_a)
+            try:
+                try:
+                    return real_load(self_, *args, **kwargs)
+                except TypeError:
+                    return real_load(self_)
+            finally:
+                self._flip_to(link, dir_b)
+
+        def blocked_marker_unlink(path, *args, **kwargs):
+            if "quarantine.json" in str(path):
+                raise PermissionError(
+                    "marker unlink blocked (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(NativeSupervisor,
+                                   "_load_state",
+                                   flipping_load), \
+                    mock.patch.object(os, "unlink",
+                                      blocked_marker_unlink):
+                trio = supervisor._reassert_trio_durably(
+                    generation, attempt, "idle", outcome)
+        finally:
+            sink_local.box = None
+        self.assertNotEqual(trio, "durable")
+        self.assertTrue(os.path.exists(os.path.join(
+            dir_b, "state.json.quarantine.json")))
+
+    def test_trio_reads_fail_exhaustion_never_commits(self):
+        # Sol r35 B1: when every trio read fails and
+        # the avenues stay incomplete (the marker
+        # unlink cannot land), exhaustion is
+        # unresolved — never a clean failure the
+        # fallback may commit over a denying marker.
+        supervisor = self.supervisor()
+        self._quarantine(supervisor)
+        supervisor._load_state()
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        outcome = {
+            "state": "landed", "generation": generation,
+            "attempt": attempt, "denial_landed": True,
+            "denial_unknown": False,
+            "denial_unknown_dirs": set(),
+            "denial_fsync_completed": False,
+            "denial_classification_pending": False,
+            "denial_durable": False,
+            "grant_avenues": set(),
+            "grant_overwrite_landed": False,
+            "grant_overwrite_verified": False,
+            "committed": False}
+        real_read = NativeSupervisor._read_record_text
+        real_unlink = os.unlink
+
+        def failing_read(path, *args, **kwargs):
+            raise OSError("record read EIO (injected)")
+
+        def blocked_marker_unlink(path, *args, **kwargs):
+            if "quarantine.json" in str(path):
+                raise PermissionError(
+                    "marker unlink blocked (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    NativeSupervisor, "_read_record_text",
+                    staticmethod(failing_read)), \
+                    mock.patch.object(os, "unlink",
+                                      blocked_marker_unlink):
+                trio = supervisor._reassert_trio_durably(
+                    generation, attempt, "idle", outcome)
+        finally:
+            sink_local.box = None
+        self.assertEqual(trio, "unresolved")
+        self.assertTrue(os.path.exists(
+            self.quarantine_marker_path))
+
+    def test_transient_seal_classification_retries(self):
+        # Sol r35 B2: the seal fsync completes, then a
+        # transient stat error fails the write's
+        # post-fsync recheck and an interrupt preempts
+        # the recovery pin, leaving the seal
+        # unclassified with commit reads failing. The
+        # pre-rollback proof check must retry
+        # classification before rollback hides the
+        # durable seal: raising here would raise over
+        # the trio replay grants.
+        seed = self.supervisor()
+        self.clean_run(seed)
+        with open(self.init_marker_path, "w") as handle:
+            handle.write("{corrupt")
+        restarted = self.supervisor()
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_read = NativeSupervisor._read_record_text
+        real_stat = os.stat
+        real_open = os.open
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path,
+                        self.state_path]
+        durable = {"snapshot": self._durable_snapshot(
+            record_paths)}
+        fsyncs = {"count": 0}
+        faults = {"commit_reads": 0, "stat_fired": 0,
+                  "open_fired": False}
+
+        def tracking_fsync(parent):
+            fsyncs["count"] += 1
+            if fsyncs["count"] >= 8:
+                raise SupervisorError(
+                    "directory fsync failed (injected)")
+            result = real_fsync_dir(parent)
+            durable["snapshot"] = self._durable_snapshot(
+                record_paths)
+            return result
+
+        def fault_read(path, *args, **kwargs):
+            if fsyncs["count"] >= 7 \
+                    and self._arg_is(
+                        path, self.commit_record_path) \
+                    and faults["commit_reads"] < 3:
+                faults["commit_reads"] += 1
+                raise OSError("transient EIO (injected)")
+            try:
+                return real_read(
+                    path, dir_fd=kwargs.get("dir_fd"))
+            except TypeError:
+                return real_read(path)
+
+        def fault_stat(path, *args, **kwargs):
+            # Two transient stat errors: the write's
+            # post-fsync recheck and the pre-rollback
+            # proof check's identity sampling.
+            if fsyncs["count"] >= 7 \
+                    and faults["stat_fired"] < 2 \
+                    and str(path) == self.tmp.name \
+                    and "dir_fd" not in kwargs:
+                faults["stat_fired"] += 1
+                raise OSError("transient stat EIO (injected)")
+            return real_stat(path, *args, **kwargs)
+
+        def fault_open(path, *args, **kwargs):
+            if fsyncs["count"] == 7 \
+                    and not faults["open_fired"] \
+                    and str(path) == self.tmp.name:
+                faults["open_fired"] = True
+                raise KeyboardInterrupt
+            return real_open(path, *args, **kwargs)
+
+        reset_succeeded = False
+        with mock.patch.object(
+                NativeSupervisor, "_fsync_dir",
+                staticmethod(tracking_fsync)), \
+                mock.patch.object(
+                    NativeSupervisor, "_read_record_text",
+                    staticmethod(fault_read)), \
+                mock.patch.object(os, "stat", fault_stat), \
+                mock.patch.object(os, "open", fault_open):
+            try:
+                restarted.operator_reset(
+                    "init marker corrupt; reinspected")
+                reset_succeeded = True
+            except BaseException:
+                pass
+        self.assertEqual(faults["stat_fired"], 2)
+        self.assertTrue(faults["open_fired"])
+        self.assertTrue(reset_succeeded)
+        self.assertTrue(self._replay_grants(
+            durable["snapshot"], record_paths))
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "idle")
+
+    def test_reassertion_shortcut_requires_commit_record(self):
+        # Sol r35 B3: the rollback commit unlink lands
+        # and re-assertion cannot recreate the commit
+        # record; the exhaustion shortcut must not
+        # commit on an absent marker and a landed seal
+        # while the commit record is missing.
+        seed = self.supervisor()
+        self.clean_run(seed)
+        with open(self.init_marker_path, "w") as handle:
+            handle.write("{corrupt")
+        restarted = self.supervisor()
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_read = NativeSupervisor._read_record_text
+        real_write = NativeSupervisor._write_json_atomic
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path,
+                        self.state_path]
+        durable = {"snapshot": self._durable_snapshot(
+            record_paths)}
+        fsyncs = {"count": 0}
+
+        def tracking_fsync(parent):
+            fsyncs["count"] += 1
+            if fsyncs["count"] >= 8:
+                raise SupervisorError(
+                    "directory fsync failed (injected)")
+            result = real_fsync_dir(parent)
+            durable["snapshot"] = self._durable_snapshot(
+                record_paths)
+            return result
+
+        def fault_read(path, *args, **kwargs):
+            if fsyncs["count"] >= 7 \
+                    and self._arg_is(
+                        path, self.commit_record_path):
+                raise OSError("transient EIO (injected)")
+            try:
+                return real_read(
+                    path, dir_fd=kwargs.get("dir_fd"))
+            except TypeError:
+                return real_read(path)
+
+        def fault_write(path, payload):
+            if fsyncs["count"] >= 7 \
+                    and self._arg_is(
+                        path, self.commit_record_path):
+                raise SupervisorError(
+                    "commit write failed (injected)")
+            return real_write(path, payload)
+
+        reset_succeeded = False
+        with mock.patch.object(
+                NativeSupervisor, "_fsync_dir",
+                staticmethod(tracking_fsync)), \
+                mock.patch.object(
+                    NativeSupervisor, "_read_record_text",
+                    staticmethod(fault_read)), \
+                mock.patch.object(
+                    NativeSupervisor, "_write_json_atomic",
+                    staticmethod(fault_write)):
+            try:
+                restarted.operator_reset(
+                    "init marker corrupt; reinspected")
+                reset_succeeded = True
+            except BaseException:
+                pass
+        self.assertFalse(reset_succeeded)
+        self.assertFalse(os.path.exists(
+            self.commit_record_path))
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"],
+                         "quarantined")
 
     def test_trio_exhaustion_with_marker_visible_never_commits(self):
         # Sol r34 B1: re-assertion rounds exhaust with
@@ -9964,6 +10442,49 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertFalse(outcome["committed"])
         fresh = self.supervisor()
         self.assertEqual(fresh.status()["state"], "quarantined")
+
+    def test_seal_recovery_syncs_confirmed_directory_only(self):
+        # Sol r34 A3: the seal lands in A, its sync
+        # fails, recovery confirms the seal in A, then
+        # the path flips to B before the confirming
+        # sync. Syncing B must not report the seal
+        # durable: B never held it.
+        dir_a, dir_b, link = self._flip_dirs()
+        self.clean_run(self._flip_supervisor(dir_a))
+        supervisor = self._flip_supervisor(link)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        seal_box = {}
+        fail_dirs = [True]
+        real_fsync = os.fsync
+        import stat as stat_module
+
+        def fsync(fd):
+            if fail_dirs[0] and stat_module.S_ISDIR(
+                    os.fstat(fd).st_mode):
+                raise OSError(5, "dir fsync EIO (injected)")
+            return real_fsync(fd)
+
+        def confirming_seal(instance, gen, att, box=None,
+                            dir_fd=None):
+            tmp = link + ".flip"
+            os.symlink(dir_b, tmp)
+            os.replace(tmp, link)
+            fail_dirs[0] = False
+            if box is not None:
+                box["state"] = "landed"
+            return "landed"
+
+        with mock.patch.object(os, "fsync", fsync), \
+                mock.patch.object(
+                    NativeSupervisor, "_confirm_seal",
+                    confirming_seal):
+            state, durable, _error = \
+                supervisor._seal_commit_record(
+                    generation, attempt, seal_box)
+        self.assertEqual(state, "landed")
+        self.assertFalse(durable)
+        self.assertFalse(seal_box["durable"])
 
     def test_durable_seal_classified_before_rollback_hides_it(self):
         # Sol r34 B2: the seal write and its directory
