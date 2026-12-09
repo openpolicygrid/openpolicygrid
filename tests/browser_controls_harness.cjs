@@ -1318,6 +1318,215 @@ async function assertLatchRaces(script) {
     // reference is B's last known tick, 2.
     assert.equal(vm.runInContext('endedLastTick', ctx), 2);
   }
+
+  // 503 body delivery cannot change recovery: A is displayed at tick 5
+  // and its 503 headers latch Ended; the held body reports A's final
+  // tick 10. B's tick-7 snapshot recovers in either order — when the
+  // body completes after the snapshot, the body receipt itself
+  // re-adjudicates the set and applies the recovery it makes eligible,
+  // with reference 10.
+  for (const order of ['body-first', 'snapshot-first']) {
+    let worldCalls = 0, statusCalls = 0, resolveBody;
+    const {ctx, roomElements, tick, slots} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        return {ok: false, status: 503,
+          json: () => new Promise(resolve => {resolveBody = () => resolve({state: 'stopped', snapshot_tick: 10});})};
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      return {ok: true, status: 200, json: async () => worldAt(worldCalls === 1 ? 5 : 7)};
+    });
+    await sleep(0);
+    assert.match(roomElements.status.textContent, /^Live/, order);
+    const pendingStatus = slots(); // 503 headers latch Ended at 5, body held
+    await sleep(0);
+    assert.equal(roomElements.status.textContent, stopped, order);
+    assert.equal(vm.runInContext('endedLastTick', ctx), 5, order);
+    if (order === 'body-first') {
+      resolveBody(); await pendingStatus; // body raises the reference to 10
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.equal(vm.runInContext('endedLastTick', ctx), 10, order);
+      await tick(); // B at tick 7 is below 10: recovers
+    } else {
+      await tick(); // B at tick 7 against reference 5: still Ended
+      assert.equal(roomElements.status.textContent, stopped, order);
+      assert.ok(rolesDisabled(roomElements), order);
+      resolveBody(); await pendingStatus; // body receipt applies recovery
+    }
+    assert.match(roomElements.status.textContent, /^Live/, order);
+    assert.ok(rolesEnabled(roomElements), order);
+    assert.equal(vm.runInContext('recovery.reference', ctx), 10, order);
+  }
+
+  // Equal stops consume successive rooms, not a later room's snapshot:
+  // A ends at 10; B and C each stop at 4, both stop requests issued and
+  // completed before D's first snapshot at 3. The two stops imply two
+  // intermediate rooms ending at 4, so D at tick 3 starts a third room
+  // and recovers on its first snapshot.
+  {
+    let worldCalls = 0, statusCalls = 0, captureCalls = 0;
+    const stopAt = tick => ({ok: false, status: 503,
+      json: async () => ({state: 'stopped', snapshot_tick: tick})});
+    const {roomElements, tick, slots, capture} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        return stopAt(statusCalls === 2 ? 10 : 4);
+      }
+      if (path === '/capture-status') {
+        captureCalls++;
+        if (captureCalls === 1) return {ok: true, status: 200,
+          json: async () => ({schema: 1, snapshot_tick: 10, eligible_tick: null, reason: 'awaiting_pair'})};
+        return stopAt(4);
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      return {ok: true, status: 200, json: async () => worldAt(worldCalls === 1 ? 10 : 3)};
+    });
+    await sleep(0);
+    assert.match(roomElements.status.textContent, /^Live/);
+    await slots(); // A ends at tick 10
+    assert.equal(roomElements.status.textContent, stopped);
+    await slots(); // B stops at tick 4
+    await capture(); // C stops at tick 4
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    await tick(); // D's first snapshot at tick 3: recovers immediately
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // Loss contradiction is evaluated at snapshot body completion: a
+  // settled room at tick 5 latches on connection loss; /world returns
+  // 200 headers, /status then fails, and the /world body completes at
+  // tick 0. The body completion contradicts the loss even though the
+  // headers arrived before it, so recovery completes on the first
+  // completed body instead of starving across repetitions.
+  {
+    let worldCalls = 0, statusCalls = 0, resolveBody;
+    const stopAt = tick => ({ok: false, status: 503,
+      json: async () => ({state: 'stopped', snapshot_tick: tick})});
+    const {roomElements, tick, slots} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        if (statusCalls === 2) return stopAt(10);
+        throw new TypeError('transient fetch failure');
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      if (worldCalls === 4) throw new TypeError('transient fetch failure');
+      if (worldCalls >= 5) return {ok: true, status: 200,
+        json: () => new Promise(resolve => {resolveBody = () => resolve(worldAt(0));})};
+      return {ok: true, status: 200, json: async () => worldAt([10, 2, 5][worldCalls - 1])};
+    });
+    await sleep(0);
+    assert.match(roomElements.status.textContent, /^Live/);
+    await slots(); // A ends at tick 10
+    await tick(); // B recovers at tick 2
+    assert.match(roomElements.status.textContent, /^Live/);
+    await tick(); // B reaches tick 5 and settles
+    assert.equal(roomElements.tick.textContent, 'Map tick: 5');
+    await tick(); // connection loss latches B Ended at 5
+    assert.equal(roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(roomElements));
+    let recoveredAt = -1;
+    for (let cycle = 0; cycle < 3 && recoveredAt < 0; cycle++) {
+      const pendingWorld = tick(); // /world 200 headers arrive, body held
+      await sleep(0);
+      await slots(); // /status fails after the headers, before the body
+      resolveBody(); await pendingWorld; // body completes at tick 0
+      if (roomElements.status.textContent.startsWith('Waiting')) recoveredAt = cycle;
+    }
+    assert.equal(recoveredAt, 0, 'first completed snapshot body contradicts the loss');
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // 503 confirmation is generation-scoped: B is latched by termination
+  // evidence alone, a tick-0 snapshot is buffered without recovering,
+  // a connection failure follows, and then A's delayed /capture-status
+  // 503 arrives. A's older-generation 503 neither confirms the stop
+  // nor authorizes the buffered snapshot: the page stays Ended until
+  // a snapshot body completes after the loss. A current-generation
+  // 503 does confirm, and recovery then proceeds.
+  {
+    let worldCalls = 0, statusCalls = 0, captureCalls = 0, resolveA;
+    const termination = {termination_schema: 1, kind: 'opg_paired_trial_termination',
+      stage: 'started', last_tick: 5, trace_sha256: 'a'.repeat(64), reason: 'graceful_stop'};
+    const stopAt = tick => ({ok: false, status: 503,
+      json: async () => ({state: 'stopped', snapshot_tick: tick})});
+    const {ctx, roomElements, tick, slots, capture} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        if (statusCalls === 2) return stopAt(10);
+        if (statusCalls === 3) return {ok: true, status: 200, json: async () => ({termination})};
+        throw new TypeError('transient fetch failure');
+      }
+      if (path === '/capture-status') {
+        captureCalls++;
+        if (captureCalls === 1) return {ok: true, status: 200,
+          json: async () => ({schema: 1, snapshot_tick: 10, eligible_tick: null, reason: 'awaiting_pair'})};
+        return new Promise(resolve => {resolveA = () => resolve(stopAt(10));});
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      return {ok: true, status: 200, json: async () => worldAt([10, 2, 5, 0, 0][worldCalls - 1])};
+    });
+    await sleep(0);
+    assert.match(roomElements.status.textContent, /^Live/);
+    const pendingA = capture(); // A's /capture-status 503 held (older generation)
+    await slots(); // A ends at tick 10
+    assert.equal(roomElements.status.textContent, stopped);
+    await tick(); // B recovers at tick 2
+    assert.match(roomElements.status.textContent, /^Live/);
+    await tick(); // B reaches tick 5 and settles
+    assert.equal(roomElements.tick.textContent, 'Map tick: 5');
+    await slots(); // B's termination evidence latches Ended, unconfirmed
+    assert.equal(roomElements.status.textContent, 'Ended · Room stopped cleanly.');
+    assert.ok(rolesDisabled(roomElements));
+    await tick(); // tick-0 snapshot buffered: no confirmation, stays Ended
+    assert.equal(roomElements.status.textContent, 'Ended · Room stopped cleanly.');
+    assert.ok(rolesDisabled(roomElements));
+    await slots(); // connection failure after the snapshot body completed
+    resolveA(); await pendingA; // A's delayed 503 must not confirm B's stop
+    assert.equal(roomElements.status.textContent, 'Ended · Room stopped cleanly.');
+    assert.ok(rolesDisabled(roomElements));
+    assert.equal(vm.runInContext('episode.confirmed503', ctx), false);
+    assert.equal(vm.runInContext('endedLastTick', ctx), 5);
+    await tick(); // snapshot body after the loss contradicts it: recovers
+    assert.equal(roomElements.status.textContent, 'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(roomElements));
+  }
+  {
+    let worldCalls = 0, statusCalls = 0;
+    const stopAt = tick => ({ok: false, status: 503,
+      json: async () => ({state: 'stopped', snapshot_tick: tick})});
+    const {roomElements, tick, slots} = makeRoom(async path => {
+      if (path === '/status') {
+        statusCalls++;
+        if (statusCalls === 1) return {ok: true, status: 200, json: async () => ({state: 'running', slots: {car: {state: 'unclaimed'}, walker: {state: 'unclaimed'}}})};
+        return stopAt(statusCalls === 2 ? 10 : 5);
+      }
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      worldCalls++;
+      if (worldCalls === 4) throw new TypeError('transient fetch failure');
+      return {ok: true, status: 200, json: async () => worldAt([10, 2, 5, 5, 0][worldCalls - 1])};
+    });
+    await sleep(0);
+    await slots(); // A ends at tick 10
+    await tick(); // B recovers at tick 2
+    await tick(); // B reaches tick 5 and settles
+    await tick(); // connection loss latches B Ended at 5
+    assert.equal(roomElements.status.textContent, stopped);
+    await slots(); // B's own 503 confirms the stop (current generation)
+    assert.equal(roomElements.status.textContent, stopped);
+    await tick(); // fresh room at tick 0 recovers
+    assert.equal(roomElements.status.textContent, 'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(roomElements));
+  }
 }
 
 (async () => {

@@ -72,7 +72,14 @@ said or did before receiving help.
   that snapshot's tick ends that room and sets the final tick to the
   stop's tick; a stop reporting a tick below the previous final tick
   that no snapshot claims implies an intermediate room that recovered
-  below the final tick and ran to the stop's tick. The outcome — the
+  below the final tick and ran to the stop's tick. Stop multiplicity
+  counts in chain order: each stop at or below the current final tick
+  consumes one room generation as an implied intermediate room, so
+  two stops at tick 4 after a final tick of 10 imply two rooms ending
+  at 4 and a snapshot at tick 3 starts a third room and recovers on
+  its first snapshot, while a stop above the current final tick is a
+  conflicting later report of the same room and ends that room at its
+  tick. The outcome — the
   final tick, and whether the page recovers — is identical for every
   delivery order of the same snapshots and stops: with a previous
   final tick of 10, a tick-2 snapshot and a tick-4 stop leave a
@@ -80,7 +87,16 @@ said or did before receiving help.
   stays Ended and one at tick 3 recovers; adding a tick-7 stop
   leaves a final tick of 7, so a later room at tick 5 recovers.
   Recovery without a reload happens only when the stop was
-  confirmed and the chain leaves the snapshot's room live, so a
+  confirmed and the chain leaves the snapshot's room live, and it
+  applies on whichever receipt completes the evidence — including a
+  503 body that only supplies the stop's tick after the snapshot was
+  already held, so a room displayed at tick 5 whose held 503 body
+  reports a final tick of 10 recovers into a room at tick 7 whether
+  the body or the snapshot completes first, because the 503 headers
+  recorded the confirmation before the snapshot was requested. A
+  snapshot requested before a 503 confirmation was recorded does not
+  recover on that 503; the next snapshot does. A fresh staging room at
+  tick 0 likewise recovers even after a staging end at tick 0, so a
   fresh staging room at tick 0 recovers even after a staging end at
   tick 0. A snapshot that was already in flight when the Ended
   status appeared is never part of the set and must never revive the
@@ -105,18 +121,22 @@ said or did before receiving help.
   current room's final tick and never ends a recovered room, so an
   older room's delayed final tick of 10 cannot revive a recovered
   room that is still running at tick 6. Stop confirmation is a 503
-  response, or a connection failure (the listener refused or closed
-  the connection, so no response was received) on a request made
-  after the Ended status appeared; a request timeout alone is not
-  confirmation, because a slow server is not a stopped room. A
-  connection failure confirms the stop only while no successful
-  response has been received after it: an intermittent failure
-  between a snapshot request and its response is contradicted by
-  that response and does not invalidate the snapshot, so recovery
-  completes on a snapshot that completes without an intervening
-  uncontradicted failure, while a 503 confirmation is unconditional
-  and a snapshot requested between a connection failure and a later
-  503 still never revives the page. A response that arrives with a
+  response requested in the current room's generation — a delayed
+  503 from an older room neither confirms the current stop nor
+  authorizes recovery for it — or a connection failure (the listener
+  refused or closed the connection, so no response was received) on
+  a request made after the Ended status appeared; a request timeout
+  alone is not confirmation, because a slow server is not a stopped
+  room. A connection failure confirms the stop only while no
+  snapshot body has completed after it was received, counting body
+  completion at completion time rather than when the response
+  headers arrived: an intermittent failure between a snapshot's
+  headers and its body is contradicted by that body completing and
+  does not invalidate the snapshot, so recovery completes on the
+  first snapshot body that completes after the failure, while a
+  current-generation 503 confirmation is unconditional and distinct
+  from the loss gate, and a snapshot requested between a connection
+  failure and a later 503 still never revives the page. A response that arrives with a
   body the page cannot parse is a protocol error, not a connection
   failure: the page ignores that response, stays Live with the role
   buttons enabled, and the next good poll proceeds normally.
