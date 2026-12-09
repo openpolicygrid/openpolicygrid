@@ -317,6 +317,21 @@ Against the road-3 mid-block config (`be8b87ac…`):
 | Q11 | Guarded session path | **NOT RUN** | `carla-plan` exit 0 and `carla-prepare --inspect-local` recorded; `carla-run --execute` and episode-check not run. |
 | Q12 | Receipt issued | **THIS DOCUMENT** | Modal qualifies as a test host; dedicated-host qualification remains open (below). |
 
+Probe integrity note (T21 fix round 2, Sol r2): the only live entry
+points in `native/fixtures/modal-probe/modal_probe.py` are
+`stage0_main` (fetch; tarball SHA-256 verified before extraction; no
+install or launch) and `survey5_main` (final survey runner; tarball
+verified before extraction, wheel verified before install, both
+fail-closed). The legacy runners (`stage1`, `fix_round`, `survey2`–
+`survey4`, `prep_permissions`) are retained for the record with their
+entry points removed; `stage1`, whose wheel-verification failure was
+recorded without gating execution and which extracted the tarball
+unverified, additionally returns a retired fatal before any use.
+`fix_round` and `survey2`–`survey4` already carried the same
+fail-closed tarball/wheel gates as `survey5`. Q5 remains **PARTIAL**,
+Q9 remains **NEEDS_REVIEW** pending owner approval of the derived
+mid-block stripe substitution (§4), and Q10/Q11 remain **NOT RUN**.
+
 ## 7. What this does and does not establish for T23–T28
 
 Establishes: CARLA 0.9.16 server + pinned client run end-to-end on a

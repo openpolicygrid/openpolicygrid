@@ -11,8 +11,19 @@ OPG offline/live preflight plus carla-plan/carla-prepare checks.
 
 Every step records into a JSON result; failures are recorded verbatim,
 never hidden. Run with:
-  MODAL_PROFILE=realkhagendra modal run modal_probe.py::stage0
-  MODAL_PROFILE=realkhagendra modal run modal_probe.py::stage1
+  MODAL_PROFILE=realkhagendra modal run modal_probe.py::stage0_main
+  MODAL_PROFILE=realkhagendra modal run modal_probe.py::survey5_main
+
+Only stage0_main (fetch + hash-gated extract; no install, no launch)
+and survey5_main (final survey runner) are live entry points. Both
+verify the pinned tarball SHA-256 before extraction and survey5
+verifies the pinned wheel SHA-256 before install, failing closed on
+mismatch or a missing wheel. The legacy runners (stage1, fix_round,
+survey2-4, prep_permissions) are retained for the record only: their
+entry points were removed in T21 fix round 2 (Sol r2), and stage1 —
+whose wheel-verification failure was recorded without gating
+execution and which extracted the tarball unverified — additionally
+returns a retired fatal before any use.
 """
 
 import json
@@ -129,6 +140,18 @@ def stage0():
 @app.function(image=image, volumes={VOL: volume}, timeout=1200, gpu="T4",
               cpu=4.0, memory=16384)
 def stage1():
+    # RETIRED (T21 fix round 2, Sol r2): this runner recorded a failed
+    # wheel verification in client_install without gating execution and
+    # extracted the server tarball without verifying its hash, so it
+    # could launch CARLA from unverified artifacts. The body below is
+    # retained for the record only and is unreachable; use survey5,
+    # which fails closed on both pins before any use.
+    R = {"stage": 1, "steps": {}, "timings": {},
+         "fatal": "stage1 retired (T21 fix round 2): unverified-artifact "
+                  "launch path; use survey5_main"}
+    print(json.dumps(R, indent=2))
+    return R
+
     import os
     import socket
     import subprocess
@@ -619,19 +642,15 @@ def prep_permissions():
     return R
 
 
-@app.local_entrypoint()
-def prep_main():
-    print(json.dumps(prep_permissions.remote(), indent=2, default=str))
+# prep_main and stage1_main entry points removed in T21 fix round 2
+# (Sol r2): prep_permissions was a one-time legacy permission fix, and
+# stage1 could launch CARLA from unverified artifacts (see the retired
+# guard at the top of stage1). Both functions remain for the record.
 
 
 @app.local_entrypoint()
 def stage0_main():
     print(json.dumps(stage0.remote(), indent=2, default=str))
-
-
-@app.local_entrypoint()
-def stage1_main():
-    print(json.dumps(stage1.remote(), indent=2, default=str))
 
 
 def _survey_junction(world, cmap, bps, map_short):
@@ -1195,21 +1214,10 @@ def _fix_probe_client(R):
     return P
 
 
-@app.local_entrypoint()
-def fix_main():
-    coord["ready"] = None
-    coord["off_container"] = None
-    handle = fix_round.spawn()
-    # Wait for the server container to publish its addresses, then probe
-    # from a separate container while the server is live.
-    for _ in range(120):
-        if coord.get("ready"):
-            break
-        time.sleep(5)
-    print("off-container probe:", json.dumps(off_container_probe.remote(),
-                                              indent=2))
-    result = handle.get()
-    print(json.dumps(result, indent=2, default=str))
+# fix_main entry point removed in T21 fix round 2 (Sol r2): fix_round
+# is a superseded intermediate runner (its tarball/wheel gates were
+# already fail-closed); the function remains for the record. The final
+# runner is survey5_main.
 
 
 # ---------------------------------------------------------------------------
@@ -1727,9 +1735,10 @@ def _survey2_client(R):
     return P
 
 
-@app.local_entrypoint()
-def survey2_main():
-    print(json.dumps(survey2.remote(), indent=2, default=str))
+# survey2_main entry point removed in T21 fix round 2 (Sol r2):
+# survey2 is a superseded intermediate runner (its tarball/wheel gates
+# were already fail-closed); the function remains for the record. The
+# final runner is survey5_main.
 
 
 # ---------------------------------------------------------------------------
@@ -2282,9 +2291,10 @@ def _survey3_map(map_name, full_if_unsignalized, force_junction=None):
     return P
 
 
-@app.local_entrypoint()
-def survey3_main():
-    print(json.dumps(survey3.remote(), indent=2, default=str))
+# survey3_main entry point removed in T21 fix round 2 (Sol r2):
+# survey3 is a superseded intermediate runner (its tarball/wheel gates
+# were already fail-closed); the function remains for the record. The
+# final runner is survey5_main.
 
 # ---------------------------------------------------------------------------
 # T21 fix round, run 4. Runs 2-3 established every +x JUNCTION approach
@@ -2872,9 +2882,10 @@ def _survey4_client(R):
 
 
 
-@app.local_entrypoint()
-def survey4_main():
-    print(json.dumps(survey4.remote(), indent=2, default=str))
+# survey4_main entry point removed in T21 fix round 2 (Sol r2):
+# survey4 is a superseded intermediate runner (its tarball/wheel gates
+# were already fail-closed); the function remains for the record. The
+# final runner is survey5_main.
 
 # ---------------------------------------------------------------------------
 # T21 fix round, run 4. Runs 2-3 established every +x JUNCTION approach
