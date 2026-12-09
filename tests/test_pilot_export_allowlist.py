@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 import weakref
@@ -2330,9 +2331,24 @@ class ConsentFixture:
         with a different file's unit, all required to
         agree; a rewrite landing during any rotation
         is observed by a later rotation's unit for
-        that file. A file's cutoff is its unit in the
-        final rotation — a rewrite after that unit is
-        within §5's post-confirmation bound.
+        that file.
+
+        Round 24 (Sol r23 defect 3): a file's cutoff
+        is its unit in the final rotation, and that
+        per-file observation cutoff is not the
+        post-confirmation bound. A rewrite landing
+        after that unit — while the remaining units
+        and the directory bracket check still run —
+        can escape detection while confirmation is
+        still running; the bracket observes entry
+        changes, not in-place rewrites. The
+        post-confirmation bound governs only after
+        confirmation succeeds. Restoring the original
+        bytes between rotations (an ABA rewrite) is
+        caught whenever the signature's change or
+        modification time moved; if both writes leave
+        all sampled metadata equal, rotation agreement
+        cannot detect it.
         """
         marker, witness, receipt = self._evidence_paths(session_id, role)
         held = {}
@@ -2530,17 +2546,29 @@ class ConsentFixture:
                 # any rotation is observed by that file's
                 # unit in a later rotation (or in its own
                 # unit, where the re-read follows the held
-                # check). Per-file cutoff, stated honestly:
-                # a file's final observation is its unit
-                # in the last rotation; an in-place
+                # check). Per-file cutoff, stated honestly
+                # (round 24, Sol r23 defect 3): a file's
+                # final observation is its unit in the
+                # last rotation, and that per-file
+                # observation cutoff is not the
+                # post-confirmation bound. An in-place
                 # rewrite landing after that unit, during
                 # the remaining units of the last
-                # rotation, is inside the post-confirmation
-                # bound §5 already states for substitutions
-                # after successful confirmation — the
-                # normal retry writer in any case guards
-                # against truncating already-durable
-                # evidence.
+                # rotation and the directory bracket
+                # check, can escape detection while
+                # confirmation is still running — the
+                # bracket observes entry changes, not
+                # in-place rewrites. The
+                # post-confirmation bound governs only
+                # after confirmation succeeds. The normal
+                # retry writer in any case guards against
+                # truncating already-durable evidence. An
+                # ABA rewrite restoring the original
+                # bytes between rotations is caught
+                # whenever the signature's change or
+                # modification time moved; if both writes
+                # leave all sampled metadata equal,
+                # rotation agreement cannot detect it.
                 closing = scan((receipt, witness, marker))
                 if closing != second or not matches(closing):
                     return False
@@ -3046,9 +3074,12 @@ class ConsentFixture:
         this attempt created inside the destination
         (round 21: the owner marker plus every entry
         the copy creates from the source tree; round
-        23: each entry bound to the ``(st_dev,
-        st_ino)`` recorded at its creation, updated
-        live as entries are created), which scopes
+        23: each entry bound to the identity recorded
+        at its creation, updated live as entries are
+        created; round 24: the identity is a
+        ``(signature, digest)`` pair — the full entry
+        signature, never the inode number alone, plus
+        the content digest for files), which scopes
         deletion to attempt-created entries only and
         identity-verifies every removal. A substituted
         destination names a different inode and is never
@@ -3211,6 +3242,40 @@ class ConsentFixture:
                 f"quarantine restore failed; tree remains at "
                 f"{trash}: {error}") from (cause or error)
 
+    @staticmethod
+    def _entry_signature(entry_stat):
+        """Full identity signature of a directory entry.
+
+        Round 24 (Sol r23 defect 1): an inode number
+        alone is not an identity — a deleted file's
+        inode can be recycled by a recreated foreign
+        file at the same path. Identity is therefore
+        the full signature ``(st_dev, st_ino, st_nlink,
+        st_size, st_mtime_ns, st_ctime_ns)``: a
+        recreated entry carries its own creation time,
+        so its change time (and almost surely its size
+        or content digest) differs from the recorded
+        signature even when the inode number is reused.
+        Access time is excluded, so reading an entry
+        never changes its signature.
+        """
+        return (entry_stat.st_dev, entry_stat.st_ino,
+                entry_stat.st_nlink, entry_stat.st_size,
+                entry_stat.st_mtime_ns, entry_stat.st_ctime_ns)
+
+    @staticmethod
+    def _descriptor_digest(fd):
+        """SHA-256 of a held descriptor's bytes, from offset 0."""
+        digest = hashlib.sha256()
+        offset = 0
+        while True:
+            chunk = os.pread(fd, 1024 * 1024, offset)
+            if not chunk:
+                break
+            digest.update(chunk)
+            offset += len(chunk)
+        return digest.hexdigest()
+
     @classmethod
     def _remove_attempt_entries(cls, trash, created_entries):
         """Remove only attempt-created entries; return foreign ones.
@@ -3227,26 +3292,78 @@ class ConsentFixture:
 
         Round 23 (Sol r22 defect 1): ``created_entries``
         maps each attempt-created relative path to the
-        ``(st_dev, st_ino)`` identity recorded at its
-        creation, and removal verifies that identity
-        by ``lstat`` immediately before removing. An
-        entry replaced after its creation — a foreign
-        file renamed over the attempt's placeholder,
-        say — names a different inode and is foreign:
-        preserved in place and reported, never deleted
-        on the strength of its path alone.
+        identity recorded at its creation, and removal
+        verifies that identity by ``lstat`` immediately
+        before removing, so an entry replaced after its
+        creation is foreign: preserved in place and
+        reported, never deleted on the strength of its
+        path alone.
+
+        Round 24 (Sol r23 defect 1): the recorded
+        identity is a ``(signature, digest)`` pair —
+        the full entry signature (device, inode, link
+        count, size, modification and change times;
+        see ``_entry_signature``) plus, for files, the
+        SHA-256 of the bytes this attempt wrote
+        (directories record ``None``). Verification
+        runs in two phases. First, every recorded
+        entry still on disk is verified before
+        anything is removed: signature equality, and
+        for files a digest re-read through a
+        no-follow descriptor whose own signature must
+        also match — a recreated foreign file that
+        recycled the attempt file's inode number
+        differs in change time and digest and is
+        foreign. Directories are verified in this
+        phase too, while their recorded signature
+        still describes the tree as the copy left it
+        (removing children would change a parent
+        directory's signature). Second, verified
+        files are removed deepest-first with the
+        signature-and-digest check repeated
+        immediately before each removal, and verified
+        directories are removed deepest-first,
+        re-checking device, inode, and directory type
+        before ``rmdir`` — a created directory still
+        holding foreign entries is preserved with
+        them. An entry whose identity could not be
+        sampled at creation (recorded signature
+        ``None``) is never removed: it is preserved
+        and reported as foreign.
         """
-        def attempt_owned(entry):
+        def verified(entry):
             rel = entry.relative_to(trash).as_posix()
             recorded = created_entries.get(rel)
             if recorded is None:
+                return None
+            signature, digest = recorded
+            if signature is None:
                 return None
             try:
                 entry_stat = os.lstat(entry)
             except OSError:
                 return None
-            if (entry_stat.st_dev, entry_stat.st_ino) != recorded:
+            if cls._entry_signature(entry_stat) != signature:
                 return None
+            if digest is None:
+                if not stat.S_ISDIR(entry_stat.st_mode):
+                    return None
+                return entry_stat
+            if not stat.S_ISREG(entry_stat.st_mode):
+                return None
+            try:
+                fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW)
+            except OSError:
+                return None
+            try:
+                if cls._entry_signature(os.fstat(fd)) != signature:
+                    return None
+                if cls._descriptor_digest(fd) != digest:
+                    return None
+            except OSError:
+                return None
+            finally:
+                os.close(fd)
             return entry_stat
 
         entries = []
@@ -3256,28 +3373,54 @@ class ConsentFixture:
         entries.sort(
             key=lambda entry: len(entry.relative_to(trash).parts),
             reverse=True)
+        owned = {}
         for entry in entries:
-            entry_stat = attempt_owned(entry)
-            if entry_stat is None:
+            entry_stat = verified(entry)
+            if entry_stat is not None:
+                owned[entry.relative_to(trash).as_posix()] = entry_stat
+        removed = set()
+        for entry in entries:
+            rel = entry.relative_to(trash).as_posix()
+            if rel not in owned:
+                continue
+            if stat.S_ISDIR(owned[rel].st_mode):
+                continue
+            if verified(entry) is None:
+                continue
+            cls._remove_tree(entry)
+            removed.add(rel)
+        for entry in entries:
+            rel = entry.relative_to(trash).as_posix()
+            if rel not in owned or rel in removed:
+                continue
+            if not stat.S_ISDIR(owned[rel].st_mode):
+                continue
+            try:
+                entry_stat = os.lstat(entry)
+            except OSError:
+                continue
+            signature = created_entries[rel][0]
+            if (entry_stat.st_dev, entry_stat.st_ino) != (
+                    signature[0], signature[1]):
                 continue
             if not stat.S_ISDIR(entry_stat.st_mode):
-                cls._remove_tree(entry)
-            else:
-                try:
-                    entry.rmdir()
-                except OSError:
-                    # A created directory still holding
-                    # foreign entries is preserved with
-                    # them; the foreign report below names
-                    # what remains.
-                    pass
+                continue
+            try:
+                entry.rmdir()
+                removed.add(rel)
+            except OSError:
+                # A created directory still holding
+                # foreign entries is preserved with
+                # them; the foreign report below names
+                # what remains.
+                pass
         foreign = []
         for root, dirs, files in os.walk(trash):
             for name in dirs + files:
                 entry = Path(root) / name
-                if attempt_owned(entry) is None:
-                    foreign.append(
-                        entry.relative_to(trash).as_posix())
+                rel = entry.relative_to(trash).as_posix()
+                if rel not in owned:
+                    foreign.append(rel)
         return foreign
 
     def _discard_attempt_backup(self, backup, proof):
@@ -3705,10 +3848,10 @@ class ConsentFixture:
                     # Round 23 (Sol r22 defects 1-2):
                     # ``created_entries`` maps each
                     # attempt-created entry to the
-                    # ``(st_dev, st_ino)`` identity recorded
-                    # at its creation, and the proof holds
-                    # the live mapping — updated the moment
-                    # each entry is created — so a failure
+                    # identity recorded at its creation,
+                    # and the proof holds the live
+                    # mapping — updated the moment each
+                    # entry is created — so a failure
                     # partway through precreation discards
                     # exactly the entries created so far
                     # instead of treating them as foreign
@@ -3719,6 +3862,33 @@ class ConsentFixture:
                     # removing it, so an entry replaced
                     # after creation is preserved as
                     # foreign, never deleted by path.
+                    #
+                    # Round 24 (Sol r23 defect 1): the
+                    # recorded identity is a
+                    # ``(signature, digest)`` pair — the
+                    # full entry signature (device,
+                    # inode, link count, size,
+                    # modification and change times),
+                    # never the inode number alone, plus
+                    # the SHA-256 of the bytes this
+                    # attempt wrote for files. A foreign
+                    # file recreated at an attempt path
+                    # with a recycled inode number
+                    # differs in change time and digest,
+                    # so the sweep and cleanup reject
+                    # it. File records start as the
+                    # empty placeholder's signature and
+                    # the empty digest, and are updated
+                    # to the filled signature and
+                    # content digest when the fill
+                    # completes (or to the partial
+                    # signature and prefix digest when a
+                    # fill fails partway). Directory
+                    # records are refreshed after each
+                    # child creation inside them and at
+                    # the post-copy sweep, since creating
+                    # a child changes the parent
+                    # directory's own signature.
                     created_entries = {}
                     proof = (backup, (identity, owner_token, False,
                                       created_entries))
@@ -3735,7 +3905,8 @@ class ConsentFixture:
                         self._BACKUP_OWNER_MARKER, dir_fd=backup_fd,
                         follow_symlinks=False)
                     created_entries[self._BACKUP_OWNER_MARKER] = (
-                        marker_stat.st_dev, marker_stat.st_ino)
+                        self._entry_signature(marker_stat),
+                        hashlib.sha256(owner_token.encode()).hexdigest())
                     if not self._backup_owned_by_attempt(backup, proof[1]):
                         raise OSError(
                             "raw backup ownership lost before copy")
@@ -3803,11 +3974,63 @@ class ConsentFixture:
                     # re-verifies every recorded entry's
                     # identity, failing closed on any
                     # replacement during the copy. Each
-                    # entry's ``(st_dev, st_ino)`` is
-                    # recorded at creation in the live
-                    # proof mapping (defect 2), so cleanup
+                    # entry's identity is recorded at
+                    # creation in the live proof mapping
+                    # (defect 2), so cleanup
                     # identity-verifies every removal.
+                    #
+                    # Round 24 (Sol r23 defects 1-2): the
+                    # fill no longer closes its descriptor
+                    # — filled descriptors and created
+                    # directory descriptors stay open
+                    # through the post-copy sweep, so no
+                    # recorded inode can be recycled
+                    # while the sweep compares it, and
+                    # the sweep verifies the full
+                    # signature plus the content digest
+                    # recorded at fill completion. Every
+                    # descriptor is registered for
+                    # cleanup in the same step as its
+                    # exclusive open, before any
+                    # ``fstat``: round 23 sampled the
+                    # identity before registering, so an
+                    # ``fstat`` failure leaked the
+                    # descriptor and left the placeholder
+                    # untracked. Identity sampling falls
+                    # back to ``lstat`` of the path when
+                    # ``fstat`` fails; only when both
+                    # fail is the entry recorded with an
+                    # unsampled (``None``) signature,
+                    # which cleanup preserves and
+                    # reports rather than removes.
                     placeholders = {}
+                    filled = {}
+                    created_dirs = {}
+                    copy_verified = False
+
+                    def sampled_signature(fd, path):
+                        try:
+                            return self._entry_signature(os.fstat(fd))
+                        except OSError:
+                            try:
+                                return self._entry_signature(
+                                    os.lstat(path))
+                            except OSError:
+                                return None
+
+                    def refresh_parent_signature(rel):
+                        parent_rel, separator, _name = rel.rpartition("/")
+                        if not separator or parent_rel not in created_entries:
+                            return
+                        if created_entries[parent_rel][1] is not None:
+                            return
+                        try:
+                            parent_stat = os.lstat(backup / parent_rel)
+                        except OSError:
+                            return
+                        created_entries[parent_rel] = (
+                            self._entry_signature(parent_stat), None)
+
                     try:
                         for root, dirs, files in os.walk(raw_active):
                             root = Path(root)
@@ -3845,11 +4068,24 @@ class ConsentFixture:
                                         # never recorded as
                                         # attempt-created.
                                     else:
-                                        created_stat = os.lstat(
-                                            destination)
+                                        try:
+                                            dir_signature = (
+                                                self._entry_signature(
+                                                    os.lstat(destination)))
+                                        except OSError:
+                                            dir_signature = None
                                         created_entries[rel] = (
-                                            created_stat.st_dev,
-                                            created_stat.st_ino)
+                                            dir_signature, None)
+                                        dir_fd = os.open(
+                                            destination,
+                                            os.O_RDONLY | os.O_DIRECTORY
+                                            | os.O_NOFOLLOW)
+                                        created_dirs[rel] = dir_fd
+                                        created_entries[rel] = (
+                                            sampled_signature(
+                                                dir_fd, destination),
+                                            None)
+                                        refresh_parent_signature(rel)
                             dirs[:] = kept_dirs
                             for name in files:
                                 source_entry = root / name
@@ -3863,17 +4099,18 @@ class ConsentFixture:
                                 try:
                                     placeholder = os.open(
                                         destination,
-                                        os.O_WRONLY | os.O_CREAT
+                                        os.O_RDWR | os.O_CREAT
                                         | os.O_EXCL, 0o600)
                                 except FileExistsError:
                                     raise OSError(
                                         "raw backup destination entry "
                                         f"already exists: {rel}")
-                                created_stat = os.fstat(placeholder)
-                                created_entries[rel] = (
-                                    created_stat.st_dev,
-                                    created_stat.st_ino)
                                 placeholders[rel] = placeholder
+                                created_entries[rel] = (
+                                    sampled_signature(
+                                        placeholder, destination),
+                                    hashlib.sha256(b"").hexdigest())
+                                refresh_parent_signature(rel)
 
                         def fill_via_descriptor(source_entry,
                                                 destination_entry):
@@ -3890,16 +4127,20 @@ class ConsentFixture:
                                 try:
                                     fd = os.open(
                                         destination_entry,
-                                        os.O_WRONLY | os.O_CREAT
+                                        os.O_RDWR | os.O_CREAT
                                         | os.O_EXCL, 0o600)
                                 except FileExistsError:
                                     raise OSError(
                                         "raw backup destination entry "
                                         f"already exists: {rel}")
-                                created_stat = os.fstat(fd)
+                                placeholders[rel] = fd
                                 created_entries[rel] = (
-                                    created_stat.st_dev,
-                                    created_stat.st_ino)
+                                    sampled_signature(
+                                        fd, destination_entry),
+                                    hashlib.sha256(b"").hexdigest())
+                                refresh_parent_signature(rel)
+                                placeholders.pop(rel, None)
+                            digest = hashlib.sha256()
                             try:
                                 source_stat = os.lstat(source_entry)
                                 if not stat.S_ISREG(
@@ -3917,6 +4158,8 @@ class ConsentFixture:
                                         view = memoryview(chunk)
                                         while view:
                                             written = os.write(fd, view)
+                                            digest.update(
+                                                view[:written])
                                             view = view[written:]
                                 os.fchmod(fd, stat.S_IMODE(
                                     source_stat.st_mode))
@@ -3933,8 +4176,28 @@ class ConsentFixture:
                                     raise OSError(
                                         "raw backup entry replaced "
                                         f"during copy: {rel}")
-                            finally:
+                            except BaseException:
+                                # Record the partial state
+                                # actually on disk so abort
+                                # cleanup can still recognize
+                                # (and remove) this attempt's
+                                # own partial fill; if the
+                                # signature cannot be sampled,
+                                # the creation record stands
+                                # and cleanup preserves the
+                                # entry instead.
+                                partial_signature = sampled_signature(
+                                    fd, destination_entry)
+                                if partial_signature is not None:
+                                    created_entries[rel] = (
+                                        partial_signature,
+                                        digest.hexdigest())
                                 os.close(fd)
+                                raise
+                            created_entries[rel] = (
+                                self._entry_signature(held_stat),
+                                digest.hexdigest())
+                            filled[rel] = fd
                             return destination_entry
 
                         shutil.copytree(
@@ -3945,22 +4208,103 @@ class ConsentFixture:
                                 "raw backup source entry vanished "
                                 "during copy: "
                                 f"{sorted(placeholders)}")
-                        for rel, recorded in created_entries.items():
+                        for rel, recorded in list(
+                                created_entries.items()):
+                            signature, digest = recorded
                             try:
                                 placed_stat = os.lstat(backup / rel)
                             except OSError:
                                 raise OSError(
                                     "raw backup entry replaced "
                                     f"during copy: {rel}")
-                            if (placed_stat.st_dev,
-                                    placed_stat.st_ino) != recorded:
+                            if digest is None:
+                                dir_fd = created_dirs.get(rel)
+                                if dir_fd is None or signature is None:
+                                    raise OSError(
+                                        "raw backup entry replaced "
+                                        f"during copy: {rel}")
+                                held_stat = os.fstat(dir_fd)
+                                if (placed_stat.st_dev,
+                                        placed_stat.st_ino) != (
+                                            held_stat.st_dev,
+                                            held_stat.st_ino):
+                                    raise OSError(
+                                        "raw backup entry replaced "
+                                        f"during copy: {rel}")
+                                created_entries[rel] = (
+                                    self._entry_signature(held_stat),
+                                    None)
+                                continue
+                            if signature is None or (
+                                    self._entry_signature(placed_stat)
+                                    != signature):
                                 raise OSError(
                                     "raw backup entry replaced "
                                     f"during copy: {rel}")
+                            held_fd = filled.get(rel)
+                            if held_fd is not None:
+                                placed_digest = (
+                                    self._descriptor_digest(held_fd))
+                            else:
+                                read_fd = os.open(
+                                    backup / rel,
+                                    os.O_RDONLY | os.O_NOFOLLOW)
+                                try:
+                                    placed_digest = (
+                                        self._descriptor_digest(read_fd))
+                                finally:
+                                    os.close(read_fd)
+                            if placed_digest != digest:
+                                raise OSError(
+                                    "raw backup entry replaced "
+                                    f"during copy: {rel}")
+                        copy_verified = True
                     finally:
-                        for placeholder_fd in placeholders.values():
+                        # Round 24: on a copy failure, refresh
+                        # each still-held entry's record from
+                        # its held descriptor before closing
+                        # it. The descriptor pins the inode
+                        # this attempt exclusively created,
+                        # so the signature and digest read
+                        # through it describe the attempt's
+                        # own partial state (a partial fill,
+                        # or bytes written into the
+                        # placeholder inode before the
+                        # failure) and abort cleanup can
+                        # recognize and discard it. A path
+                        # that no longer names the held
+                        # inode is a replacement: its record
+                        # is left untouched, so cleanup
+                        # preserves it as foreign. A
+                        # verified copy skips the refresh:
+                        # its records already describe the
+                        # swept state.
+                        for rel, held_fd in (
+                                [] if copy_verified else
+                                list(placeholders.items())
+                                + list(filled.items())):
                             try:
-                                os.close(placeholder_fd)
+                                held_stat = os.fstat(held_fd)
+                                placed_stat = os.lstat(backup / rel)
+                            except OSError:
+                                continue
+                            if (placed_stat.st_dev,
+                                    placed_stat.st_ino) != (
+                                        held_stat.st_dev,
+                                        held_stat.st_ino):
+                                continue
+                            try:
+                                created_entries[rel] = (
+                                    self._entry_signature(held_stat),
+                                    self._descriptor_digest(held_fd))
+                            except OSError:
+                                continue
+                        for held_fd in (
+                                list(placeholders.values())
+                                + list(filled.values())
+                                + list(created_dirs.values())):
+                            try:
+                                os.close(held_fd)
                             except OSError:
                                 pass
                     if not self._backup_owned_by_attempt(backup, proof[1]):
@@ -11993,6 +12337,201 @@ class ConsentDryRunTest(unittest.TestCase):
             self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
             "fresh confirmation over restored evidence did not confirm")
 
+    def test_reused_inode_replacement_preserved_by_signature(self):
+        # Round 24 (Sol r23 defect 1): after the fill
+        # writes trace.jsonl, a writer unlinks it and
+        # recreates a foreign file at the same path.
+        # Inode reuse is simulated by reporting the
+        # attempt file's original (st_dev, st_ino) for
+        # the recreated path while keeping its real
+        # size and times: the inode number matches the
+        # record, but the full signature and content
+        # digest do not. The sweep must fail the copy
+        # closed and abort cleanup must preserve the
+        # foreign file. (Round 23 compared only
+        # (st_dev, st_ino) in the sweep and cleanup, so
+        # the recycled inode passed both and cleanup
+        # deleted the foreign file.)
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        trace = backup / "trace.jsonl"
+        real_open = os.open
+        real_utime = os.utime
+        real_lstat = os.lstat
+        trace_fd = []
+        original_identity = []
+        replaced = []
+
+        def open_recording_trace(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if (flags & os.O_EXCL) and Path(path).name == "trace.jsonl" \
+                    and not trace_fd:
+                trace_fd.append(fd)
+                held = os.fstat(fd)
+                original_identity.append((held.st_dev, held.st_ino))
+            return fd
+
+        def utime_then_replace(path, *args, **kwargs):
+            result = real_utime(path, *args, **kwargs)
+            if trace_fd and path == trace_fd[0] and not replaced:
+                replaced.append(True)
+                os.unlink(trace)
+                trace.write_bytes(b"foreign-recreated-bytes")
+                self._plant_pending_marker(SESSION_ID, "car")
+            return result
+
+        def lstat_with_reused_inode(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            # The recreated entry keeps the recycled
+            # inode at the canonical path and under the
+            # abort quarantine rename alike.
+            if replaced and Path(path).name == "trace.jsonl" \
+                    and str(backup.parent) in str(path):
+                fake = types.SimpleNamespace(**{
+                    field: getattr(result, field)
+                    for field in dir(result)
+                    if field.startswith("st_")})
+                fake.st_dev, fake.st_ino = original_identity[0]
+                return fake
+            return result
+
+        def runner(path):
+            return capture_inputs(path)
+
+        with mock.patch.object(os, "open", open_recording_trace), \
+                mock.patch.object(os, "utime", utime_then_replace), \
+                mock.patch.object(os, "lstat", lstat_with_reused_inode):
+            with self.assertRaises(OSError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(replaced, "inode-reuse replacement not exercised")
+        self.assertEqual(trace.read_bytes(), b"foreign-recreated-bytes",
+                         "sweep accepted or abort deleted the "
+                         "recreated foreign file")
+        self.assertFalse((backup / ".opg-attempt-owner").exists(),
+                         "attempt owner marker survived abort")
+        self.assertFalse(
+            (self.root / "pilot" / SESSION_ID / "recording").exists(),
+            "aborted capture left its recording behind")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_fstat_failure_at_placeholder_creation_discards_cleanly(self):
+        # Round 24 (Sol r23 defect 2): os.fstat fails
+        # on the trace.jsonl placeholder descriptor at
+        # precreation. The descriptor is registered
+        # for cleanup in the same step as its
+        # exclusive open and the identity falls back
+        # to lstat, so the copy proceeds, the
+        # withdrawal abort discards the whole backup,
+        # and no descriptor leaks. (Round 23 sampled
+        # fstat before registering the descriptor: the
+        # failure leaked the fd and left the
+        # placeholder untracked, so cleanup preserved
+        # it as foreign.)
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        real_open = os.open
+        real_fstat = os.fstat
+        trace_fd = []
+        failed = []
+
+        def open_recording_trace(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if (flags & os.O_EXCL) and Path(path).name == "trace.jsonl" \
+                    and not trace_fd:
+                trace_fd.append(fd)
+                self._plant_pending_marker(SESSION_ID, "car")
+            return fd
+
+        def fstat_failing_once(fd):
+            if trace_fd and fd == trace_fd[0] and not failed:
+                failed.append(True)
+                raise OSError("fstat failed")
+            return real_fstat(fd)
+
+        def runner(path):
+            return capture_inputs(path)
+
+        fds_before = len(os.listdir("/proc/self/fd"))
+        with mock.patch.object(os, "open", open_recording_trace), \
+                mock.patch.object(os, "fstat", fstat_failing_once):
+            result = self.fx.start_trial(SESSION_ID, runner)
+        fds_after = len(os.listdir("/proc/self/fd"))
+        self.assertTrue(failed, "fstat failure not exercised")
+        self.assertEqual(result, "refused_revoked")
+        self.assertEqual(fds_after, fds_before,
+                         "placeholder descriptor leaked")
+        self.assertFalse(backup.exists(),
+                         "fstat-failure placeholder survived abort")
+        self.assertFalse(
+            (self.root / "pilot" / SESSION_ID / "recording").exists(),
+            "aborted capture left its recording behind")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_fstat_failure_at_late_source_creation_discards_cleanly(self):
+        # Round 24 (Sol r23 defect 2): a source entry
+        # appears after the precreation walk, so the
+        # copy callback creates it exclusively in its
+        # late-source branch — and os.fstat fails on
+        # that descriptor. Registration precedes
+        # sampling there too, so the copy proceeds
+        # and the withdrawal abort discards the whole
+        # backup with no descriptor leak. (Round 23
+        # fstat'd before the try/finally that closes
+        # the descriptor: the failure leaked the fd
+        # and left the placeholder untracked.)
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        recording = self.root / "pilot" / SESSION_ID / "recording"
+        real_open = os.open
+        real_fstat = os.fstat
+        real_scandir = os.scandir
+        recording_scans = []
+        late_fd = []
+        failed = []
+
+        def scandir_adding_late_source(path="."):
+            if str(path) == str(recording):
+                recording_scans.append(True)
+                if len(recording_scans) == 2:
+                    (recording / "late.txt").write_bytes(b"late-bytes")
+            return real_scandir(path)
+
+        def open_recording_late(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if (flags & os.O_EXCL) and Path(path).name == "late.txt" \
+                    and not late_fd:
+                late_fd.append(fd)
+                self._plant_pending_marker(SESSION_ID, "car")
+            return fd
+
+        def fstat_failing_once(fd):
+            if late_fd and fd == late_fd[0] and not failed:
+                failed.append(True)
+                raise OSError("fstat failed")
+            return real_fstat(fd)
+
+        def runner(path):
+            return capture_inputs(path)
+
+        fds_before = len(os.listdir("/proc/self/fd"))
+        with mock.patch.object(os, "scandir", scandir_adding_late_source), \
+                mock.patch.object(os, "open", open_recording_late), \
+                mock.patch.object(os, "fstat", fstat_failing_once):
+            result = self.fx.start_trial(SESSION_ID, runner)
+        fds_after = len(os.listdir("/proc/self/fd"))
+        self.assertTrue(failed, "late-source fstat failure not exercised")
+        self.assertEqual(result, "refused_revoked")
+        self.assertEqual(fds_after, fds_before,
+                         "late-source descriptor leaked")
+        self.assertFalse(backup.exists(),
+                         "late-source placeholder survived abort")
+        self.assertFalse(recording.exists(),
+                         "aborted capture left its recording behind")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
     def test_consent_record_holds_opaque_per_seat_fields_only(self):
         record = self.fx.records[SESSION_ID]
         self.assertEqual(set(record), {"session_id", "seats", "started", "completed",
@@ -12121,6 +12660,14 @@ class DocumentTieInTest(unittest.TestCase):
                        "substituted during the final evidence read",
                        "creation-derived",
                        "held placeholder",
+                       "full signature",
+                       "content digest",
+                       "inode number alone",
+                       "recycled",
+                       "per-file observation cutoff",
+                       "while confirmation is still running",
+                       "only after confirmation",
+                       "all\nsampled metadata equal",
                        "three rotations",
                        "in-place rewrite",
                        "capability",
@@ -12130,6 +12677,8 @@ class DocumentTieInTest(unittest.TestCase):
                        "byte-identical rebuild leaves"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)
+        self.assertNotIn(
+            "inside the post-confirmation bound stated below", text)
         for name in HANDOFF_FILES:
             self.assertIn(name, text)
 

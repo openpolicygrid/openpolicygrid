@@ -201,20 +201,34 @@ attempt creates every destination entry itself —
 directories exclusively, files as exclusive placeholders
 the copy then fills through the held placeholder
 descriptors, never by reopening the path — and records
-an entry, bound to the device and inode observed at its
-creation, only when its own creation succeeds. The
-record is live: it is updated at each creation, so a
-failure partway through precreation discards exactly
-the entries created before it. Abort cleanup removes
-only those attempt-created entries (the owner marker
-included), verifying each entry's recorded identity
-immediately before removing it; an entry replaced
-after its creation names a different inode and is
-foreign — preserved and reported, and the copy itself
-fails closed when a fill or the post-copy identity
-sweep observes such a replacement, so a foreign file
-renamed over a placeholder is neither overwritten by
-the copy nor deleted by the abort. A
+an entry, bound to the full signature observed at its
+creation (device, inode, link count, size, and
+modification and change times) plus, for files, the
+content digest of the bytes the attempt wrote, only
+when its own creation succeeds. The record is live: it
+is updated at each creation, so a failure partway
+through precreation discards exactly the entries
+created before it. Filled file descriptors and created
+directory descriptors stay open through the post-copy
+sweep, so no recorded inode can be recycled while the
+sweep compares it, and the sweep verifies each
+entry's full signature and content digest. Abort
+cleanup removes only those attempt-created entries
+(the owner marker included), verifying each entry's
+recorded full signature — and, for files, its content
+digest — before removing it; the inode number alone
+is never trusted as identity, because a deleted
+entry's inode can be recycled by a recreated foreign
+entry at the same path. An entry replaced after its
+creation fails that signature-and-digest comparison —
+a recreated entry carries its own creation time, so
+its change time and digest differ even when its inode
+number was recycled — and is foreign: preserved and
+reported. The copy itself fails closed when a fill
+or the post-copy sweep observes such a replacement,
+so a foreign file renamed over a placeholder is
+neither overwritten by the copy nor deleted by the
+abort. A
 destination entry that already exists at its creation
 moment is foreign: a foreign directory — including one
 added after the emptiness check at a path the source
@@ -538,13 +552,27 @@ bracket alone cannot observe it; the rotations close
 that window for rewrites landing during any rotation
 before a file's final unit, because a later rotation
 re-reads that file and observes the changed signature.
-Each file's cutoff is its interleaved unit in the final
-rotation: an in-place rewrite landing after that unit,
-during the remaining units of the final rotation, is
-inside the post-confirmation bound stated below for
-substitutions after successful confirmation, and the
-normal retry writer in any case never truncates
-already-durable evidence. An fstat error during verification fails
+Each file's per-file observation cutoff is its
+interleaved unit in the final rotation, and that
+cutoff is distinct from confirmation completion: an
+in-place rewrite landing after that unit, during the
+remaining units of the final rotation and the
+directory bracket check that follows, can escape
+detection while confirmation is still running,
+because the bracket observes entry changes, not
+in-place rewrites. The post-confirmation bound
+stated below governs only after confirmation
+succeeds; it does not cover a rewrite that lands
+before confirmation has finished. The normal retry
+writer in any case never truncates already-durable
+evidence. Restoring the original bytes between
+rotations does not by itself defeat the check: the
+compared signatures include each file's change and
+modification times, so a later rotation rejects the
+rewrite whenever either time moved, even when the
+bytes and size match again; if both writes leave all
+sampled metadata equal, rotation agreement cannot
+detect the rewrite. An fstat error during verification fails
 confirmation closed. Evidence
 paths must be regular files by lstat: a symlink at an
 evidence path fails confirmation as pending, and the
