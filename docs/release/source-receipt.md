@@ -133,11 +133,12 @@ Git blob bytes at the pin; this current receipt binds the working
 tree after intentional pinned-file changes. It is not a release, a
 merge, or authorization to push, publish, or deploy.
 
-- Source commit: `9d0e22b` (integration candidate: T11 human UI
+- Source commit: `7003b76` (integration candidate: T11 human UI
   `e41c707` + T11 fix `695f084` + T11 fix2 replay anchors
-  `4814908` + T11 fix3 clean playback/ended states `9d0e22b`;
-  receipt renewed after fix3 per the renewal rule below; receipt
-  commit `20d1f72`). The receipt commit
+  `4814908` + T11 fix3 clean playback/ended states `9d0e22b` +
+  T11 fix4 fresh-room latch `7003b76`; receipt renewed after fix4
+  per the renewal rule below; receipt commit is the commit
+  carrying this renewal). The receipt commit
   itself changes only `tests/test_release_inventory.py` and release
   docs, none of which are in the inventory selector or the archive,
   so these digests are stable across it.
@@ -146,13 +147,13 @@ merge, or authorization to push, publish, or deploy.
   `tests/browser_controls_harness.cjs`. All other 345 pinned paths
   are byte-identical to the pin.
 - Current source inventory: 347 files, SHA-256
-  `6d0e547eeecf70bdd8609b227dd4a9c6ff91e4afb7377eb79ab28251c2a64cb8`.
+  `7b9cadae9f6e57deaa5ccc7547f05e96dcb3cf549d8a1622689a4f563e781b44`.
 - Historical inventory (pin blobs): SHA-256
   `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4`.
 - Current archive: SHA-256
-  `a48d31017589713871747620735e66c0cef369afea497f07851a4cf79c2d1fb2`,
-  418198 bytes, 54 members, member-inventory SHA-256
-  `5c9f224baa7c387dddf7a03c38a885d3f0f5fde473b2ae51e562ea844ad3c953`.
+  `8f019248279eb03501d5958d629d441b3f38afbf192d5919b078720d33ef5428`,
+  419936 bytes, 54 members, member-inventory SHA-256
+  `34e4811a66905122c9105ade02b4ebd499f636827f4356184529208553b88ad2`.
   Two clean builds byte-identical (`cmp` clean).
 - Historical archive (rebuilt from a `git archive` export of the
   pin with the pinned builder): SHA-256
