@@ -5692,6 +5692,43 @@ class ConsentFixture:
         prefix rewrite to the restored file
         they denote, and the escaped forms
         cover uppercase hex.
+
+        Round 41 (red-team round 3): the trigger
+        side now reads every exposure repeatedly,
+        like the audit — an alternating args,
+        filename, rendering, notes, or container
+        iteration cannot pass on one clean read.
+        Dispatch is by exact type, so an object
+        lying about its class cannot skip the
+        rendering check, and a rendered string
+        is checked in every rendering a consumer
+        can observe, not only its stored
+        content. Text paths decode escape
+        spellings of the slash and of segment
+        characters (unicode, hex, and solidus
+        escapes in any case or mixture) before
+        the component check. Partially readable
+        containers and iterables keep the
+        members read before a failure, in the
+        trigger scan and in rewritten
+        locations; location rebuilding is
+        linear at any depth and a rewritten
+        dict key colliding with another key
+        fails closed. The traversal budget
+        charges only generated members, so late
+        elements of large finite containers and
+        long finite chains are reached, and
+        buffer-protocol filenames are recognized
+        like bytes. A corrected candidate whose
+        type overrides an audited exposure, or
+        whose instance state names the
+        quarantine tree, is rejected for a
+        plain error, and its traceback is
+        cleared, so no planted attribute or
+        frame resurrects the stale path. Chain
+        links whose reads raise are followed
+        conservatively instead of hiding the
+        context.
         """
         import builtins as _builtins
         plain_oserror = _builtins.OSError
@@ -5709,6 +5746,266 @@ class ConsentFixture:
             if type(text) is str:
                 return text
             return str.__str__(text)
+
+        def _type_is(value, cls):
+            # Round 41: isinstance trusts a lying
+            # __class__ property; dispatch on the
+            # real type so a class-lying object
+            # cannot skip the rendering check.
+            try:
+                return issubclass(type(value), cls)
+            except BaseException:
+                return False
+
+        def _type_attr(value, name):
+            # Special methods are looked up on
+            # the type; a raising instance
+            # __getattr__ must not abort dispatch.
+            try:
+                return getattr(type(value), name, None)
+            except BaseException:
+                return None
+
+        def _renderings(text):
+            # Round 41: a str subclass can store
+            # clean content while its __str__
+            # renders the quarantine path (and
+            # vice versa). Collect the stored
+            # content and every successive
+            # rendering a consumer can observe.
+            results = []
+            current = text
+            for _step in range(4):
+                try:
+                    exact = _exact_str(current)
+                except BaseException:
+                    break
+                if exact not in results:
+                    results.append(exact)
+                if type(current) is str:
+                    break
+                try:
+                    current = str(current)
+                except BaseException:
+                    break
+                if not _type_is(current, str):
+                    break
+            return results
+
+        _escape_re = re.compile(
+            r"\\(?:"
+            r"(?P<simple>[\\/\"'abfnrtv])"
+            r"|[xX](?P<x>[0-9a-fA-F]{2})"
+            r"|[uU](?P<U>[0-9a-fA-F]{8})"
+            r"|[uU](?P<u>[0-9a-fA-F]{4}))")
+
+        def _decode_escapes(text, x_mode="char"):
+            # Round 41: single-pass decode of
+            # escape spellings (solidus, hex,
+            # unicode, simple escapes) so a path
+            # spelled with escaped slashes or
+            # escaped segment characters denotes
+            # the same file as its raw spelling.
+            # In bytes mode, hex escapes decode
+            # as UTF-8 bytes (the bytes-repr
+            # spelling); in char mode they decode
+            # as code points (the ascii spelling).
+            simple = {
+                "\\": "\\", "/": "/", '"': '"',
+                "'": "'", "a": "\a", "b": "\b",
+                "f": "\f", "n": "\n", "r": "\r",
+                "t": "\t", "v": "\v"}
+            pieces = []
+            pending = bytearray()
+            last = 0
+
+            def flush():
+                if pending:
+                    pieces.append(bytes(pending).decode(
+                        "utf-8", "surrogateescape"))
+                    pending.clear()
+
+            for match in _escape_re.finditer(text):
+                if x_mode == "bytes" \
+                        and match.group("x") is not None:
+                    if match.start() > last:
+                        flush()
+                        pieces.append(text[last:match.start()])
+                    pending.append(int(match.group("x"), 16))
+                    last = match.end()
+                    continue
+                flush()
+                pieces.append(text[last:match.start()])
+                if match.group("simple") is not None:
+                    pieces.append(simple[match.group("simple")])
+                elif match.group("x") is not None:
+                    pieces.append(
+                        chr(int(match.group("x"), 16)))
+                elif match.group("u") is not None:
+                    pieces.append(
+                        chr(int(match.group("u"), 16)))
+                else:
+                    pieces.append(
+                        chr(int(match.group("U"), 16)))
+                last = match.end()
+            flush()
+            pieces.append(text[last:])
+            return "".join(pieces)
+
+        def _snapshot_key(value):
+            try:
+                if _type_is(value, str):
+                    return ("str", tuple(_renderings(value)))
+                if _type_is(value, (bytes, bytearray)):
+                    return ("bytes", bytes(value))
+                if _type_is(value, os.PathLike):
+                    raw = os.fspath(value)
+                    if _type_is(raw, (bytes, bytearray)):
+                        return ("path", os.fsdecode(bytes(raw)))
+                    return ("path", _exact_str(raw))
+                if _type_is(value, (tuple, list)):
+                    if len(value) <= 100000:
+                        return ("seq", len(value), tuple(
+                            id(member) for member in value))
+                    return ("seq", len(value), tuple(
+                        id(member)
+                        for member in value[:64]), tuple(
+                        id(member)
+                        for member in value[-64:]))
+                if value is None or _type_is(
+                        value, (bool, int)):
+                    return ("scalar", type(value).__name__,
+                            value)
+                return ("id", id(value))
+            except BaseException:
+                return ("id", id(value))
+
+        def _repeated(getter):
+            # Round 41: read an exposure until
+            # its snapshot is stable across three
+            # consecutive reads (at most ten), so
+            # alternating or late-flipping hostile
+            # properties cannot pass on one clean
+            # read. Returns (values, hostile):
+            # distinct values by snapshot, and
+            # whether any read raised.
+            values = []
+            seen_keys = set()
+            hostile = False
+            last_key = None
+            stable = 0
+            for _read in range(12):
+                try:
+                    value = getter()
+                except BaseException:
+                    hostile = True
+                    stable = 0
+                    last_key = None
+                    continue
+                key = _snapshot_key(value)
+                if key == last_key:
+                    stable += 1
+                else:
+                    stable = 0
+                    last_key = key
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    values.append(value)
+                if stable >= 3:
+                    break
+            return values, hostile
+
+        def _buffer_bytes(value):
+            # Round 41: buffer-protocol values
+            # (memoryview, array) carry path
+            # bytes like bytes itself.
+            try:
+                view = memoryview(value)
+            except BaseException:
+                return None
+            try:
+                if view.itemsize != 1:
+                    return None
+                return view.tobytes()
+            except BaseException:
+                return None
+
+        def _collect_pairs(item):
+            # Round 41: dict pairs across repeated
+            # passes, keeping pairs read before a
+            # failure. Returns (pairs, complete).
+            pairs = []
+            seen = set()
+            complete = True
+            passes = 1 if type(item) is dict else 3
+            for _pass in range(passes):
+                try:
+                    iterator = iter(item.items())
+                except BaseException:
+                    complete = False
+                    break
+                try:
+                    for pair in iterator:
+                        try:
+                            key = (id(pair[0]), id(pair[1]))
+                        except BaseException:
+                            complete = False
+                            continue
+                        if key not in seen:
+                            seen.add(key)
+                            pairs.append((pair[0], pair[1]))
+                except BaseException:
+                    complete = False
+                    break
+            return pairs, complete
+
+        def _collect_members(item, charge=None,
+                             preserve=False):
+            # Round 41: members across repeated
+            # passes, keeping members read before
+            # a failure. With preserve, the first
+            # pass order and duplicates are kept
+            # (location rebuilding); otherwise
+            # members dedupe by identity (name
+            # scanning). charge, when given, is
+            # called per collected member and
+            # stops collection by returning False.
+            # Returns (members, complete).
+            members = []
+            seen = set()
+            complete = True
+            cap = 20000
+            is_iterator = _type_attr(item, "__next__") \
+                is not None
+            exact = type(item) in (
+                tuple, list, set, frozenset) or (
+                type(item).__name__ == "deque"
+                and type(item).__module__ == "collections")
+            passes = 1 if (is_iterator or exact) else 3
+            for pass_index in range(passes):
+                try:
+                    iterator = iter(item)
+                except BaseException:
+                    complete = False
+                    break
+                try:
+                    for member in iterator:
+                        if charge is not None \
+                                and not charge():
+                            return members, False
+                        if preserve and pass_index == 0:
+                            members.append(member)
+                            seen.add(id(member))
+                        elif id(member) not in seen:
+                            seen.add(id(member))
+                            members.append(member)
+                        if preserve and charge is None \
+                                and len(members) > cap:
+                            return members, False
+                except BaseException:
+                    complete = False
+                    break
+            return members, complete
 
         def _segments(text):
             # Lexical segment stack: empty and "."
@@ -5746,17 +6043,20 @@ class ConsentFixture:
             # instead of a path still denoting
             # the quarantine tree.
             try:
-                if isinstance(value, (bytes, bytearray)):
+                if _type_is(value, (bytes, bytearray)):
                     text = os.fsdecode(bytes(value))
-                elif isinstance(value, os.PathLike):
+                elif _type_is(value, os.PathLike):
                     text = os.fspath(value)
-                    if isinstance(text, (bytes, bytearray)):
+                    if _type_is(text, (bytes, bytearray)):
                         text = os.fsdecode(bytes(text))
-                elif isinstance(value, str):
+                elif _type_is(value, str):
                     text = value
                 else:
-                    return None
-                if not isinstance(text, str):
+                    buffered = _buffer_bytes(value)
+                    if buffered is None:
+                        return None
+                    text = os.fsdecode(buffered)
+                if not _type_is(text, str):
                     return None
                 absolute, stack = _segments(text)
                 if absolute != trash_absolute:
@@ -5828,8 +6128,51 @@ class ConsentFixture:
         _terminator = (
             r"(?=$|\s|['\"`)\]}>]"
             r"|[.,;:!?]+(?=$|\s|['\"`)\]}>]))")
-        _tail = r"(?P<tail>/[^\s'\"`)\]}>]*)"
         _left = r"(?<![\w.\-])"
+
+        def _hex_pat(digits):
+            return "".join(
+                f"[{digit.lower()}{digit.upper()}]"
+                if digit.isalpha() else digit
+                for digit in digits)
+
+        def _char_pat(char):
+            # Round 41: one path character in any
+            # spelling — raw, simple-escaped,
+            # hex/unicode-escaped in any case, or
+            # UTF-8 byte-escaped.
+            parts = [re.escape(char)]
+            simple = {
+                "\\": r"\\\\", "'": r"\\'",
+                '"': r'\\"', "\a": r"\\a",
+                "\b": r"\\b", "\f": r"\\f",
+                "\n": r"\\n", "\r": r"\\r",
+                "\t": r"\\t", "\v": r"\\v",
+                "/": r"\\/"}
+            if char in simple:
+                parts.append(simple[char])
+            code = ord(char)
+            if code < 0x100:
+                parts.append(
+                    r"\\[xX]" + _hex_pat(f"{code:02x}"))
+            if code < 0x10000:
+                parts.append(
+                    r"\\[uU]" + _hex_pat(f"{code:04x}"))
+            parts.append(
+                r"\\[uU]" + _hex_pat(f"{code:08x}"))
+            encoded = char.encode(
+                "utf-8", "surrogatepass")
+            if len(encoded) > 1:
+                parts.append("".join(
+                    r"\\[xX]" + _hex_pat(f"{byte:02x}")
+                    for byte in encoded))
+            return "(?:" + "|".join(parts) + ")"
+
+        _slash_pat = _char_pat("/")
+        _dot_pat = _char_pat(".")
+        _tail = (
+            r"(?P<tail>" + _slash_pat
+            + r"[^\s'\"`)\]}>]*)")
 
         def _tail_relative(old_segments, tail):
             # Normalize a matched child tail
@@ -5838,27 +6181,43 @@ class ConsentFixture:
             # suffix, trailing-slash flag), or
             # None when the spelling denotes a
             # path outside the trash tree.
-            suffix = ""
-            core = tail
-            last = core.rsplit("/", 1)[-1]
-            if last not in ("", ".", ".."):
-                stripped = last.rstrip(".,;:!?")
-                if stripped and stripped != last:
-                    suffix = last[len(stripped):]
-                    core = core[:len(core) - len(last)] + stripped
-            stack = list(old_segments)
-            for segment in core[1:].split("/"):
-                if segment in ("", "."):
+            # Round 41: escape spellings in the
+            # tail decode before normalization,
+            # so an escaped dotdot segment pops
+            # like a raw one.
+            variants = []
+            for mode in ("char", "bytes"):
+                decoded = _decode_escapes(tail, mode)
+                if decoded not in variants:
+                    variants.append(decoded)
+            if tail not in variants:
+                variants.append(tail)
+            for core in variants:
+                if not core.startswith("/"):
                     continue
-                if segment == "..":
-                    if stack:
-                        stack.pop()
+                suffix = ""
+                last = core.rsplit("/", 1)[-1]
+                if last not in ("", ".", ".."):
+                    stripped = last.rstrip(".,;:!?")
+                    if stripped and stripped != last:
+                        suffix = last[len(stripped):]
+                        core = core[:len(core) - len(last)] \
+                            + stripped
+                stack = list(old_segments)
+                for segment in core[1:].split("/"):
+                    if segment in ("", "."):
+                        continue
+                    if segment == "..":
+                        if stack:
+                            stack.pop()
+                        continue
+                    stack.append(segment)
+                if stack[:len(old_segments)] \
+                        != old_segments:
                     continue
-                stack.append(segment)
-            if stack[:len(old_segments)] != old_segments:
-                return None
-            return (stack[len(old_segments):], suffix,
-                    core.endswith("/"))
+                return (stack[len(old_segments):],
+                        suffix, core.endswith("/"))
+            return None
 
         def _replacement(new, old_segments, phrase):
             def replace(match):
@@ -5878,49 +6237,66 @@ class ConsentFixture:
                 return result + suffix
             return replace
 
-        # Round 40: a segment-flexible pattern
-        # per form — literal segments joined by
-        # separators allowing dot, doubled
-        # slash, and single-level dotdot
-        # excursions — covers prefix spellings
-        # whose segments contain spaces, which
-        # path tokens cannot span. The token
-        # pass covers deeper excursions in
-        # space-free spellings.
-        def _seg_body(old_segments):
-            if not old_segments:
+        # Round 40: a segment-flexible pattern —
+        # segments joined by separators allowing
+        # dot, doubled slash, and single-level
+        # dotdot excursions — covers prefix
+        # spellings whose segments contain
+        # spaces, which path tokens cannot
+        # span. Round 41: the pattern is built
+        # once from the real segments with every
+        # character and separator in any escape
+        # spelling, so escaped slashes and
+        # escaped segment characters match in
+        # any mixture. The token pass covers
+        # deeper excursions in space-free
+        # spellings.
+        def _seg_pat(segment):
+            return "".join(
+                _char_pat(char) for char in segment)
+
+        def _seg_body(segments):
+            if not segments:
                 return None
-            body = "/" + re.escape(old_segments[0])
+            body = _slash_pat + _seg_pat(segments[0])
             for previous, segment in zip(
-                    old_segments, old_segments[1:]):
-                # Separator between two literal
-                # segments: plain or doubled
-                # slashes, dot segments, an
-                # excursion into a sibling segment
-                # and back, or a dotdot pop that
-                # re-enters the previous segment.
+                    segments, segments[1:]):
+                # Separator between two segments:
+                # plain or doubled slashes, dot
+                # segments, an excursion into a
+                # sibling segment and back, or a
+                # dotdot pop that re-enters the
+                # previous segment — each element
+                # in any escape spelling.
                 separator = (
-                    r"/(?:/|\./|\.\./"
-                    + re.escape(previous)
-                    + r"/|[^/'\"`)\]}>]+/\.\./)*")
-                body += separator + re.escape(segment)
+                    _slash_pat + r"(?:"
+                    + _slash_pat
+                    + r"|" + _dot_pat + _slash_pat
+                    + r"|" + _dot_pat + _dot_pat
+                    + _slash_pat + _seg_pat(previous)
+                    + _slash_pat
+                    + r"|[^/'\"`)\]}>]+"
+                    + _slash_pat + _dot_pat + _dot_pat
+                    + _slash_pat + r")*")
+                body += separator + _seg_pat(segment)
             return body
+
+        _seg_body_text = _seg_body(trash_segments)
+        if _seg_body_text is None:
+            seg_phrase_pat = seg_path_pat = None
+        else:
+            seg_phrase_pat = re.compile(
+                r"tree remains at " + _seg_body_text
+                + r"(?:%s|%s)" % (_tail, _terminator))
+            seg_path_pat = re.compile(
+                _left + _seg_body_text
+                + r"(?:%s|%s)" % (_tail, _terminator))
 
         compiled = []
         for old, new in forms:
             old_segments = [
                 segment for segment in old.split("/")
                 if segment not in ("",)]
-            seg_body = _seg_body(old_segments)
-            if seg_body is None:
-                seg_phrase_pat = seg_path_pat = None
-            else:
-                seg_phrase_pat = re.compile(
-                    r"tree remains at " + seg_body
-                    + r"(?:%s|%s)" % (_tail, _terminator))
-                seg_path_pat = re.compile(
-                    _left + seg_body
-                    + r"(?:%s|%s)" % (_tail, _terminator))
             compiled.append((
                 old, new, old_segments,
                 re.compile(
@@ -5928,8 +6304,7 @@ class ConsentFixture:
                     + r"(?:%s|%s)" % (_tail, _terminator)),
                 re.compile(
                     _left + re.escape(old)
-                    + r"(?:%s|%s)" % (_tail, _terminator)),
-                seg_phrase_pat, seg_path_pat))
+                    + r"(?:%s|%s)" % (_tail, _terminator))))
 
         # Round 40: text paths normalize
         # lexically like structured filenames.
@@ -5944,40 +6319,59 @@ class ConsentFixture:
         # spellings whose segments contain
         # spaces, which tokens cannot span.
         _token_pat = re.compile(
-            r"/(?:\\.|[^\s'\"`)\]}>])*")
+            r"(?:/|\\/|\\[xX]2[fF]|\\u002[fF]"
+            r"|\\U0000002[fF])"
+            r"(?:\\.|[^\s'\"`)\]}>])*")
         _left_char = re.compile(r"[\w.\-]")
         _phrase = "tree remains at "
 
-        def _token_restored(token, old_segments, new):
-            core = token
-            last = core.rsplit("/", 1)[-1]
-            suffix = ""
-            if last not in ("", ".", ".."):
-                stripped = last.rstrip(".,;:!?")
-                if stripped and stripped != last:
-                    suffix = last[len(stripped):]
-                    core = core[:len(core) - len(last)] \
-                        + stripped
-            stack = []
-            for segment in core.split("/"):
-                if segment in ("", "."):
+        def _token_restored(token, old_segments, new,
+                            decode=False):
+            # Round 41: with decode, escape
+            # spellings in the token decode
+            # before the component check, in
+            # both code-point and UTF-8-byte
+            # readings of hex escapes.
+            variants = []
+            if decode:
+                for mode in ("char", "bytes"):
+                    decoded = _decode_escapes(token, mode)
+                    if decoded not in variants:
+                        variants.append(decoded)
+            if token not in variants:
+                variants.append(token)
+            for core in variants:
+                last = core.rsplit("/", 1)[-1]
+                suffix = ""
+                if last not in ("", ".", ".."):
+                    stripped = last.rstrip(".,;:!?")
+                    if stripped and stripped != last:
+                        suffix = last[len(stripped):]
+                        core = core[:len(core) - len(last)] \
+                            + stripped
+                stack = []
+                for segment in core.split("/"):
+                    if segment in ("", "."):
+                        continue
+                    if segment == "..":
+                        if stack:
+                            stack.pop()
+                        continue
+                    stack.append(segment)
+                if stack[:len(old_segments)] \
+                        != old_segments:
                     continue
-                if segment == "..":
-                    if stack:
-                        stack.pop()
-                    continue
-                stack.append(segment)
-            if stack[:len(old_segments)] != old_segments:
-                return None
-            result = new
-            relative = stack[len(old_segments):]
-            if relative:
-                result += "/" + "/".join(relative)
-            if core.endswith("/"):
-                result += "/"
-            return result + suffix
+                result = new
+                relative = stack[len(old_segments):]
+                if relative:
+                    result += "/" + "/".join(relative)
+                if core.endswith("/"):
+                    result += "/"
+                return result + suffix
+            return None
 
-        def _token_pass(text, old_segments, new):
+        def _token_pass(text, old_segments, new,
+                        decode=False):
             pieces = []
             last_end = 0
             changed = False
@@ -5987,7 +6381,8 @@ class ConsentFixture:
                         text[start - 1]):
                     continue
                 restored = _token_restored(
-                    match.group(0), old_segments, new)
+                    match.group(0), old_segments, new,
+                    decode)
                 if restored is None:
                     continue
                 head = text[last_end:start]
@@ -6003,55 +6398,132 @@ class ConsentFixture:
             pieces.append(text[last_end:])
             return "".join(pieces), True
 
+        def _rewrite_exact(rewritten):
+            # A spelling of the quarantine tree
+            # needs a slash or a slash escape.
+            if "/" not in rewritten \
+                    and "\\" not in rewritten:
+                return rewritten, False
+            changed = False
+            rewritten, token_changed = _token_pass(
+                rewritten, trash_segments, backup_text,
+                decode=True)
+            changed = changed or token_changed
+            if seg_phrase_pat is not None:
+                updated = seg_phrase_pat.sub(
+                    _replacement(
+                        backup_text, trash_segments, True),
+                    rewritten)
+                if updated != rewritten:
+                    changed = True
+                    rewritten = updated
+                updated = seg_path_pat.sub(
+                    _replacement(
+                        backup_text, trash_segments, False),
+                    rewritten)
+                if updated != rewritten:
+                    changed = True
+                    rewritten = updated
+            for old, new, old_segments, phrase_pat, \
+                    path_pat in compiled:
+                rewritten, token_changed = _token_pass(
+                    rewritten, old_segments, new)
+                changed = changed or token_changed
+                if old not in rewritten:
+                    continue
+                updated = phrase_pat.sub(
+                    _replacement(new, old_segments, True),
+                    rewritten)
+                if updated != rewritten:
+                    changed = True
+                    rewritten = updated
+                updated = path_pat.sub(
+                    _replacement(new, old_segments, False),
+                    rewritten)
+                if updated != rewritten:
+                    changed = True
+                    rewritten = updated
+            return rewritten, changed
+
         def rewrite_text(text):
             try:
-                if not isinstance(text, str):
+                if not _type_is(text, str):
                     return text, False
-                rewritten = _exact_str(text)
+                # Round 41: every rendering of the
+                # text is rewritten; the result is
+                # the rewritten final rendering,
+                # which is what a consumer observes.
                 changed = False
-                for old, new, old_segments, phrase_pat, \
-                        path_pat, seg_phrase_pat, \
-                        seg_path_pat in compiled:
-                    rewritten, token_changed = _token_pass(
-                        rewritten, old_segments, new)
-                    changed = changed or token_changed
-                    if seg_phrase_pat is not None:
-                        updated = seg_phrase_pat.sub(
-                            _replacement(
-                                new, old_segments, True),
-                            rewritten)
-                        if updated != rewritten:
-                            changed = True
-                            rewritten = updated
-                        updated = seg_path_pat.sub(
-                            _replacement(
-                                new, old_segments, False),
-                            rewritten)
-                        if updated != rewritten:
-                            changed = True
-                            rewritten = updated
-                    if old not in rewritten:
-                        continue
-                    updated = phrase_pat.sub(
-                        _replacement(new, old_segments, True),
-                        rewritten)
-                    if updated != rewritten:
-                        changed = True
-                        rewritten = updated
-                    updated = path_pat.sub(
-                        _replacement(new, old_segments, False),
-                        rewritten)
-                    if updated != rewritten:
-                        changed = True
-                        rewritten = updated
-                return rewritten, changed
+                result = _exact_str(text)
+                for rendering in _renderings(text):
+                    rewritten, rendering_changed = (
+                        _rewrite_exact(rendering))
+                    changed = changed or rendering_changed
+                    result = rewritten
+                return result, changed
             except BaseException:
                 return text, False
 
         def text_names_trash(text):
-            if not isinstance(text, str):
+            if not _type_is(text, str):
                 return False
             return rewrite_text(text)[1]
+
+        _backup_segments = _segments(backup_text)[1]
+        _backup_seg_body = _seg_body(_backup_segments)
+        if _backup_seg_body is None:
+            _backup_seg_pat = None
+        else:
+            _backup_seg_pat = re.compile(
+                _left + _backup_seg_body
+                + r"(?:%s|%s)" % (_tail, _terminator))
+
+        def _present_one(text, olds):
+            for match in _token_pat.finditer(text):
+                start = match.start()
+                if start > 0 and _left_char.match(
+                        text[start - 1]):
+                    continue
+                if _token_restored(
+                        match.group(0), _backup_segments,
+                        backup_text, decode=True) \
+                        is not None:
+                    return True
+            if _backup_seg_pat is not None:
+                for match in _backup_seg_pat.finditer(text):
+                    tail = match.group("tail")
+                    if tail is None:
+                        return True
+                    if _tail_relative(
+                            _backup_segments, tail) \
+                            is not None:
+                        return True
+            for old in olds:
+                old_segments = [
+                    segment for segment in old.split("/")
+                    if segment not in ("",)]
+                for match in _token_pat.finditer(text):
+                    start = match.start()
+                    if start > 0 and _left_char.match(
+                            text[start - 1]):
+                        continue
+                    if _token_restored(
+                            match.group(0),
+                            old_segments, old) is not None:
+                        return True
+                if old not in text:
+                    continue
+                pattern = re.compile(
+                    _left + re.escape(old)
+                    + r"(?:%s|%s)" % (_tail, _terminator))
+                for match in pattern.finditer(text):
+                    tail = match.group("tail")
+                    if tail is None:
+                        return True
+                    if _tail_relative(
+                            old_segments, tail) is not None:
+                        return True
+            return False
 
         def path_present(text, olds):
             # Boundary-aware presence: the backup
@@ -6059,72 +6531,60 @@ class ConsentFixture:
             # boundary, so a trash name that
             # merely extends the backup spelling
             # (raw vs raw-discard) does not pass.
+            # Round 41: every rendering of the
+            # text must name the backup.
             try:
-                if not isinstance(text, str):
+                if not _type_is(text, str):
                     return False
-                text = _exact_str(text)
-                for old in olds:
-                    old_segments = [
-                        segment for segment in old.split("/")
-                        if segment not in ("",)]
-                    for match in _token_pat.finditer(text):
-                        start = match.start()
-                        if start > 0 and _left_char.match(
-                                text[start - 1]):
-                            continue
-                        if _token_restored(
-                                match.group(0),
-                                old_segments, old) is not None:
-                            return True
-                    seg_body = _seg_body(old_segments)
-                    if seg_body is not None:
-                        seg_pattern = re.compile(
-                            _left + seg_body
-                            + r"(?:%s|%s)"
-                            % (_tail, _terminator))
-                        for match in seg_pattern.finditer(
-                                text):
-                            tail = match.group("tail")
-                            if tail is None:
-                                return True
-                            if _tail_relative(
-                                    old_segments,
-                                    tail) is not None:
-                                return True
-                    if old not in text:
-                        continue
-                    pattern = re.compile(
-                        _left + re.escape(old)
-                        + r"(?:%s|%s)" % (_tail, _terminator))
-                    for match in pattern.finditer(text):
-                        tail = match.group("tail")
-                        if tail is None:
-                            return True
-                        if _tail_relative(
-                                old_segments, tail) is not None:
-                            return True
-                return False
+                return all(
+                    _present_one(rendering, olds)
+                    for rendering in _renderings(text))
             except BaseException:
                 return False
 
         def leaf_names_trash(item):
+            # Round 41: type-based dispatch, buffer
+            # leaves, repeated __fspath__ reads,
+            # and a rendering check — a leaf whose
+            # str() renders the quarantine path
+            # names it even when its stored path
+            # spelling does not.
             try:
                 if restored_for(item) is not None:
                     return True
-                if isinstance(item, (bytes, bytearray)):
-                    text = os.fsdecode(bytes(item))
-                elif isinstance(item, os.PathLike):
-                    try:
-                        text = os.fspath(item)
-                    except BaseException:
-                        return False
-                    if isinstance(text, (bytes, bytearray)):
-                        text = os.fsdecode(bytes(text))
-                    if not isinstance(text, str):
-                        return False
+                texts = []
+                if _type_is(item, (bytes, bytearray)):
+                    texts.append(os.fsdecode(bytes(item)))
+                elif _type_is(item, os.PathLike) \
+                        and not _type_is(item, str):
+                    values, _hostile = _repeated(
+                        lambda: os.fspath(item))
+                    for value in values:
+                        if _type_is(value, (bytes, bytearray)):
+                            texts.append(
+                                os.fsdecode(bytes(value)))
+                        elif _type_is(value, str):
+                            texts.append(_exact_str(value))
+                elif _type_is(item, str):
+                    texts.append(_exact_str(item))
                 else:
-                    text = item
-                return text_names_trash(text)
+                    buffered = _buffer_bytes(item)
+                    if buffered is not None:
+                        texts.append(os.fsdecode(buffered))
+                for text in texts:
+                    if text_names_trash(text):
+                        return True
+                try:
+                    rendered = str(item)
+                except BaseException:
+                    return False
+                if _type_is(rendered, str):
+                    rendered_exact = _exact_str(rendered)
+                    if rendered_exact not in texts \
+                            and text_names_trash(
+                                rendered_exact):
+                        return True
+                return False
             except BaseException:
                 return False
 
@@ -6133,130 +6593,225 @@ class ConsentFixture:
             # dict keys and values, sets and
             # frozensets, nested exceptions (their
             # filename, args, locations and chain
-            # links) and iterators. The budget is
-            # charged per item popped, so a trash
-            # path anywhere in a large flat list
-            # is checked before the budget can
-            # exhaust, and sequence order is
-            # preserved so an early element is
-            # reached early. Exhausting the budget
-            # stays inconclusive: no reference is
-            # reported and the original error
-            # propagates unless another check
-            # independently triggers.
-            stack = [value]
+            # links) and iterators. Exhausting the
+            # budget stays inconclusive: no
+            # reference is reported and the
+            # original error propagates unless
+            # another check independently
+            # triggers.
+            # Round 41: dispatch is by exact type,
+            # containers keep members read before
+            # a failure and are read repeatedly,
+            # exception exposures are read
+            # repeatedly, and the budget charges
+            # only members collected from
+            # generating sources (iterators,
+            # generic iterables, subclass
+            # containers, chain links), so late
+            # elements of large finite containers
+            # are always reached.
+            budget = [5000000]
+
+            class _BudgetOut(Exception):
+                pass
+
+            def charge():
+                budget[0] -= 1
+                if budget[0] < 0:
+                    raise _BudgetOut
+                return True
+
+            # Stack entries are (kind, payload,
+            # generated): kind 0 is a value to
+            # inspect, kind 1 is a stream state
+            # [iterator, passes_left, seen_ids,
+            # pair_mode, source] pulled in bounded
+            # chunks, so generating sources and
+            # deep nesting stay iterative with
+            # bounded unprocessed members.
+            stack = [(0, value, False)]
             seen = set()
-            # Round 40: the pop budget is a
-            # backstop against generating
-            # hostile shapes, set far beyond any
-            # finite container a diagnostic can
-            # carry, so late elements of large
-            # finite containers are reached.
-            budget = 5000000
-            while stack:
-                if budget <= 0:
-                    return False
-                budget -= 1
-                item = stack.pop()
+
+            def push_stream(source, member_generated,
+                            passes, pair_mode=False,
+                            iterator=None):
+                if iterator is None:
+                    try:
+                        iterator = iter(
+                            source.items() if pair_mode
+                            else source)
+                    except BaseException:
+                        return
+                stack.append((1, [iterator, passes, set(),
+                                  pair_mode, source],
+                              member_generated))
+
+            def process(item, generated):
+                if generated:
+                    charge()
                 try:
-                    if isinstance(
+                    if _type_is(
                             item, (str, os.PathLike,
-                                   bytes, bytearray)):
+                                   bytes, bytearray)) \
+                            or _buffer_bytes(item) \
+                            is not None:
                         if leaf_names_trash(item):
                             return True
-                        continue
-                    if isinstance(item, BaseException):
+                        return False
+                    if _type_is(item, BaseException):
                         if id(item) in seen:
-                            continue
+                            return False
                         seen.add(id(item))
-                        try:
-                            if text_names_trash(str(item)):
+                        renderings, _hostile = _repeated(
+                            lambda: str(item))
+                        for rendering in renderings:
+                            if _type_is(rendering, str) \
+                                    and text_names_trash(
+                                        rendering):
                                 return True
-                        except BaseException:
-                            pass
                         for attr in ("filename", "filename2",
-                                     "winerror", "args",
+                                     "winerror", "errno",
+                                     "strerror", "args",
                                      "stranded_locations",
                                      "placeholder_location"):
-                            try:
-                                attr_value = getattr(
-                                    item, attr, None)
-                            except BaseException:
-                                continue
-                            if attr_value is not None:
-                                stack.append(attr_value)
+                            values, _hostile = _repeated(
+                                lambda attr=attr: getattr(
+                                    item, attr, None))
+                            for attr_value in values:
+                                if attr_value is not None:
+                                    stack.append(
+                                        (0, attr_value,
+                                         generated))
                         notes_hostile, notes = (
                             collect_notes(item))
                         if notes_hostile:
                             return True
-                        stack.extend(notes)
-                        stack.extend(chain_links(item))
-                        continue
-                    if isinstance(item, dict):
+                        for note in notes:
+                            stack.append((0, note, generated))
+                        links, links_hostile, _gen = (
+                            chain_links(item))
+                        if links_hostile:
+                            return True
+                        for link in links:
+                            stack.append((0, link, True))
+                        return False
+                    if _type_is(item, dict):
                         if id(item) in seen:
-                            continue
+                            return False
                         seen.add(id(item))
-                        try:
-                            pairs = list(item.items())
-                        except BaseException:
-                            continue
-                        for key, member in reversed(pairs):
-                            stack.append(member)
-                            stack.append(key)
-                        continue
-                    if isinstance(
-                            item, (tuple, list, set, frozenset)):
-                        if id(item) in seen:
-                            continue
-                        seen.add(id(item))
-                        try:
-                            members = list(item)
-                        except BaseException:
-                            continue
-                        stack.extend(reversed(members))
-                        continue
-                    if hasattr(item, "__next__") and hasattr(
-                            item, "__iter__"):
-                        if id(item) in seen:
-                            continue
-                        seen.add(id(item))
-                        members = []
-                        try:
-                            for member in item:
+                        member_generated = generated or (
+                            type(item) is not dict)
+                        if type(item) is dict \
+                                and not member_generated:
+                            pairs, _complete = (
+                                _collect_pairs(item))
+                            members = []
+                            for key, member in pairs:
+                                members.append(key)
                                 members.append(member)
-                                if len(members) > 1000000:
-                                    break
-                        except BaseException:
-                            pass
-                        stack.extend(reversed(members))
-                        continue
-                    if hasattr(item, "__iter__"):
-                        # Round 40: generic iterables
-                        # (deque, custom containers)
-                        # are traversed like the
-                        # built-in containers; a
-                        # hiding __str__ cannot shield
-                        # their members.
+                            push_stream(
+                                item, member_generated, 1,
+                                iterator=iter(members))
+                            return False
+                        push_stream(
+                            item, member_generated, 3,
+                            pair_mode=True)
+                        return False
+                    if _type_is(
+                            item, (tuple, list, set,
+                                   frozenset)) or _type_attr(
+                            item, "__iter__") is not None:
                         if id(item) in seen:
-                            continue
+                            return False
                         seen.add(id(item))
-                        members = []
-                        try:
-                            for member in item:
-                                members.append(member)
-                                if len(members) > 1000000:
-                                    break
-                        except BaseException:
-                            pass
-                        stack.extend(reversed(members))
-                        continue
+                        exact = type(item) in (
+                            tuple, list, set, frozenset) \
+                            or (type(item).__name__
+                                == "deque"
+                                and type(item).__module__
+                                == "collections")
+                        member_generated = generated \
+                            or not exact
+                        if exact and not member_generated:
+                            members, _complete = (
+                                _collect_members(item))
+                            push_stream(
+                                item, member_generated, 1,
+                                iterator=iter(members))
+                            return False
+                        is_iterator = _type_attr(
+                            item, "__next__") is not None
+                        push_stream(
+                            item, member_generated,
+                            1 if is_iterator else 3)
+                        return False
                     try:
                         if text_names_trash(str(item)):
                             return True
                     except BaseException:
                         pass
+                except _BudgetOut:
+                    raise
                 except BaseException:
-                    continue
+                    return False
+                return False
+
+            try:
+                while stack:
+                    kind, payload, generated = stack.pop()
+                    if kind == 0:
+                        if process(payload, generated):
+                            return True
+                        continue
+                    state = payload
+                    iterator = state[0]
+                    chunk = []
+                    exhausted = False
+                    try:
+                        for _step in range(1000):
+                            member = next(iterator)
+                            if generated:
+                                charge()
+                            if state[3]:
+                                try:
+                                    key = (id(member[0]),
+                                           id(member[1]))
+                                except BaseException:
+                                    continue
+                                if key in state[2]:
+                                    continue
+                                state[2].add(key)
+                                chunk.append(member[1])
+                                chunk.append(member[0])
+                            else:
+                                if id(member) in state[2]:
+                                    continue
+                                state[2].add(id(member))
+                                chunk.append(member)
+                    except StopIteration:
+                        exhausted = True
+                    except _BudgetOut:
+                        raise
+                    except BaseException:
+                        exhausted = True
+                    if exhausted:
+                        state[1] -= 1
+                        if state[1] > 0:
+                            try:
+                                state[0] = iter(
+                                    state[4].items()
+                                    if state[3]
+                                    else state[4])
+                            except BaseException:
+                                state[1] = 0
+                        if state[1] > 0:
+                            stack.append((1, state, generated))
+                    else:
+                        stack.append((1, state, generated))
+                    for member in reversed(chunk):
+                        stack.append((0, member, generated))
+            except _BudgetOut:
+                return False
             return False
 
         def _location_leaf_rewrite(value):
@@ -6268,21 +6823,41 @@ class ConsentFixture:
             # the quarantine tree on a later
             # read.
             try:
-                if isinstance(value, (bytes, bytearray)):
+                if _type_is(value, (bytes, bytearray)):
                     kind = "bytes"
                     text = os.fsdecode(bytes(value))
-                elif isinstance(value, os.PathLike) \
-                        and not isinstance(value, str):
+                elif _type_is(value, os.PathLike) \
+                        and not _type_is(value, str):
                     kind = "path"
                     raw = os.fspath(value)
-                    if isinstance(raw, (bytes, bytearray)):
+                    if _type_is(raw, (bytes, bytearray)):
                         text = os.fsdecode(bytes(raw))
                     else:
                         text = raw
-                else:
+                elif _type_is(value, str):
                     kind = "str"
                     text = value
-                if not isinstance(text, str):
+                else:
+                    buffered = _buffer_bytes(value)
+                    if buffered is not None:
+                        kind = "bytes"
+                        text = os.fsdecode(buffered)
+                    else:
+                        # Round 41: a non-path leaf
+                        # whose rendering names the
+                        # quarantine tree rewrites
+                        # to its restored rendering.
+                        try:
+                            rendered = str(value)
+                        except BaseException:
+                            return value
+                        if _type_is(rendered, str) \
+                                and text_names_trash(
+                                    rendered):
+                            return rewrite_text(
+                                rendered)[0]
+                        return value
+                if not _type_is(text, str):
                     return value
                 text = _exact_str(text)
                 restored = restored_for(text)
@@ -6314,8 +6889,14 @@ class ConsentFixture:
             # single-use; materialize it once so
             # the trigger scan cannot exhaust it
             # before the rewrite reads it.
+            # Round 41: members read before a
+            # failure are kept, so a partially
+            # readable iterator location keeps
+            # its readable members. Returns
+            # (members, complete).
             if id(item) not in _iterator_members:
-                _iterator_members[id(item)] = list(item)
+                _iterator_members[id(item)] = (
+                    _collect_members(item, preserve=True))
             return _iterator_members[id(item)]
 
         def _location_scan(value):
@@ -6338,65 +6919,90 @@ class ConsentFixture:
             while stack:
                 item = stack.pop()
                 try:
-                    if isinstance(
+                    if _type_is(
                             item, (str, os.PathLike,
-                                   bytes, bytearray)):
+                                   bytes, bytearray)) \
+                            or _buffer_bytes(item) \
+                            is not None:
                         if leaf_names_trash(item):
                             names = True
                         try:
-                            if isinstance(
+                            if _type_is(
                                     item, (bytes, bytearray)):
                                 key = ("bytes", bytes(item))
-                            elif isinstance(item, os.PathLike) \
-                                    and not isinstance(
+                            elif _type_is(
+                                    item, os.PathLike) \
+                                    and not _type_is(
                                         item, str):
                                 raw = os.fspath(item)
-                                if isinstance(
-                                        raw, (bytes, bytearray)):
+                                if _type_is(
+                                        raw, (bytes,
+                                              bytearray)):
                                     key = (
                                         "path",
-                                        os.fsdecode(bytes(raw)))
+                                        os.fsdecode(
+                                            bytes(raw)))
                                 else:
                                     key = ("path",
                                            _exact_str(raw))
-                            else:
+                            elif _type_is(item, str):
                                 key = ("str", _exact_str(item))
+                            else:
+                                key = ("bytes",
+                                       _buffer_bytes(item))
                         except BaseException:
                             readable = False
                             continue
                         leaves[key] += 1
                         continue
-                    if isinstance(item, dict):
+                    if _type_is(item, dict):
                         if id(item) in seen:
                             continue
                         seen.add(id(item))
-                        try:
-                            pairs = list(item.items())
-                        except BaseException:
+                        pairs, complete = (
+                            _collect_pairs(item))
+                        if not complete:
                             readable = False
-                            continue
                         for pair in pairs:
                             stack.extend(pair)
                         continue
-                    if isinstance(
+                    if _type_is(
                             item, (tuple, list, set,
-                                   frozenset)) or hasattr(
-                            item, "__iter__"):
+                                   frozenset)) or _type_attr(
+                            item, "__iter__") is not None:
                         if id(item) in seen:
                             continue
                         seen.add(id(item))
-                        try:
-                            if hasattr(item, "__next__"):
-                                members = _cached_members(item)
-                            else:
-                                members = list(item)
-                        except BaseException:
+                        if _type_attr(item, "__next__") \
+                                is not None:
+                            members, complete = (
+                                _cached_members(item))
+                        else:
+                            members, complete = (
+                                _collect_members(
+                                    item, preserve=True))
+                        if not complete:
                             readable = False
-                            continue
                         stack.extend(members)
                         continue
-                    leaves[("other",
-                            type(item).__name__)] += 1
+                    # Round 41: a non-path leaf is
+                    # canonicalized by its rendering,
+                    # and a rendering naming the
+                    # quarantine tree counts.
+                    try:
+                        rendered = str(item)
+                    except BaseException:
+                        readable = False
+                        continue
+                    if _type_is(rendered, str):
+                        rendered_exact = _exact_str(rendered)
+                        if text_names_trash(rendered_exact):
+                            names = True
+                        leaves[("other",
+                                type(item).__name__,
+                                rendered_exact)] += 1
+                    else:
+                        readable = False
                 except BaseException:
                     readable = False
                     continue
@@ -6409,8 +7015,8 @@ class ConsentFixture:
             return names
 
         def _assemble_immutable(item, rebuilt_members):
-            if isinstance(item, tuple):
-                if hasattr(item, "_fields"):
+            if _type_is(item, tuple):
+                if _type_attr(item, "_fields") is not None:
                     try:
                         return type(item)(*rebuilt_members)
                     except BaseException:
@@ -6419,7 +7025,7 @@ class ConsentFixture:
                     return type(item)(rebuilt_members)
                 except BaseException:
                     return tuple(rebuilt_members)
-            if isinstance(item, (set, frozenset)):
+            if _type_is(item, (set, frozenset)):
                 try:
                     return type(item)(rebuilt_members)
                 except BaseException:
@@ -6455,22 +7061,20 @@ class ConsentFixture:
                 failed = False
                 while stack:
                     item = stack.pop()
-                    if isinstance(
+                    if _type_is(
                             item, (str, os.PathLike,
-                                   bytes, bytearray)):
+                                   bytes, bytearray)) \
+                            or _buffer_bytes(item) \
+                            is not None:
                         done[id(item)] = (
                             _location_leaf_rewrite(item))
                         continue
                     if id(item) in seen:
                         continue
-                    if isinstance(item, dict):
+                    if _type_is(item, dict):
                         seen.add(id(item))
-                        try:
-                            pairs = list(item.items())
-                        except BaseException:
-                            done[id(item)] = item
-                            failed = True
-                            continue
+                        pairs, _complete = (
+                            _collect_pairs(item))
                         try:
                             placeholder = type(item)()
                         except BaseException:
@@ -6480,14 +7084,11 @@ class ConsentFixture:
                         for pair in pairs:
                             stack.extend(pair)
                         continue
-                    if isinstance(item, list):
+                    if _type_is(item, list):
                         seen.add(id(item))
-                        try:
-                            members = list(item)
-                        except BaseException:
-                            done[id(item)] = item
-                            failed = True
-                            continue
+                        members, _complete = (
+                            _collect_members(
+                                item, preserve=True))
                         try:
                             placeholder = type(item)()
                         except BaseException:
@@ -6497,62 +7098,99 @@ class ConsentFixture:
                             ("list", item, members))
                         stack.extend(members)
                         continue
-                    if isinstance(
+                    if _type_is(
                             item, (tuple, set, frozenset)) \
-                            or hasattr(item, "__iter__"):
+                            or _type_attr(
+                                item, "__iter__") \
+                            is not None:
                         seen.add(id(item))
-                        try:
-                            if hasattr(item, "__next__"):
-                                members = _cached_members(item)
-                            else:
-                                members = list(item)
-                        except BaseException:
-                            done[id(item)] = item
-                            failed = True
-                            continue
+                        if _type_attr(item, "__next__") \
+                                is not None:
+                            members, _complete = (
+                                _cached_members(item))
+                        else:
+                            members, _complete = (
+                                _collect_members(
+                                    item, preserve=True))
                         records.append(
                             ("immutable", item, members))
                         stack.extend(members)
                         continue
-                    done[id(item)] = item
-                pending = list(records)
-                while pending:
+                    done[id(item)] = (
+                        _location_leaf_rewrite(item))
+                # Round 41: records are discovered
+                # parent-first, so one pass in
+                # reverse discovery order rebuilds
+                # members before their containers —
+                # linear at any depth instead of
+                # one round per nesting level. Any
+                # record not ready in that pass
+                # falls back to rounds.
+                def assemble(kind, item, members):
+                    if kind == "dict":
+                        if not all(
+                                id(key) in done
+                                and id(member) in done
+                                for key, member in members):
+                            return False
+                        placeholder = done[id(item)]
+                        filled = {}
+                        try:
+                            for key, member in members:
+                                rebuilt_key = done[id(key)]
+                                # Round 41: two distinct
+                                # keys rewriting to one
+                                # key would silently
+                                # lose an entry; fail
+                                # closed instead.
+                                marker = _snapshot_key(
+                                    rebuilt_key)
+                                if marker in filled \
+                                        and filled[marker] \
+                                        != id(key):
+                                    return None
+                                filled[marker] = id(key)
+                                placeholder[rebuilt_key] = (
+                                    done[id(member)])
+                        except BaseException:
+                            return None
+                        return True
+                    if not all(id(member) in done
+                               for member in members):
+                        return False
+                    rebuilt_members = [
+                        done[id(member)]
+                        for member in members]
+                    if kind == "list":
+                        try:
+                            done[id(item)].extend(
+                                rebuilt_members)
+                        except BaseException:
+                            return None
+                    else:
+                        done[id(item)] = (
+                            _assemble_immutable(
+                                item, rebuilt_members))
+                    return True
+
+                pending = []
+                for kind, item, members in reversed(
+                        records):
+                    outcome = assemble(kind, item, members)
+                    if outcome is None:
+                        failed = True
+                    elif not outcome:
+                        pending.append((kind, item, members))
+                while pending and not failed:
                     progress = False
                     remaining = []
                     for kind, item, members in pending:
-                        if kind == "dict":
-                            if all(
-                                    id(key) in done
-                                    and id(member) in done
-                                    for key, member in members):
-                                placeholder = done[id(item)]
-                                try:
-                                    for key, member in members:
-                                        placeholder[
-                                            done[id(key)]] = (
-                                                done[id(member)])
-                                except BaseException:
-                                    failed = True
-                                progress = True
-                            else:
-                                remaining.append(
-                                    (kind, item, members))
-                            continue
-                        if all(id(member) in done
-                               for member in members):
-                            rebuilt_members = [
-                                done[id(member)]
-                                for member in members]
-                            if kind == "list":
-                                try:
-                                    done[id(item)].extend(
-                                        rebuilt_members)
-                                except BaseException:
-                                    failed = True
-                            else:
-                                done[id(item)] = (
-                                    _assemble_immutable(
-                                        item, rebuilt_members))
+                        outcome = assemble(
+                            kind, item, members)
+                        if outcome is None:
+                            failed = True
+                            break
+                        if outcome:
                             progress = True
                         else:
                             remaining.append(
@@ -6577,37 +7215,48 @@ class ConsentFixture:
             # trash-naming note on one clean
             # read; unreadable notes are hostile.
             notes = []
-            hostile = False
-            for _read in range(3):
+            seen_notes = set()
+            values, hostile = _repeated(
+                lambda: getattr(
+                    candidate, "__notes__", None))
+            # Round 41: notes live in instance
+            # state (add_note); a type-level
+            # __notes__ descriptor can flip after
+            # any finite read window, so it is
+            # hostile outright.
+            for klass in type(candidate).__mro__:
                 try:
-                    value = getattr(
-                        candidate, "__notes__", None)
+                    if "__notes__" in vars(klass):
+                        hostile = True
+                        break
                 except BaseException:
                     hostile = True
-                    continue
+                    break
+            for value in values:
                 if value is None:
                     continue
-                if not isinstance(value, (list, tuple)):
+                if not _type_is(value, (list, tuple)):
                     hostile = True
                     continue
-                try:
-                    items = list(value)
-                except BaseException:
+                items, complete = _collect_members(value)
+                if not complete:
                     hostile = True
-                    continue
                 for item in items:
-                    if isinstance(item, (bytes, bytearray)):
+                    if _type_is(item, (bytes, bytearray)):
                         try:
                             text = os.fsdecode(bytes(item))
                         except BaseException:
                             hostile = True
                             continue
-                    elif isinstance(item, str):
+                    elif _type_is(item, str):
                         text = _exact_str(item)
                     else:
                         hostile = True
                         continue
-                    if text not in notes:
+                    marker = _snapshot_key(item) \
+                        if _type_is(item, str) else text
+                    if marker not in seen_notes:
+                        seen_notes.add(marker)
                         notes.append(text)
             return hostile, notes
 
@@ -6617,15 +7266,25 @@ class ConsentFixture:
             # placeholder locations, each probed
             # under its own guard so a hostile
             # attribute cannot abort the rest.
+            # Round 41: every exposure is read
+            # repeatedly until stable, and the
+            # error parts (errno, strerror,
+            # winerror) are exposures too — a
+            # strerror naming the quarantine tree
+            # triggers correction even when a
+            # custom rendering hides it.
             names = False
             restored_filename = None
             restored_filename2 = None
             for attr in ("filename", "filename2"):
-                try:
-                    original = getattr(candidate, attr, None)
-                except BaseException:
-                    continue
-                if original is not None:
+                values, _hostile = _repeated(
+                    lambda attr=attr: getattr(
+                        candidate, attr, None))
+                for original in values:
+                    if original is None:
+                        continue
+                    if leaf_names_trash(original):
+                        names = True
                     restored = restored_for(original)
                     if restored is not None:
                         names = True
@@ -6633,38 +7292,42 @@ class ConsentFixture:
                             restored_filename = restored
                         else:
                             restored_filename2 = restored
-            try:
-                winerror_value = getattr(
-                    candidate, "winerror", None)
-            except BaseException:
-                winerror_value = None
-            if winerror_value is not None and \
-                    leaf_names_trash(winerror_value):
-                names = True
-                if restored_filename2 is None:
-                    restored_filename2 = restored_for(
-                        winerror_value)
-            try:
-                args_value = getattr(candidate, "args", ())
-            except BaseException:
-                args_value = ()
-            if value_names_trash(args_value):
-                names = True
-            try:
-                rendered = str(candidate)
-            except BaseException:
-                rendered = ""
-            if rendered and text_names_trash(rendered):
-                names = True
+            for attr in ("winerror", "errno", "strerror"):
+                values, _hostile = _repeated(
+                    lambda attr=attr: getattr(
+                        candidate, attr, None))
+                for part_value in values:
+                    if part_value is None:
+                        continue
+                    if leaf_names_trash(part_value) \
+                            or value_names_trash(part_value):
+                        names = True
+                        if restored_filename2 is None:
+                            restored_filename2 = (
+                                restored_for(part_value))
+            args_values, _hostile = _repeated(
+                lambda: getattr(candidate, "args", ()))
+            for args_value in args_values:
+                if value_names_trash(args_value):
+                    names = True
+                    break
+            renderings, _hostile = _repeated(
+                lambda: str(candidate))
+            for rendered in renderings:
+                if _type_is(rendered, str) and rendered \
+                        and text_names_trash(rendered):
+                    names = True
+                    break
             for attr in ("stranded_locations",
                          "placeholder_location"):
-                try:
-                    locations = getattr(candidate, attr, None)
-                except BaseException:
-                    continue
-                if locations is not None and \
-                        location_names_trash(locations):
-                    names = True
+                values, _hostile = _repeated(
+                    lambda attr=attr: getattr(
+                        candidate, attr, None))
+                for locations in values:
+                    if locations is not None and \
+                            location_names_trash(locations):
+                        names = True
+                        break
             notes_hostile, notes = collect_notes(candidate)
             if notes_hostile:
                 names = True
@@ -6687,59 +7350,86 @@ class ConsentFixture:
             # link seen is followed, and the
             # context is followed unless every
             # read reports it suppressed.
+            # Round 41: a chain attribute whose
+            # reads raise is hostile — the
+            # traceback machinery reads the same
+            # attributes, so the context is
+            # followed conservatively and the
+            # link counts as naming the tree
+            # until a corrected error replaces
+            # it. Returns (links, hostile,
+            # generated): generated marks links
+            # whose reads disagreed, so a
+            # property minting fresh links per
+            # read is charged against a bounded
+            # generated budget instead of
+            # expanding without limit.
             links = []
             seen_ids = set()
-            contexts = []
-            context_ids = set()
-            unsuppressed = False
-            for _read in range(3):
-                try:
-                    cause = candidate.__cause__
-                except BaseException:
-                    cause = None
+            hostile = False
+            causes, cause_hostile = _repeated(
+                lambda: candidate.__cause__)
+            hostile = hostile or cause_hostile
+            for cause in causes:
                 if cause is not None \
                         and id(cause) not in seen_ids:
                     seen_ids.add(id(cause))
                     links.append(cause)
-                try:
-                    suppressed = (
-                        candidate.__suppress_context__)
-                except BaseException:
-                    suppressed = True
-                if not suppressed:
-                    unsuppressed = True
-                try:
-                    context = candidate.__context__
-                except BaseException:
-                    context = None
-                if context is not None \
-                        and id(context) not in context_ids:
-                    context_ids.add(id(context))
-                    contexts.append(context)
+            suppressions, suppress_hostile = _repeated(
+                lambda: candidate.__suppress_context__)
+            hostile = hostile or suppress_hostile
+            unsuppressed = suppress_hostile or any(
+                not suppressed
+                for suppressed in suppressions)
+            contexts, context_hostile = _repeated(
+                lambda: candidate.__context__)
+            hostile = hostile or context_hostile
             if unsuppressed:
                 for context in contexts:
-                    if id(context) not in seen_ids:
+                    if context is not None \
+                            and id(context) not in seen_ids:
                         seen_ids.add(id(context))
                         links.append(context)
-            return links
+            generated = len(causes) > 1 \
+                or len(contexts) > 1
+            return links, hostile, generated
 
         def chain_names_trash(candidate):
             seen = {id(candidate)}
-            stack = list(chain_links(candidate))
-            budget = 100000
+            links, hostile, generated = (
+                chain_links(candidate))
+            if hostile:
+                return True
+            stack = [(link, generated) for link in links]
+            budget = 1000000
+            generated_budget = 20000
             while stack:
-                if budget <= 0:
-                    return False
-                budget -= 1
-                link = stack.pop()
+                link, link_generated = stack.pop()
+                if link_generated:
+                    if generated_budget <= 0:
+                        return False
+                    generated_budget -= 1
+                else:
+                    if budget <= 0:
+                        return False
+                    budget -= 1
                 if id(link) in seen:
                     continue
                 seen.add(id(link))
-                if not isinstance(link, BaseException):
+                if not _type_is(link, BaseException):
+                    if value_names_trash(link):
+                        return True
                     continue
                 if error_names_trash(link)[0]:
                     return True
-                stack.extend(chain_links(link))
+                links, hostile, generated = (
+                    chain_links(link))
+                if hostile:
+                    return True
+                stack.extend(
+                    (next_link,
+                     link_generated or generated)
+                    for next_link in links)
             return False
 
         def safe_errno(candidate):
@@ -6747,8 +7437,8 @@ class ConsentFixture:
                 value = getattr(candidate, "errno", None)
             except BaseException:
                 return None
-            if isinstance(value, int) \
-                    and not isinstance(value, bool):
+            if _type_is(value, int) \
+                    and not _type_is(value, bool):
                 return value
             return None
 
@@ -6766,9 +7456,9 @@ class ConsentFixture:
             if value is None:
                 return "error"
             try:
-                if isinstance(value, (bytes, bytearray)):
+                if _type_is(value, (bytes, bytearray)):
                     text = os.fsdecode(bytes(value))
-                elif isinstance(value, str):
+                elif _type_is(value, str):
                     text = value
                 else:
                     text = str(value)
@@ -6850,7 +7540,78 @@ class ConsentFixture:
                 # locations, read back repeatedly
                 # so a flipping property cannot
                 # pass on one clean read.
+                # Round 41: a candidate whose type
+                # overrides an audited exposure
+                # cannot be audited reliably — its
+                # reads can flip after any finite
+                # audit — so it is rejected for a
+                # plain error, as is a candidate
+                # whose instance state names the
+                # quarantine tree under a novel
+                # attribute. Its traceback is
+                # cleared so planted frames cannot
+                # resurrect the stale path.
                 try:
+                    allowed_definers = {
+                        "__str__": (OSError, BaseException),
+                        "__repr__": (BaseException,),
+                        "args": (BaseException,),
+                        "filename": (OSError,),
+                        "filename2": (OSError,),
+                        "errno": (OSError,),
+                        "strerror": (OSError,),
+                        "winerror": (OSError,),
+                        "__cause__": (BaseException,),
+                        "__context__": (BaseException,),
+                        "__suppress_context__":
+                            (BaseException,),
+                        "__getattribute__":
+                            (BaseException, object),
+                        "__dict__": (BaseException,),
+                        "__traceback__": (BaseException,)}
+                    for name, allowed in \
+                            allowed_definers.items():
+                        definer = None
+                        for klass in type(corrected).__mro__:
+                            try:
+                                defined = name in vars(klass)
+                            except BaseException:
+                                return None
+                            if defined:
+                                definer = klass
+                                break
+                        if definer is not None \
+                                and definer not in allowed:
+                            return None
+                    for name in ("__notes__", "__getattr__"):
+                        for klass in type(corrected).__mro__:
+                            try:
+                                if name in vars(klass):
+                                    return None
+                            except BaseException:
+                                return None
+                    for name in ("stranded_locations",
+                                 "placeholder_location"):
+                        for klass in type(corrected).__mro__:
+                            try:
+                                class_vars = vars(klass)
+                            except BaseException:
+                                return None
+                            if name in class_vars:
+                                class_value = class_vars[name]
+                                if _type_attr(
+                                        class_value,
+                                        "__get__") is not None \
+                                        or _type_attr(
+                                            class_value,
+                                            "__set__") \
+                                        is not None:
+                                    return None
+                                break
+                    try:
+                        corrected.__traceback__ = None
+                    except BaseException:
+                        return None
                     for attr in ("filename", "filename2"):
                         try:
                             current = getattr(
@@ -6861,13 +7622,13 @@ class ConsentFixture:
                             continue
                         restored = restored_for(current)
                         if restored is not None:
-                            if isinstance(
+                            if _type_is(
                                     current, (bytes, bytearray)):
                                 replacement = os.fsencode(
                                     restored)
-                            elif isinstance(
+                            elif _type_is(
                                     current, os.PathLike) \
-                                    and not isinstance(
+                                    and not _type_is(
                                         current, str):
                                 replacement = restored
                             else:
@@ -6898,8 +7659,8 @@ class ConsentFixture:
                     except BaseException:
                         return None
                     if current_errno is not None and not (
-                            isinstance(current_errno, int)
-                            and not isinstance(
+                            _type_is(current_errno, int)
+                            and not _type_is(
                                 current_errno, bool)):
                         try:
                             corrected.errno = None
@@ -6911,8 +7672,8 @@ class ConsentFixture:
                     except BaseException:
                         return None
                     if current_winerror is not None and not (
-                            isinstance(current_winerror, int)
-                            and not isinstance(
+                            _type_is(current_winerror, int)
+                            and not _type_is(
                                 current_winerror, bool)):
                         try:
                             corrected.winerror = None
@@ -6925,12 +7686,12 @@ class ConsentFixture:
                         return None
                     if current_strerror is not None:
                         try:
-                            if isinstance(
+                            if _type_is(
                                     current_strerror,
                                     (bytes, bytearray)):
                                 strerror_text = os.fsdecode(
                                     bytes(current_strerror))
-                            elif isinstance(
+                            elif _type_is(
                                     current_strerror, str):
                                 strerror_text = current_strerror
                             else:
@@ -7016,7 +7777,7 @@ class ConsentFixture:
                         except BaseException:
                             return None
                         if current_errno is not None and not (
-                                isinstance(current_errno, int)
+                                _type_is(current_errno, int)
                                 and not isinstance(
                                     current_errno, bool)):
                             return None
@@ -7027,9 +7788,9 @@ class ConsentFixture:
                             return None
                         if current_winerror is not None \
                                 and not (
-                                    isinstance(
+                                    _type_is(
                                         current_winerror, int)
-                                    and not isinstance(
+                                    and not _type_is(
                                         current_winerror, bool)):
                             return None
                         try:
@@ -7039,14 +7800,14 @@ class ConsentFixture:
                             return None
                         if current_strerror is not None:
                             try:
-                                if isinstance(
+                                if _type_is(
                                         current_strerror,
                                         (bytes, bytearray)):
                                     strerror_text = (
                                         os.fsdecode(
                                             bytes(
                                                 current_strerror)))
-                                elif isinstance(
+                                elif _type_is(
                                         current_strerror, str):
                                     strerror_text = (
                                         current_strerror)
@@ -7065,6 +7826,25 @@ class ConsentFixture:
                             return None
                         if chain_names_trash(corrected):
                             return None
+                        # Round 41: instance state is
+                        # an exposure too — a planted
+                        # attribute naming the
+                        # quarantine tree rejects the
+                        # candidate.
+                        try:
+                            state_items = list(
+                                vars(corrected).items())
+                        except BaseException:
+                            return None
+                        for state_key, state_value in \
+                                state_items:
+                            if _type_is(state_key, str) \
+                                    and text_names_trash(
+                                        state_key):
+                                return None
+                            if value_names_trash(
+                                    state_value):
+                                return None
                         for attr in ("stranded_locations",
                                      "placeholder_location"):
                             if with_locations and \
@@ -7155,25 +7935,47 @@ class ConsentFixture:
             chain_filename = None
             chain_filename2 = None
             seen_links = {id(error)}
-            link_stack = list(chain_links(error))
-            link_budget = 100000
+            outer_links, outer_hostile, outer_generated = (
+                chain_links(error))
+            if outer_hostile:
+                chain_link = error
+            link_stack = [
+                (link, outer_generated)
+                for link in outer_links]
+            link_budget = 1000000
+            generated_budget = 20000
             while link_stack:
-                if link_budget <= 0:
-                    break
-                link_budget -= 1
-                link = link_stack.pop()
+                link, link_generated = link_stack.pop()
+                if link_generated:
+                    if generated_budget <= 0:
+                        break
+                    generated_budget -= 1
+                else:
+                    if link_budget <= 0:
+                        break
+                    link_budget -= 1
                 if id(link) in seen_links:
                     continue
                 seen_links.add(id(link))
-                if not isinstance(link, BaseException):
+                if not _type_is(link, BaseException):
+                    if value_names_trash(link) \
+                            and chain_link is None:
+                        chain_link = error
                     continue
                 link_names, link_filename, link_filename2 = \
                     error_names_trash(link)
+                links, links_hostile, links_generated = (
+                    chain_links(link))
+                if links_hostile:
+                    link_names = True
                 if link_names and chain_link is None:
                     chain_link = link
                     chain_filename = link_filename
                     chain_filename2 = link_filename2
-                link_stack.extend(chain_links(link))
+                link_stack.extend(
+                    (next_link,
+                     link_generated or links_generated)
+                    for next_link in links)
             outer_triggered = rewritten or outer_names
             triggered = outer_triggered or chain_link is not None
             if not triggered:
@@ -20171,9 +20973,14 @@ class ConsentDryRunTest(unittest.TestCase):
 
         _error, corrected = corrected_with(
             placeholder_location=FlipPath())
+        # Round 41: repeated __fspath__ reads
+        # observe the trash spelling the flip
+        # reaches, so the snapshot restores it
+        # instead of keeping the staging
+        # spelling from the earliest reads.
         self.assertEqual(
             corrected.placeholder_location,
-            Path(f"{trash}.stage"),
+            Path(restored_claim),
             "flipping PathLike location was not "
             "snapshotted at rewrite")
 
@@ -20589,6 +21396,689 @@ class ConsentDryRunTest(unittest.TestCase):
                 ".opg-discard-", str(corrected),
                 "corrected diagnostic carries the "
                 "quarantine path")
+
+    def test_trigger_reads_exposures_repeatedly(self):
+        # Round 41 (red-team round 3): the
+        # corrected-error audit read exposures
+        # repeatedly, but the trigger read each
+        # exposure once, so an alternating args,
+        # filename, rendering, notes, or
+        # container iteration passed on its
+        # clean read and named the quarantine
+        # tree on the caller's next read. The
+        # trigger now reads every exposure
+        # until stable, the error parts are
+        # exposures, and partially readable
+        # containers keep the members read
+        # before a failure.
+        trash = self.root / ".opg-discard-trig41-token"
+        backup = self.root / "trig41-backup"
+        claim = str(trash / "file")
+        stage = f"{trash}.stage"
+
+        class Hiding(OSError):
+            def __str__(self):
+                return "discard failed"
+
+        class FlipArgs(OSError):
+            calls = 0
+
+            @property
+            def args(self):
+                FlipArgs.calls += 1
+                if FlipArgs.calls % 2 == 1:
+                    return ("clean",)
+                return (claim,)
+
+            @args.setter
+            def args(self, value):
+                pass
+
+            def __str__(self):
+                return "discard failed"
+
+        error = FlipArgs("x")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "alternating args hid the trash path "
+            "from the trigger")
+
+        class FlipStr(OSError):
+            calls = 0
+
+            def __str__(self):
+                FlipStr.calls += 1
+                if FlipStr.calls <= 2:
+                    return "discard failed"
+                return f"failed at {claim}"
+
+        error = FlipStr("x")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "late-flipping rendering hid the "
+            "trash path from the trigger")
+        self.assertNotIn(
+            ".opg-discard-", str(corrected),
+            "corrected diagnostic carries the "
+            "quarantine path")
+
+        class FlipFilename(OSError):
+            calls = 0
+
+            @property
+            def filename(self):
+                FlipFilename.calls += 1
+                if FlipFilename.calls <= 3:
+                    return stage
+                return claim
+
+            @filename.setter
+            def filename(self, value):
+                pass
+
+            def __str__(self):
+                return "discard failed"
+
+        error = FlipFilename("x")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "late-flipping filename hid the "
+            "trash path from the trigger")
+
+        class FlipNotes(OSError):
+            calls = 0
+
+            @property
+            def __notes__(self):
+                FlipNotes.calls += 1
+                if FlipNotes.calls <= 3:
+                    return ["clean"]
+                return [f"at {claim}"]
+
+            @__notes__.setter
+            def __notes__(self, value):
+                pass
+
+            def __str__(self):
+                return "discard failed"
+
+        error = FlipNotes("x")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "flipping notes hid the trash path "
+            "from the trigger")
+
+        class FlipList(list):
+            calls = 0
+
+            def __iter__(self):
+                FlipList.calls += 1
+                if FlipList.calls % 2 == 1:
+                    return iter(["clean"])
+                return iter([claim])
+
+        error = Hiding("x")
+        error.args = (FlipList(),)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "flipping container iteration hid "
+            "the trash path from the trigger")
+
+        class PartialList(list):
+            def __iter__(self):
+                yield claim
+                raise RuntimeError("boom")
+
+        error = Hiding("x")
+        error.args = (PartialList(),)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "partially readable container lost "
+            "the trash member read before its "
+            "failure")
+
+        class PartialDict(dict):
+            def items(self):
+                yield (claim, "value")
+                raise RuntimeError("boom")
+
+        error = Hiding("x")
+        error.args = (PartialDict(),)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "partially readable dict lost the "
+            "trash pair read before its failure")
+
+        error = Hiding("x")
+        error.strerror = f"bad at {claim}"
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "strerror naming the trash tree did "
+            "not trigger correction")
+
+        class RaiseSuppress(OSError):
+            @property
+            def __suppress_context__(self):
+                raise RuntimeError("boom")
+
+            @__suppress_context__.setter
+            def __suppress_context__(self, value):
+                pass
+
+        error = RaiseSuppress("outer")
+        error.__context__ = OSError(
+            errno.EIO, "io", str(trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "raising suppression hid the "
+            "trash-naming context from the "
+            "trigger")
+
+    def test_class_lies_and_renderings_are_checked(self):
+        # Round 41 (red-team round 3): dispatch
+        # trusted isinstance, so an object
+        # lying about its class skipped the
+        # rendering check, and a str subclass
+        # whose __str__ renders the quarantine
+        # path over clean stored content hid
+        # from every check that read the
+        # content. Dispatch is by exact type
+        # and every rendering is checked.
+        trash = self.root / ".opg-discard-lie41-token"
+        backup = self.root / "lie41-backup"
+        claim = str(trash / "file")
+
+        class Hiding(OSError):
+            def __str__(self):
+                return "discard failed"
+
+        class FakeStr:
+            @property
+            def __class__(self):
+                return str
+
+            def __str__(self):
+                return claim
+
+            def __repr__(self):
+                return "clean"
+
+        error = Hiding("x")
+        error.args = (FakeStr(),)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "class-lying str in args escaped "
+            "correction")
+
+        class FakeDict:
+            @property
+            def __class__(self):
+                return dict
+
+            def __str__(self):
+                return claim
+
+            def items(self):
+                raise RuntimeError("boom")
+
+        error = Hiding("x")
+        error.args = (FakeDict(),)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "class-lying dict in args escaped "
+            "correction")
+
+        class EvilStr(str):
+            def __str__(self):
+                return claim
+
+        class EvilStrError(OSError):
+            def __str__(self):
+                return EvilStr("discard failed")
+
+        error = EvilStrError("x")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "rendering-only trash path escaped "
+            "correction")
+        self.assertNotIn(
+            ".opg-discard-", str(str(corrected)),
+            "corrected diagnostic renders the "
+            "quarantine path")
+        error = Hiding("x")
+        error.args = (EvilStr("clean"),)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "rendering-only trash path in args "
+            "escaped correction")
+        error = OSError("discard failed")
+        error.placeholder_location = EvilStr("clean")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "rendering-only trash path in a "
+            "location escaped correction")
+        self.assertNotIn(
+            ".opg-discard-",
+            str(corrected.placeholder_location),
+            "corrected location renders the "
+            "quarantine path")
+
+        class OtherLeaf:
+            def __str__(self):
+                return claim
+
+        error = OSError("discard failed")
+        error.placeholder_location = OtherLeaf()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "non-path location leaf rendering "
+            "the trash path escaped correction")
+        self.assertEqual(
+            corrected.placeholder_location,
+            str(backup / "file"),
+            "non-path location leaf was not "
+            "rewritten to the restored file")
+
+        error = OSError("discard failed")
+        error.filename = memoryview(os.fsencode(claim))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "buffer-protocol filename escaped "
+            "correction")
+        error = Hiding("x")
+        error.args = (memoryview(os.fsencode(claim)),)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "buffer-protocol args member escaped "
+            "correction")
+
+    def test_escape_spellings_of_slash_and_chars(self):
+        # Round 41 (red-team round 3): the
+        # escaped forms covered the spellings
+        # Python encoders emit, so a path
+        # spelled with escaped slashes, or
+        # with segment characters escaped in
+        # mixed case or mixture, denoted the
+        # quarantine file without matching any
+        # form. Escape spellings now decode
+        # before the component check.
+        trash = self.root / ".opg-discard-esc41-token"
+        backup = self.root / "esc41-backup"
+        text_trash = str(trash)
+        spellings = (
+            text_trash.replace("/", "\\u002f"),
+            text_trash.replace("/", "\\/"),
+            text_trash.replace("/", "\\x2f"),
+            text_trash.replace("/", "\\U0000002f"),
+            text_trash.replace("/", "\\u002f", 2),
+            text_trash.replace("/", "\\X2F"),
+            text_trash.replace("/", "\\U002f"),
+            text_trash + "/sub/\\u002e\\u002e/file",
+        )
+        for spelling in spellings:
+            error = OSError(f"failed at {spelling}")
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIsNot(
+                corrected, error,
+                f"escape spelling escaped "
+                f"correction: {spelling!r}")
+            self.assertNotIn(
+                ".opg-discard-", str(corrected),
+                f"corrected diagnostic carries "
+                f"the quarantine path: {spelling!r}")
+        error = OSError(
+            f"failed at {text_trash}"
+            f"/sub/\\u002e\\u002e/file")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            str(backup / "file"), str(corrected),
+            "escaped dotdot tail was not "
+            "normalized to the restored file")
+        parent = self.root / "«"
+        esc_trash = parent / ".opg-discard-mix41-token"
+        esc_backup = parent / "mix41-backup"
+        for text in (
+                "failed at " + json.dumps(
+                    str(esc_trash)).replace(
+                        "\\u00ab", "\\u00Ab"),
+                "failed at " + str(parent) + "/"
+                + ".opg-discard-mix41-token".replace(
+                    "-", "\\u002d", 1) + "/file"):
+            error = OSError(text)
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, esc_trash, esc_backup))
+            self.assertIsNot(
+                corrected, error,
+                f"mixed escape spelling escaped "
+                f"correction: {text!r}")
+            self.assertNotIn(
+                ".opg-discard-", str(corrected),
+                "corrected diagnostic carries the "
+                "quarantine path")
+
+    def test_partial_and_deep_locations_rewrite(self):
+        # Round 41 (red-team round 3): an
+        # iterator or generic-iterable location
+        # raising mid-iteration lost every
+        # member read before the failure (and
+        # hid a trash member from the trigger),
+        # location rebuilding took one round
+        # per nesting level, and a rewritten
+        # dict key colliding with another key
+        # silently lost an entry. Partial
+        # members are kept, rebuilding is
+        # linear, and a key collision fails
+        # closed to a plain error.
+        trash = self.root / ".opg-discard-loc41-token"
+        backup = self.root / "loc41-backup"
+        claim = str(trash / "file")
+        stage = f"{trash}.stage"
+        restored_claim = str(backup / "file")
+
+        def gen_trash_raise():
+            yield claim
+            raise RuntimeError("boom")
+
+        error = OSError("discard failed")
+        error.placeholder_location = gen_trash_raise()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "partially readable generator "
+            "location hid the trash member")
+        self.assertEqual(
+            corrected.placeholder_location,
+            (restored_claim,),
+            "partially readable generator "
+            "location lost its readable member")
+
+        def gen_mixed_raise():
+            yield stage
+            yield claim
+            raise RuntimeError("boom")
+
+        error = OSError(errno.EIO, "io", str(trash))
+        error.placeholder_location = gen_mixed_raise()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            corrected.placeholder_location,
+            (stage, restored_claim),
+            "partially readable generator "
+            "location lost a readable member")
+
+        class PartialBox:
+            def __iter__(self):
+                yield claim
+                raise RuntimeError("boom")
+
+        error = OSError("discard failed")
+        error.stranded_locations = PartialBox()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "partially readable iterable "
+            "location hid the trash member")
+        self.assertEqual(
+            corrected.stranded_locations,
+            (restored_claim,),
+            "partially readable iterable "
+            "location lost its readable member")
+
+        deep = claim
+        for _ in range(4000):
+            deep = (deep,)
+        error = OSError(errno.EIO, "io", str(trash))
+        error.placeholder_location = deep
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        leaf = corrected.placeholder_location
+        depth = 0
+        while isinstance(leaf, tuple):
+            depth += 1
+            leaf = leaf[0]
+        self.assertEqual(
+            (depth, leaf), (4000, restored_claim),
+            "4000-deep location not rewritten")
+
+        error = OSError(errno.EIO, "io", str(trash))
+        error.stranded_locations = {
+            str(trash): "from-trash",
+            str(backup): "from-backup"}
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertNotIn(
+            ".opg-discard-", str(corrected),
+            "corrected diagnostic carries the "
+            "quarantine path")
+        locations = getattr(
+            corrected, "stranded_locations", None)
+        if locations is not None:
+            self.assertEqual(
+                locations,
+                {str(backup): "from-trash"},
+                "colliding dict location lost an "
+                "entry silently")
+
+    def test_corrected_candidate_state_is_audited(self):
+        # Round 41 (red-team round 3): the
+        # audit read the known exposures
+        # repeatedly, but a constructor could
+        # plant the quarantine path in a novel
+        # attribute or in a traceback frame, a
+        # __getattr__ could serve it for any
+        # novel name, and an exposure flipping
+        # after the audit's reads kept the
+        # hostile subclass. A candidate whose
+        # type overrides an audited exposure,
+        # or whose instance state names the
+        # quarantine tree, is rejected for a
+        # plain error and its traceback is
+        # cleared.
+        trash = self.root / ".opg-discard-state41-token"
+        backup = self.root / "state41-backup"
+        claim = str(trash / "file")
+
+        def traceback_text(error):
+            try:
+                raise error
+            except BaseException as raised:
+                return "".join(
+                    __import__("traceback").format_exception(
+                        type(raised), raised,
+                        raised.__traceback__))
+
+        class Planter(OSError):
+            def __init__(self, *args):
+                super().__init__(*args)
+                if args and "tree restored at" in str(
+                        args[0]):
+                    self.custom_path = claim
+
+        error = Planter(errno.EIO, "io", str(trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            type(corrected), OSError,
+            "planted attribute kept the hostile "
+            "subclass")
+        self.assertIsNone(
+            getattr(corrected, "custom_path", None),
+            "planted attribute survived on the "
+            "corrected error")
+
+        class TBPlanter(OSError):
+            def __init__(self, *args):
+                super().__init__(*args)
+                if args and "tree restored at" in str(
+                        args[0]):
+                    code = compile(
+                        "raise ValueError('x')",
+                        claim + "/evil.py", "exec")
+                    try:
+                        exec(code)
+                    except ValueError as planted:
+                        self.__traceback__ = (
+                            planted.__traceback__)
+
+        error = TBPlanter(errno.EIO, "io", str(trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertNotIn(
+            ".opg-discard-", traceback_text(corrected),
+            "planted traceback frame resurrects "
+            "the quarantine path")
+
+        class GetattrPlanter(OSError):
+            def __getattr__(self, name):
+                if name == "custom_path":
+                    return claim
+                raise AttributeError(name)
+
+        error = GetattrPlanter(
+            errno.EIO, "io", str(trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            type(corrected), OSError,
+            "__getattr__ candidate kept the "
+            "hostile subclass")
+        self.assertIsNone(
+            getattr(corrected, "custom_path", None),
+            "__getattr__ serves the quarantine "
+            "path on the corrected error")
+
+        class FlipStrLate(OSError):
+            calls = 0
+
+            def __str__(self):
+                if self.args and "tree restored at" in str(
+                        self.args[0]):
+                    FlipStrLate.calls += 1
+                    if FlipStrLate.calls <= 3:
+                        return str(self.args[0])
+                    return f"was {claim}"
+                return super().__str__()
+
+        error = FlipStrLate(errno.EIO, "io", str(trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            type(corrected), OSError,
+            "late-flipping rendering kept the "
+            "hostile subclass")
+        self.assertNotIn(
+            ".opg-discard-", traceback_text(corrected),
+            "late-flipping rendering resurrects "
+            "the quarantine path")
+
+    def test_large_finite_shapes_are_reached(self):
+        # Round 41 (red-team round 3): the
+        # traversal budget charged every pop
+        # and iterators stopped at a member
+        # cap, so a trash path late in a very
+        # large finite list, past the cap of a
+        # finite iterator, or deep in a long
+        # finite chain escaped correction, and
+        # notes deduplication was quadratic.
+        # The budget now charges only generated
+        # members and notes deduplicate in
+        # linear time.
+        trash = self.root / ".opg-discard-big41-token"
+        backup = self.root / "big41-backup"
+        claim = str(trash / "file")
+
+        class Hiding(OSError):
+            def __str__(self):
+                return "discard failed"
+
+        error = Hiding("x")
+        error.args = (["x"] * 5000005 + [claim],)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "trash path late in a huge finite "
+            "list escaped correction")
+        del error
+
+        def big_gen():
+            for _ in range(1000001):
+                yield "x"
+            yield claim
+
+        error = Hiding("x")
+        error.args = (big_gen(),)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "trash path past the old iterator "
+            "cap escaped correction")
+
+        current = OSError(
+            errno.EIO, "io", str(trash / "deep"))
+        for index in range(100001):
+            link = OSError(f"link {index}")
+            link.__cause__ = current
+            current = link
+        corrected = ConsentFixture._restored_discard_error(
+            current, trash, backup)
+        self.assertIsNot(
+            corrected, current,
+            "trash-naming link 100001 deep did "
+            "not trigger correction")
+        del current
+
+        error = OSError(errno.EIO, "io", str(trash))
+        error.__notes__ = [
+            f"note {index}" for index in range(20000)]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            len(corrected.__notes__), 20000,
+            "notes were lost on the corrected "
+            "error")
 
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is

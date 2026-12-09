@@ -465,7 +465,10 @@ the error's filename and argument paths, in every
 link of its exception chain, however long, and in
 its exception notes — as well as in its
 rendered text, raw or escaped (repr, bytes, ascii,
-or json spellings, uppercase hex included), so a
+or json spellings, uppercase hex included, and
+escape spellings of the slash or of segment
+characters in any case or mixture, which decode
+before the component check), so a
 canonical path containing a backslash is rewritten
 the same way and the correction itself never fails
 on the path's
@@ -481,7 +484,20 @@ the corrected error. A failure that names
 only a sibling staging location, which the restore
 does not rename, propagates as the original exception with
 its traceback and cause intact. The correction is
-hardened against hostile error shapes: an exception
+hardened against hostile error shapes: every
+exposure is read repeatedly until stable before
+correction is decided, so an alternating argument,
+filename, rendering, note, or container iteration
+cannot pass on one clean read; dispatch is by
+exact type and every rendering of a text value is
+checked, so an object lying about its class or a
+string rendering the quarantine path over clean
+stored content cannot hide; partially readable
+containers keep the members read before a failure;
+a buffer-protocol filename is recognized like a
+bytes one; and a chain attribute whose reads raise
+is followed conservatively instead of hiding the
+context. An exception
 subclass whose constructor raises an interrupt for
 the corrected message falls back to a plain error
 instead of replacing the cleanup failure, cyclic or
@@ -497,7 +513,15 @@ its rendering, filename, arguments, error parts,
 notes, chain, and locations are read repeatedly
 and must name the restored tree
 and no quarantine form, or a plain error reports
-the restore instead. A
+the restore instead. A corrected candidate whose
+type overrides an audited exposure, or whose
+instance state names the quarantine tree under a
+novel attribute, is rejected for a plain error
+and its traceback is cleared, so no planted
+attribute or frame resurrects the stale path;
+location rebuilding is linear at any depth, and a
+rewritten location key colliding with another key
+fails closed rather than losing an entry. A
 backup substituted during abort cleanup itself is
 therefore preserved, never deleted by pathname on an
 earlier token read. A crash during quarantine removal
