@@ -14,6 +14,8 @@ import tempfile
 import threading
 import unittest
 
+import opg.capture_policy_room as capture_policy_room_module
+from opg.capture_policy_room import capture_policy_room
 from opg.captured_policy_case import make_captured_policy_case
 from opg.engine import ToyEngine
 from opg.receipt import write_receipt
@@ -26,27 +28,30 @@ ACTIONS = {"car": {"steer": 0., "throttle": .65, "brake": 0.},
 
 # (row id, terminal state, runtime evidence, operator classification, publishable)
 MATRIX = [
-    ("missing_ready", "waiting", "/trial-status.ready", "awaiting_both_ready", False),
+    ("missing_ready", "waiting", "/trial-status.ready", "awaiting_both_ready", "no"),
     ("seat_change_before_start", "waiting", "resets to false for both roles",
-     "ready_cleared_seat_change", False),
-    ("both_active_operator_stop", "clean_ended", "stage=started`, `reason=graceful_stop",
-     "both_active_operator_stop", True),
+     "ready_cleared_seat_change", "no"),
+    ("started_graceful_stop", "clean_ended", "stop_reason=timeout",
+     "started_graceful_stop", "yes, with qualifying capture"),
     ("operator_stop_staging", "never_started", "stage=staging`, `reason=graceful_stop",
-     "operator_stop_staging", False),
+     "operator_stop_staging", "no"),
     ("process_death", "broken", "no termination sidecar is published",
-     "cleanup_failed_no_termination", False),
+     "cleanup_failed_no_termination", "no"),
     ("lease_expiry_after_start", "interrupted", "reason=lease_expired",
-     "lease_expiry_after_start", False),
+     "lease_expiry_after_start", "no"),
     ("actor_left_after_start", "interrupted", "reason=actor_left",
-     "actor_left_after_start", False),
-    ("missing_receipt", "broken", "status=unavailable", "evidence_unavailable", False),
-    ("mismatched_receipt", "broken", "status=invalid", "receipt_trace_mismatch", False),
-    ("output_already_existing", "broken", "Termination destination already exists.",
-     "destination_exists", False),
-    ("clean_ended_no_capture", "clean_ended", "case building rejects the capture ticket",
-     "no_qualifying_capture", False),
+     "actor_left_after_start", "no"),
+    ("missing_receipt", "broken", "status=unavailable", "evidence_unavailable", "no"),
+    ("mismatched_receipt", "broken", "status=invalid", "receipt_trace_mismatch", "no"),
+    ("output_already_existing", "refused attempt (recording state unchanged)",
+     "Termination destination already exists.", "destination_exists",
+     "attempt: no (recording may still be eligible at a fresh path)"),
+    ("clean_ended_no_capture", "clean_ended", "capture_status=no_eligible_frame_observed",
+     "no_qualifying_capture", "no"),
+    ("invalid_capture_ticket", "clean_ended", "case builder rejects the ticket",
+     "invalid_capture_ticket", "no"),
     ("clean_ended_eligible", "clean_ended", "verified capture ticket",
-     "clean_ended_eligible", True),
+     "clean_ended_eligible", "yes"),
 ]
 
 
@@ -162,7 +167,7 @@ class StrictExitMatrixTest(unittest.TestCase):
             self.build_case(sources)
         self.assertFalse(self.case.exists())
 
-    def test_both_active_operator_stop_clean_end_is_publishable(self):
+    def test_started_graceful_stop_clean_end_is_publishable(self):
         sources, _, _ = recording(self.directory / "clean")
         result = verify_termination(sources[0], sources[2], sources[3])
         self.assertEqual((result["stage"], result["reason"]), ("started", "graceful_stop"))
@@ -170,13 +175,42 @@ class StrictExitMatrixTest(unittest.TestCase):
         self.assertEqual(case["status"], "verified_local_captured_policy_case")
         self.assertTrue(self.case.is_dir())
 
-    def test_clean_end_without_qualifying_capture_is_unpublishable(self):
-        sources, _, _ = recording(self.directory / "nocapture", capture=False)
+    def test_invalid_capture_ticket_is_unpublishable(self):
+        # Distinct from the launcher no-capture path: termination verifies,
+        # but the ticket handed to the builder does not match the frame.
+        sources, _, _ = recording(self.directory / "badticket", capture=False)
         result = verify_termination(sources[0], sources[2], sources[3])
         self.assertEqual(result["status"], "matches_local_termination")
         with self.assertRaises(ValueError):
             self.build_case(sources)
         self.assertFalse(self.case.exists())
+
+    def test_launcher_no_eligible_capture_skips_case_builder(self):
+        def fake_paired_room(recording, **kwargs):
+            recording.mkdir()
+            (recording / "paired-room.json").write_text(json.dumps({
+                "schema": "opg.paired-room.v1",
+                "status": "paired_start_recorded",
+                "trace_sha256": "a" * 64,
+                "frame_rows": 2,
+                "receipt_status": "matches_local_clean_stop",
+                "stop_reason": "timeout",
+                "strict_paired_continuity": True,
+                "termination_reason": "graceful_stop",
+                "capture_status": "no_eligible_frame_observed",
+            }), encoding="utf-8")
+            return "paired_start_recorded"
+
+        original = capture_policy_room_module.paired_room
+        capture_policy_room_module.paired_room = fake_paired_room
+        self.addCleanup(setattr, capture_policy_room_module, "paired_room", original)
+        output = self.directory / "launcher-out"
+        report = capture_policy_room(output, role="car", fixed="gap",
+                                     baseline_label="before", candidate_label="after",
+                                     seed=17, ticks=30, seconds=1)
+        self.assertEqual(report["status"], "no_eligible_capture")
+        self.assertEqual(report["capture_status"], "no_eligible_frame_observed")
+        self.assertFalse((output / "case").exists())
 
     def test_missing_and_mismatched_receipt_are_unpublishable(self):
         sources, _, _ = recording(self.directory / "receipts")
@@ -241,14 +275,26 @@ class StrictExitMatrixTest(unittest.TestCase):
     def test_matrix_document_covers_every_row(self):
         doc = (Path(__file__).resolve().parent.parent
                / "docs/contracts/exit-matrix.md").read_text(encoding="utf-8")
+        rows = {}
+        for line in doc.splitlines():
+            if line.startswith("| ") and not line.startswith("| Row") \
+                    and not line.startswith("| ---"):
+                cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+                rows[cells[0]] = cells
+        self.assertEqual(set(rows), {row[0] for row in MATRIX})
         for row_id, state, evidence, classification, publishable in MATRIX:
             with self.subTest(row=row_id):
-                self.assertIn(row_id, doc)
-                self.assertIn(evidence, doc)
-                self.assertIn(classification, doc)
-                self.assertIn(state, doc)
+                cells = rows[row_id]
+                self.assertEqual(len(cells), 7)
+                self.assertEqual(cells[2], state)
+                self.assertIn(evidence, cells[3])
+                self.assertEqual(cells[4], f"`{classification}`")
+                self.assertEqual(cells[5], publishable)
+                self.assertTrue(cells[6])  # exactly one next operator action
         self.assertIn("classifications are not runtime reason values", doc)
-        self.assertIn("no paired-room deadline transition", doc)
+        self.assertIn("no paired-room deadline\n  transition", doc)
+        self.assertIn("shuts down successfully without a\n  recorded interruption", doc)
+        self.assertIn("not the `process_death` row", doc)
         self.assertIn("does not kill\na live operating-system process", doc)
         self.assertIn("never becomes a comparison input", doc)
 
