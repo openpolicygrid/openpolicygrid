@@ -425,9 +425,8 @@ Transitions to quarantine:
   the pinned descriptor, and rechecks the path after the
   confirming fsync — a replacement landing during the fsync
   re-raises the original write error instead of proceeding
-  to the marker unlink on evidence from two directories
-  reports not durable even when a preceding write synced the
-  same directory. Error returns perform the same
+  to the marker unlink on evidence from two directories.
+  Error returns perform the same
   directory-identity recheck as success returns: an unlink that
   landed in the pinned directory but reported an error after
   the path was replaced reports not landed for the directory

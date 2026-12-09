@@ -11439,6 +11439,258 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertTrue(state["written"])
         self.assertIn("directory fsync failed",
                       str(caught.exception))
+    def test_completed_sync_survives_interrupt_before_publication(
+            self):
+        # Sol r38-2: the first fsync completes, an
+        # interrupt lands after completion but before
+        # the completion update publishes, and both
+        # confirming retries fail storage-side. The
+        # completed sync must retain its evidence —
+        # durable with its sequence stamp — instead
+        # of vanishing from both durability and
+        # ambiguity records.
+        import errno
+
+        class InterruptingBox(dict):
+            armed = False
+
+            def get(self, key, default=None):
+                if self.armed and key == \
+                        "durable_mutation_seqs":
+                    self.armed = False
+                    raise KeyboardInterrupt(
+                        "interrupt before publication "
+                        "(injected)")
+                return super().get(key, default)
+
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        box = InterruptingBox(
+            {"landed": False, "durable": False})
+        sink = {"record_dir_identity": identity,
+                "denial_unknown_dirs": set()}
+        real_fsync = os.fsync
+        calls = {"count": 0}
+
+        def fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                result = real_fsync(fd)
+                box.armed = True
+                return result
+            raise OSError(
+                errno.EIO, "retry fsync EIO (injected)")
+
+        box_local = NativeSupervisor._durability_box_local
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        side_local = NativeSupervisor._mutation_side_local
+        previous_side = getattr(side_local, "side", None)
+        box_local.box = box
+        sink_local.box = sink
+        side_local.side = "denial"
+        try:
+            with mock.patch.object(os, "fsync", fsync):
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(parent)
+        finally:
+            box_local.box = None
+            sink_local.box = None
+            side_local.side = previous_side
+        self.assertEqual(calls["count"], 3)
+        self.assertTrue(box["durable"])
+        self.assertEqual(
+            box["durable_mutation_seqs"][identity], 0)
+        self.assertFalse(box["unknown"])
+        self.assertFalse(sink.get("denial_unknown"))
+
+    def test_recovery_recorder_requires_completion_sequence(
+            self):
+        # Sol r38-1: a sync completes at sequence 0;
+        # before its denial recording runs, a
+        # same-thread marker landing records sequence
+        # 1 and an interrupt preempts the marker's
+        # own sync; every retry then fails. The
+        # pre-landing sync persisted the pre-landing
+        # state, so the recovery recording must not
+        # accept the sequence-1 landing as covered
+        # denial.
+        import errno
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        box = {"landed": False, "durable": False}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        real_fsync = os.fsync
+        real_record = NativeSupervisor \
+            ._record_denial_fsync_completion
+        state = {"landed": False}
+
+        def fsync(fd):
+            if state["landed"]:
+                raise OSError(
+                    errno.EIO, "retry fsync EIO (injected)")
+            return real_fsync(fd)
+
+        def record(cls, sink_arg, box_arg):
+            if not state["landed"]:
+                state["landed"] = True
+                box_arg.update({
+                    "landed": True,
+                    "mutation_seq": 1,
+                    "mutation_seqs": {key: 1},
+                    "mutation_dirs": {key: identity},
+                    "mutations": {key: "landed"}})
+                raise KeyboardInterrupt(
+                    "interrupt after landing (injected)")
+            return real_record(sink_arg, box_arg)
+
+        box_local = NativeSupervisor._durability_box_local
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        side_local = NativeSupervisor._mutation_side_local
+        previous_side = getattr(side_local, "side", None)
+        box_local.box = box
+        sink_local.box = sink
+        side_local.side = "denial"
+        try:
+            with mock.patch.object(os, "fsync", fsync), \
+                    mock.patch.object(
+                        NativeSupervisor,
+                        "_record_denial_fsync_completion",
+                        classmethod(record)):
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(parent)
+        finally:
+            box_local.box = None
+            sink_local.box = None
+            side_local.side = previous_side
+        self.assertTrue(state["landed"])
+        self.assertTrue(box["durable"])
+        self.assertFalse(sink.get("denial_durable"))
+        self.assertFalse(
+            NativeSupervisor._denial_fsync_proven(sink))
+        # Positive control: a completion stamped at
+        # the landing's own sequence does cover it.
+        covered_sink = {"record_dir_identity": identity,
+                        "generation": 1}
+        covered_box = {
+            "durable": True,
+            "fsync_dir_identity": identity,
+            "durable_mutation_seqs": {identity: 1},
+            "mutation_seq": 1,
+            "mutation_seqs": {key: 1},
+            "mutation_dirs": {key: identity},
+            "mutations": {key: "landed"},
+            "landed": True}
+        NativeSupervisor._record_denial_fsync_completion(
+            covered_sink, covered_box)
+        self.assertTrue(covered_sink.get("denial_durable"))
+
+    def test_failure_entry_keeps_seal_bound_to_inspected_dir(
+            self):
+        # Sol r38-3 / r38A-2: the reset inspected A;
+        # after pre-seal verification B takes the
+        # path, the seal write refuses B, and
+        # immediate recovery returns unknown. The
+        # path stays at B through failure-decision
+        # entry: the entry stamp must keep A's
+        # binding (never sample B from the path),
+        # so the seal retry stays inconclusive
+        # instead of publishing B's not_landed for
+        # A's seal.
+        dir_a, dir_b, link = self._flip_dirs()
+        self.clean_run(self._flip_supervisor(dir_a))
+        supervisor = self._flip_supervisor(link)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        with open(os.path.join(
+                dir_a, "state.json.commit.json"), "rb") as stream:
+            commit = json.loads(stream.read())
+        commit["attempt"] = "another-attempt"
+        with open(os.path.join(
+                dir_b, "state.json.commit.json"), "wb") as stream:
+            stream.write(json.dumps(commit).encode())
+        self._flip_to(link, dir_b)
+        outcome = {
+            "state": "pre_seal", "generation": generation,
+            "attempt": attempt, "committed_generation": 0,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "",
+            "committed": False}
+        local = NativeSupervisor._expected_dir_identity_local
+        local.identity = self._identity_of(dir_a)
+        try:
+            state, durable, _error = \
+                supervisor._seal_commit_record(
+                    generation, attempt, outcome)
+        finally:
+            local.identity = None
+        self.assertEqual(state, "unknown")
+        self.assertFalse(durable)
+        # Failure-decision entry: stamp, then retry.
+        supervisor._stamp_record_dir_identity(outcome)
+        self.assertEqual(outcome["record_dir_identity"],
+                         self._identity_of(dir_a))
+        seal_state = supervisor._classify_seal_with_retries(
+            outcome, generation, attempt)
+        self.assertEqual(seal_state, "unknown")
+        self.assertEqual(outcome["state"], "unknown")
+
+    def test_seal_recovery_interrupt_releases_pin(self):
+        # Sol r38-4: the seal write fails, recovery
+        # pins the record directory, and an interrupt
+        # lands during the identity check. The pin
+        # must be released — descriptor closed, stack
+        # entry removed — so no later same-thread
+        # sync adopts the abandoned descriptor.
+        import errno
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        parent = os.path.dirname(self.state_path)
+        real_pin = NativeSupervisor._pin_dir
+        real_identity = NativeSupervisor._dir_identity
+        state = {"armed": False, "pin_fd": None}
+
+        def write_commit(*args, **kwargs):
+            state["armed"] = True
+            raise OSError(
+                errno.EIO, "seal write EIO (injected)")
+
+        def pin_dir(cls, parent_arg):
+            pin = real_pin(parent_arg)
+            state["pin_fd"] = pin["fd"]
+            return pin
+
+        def dir_identity(cls, fd, parent_arg):
+            if state["armed"]:
+                state["armed"] = False
+                raise KeyboardInterrupt(
+                    "interrupt at identity check "
+                    "(injected)")
+            return real_identity(fd, parent_arg)
+
+        seal_box = {}
+        with mock.patch.object(
+                supervisor, "_write_commit_record",
+                write_commit), \
+                mock.patch.object(
+                    NativeSupervisor, "_pin_dir",
+                    classmethod(pin_dir)), \
+                mock.patch.object(
+                    NativeSupervisor, "_dir_identity",
+                    classmethod(dir_identity)):
+            with self.assertRaises(KeyboardInterrupt):
+                supervisor._seal_commit_record(
+                    generation, attempt, seal_box)
+        self.assertIsNotNone(state["pin_fd"])
+        self.assertIsNone(
+            NativeSupervisor._pinned_dir_fd(parent))
+        with self.assertRaises(OSError):
+            os.fstat(state["pin_fd"])
 
 
 if __name__ == "__main__":
