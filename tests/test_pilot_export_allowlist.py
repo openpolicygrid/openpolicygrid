@@ -3389,7 +3389,22 @@ class ConsentFixture:
         # could be pre-planted or raced. The token
         # makes the name attempt-unique; the bounded
         # suffix loop only resolves collisions.
-        cleanup_token = os.urandom(6).hex()
+        #
+        # Round 34 (Sol r33 defect 1): the token
+        # draw sat outside the guards converting
+        # cleanup failures into the
+        # placeholder-remains signal, so an entropy
+        # failure after the claim's existence was
+        # verified escaped as a plain OSError with
+        # no stranded location. Token generation is
+        # pre-claim setup after verification: its
+        # failure signals the destination like any
+        # other cleanup failure.
+        try:
+            cleanup_token = os.urandom(6).hex()
+        except BaseException:
+            raise cls._placeholder_remains(
+                destination, error) from error
         for suffix in ("", *(f"-{n}" for n in range(1, 33))):
             candidate = (
                 f"{destination}.opg-claim-cleanup-"
@@ -3625,7 +3640,19 @@ class ConsentFixture:
         # and canonical restores derive the name from
         # the entry basename, so it must not be
         # predictable from the destination alone.
-        cleanup_token = os.urandom(6).hex()
+        #
+        # Round 34 (Sol r33 defect 1): as in the
+        # path-based helper, the token draw is
+        # guarded — an entropy failure after the
+        # placeholder's existence was verified
+        # signals the destination name instead of
+        # escaping as a plain OSError that drops
+        # the stranded location.
+        try:
+            cleanup_token = os.urandom(6).hex()
+        except BaseException:
+            raise cls._placeholder_remains(
+                name, error) from error
         for suffix in ("", *(f"-{n}" for n in range(1, 33))):
             candidate = (
                 f"{name}.opg-claim-cleanup-"
@@ -5210,11 +5237,50 @@ class ConsentFixture:
                     continue
                 for leftover in sorted(leftovers):
                     if (str(root), leftover) not in accounted:
-                        notes.append(
-                            "removal staging leftover "
-                            "preserved at "
-                            f"{root / leftover}")
+                        # Round 34 (Sol r33 defect 2):
+                        # an in-tree recorded root's
+                        # children are named by their
+                        # tree-relative path, as in
+                        # the normal report — the
+                        # caller renames the
+                        # quarantine root back after
+                        # this diagnostic is raised,
+                        # so absolute quarantine
+                        # paths would go stale.
+                        try:
+                            leftover_rel = (
+                                root / leftover).relative_to(
+                                    trash)
+                        except ValueError:
+                            notes.append(
+                                "removal staging leftover "
+                                "preserved at "
+                                f"{root / leftover}")
+                        else:
+                            notes.append(
+                                f"{leftover_rel.as_posix()} "
+                                "(rename claim placeholder "
+                                "preserved)")
                         named_roots.add(str(root))
+            # Round 34 (Sol r33 defect 2): an
+            # in-tree root named through its
+            # children still needs its own label —
+            # the children notes name what sits
+            # under it, not the stranded claim
+            # itself. Label every in-tree root the
+            # scan named, by its tree-relative
+            # path.
+            for root in roots:
+                if str(root) not in named_roots:
+                    continue
+                try:
+                    root_rel = root.relative_to(trash)
+                except ValueError:
+                    continue
+                notes.append(
+                    f"{root_rel.as_posix()} "
+                    "(rename claim placeholder "
+                    "preserved)")
             for root in roots:
                 if str(root) in named_roots:
                     continue
@@ -5238,10 +5304,23 @@ class ConsentFixture:
                         absent_roots.add(str(root))
                         continue
                     except BaseException:
-                        notes.append(
-                            "removal staging directory "
-                            "could not be verified; "
-                            f"recorded at {root}")
+                        # Round 34 (Sol r33 defect 2):
+                        # in-tree roots are recorded
+                        # by tree-relative path, as
+                        # in the normal report.
+                        try:
+                            root_rel = root.relative_to(trash)
+                        except ValueError:
+                            notes.append(
+                                "removal staging directory "
+                                "could not be verified; "
+                                f"recorded at {root}")
+                        else:
+                            notes.append(
+                                "rename claim placeholder "
+                                "could not be verified; "
+                                "recorded at "
+                                f"{root_rel.as_posix()}")
                         named_roots.add(str(root))
                         continue
                     # Round 33 (Sol r32 defect 1): a
@@ -5250,7 +5329,24 @@ class ConsentFixture:
                     # placeholder; name it as such
                     # rather than as a staging
                     # directory.
-                    if stat.S_ISDIR(root_stat.st_mode):
+                    #
+                    # Round 34 (Sol r33 defect 2): a
+                    # recorded in-tree root is a
+                    # stranded rename claim
+                    # placeholder whether it is a
+                    # file or a foreign directory
+                    # that replaced the claim; name
+                    # it by its tree-relative path.
+                    try:
+                        root_rel = root.relative_to(trash)
+                    except ValueError:
+                        root_rel = None
+                    if root_rel is not None:
+                        notes.append(
+                            f"{root_rel.as_posix()} "
+                            "(rename claim placeholder "
+                            "preserved)")
+                    elif stat.S_ISDIR(root_stat.st_mode):
                         notes.append(
                             "removal staging directory "
                             f"preserved at {root}")
@@ -5280,16 +5376,39 @@ class ConsentFixture:
                         staging["path"]
                         or staging["candidate"]) == str(root):
                     continue
+                # Round 34 (Sol r33 defect 2): the
+                # fallback names in-tree roots by
+                # tree-relative path too — an
+                # unobserved in-tree claim recorded
+                # by absolute quarantine path would
+                # go stale at the caller's rename.
+                try:
+                    root_rel = root.relative_to(trash)
+                except ValueError:
+                    root_rel = None
                 if str(root) in unobserved_roots:
-                    notes.append(
-                        "removal staging directory "
-                        "could not be verified; "
-                        f"recorded at {root}")
+                    if root_rel is not None:
+                        notes.append(
+                            "rename claim placeholder "
+                            "could not be verified; "
+                            "recorded at "
+                            f"{root_rel.as_posix()}")
+                    else:
+                        notes.append(
+                            "removal staging directory "
+                            "could not be verified; "
+                            f"recorded at {root}")
                 elif staging["teardown_error"] is not None and (
                         root == staging["teardown_intent"]):
-                    notes.append(
-                        "removal staging directory preserved "
-                        f"at {root}")
+                    if root_rel is not None:
+                        notes.append(
+                            f"{root_rel.as_posix()} "
+                            "(rename claim placeholder "
+                            "preserved)")
+                    else:
+                        notes.append(
+                            "removal staging directory preserved "
+                            f"at {root}")
             if notes:
                 raise OSError(
                     "; ".join(notes)
@@ -5341,36 +5460,59 @@ class ConsentFixture:
                                 leftover.name) in accounted:
                             continue
                         leftovers.append(leftover)
+                # Round 33 (Sol r32 defect 1): a
+                # recorded root inside the
+                # quarantined tree is a stranded
+                # rename claim placeholder, not a
+                # staging directory. Name it by
+                # its path within the tree so the
+                # caller's restored-tree report
+                # gives its final path; staging
+                # roots keep their absolute
+                # naming.
+                #
+                # Round 34 (Sol r33 defect 2): the
+                # round-33 naming applied only when
+                # the walk found no leftovers. A
+                # nonempty foreign directory
+                # replacing the claim emitted its
+                # children by absolute quarantine
+                # path and skipped the root label;
+                # the caller then renamed the
+                # quarantine root back to the
+                # canonical path, leaving the
+                # reported child paths stale. Every
+                # in-tree path is now emitted by
+                # its tree-relative path — root
+                # and children alike — computed
+                # before the caller's rename.
+                try:
+                    root_rel = root.relative_to(trash)
+                except ValueError:
+                    root_rel = None
                 for leftover in leftovers:
+                    if root_rel is not None:
+                        foreign.append(
+                            f"{leftover.relative_to(trash).as_posix()} "
+                            "(rename claim placeholder "
+                            "preserved)")
+                    else:
+                        foreign.append(
+                            "removal staging leftover preserved "
+                            f"at {leftover}")
+                if root_rel is not None:
                     foreign.append(
-                        "removal staging leftover preserved "
-                        f"at {leftover}")
-                if not leftovers and not any(
+                        f"{root_rel.as_posix()} "
+                        "(rename claim placeholder "
+                        "preserved)")
+                elif not leftovers and not any(
                         str(Path(staged_path).parent)
                         == str(root)
                         for _rel, staged_path
                         in staging["preserved"]):
-                    # Round 33 (Sol r32 defect 1): a
-                    # recorded root inside the
-                    # quarantined tree is a stranded
-                    # rename claim placeholder, not a
-                    # staging directory. Name it by
-                    # its path within the tree so the
-                    # caller's restored-tree report
-                    # gives its final path; staging
-                    # roots keep their absolute
-                    # naming.
-                    try:
-                        root_rel = root.relative_to(trash)
-                    except ValueError:
-                        foreign.append(
-                            "removal staging directory "
-                            f"preserved at {root}")
-                    else:
-                        foreign.append(
-                            f"{root_rel.as_posix()} "
-                            "(rename claim placeholder "
-                            "preserved)")
+                    foreign.append(
+                        "removal staging directory "
+                        f"preserved at {root}")
         return foreign
 
     def _discard_attempt_backup(self, backup, proof):
@@ -16655,6 +16797,234 @@ class ConsentDryRunTest(unittest.TestCase):
             b"attempt-bytes",
             "tree source moved by failed rename")
 
+    def test_cleanup_token_failure_signals_destination(self):
+        # Round 34 (Sol r33 defect 1): both discard
+        # helpers drew the per-attempt cleanup token
+        # with os.urandom after verifying the claim
+        # exists, outside the guards converting
+        # cleanup failures into the
+        # placeholder-remains signal. An entropy
+        # failure escaped as a plain OSError with no
+        # stranded location, and the mismatch
+        # restore's generic catch then dropped the
+        # placeholder report. Token generation is
+        # now guarded in both helpers: failure
+        # signals the destination.
+        signal = getattr(
+            ConsentFixture, "_RenamePlaceholderRemains", None)
+        self.assertIsNotNone(
+            signal, "placeholder-remains signal missing")
+        # Descriptor-relative helper.
+        dest_dir = self.root / "token-failure-dest"
+        dest_dir.mkdir()
+        placeholder = dest_dir / "moved"
+        placeholder.write_bytes(b"claim-bytes")
+        identity = (
+            os.stat(placeholder).st_dev,
+            os.stat(placeholder).st_ino)
+        dest_fd = os.open(dest_dir, os.O_RDONLY)
+        try:
+            with mock.patch(
+                    "os.urandom",
+                    side_effect=OSError(
+                        errno.EIO, "entropy failed")):
+                with self.assertRaises(signal) as raised:
+                    ConsentFixture._discard_rename_claim_at(
+                        dest_fd, "moved", None, identity,
+                        OSError(errno.EIO, "rename failed"))
+        finally:
+            os.close(dest_fd)
+        self.assertEqual(
+            ConsentFixture._signal_locations(raised.exception),
+            ("moved",),
+            "token failure did not signal the destination name")
+        self.assertEqual(
+            placeholder.read_bytes(), b"claim-bytes",
+            "placeholder removed by failed token draw")
+        # Path-based helper.
+        destination = self.root / "token-failure-claim"
+        destination.mkdir()
+        claim_identity = (
+            os.lstat(destination).st_dev,
+            os.lstat(destination).st_ino)
+        with mock.patch(
+                "os.urandom",
+                side_effect=OSError(
+                    errno.EIO, "entropy failed")):
+            with self.assertRaises(signal) as raised:
+                ConsentFixture._discard_rename_claim(
+                    destination, None, claim_identity,
+                    OSError(errno.EIO, "rename failed"))
+        self.assertEqual(
+            ConsentFixture._signal_locations(raised.exception),
+            (destination,),
+            "token failure did not signal the destination")
+        self.assertTrue(
+            destination.is_dir(),
+            "claim directory removed by failed token draw")
+
+    def test_nonempty_claim_replacement_named_by_restored_path(self):
+        # Round 34 (Sol r33 defect 2): a nonempty
+        # foreign directory replacing the
+        # mismatch-restore claim was reported by
+        # absolute quarantine path — the walk found
+        # children, emitted them absolutely, and
+        # skipped the root label — and the caller's
+        # rename of the quarantine root back to the
+        # canonical path left those paths stale.
+        # In-tree roots and children are now named
+        # by tree-relative path in both the normal
+        # report and the post-teardown diagnostic.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-claim-dir-trash"))
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        claim_name = "trace.jsonl.opg-claim-cleanup-testtoken"
+        substituted = []
+        claim_stranded = []
+
+        def substitute_then_strand_claim_dir(
+                cls, src_fd, src_name, dst_fd, dst_name):
+            if dst_name.startswith("e") and not substituted:
+                substituted.append(True)
+                os.unlink(src_name, dir_fd=src_fd)
+                fd = os.open(src_name, os.O_WRONLY | os.O_CREAT,
+                             0o600, dir_fd=src_fd)
+                try:
+                    os.write(fd, b"foreign-bytes")
+                finally:
+                    os.close(fd)
+                return real_rename_at(src_fd, src_name,
+                                      dst_fd, dst_name)
+            if dst_name == "trace.jsonl" and not claim_stranded:
+                claim_stranded.append(True)
+                os.mkdir(claim_name, 0o700, dir_fd=dst_fd)
+                fd = os.open(
+                    f"{claim_name}/child.txt",
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600, dir_fd=dst_fd)
+                try:
+                    os.write(fd, b"foreign-child")
+                finally:
+                    os.close(fd)
+                raise cls._placeholder_remains(
+                    claim_name,
+                    OSError(errno.EIO, "restore rename failed"))
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(substitute_then_strand_claim_dir)):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(substituted and claim_stranded,
+                        "mismatch restore claim not exercised")
+        self.assertEqual(
+            (trash / claim_name / "child.txt").read_bytes(),
+            b"foreign-child",
+            "foreign claim directory not preserved")
+        self.assertTrue(
+            any(f"{claim_name} (rename claim placeholder "
+                "preserved)" in entry for entry in foreign),
+            f"claim directory root not labeled in report: "
+            f"{foreign}")
+        self.assertTrue(
+            any(f"{claim_name}/child.txt (rename claim "
+                "placeholder preserved)" in entry
+                for entry in foreign),
+            f"claim child not named by restored path: "
+            f"{foreign}")
+        self.assertFalse(
+            any(f"{trash}/" in entry for entry in foreign),
+            f"stale absolute quarantine path in report: "
+            f"{foreign}")
+        # The post-teardown diagnostic names the
+        # same locations relatively: interrupt the
+        # directory-removal phase after the
+        # mismatch restore recorded the in-tree
+        # claim, so reporting runs with a pending
+        # error.
+        trash2 = self.root / "staging-claim-dir-diag-trash"
+        trash2.mkdir()
+        target2 = trash2 / "trace.jsonl"
+        target2.write_bytes(b"attempt-bytes")
+        (trash2 / "emptydir").mkdir()
+        created_entries2 = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(
+                    os.lstat(target2)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+            "emptydir": (
+                ConsentFixture._entry_signature(
+                    os.lstat(trash2 / "emptydir")),
+                None),
+        }
+        substituted2 = []
+        claim_stranded2 = []
+
+        def substitute_then_strand_claim_dir2(
+                cls, src_fd, src_name, dst_fd, dst_name):
+            if dst_name.startswith("e") and not substituted2:
+                substituted2.append(True)
+                os.unlink(src_name, dir_fd=src_fd)
+                fd = os.open(src_name, os.O_WRONLY | os.O_CREAT,
+                             0o600, dir_fd=src_fd)
+                try:
+                    os.write(fd, b"foreign-bytes")
+                finally:
+                    os.close(fd)
+                return real_rename_at(src_fd, src_name,
+                                      dst_fd, dst_name)
+            if dst_name == "trace.jsonl" and not claim_stranded2:
+                claim_stranded2.append(True)
+                os.mkdir(claim_name, 0o700, dir_fd=dst_fd)
+                fd = os.open(
+                    f"{claim_name}/child.txt",
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600, dir_fd=dst_fd)
+                try:
+                    os.write(fd, b"foreign-child")
+                finally:
+                    os.close(fd)
+                raise cls._placeholder_remains(
+                    claim_name,
+                    OSError(errno.EIO, "restore rename failed"))
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        real_rmdir = os.rmdir
+
+        def rmdir_then_interrupt(path, *args, **kwargs):
+            if os.fspath(path) == "emptydir":
+                raise KeyboardInterrupt(
+                    "directory removal interrupted")
+            return real_rmdir(path, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(substitute_then_strand_claim_dir2)), \
+                mock.patch("os.rmdir", rmdir_then_interrupt):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._remove_attempt_entries(
+                    trash2, created_entries2)
+        self.assertTrue(substituted2 and claim_stranded2,
+                        "diagnostic claim not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(
+            f"{claim_name}/child.txt (rename claim "
+            "placeholder preserved)", diagnostic,
+            "diagnostic does not name claim child by "
+            "restored path")
+        self.assertIn(
+            f"{claim_name} (rename claim placeholder "
+            "preserved)", diagnostic,
+            "diagnostic does not label claim root")
+        self.assertNotIn(
+            f"{trash2}/", diagnostic,
+            "diagnostic carries stale absolute quarantine "
+            "path")
+
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
         # substituted for the verified file after
@@ -17064,6 +17434,10 @@ class DocumentTieInTest(unittest.TestCase):
                        "closed inside the rename's\ncleanup",
                        "placeholder is\nnever left behind unreported",
                        "cleanup name carries a per-attempt\ntoken",
+                       "failure to draw that token",
+                       "signals the\ndestination like any other cleanup failure",
+                       "nonempty\nforeign directory that replaces such a claim",
+                       "root and children\nalike, by tree-relative path",
                        "every stranded location is\nrecorded and named",
                        "path\nwithin the restored tree",
                        "identity is sampled from\nits held descriptor",

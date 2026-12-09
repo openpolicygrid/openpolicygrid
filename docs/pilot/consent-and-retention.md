@@ -358,8 +358,11 @@ foreign entry substituted for the placeholder
 is renamed back and preserved instead of
 deleted. The cleanup name carries a per-attempt
 token for every caller, so it is never
-predictable from the destination name alone.
-When the placeholder cannot be
+predictable from the destination name alone,
+and a failure to draw that token after the
+claim's existence is verified signals the
+destination like any other cleanup failure
+instead of escaping unnamed. When the placeholder cannot be
 verified away, every stranded location is
 recorded and named — including both the
 cleanup name and the destination name when a
@@ -368,7 +371,13 @@ strand two entries at once, and including a
 restore claim stranded by a staged-identity
 mismatch restore, which is named by its path
 within the restored tree — so a placeholder is
-never left behind unreported. The same
+never left behind unreported. A nonempty
+foreign directory that replaces such a claim
+is named the same way, root and children
+alike, by tree-relative path in both the
+normal report and the post-teardown
+diagnostic, never by a quarantine path the
+caller's restore rename would leave stale. The same
 identity-verified cleanup governs the
 quarantine claim directory: a failed
 quarantine rename whose claim cannot be
