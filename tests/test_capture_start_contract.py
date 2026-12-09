@@ -154,7 +154,7 @@ class CaptureStartContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "had not applied"):
             resolve_capture(io.BytesIO(raw), ticket)
 
-    def test_role_swap_attempts_fail_but_actor_order_is_irrelevant(self):
+    def test_inconsistent_role_swaps_fail_but_actor_order_is_irrelevant(self):
         raw, ticket = encode(make_records())
         baseline = resolve_capture(io.BytesIO(raw), ticket, seed=3, ticks=17)
         # Actor order in the frame does not matter: extraction is role-keyed.
@@ -175,14 +175,57 @@ class CaptureStartContractTests(unittest.TestCase):
         raw, ticket = encode(relabelled)
         with self.assertRaisesRegex(ValueError, "had not applied"):
             resolve_capture(io.BytesIO(raw), ticket)
-        # Fully consistent relabelling still fails the walker speed cap:
-        # the car pose travels at 8 m/s, above the 2.5 m/s walker bound.
+        # Fully consistent relabelling at 8 m/s still fails the walker
+        # speed cap: the car pose travels above the 2.5 m/s walker bound.
+        # The at-or-under-cap case passes under a re-issued ticket; that
+        # boundary is pinned by
+        # test_slow_pose_relabel_passes_under_reissued_ticket_boundary.
         consistent = copy.deepcopy(relabelled)
         consistent[2]["applied"]["car-private"]["role"] = "walker"
         consistent[2]["applied"]["walker-private"]["role"] = "car"
         raw, ticket = encode(consistent)
         with self.assertRaisesRegex(ValueError, "walker.speed"):
             resolve_capture(io.BytesIO(raw), ticket)
+
+    def test_slow_pose_relabel_passes_under_reissued_ticket_boundary(self):
+        # Boundary evidence, not a success claim. The chain is unsigned,
+        # so role binding proves integrity against the issued frame and
+        # ticket; it cannot establish that a claimed role matches the
+        # original actor's real-world identity. A car pose at or under
+        # the 2.5 m/s walker cap, consistently relabelled with a
+        # re-issued ticket, passes derivation.
+        slow_car = {**CAR_POSE, "speed": 2.0}
+        relabelled = make_records(car=slow_car)
+        relabelled[2]["actors"][0]["role"] = "walker"
+        relabelled[2]["actors"][1]["role"] = "car"
+        relabelled[2]["applied"]["car-private"]["role"] = "walker"
+        relabelled[2]["applied"]["walker-private"]["role"] = "car"
+        raw, reissued = encode(relabelled)
+        # Against the originally issued ticket the same relabel still
+        # breaks the frame binding; the boundary is specific to a
+        # re-issued unsigned ticket asserting the new assignment.
+        _, issued = encode(make_records(car=slow_car))
+        with self.assertRaisesRegex(ValueError, "frame digest"):
+            resolve_capture(io.BytesIO(raw), issued)
+        # Under the re-issued ticket derivation succeeds, and the pose
+        # recorded for the car becomes the walker start (and vice versa).
+        scenario = capture_scenario(io.BytesIO(raw), reissued, seed=3, ticks=17)
+        self.assertEqual((scenario.walker.x, scenario.walker.y,
+                          scenario.walker.yaw, scenario.walker.speed),
+                         (slow_car["x"], slow_car["y"], slow_car["yaw"], 2.0))
+        self.assertEqual((scenario.car.x, scenario.car.y,
+                          scenario.car.yaw, scenario.car.speed),
+                         (WALKER_POSE["x"], WALKER_POSE["y"],
+                          WALKER_POSE["yaw"], WALKER_POSE["speed"]))
+        # Indistinguishable from a trace authored with these role
+        # assignments from the start: the unsigned chain cannot tell
+        # the relabel from an original.
+        authored_raw, authored_ticket = encode(
+            make_records(car=WALKER_POSE, walker=slow_car))
+        self.assertEqual(
+            resolve_capture(io.BytesIO(raw), reissued, seed=3, ticks=17)["scenario_sha256"],
+            resolve_capture(io.BytesIO(authored_raw), authored_ticket,
+                            seed=3, ticks=17)["scenario_sha256"])
 
     def test_exact_byte_binding_separate_from_semantic_digest(self):
         raw, ticket = encode(make_records())
@@ -239,6 +282,8 @@ class CaptureStartContractTests(unittest.TestCase):
             "frame_sha256", "trace_sha256", "scenario_sha256",
             "One scenario for both arms", "does not",
             "translate a live capture into CARLA",
+            "cannot establish", "re-issued unsigned ticket",
+            "boundary evidence", "not authorship",
         ):
             self.assertIn(phrase, doc)
 

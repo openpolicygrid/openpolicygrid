@@ -52,8 +52,8 @@ refusal, not a start to reconstruct.
 From the single verified frame, exactly two role-keyed poses are
 extracted (`opg.scenario.from_trace`). Actor IDs are dropped at this
 boundary; extraction is keyed by the `role` field, so actor order in
-the frame does not matter and no input can silently swap roles (see
-"Role and frame binding" below).
+the frame does not matter. What role keying does and does not prove
+is stated in "Role and frame binding" below.
 
 | Attribute | Meaning | Units / frame |
 | --- | --- | --- |
@@ -155,19 +155,30 @@ regenerate poses; the manifest stores the captured poses explicitly.
 
 - Extraction is keyed by `role`, never by actor order or ID: reordering
   the frame's actor list derives the identical scenario.
-- Relabelling the car pose as the walker (or vice versa) cannot pass
-  silently. Against the issued ticket it breaks `frame_sha256`. With
-  a re-issued ticket it still fails unless the applied-action roles
-  are relabelled consistently (the pair-readiness check matches each
-  applied action's role to its actor's role), and a car travelling
+- The checks bind roles to the issued frame and ticket. Relabelling a
+  pose against the issued ticket breaks `frame_sha256`. With a
+  re-issued ticket, an inconsistent relabel still fails pair readiness
+  (each applied action's role must match its actor's role), and a pose
   faster than 2.5 m/s relabelled as the walker is rejected by the
-  walker speed cap. The chain is unsigned (trace-chain.md), so these
-  bindings prove integrity against the issued artifacts, not
-  authorship.
-- A ticket binds one tick: presenting another frame's hash, or the
-  right hash at the wrong tick, fails the frame-digest check. Frames
-  cannot be swapped, duplicated, or reordered past the contiguity and
-  digest checks.
+  walker speed cap.
+- Boundary: the chain is unsigned (trace-chain.md, "Integrity,
+  provenance, authentication"), so these bindings prove integrity
+  against the issued artifacts, not authorship. They cannot establish
+  that a claimed role matches the original actor's real-world
+  identity: a re-issued unsigned ticket can assert a different role
+  assignment, and a consistently relabelled slow pose — a car pose at
+  or under the 2.5 m/s walker cap, with applied-action roles
+  relabelled to match — passes derivation under such a ticket. Role
+  binding therefore means "this pose was labelled walker in the chain
+  the ticket binds", not "the recorded walker was at this pose". The
+  contract test
+  `test_slow_pose_relabel_passes_under_reissued_ticket_boundary`
+  demonstrates this limitation as boundary evidence, not as a success
+  claim.
+- A ticket binds one tick: against the issued ticket, presenting
+  another frame's hash, or the right hash at the wrong tick, fails the
+  frame-digest check. Frames cannot be swapped, duplicated, or
+  reordered past the contiguity and digest checks.
 
 ## One scenario for both arms
 
