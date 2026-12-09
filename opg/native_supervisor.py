@@ -1747,11 +1747,48 @@ class NativeSupervisor:
             sink["grant_overwrite_verified"] = False
             sink["grant_avenues"] = set()
             sink["grant_overwrite_landed"] = False
+            sink["grant_fsync_completed"] = False
+            sink["grant_fsync_box"] = {}
         elif side == "grant" and avenue is not None:
             avenues = sink.setdefault("grant_avenues", set())
             avenues.add(avenue)
             if cls._GRANT_AVENUES <= avenues:
                 sink["grant_overwrite_landed"] = True
+
+    @classmethod
+    def _record_uncertain_mutation(cls):
+        """Record a mutation whose landing is unproven either way.
+
+        A denial-side mutation attempted under interrupt or
+        storage error, with neither positive landing proof
+        nor proof it did not land, may have taken effect:
+        replay can deny on it once a fsync completes. It
+        therefore invalidates every earlier grant proof
+        exactly like a proven denial landing — the proofs
+        described a visible state this mutation may have
+        replaced — and counts as a denial landing for
+        classification until a re-read verifies the grant
+        trio again. Only a mutation proven not landed (a
+        clean failure with the destination proven unchanged)
+        leaves grant proof intact. Grant-side uncertainty
+        needs no record: grant proofs are built solely from
+        positive landings, so an unproven grant mutation
+        simply never completes them.
+        """
+        sink = cls._active_ambiguity_sink()
+        if sink is None:
+            return
+        side = getattr(cls._mutation_side_local, "side", None)
+        if side == "denial":
+            sink["denial_landed"] = True
+            sink["grant_overwrite_verified"] = False
+            sink["grant_avenues"] = set()
+            sink["grant_overwrite_landed"] = False
+            sink["grant_fsync_completed"] = False
+            sink["grant_fsync_box"] = {}
+            durability_box = cls._active_durability_box()
+            if durability_box is not None:
+                durability_box["landed"] = True
 
     @classmethod
     def _grant_avenue_of(cls, payload_dict):
@@ -1837,30 +1874,37 @@ class NativeSupervisor:
             tmp_identity = (tmp_stat.st_dev, tmp_stat.st_ino)
             try:
                 os.replace(tmp, path)
-            except OSError:
-                raise
             except BaseException:
-                # An interrupt around the rename is
-                # classified by positive filesystem proof,
-                # and inode equality alone is not proof:
-                # an unrelated file can carry the temp
-                # file's inode number (reuse after the
-                # temp link was removed), and a missing
-                # temp file proves nothing — another
-                # writer may have removed it, and a stat
-                # failure (EIO) reads as absence to
-                # exists(). The rename counts landed only
-                # when the destination both carries the
-                # temp file's recorded (device, inode)
-                # and reads back with exactly this
-                # payload's bytes — the record this write
-                # sealed. A destination whose bytes cannot
-                # be read leaves the landing unproven and
-                # the caller fails closed; there is no
-                # landed-but-unreadable classification,
-                # because identity without content cannot
-                # distinguish the rename landing from an
-                # inode-number coincidence.
+                # A failure around the rename — interrupt
+                # or storage error — is classified by
+                # positive filesystem proof, and inode
+                # equality alone is not proof: an unrelated
+                # file can carry the temp file's inode
+                # number (reuse after the temp link was
+                # removed), and a missing temp file proves
+                # nothing — another writer may have removed
+                # it, and a stat failure (EIO) reads as
+                # absence to exists(). The rename counts
+                # landed only when the destination both
+                # carries the temp file's recorded
+                # (device, inode) and reads back with
+                # exactly this payload's bytes — the record
+                # this write sealed. It counts not landed
+                # only when the temp link still carries
+                # that identity: a rename consumes its
+                # source, so a surviving temp link proves
+                # the rename never took effect. Anything
+                # else — destination unreadable, temp link
+                # gone without destination proof — leaves
+                # the landing uncertain: the mutation may
+                # have replaced the visible state, so a
+                # denial-side write invalidates earlier
+                # grant proof instead of leaving it stale
+                # (see _record_uncertain_mutation). There
+                # is no landed-but-unreadable
+                # classification, because identity without
+                # content cannot distinguish the rename
+                # landing from an inode-number coincidence.
                 landed = False
                 try:
                     dest_stat = os.stat(path)
@@ -1879,6 +1923,16 @@ class NativeSupervisor:
                         durability_box["landed"] = True
                     cls._record_landed_mutation(
                         cls._grant_avenue_of(payload_dict))
+                else:
+                    try:
+                        tmp_stat_after = os.stat(tmp)
+                        not_landed = (
+                            tmp_stat_after.st_dev,
+                            tmp_stat_after.st_ino) == tmp_identity
+                    except OSError:
+                        not_landed = False
+                    if not not_landed:
+                        cls._record_uncertain_mutation()
                 raise
             if durability_box is not None:
                 durability_box["landed"] = True
@@ -1991,23 +2045,33 @@ class NativeSupervisor:
             os.unlink(path)
         except FileNotFoundError:
             pass
-        except OSError:
-            return False, False
-        except BaseException:
-            # An interrupt around the unlink counts landed
-            # only on positive proof of absence: a stat
-            # that raises FileNotFoundError. A stat
-            # failure (EIO) reads as absence to exists()
-            # but proves nothing, so it never counts as
-            # landed.
+        except BaseException as exc:
+            # A failure around the unlink — interrupt or
+            # storage error — counts landed only on
+            # positive proof of absence: a stat that
+            # raises FileNotFoundError. A stat showing
+            # the record still present proves the unlink
+            # did not land. A stat failure (EIO) reads
+            # as absence to exists() but proves nothing
+            # either way: the landing is uncertain, and
+            # a denial-side unlink then invalidates
+            # earlier grant proof instead of leaving it
+            # stale (see _record_uncertain_mutation). A
+            # reported storage error keeps the
+            # (False, False) return; an interrupt
+            # re-raises after recording.
+            landed_proof = False
             try:
                 os.stat(path)
             except FileNotFoundError:
+                landed_proof = True
                 if durability_box is not None:
                     durability_box["landed"] = True
                 type(self)._record_landed_mutation(avenue)
             except OSError:
-                pass
+                type(self)._record_uncertain_mutation()
+            if isinstance(exc, OSError):
+                return landed_proof, False
             raise
         if durability_box is not None:
             durability_box["landed"] = True
@@ -3091,6 +3155,20 @@ class NativeSupervisor:
                 if sink is not None:
                     sink["grant_overwrite_verified"] = True
                 box = {"landed": False, "durable": False}
+                # The fsync box is shared into the outcome
+                # before the fsync runs: _fsync_dir records
+                # completion into it at the fsync itself,
+                # so the completion fact lives in shared
+                # state the moment it is established, not
+                # in a later statement an interrupt can
+                # preempt. The finally below then folds
+                # the completion into the outcome flags
+                # before anything else runs, and the
+                # caller's exception handler consults the
+                # shared box directly (see
+                # _reassert_recorded).
+                if sink is not None:
+                    sink["grant_fsync_box"] = box
                 type(self)._durability_box_local.box = box
                 try:
                     for _ in range(3):
@@ -3101,6 +3179,20 @@ class NativeSupervisor:
                             if box["durable"]:
                                 break
                 finally:
+                    if box["durable"] and sink is not None:
+                        # The completing fsync persisted the
+                        # verified trio: any pending
+                        # classification resolves as a
+                        # durable grant, and an earlier
+                        # proven denial is superseded.
+                        # Recorded here, at the fsync
+                        # boundary, so no interruptible
+                        # statement stands between the
+                        # completed fsync and its record.
+                        sink["grant_fsync_completed"] = True
+                        sink["denial_durable"] = False
+                        sink[
+                            "denial_classification_pending"] = False
                     type(self)._durability_box_local.box = None
                 if box["durable"]:
                     return "durable"
@@ -3277,6 +3369,19 @@ class NativeSupervisor:
                 # fsync (or the earlier rollback fsync) in fact
                 # completed.
                 box = {"landed": False, "durable": False}
+                # The fsync box is shared into the outcome
+                # before the fsync runs: _fsync_dir records
+                # completion into it at the fsync itself,
+                # so the completion fact lives in shared
+                # state the moment it is established, not
+                # in a later statement an interrupt can
+                # preempt. The finally below folds the
+                # completion into the outcome flags before
+                # anything else runs, and the caller's
+                # exception handler consults the shared
+                # box directly (see _reassert_recorded).
+                if outcome_box is not None:
+                    outcome_box["grant_fsync_box"] = box
                 type(self)._durability_box_local.box = box
                 try:
                     for _ in range(3):
@@ -3287,6 +3392,20 @@ class NativeSupervisor:
                             if box["durable"]:
                                 break
                 finally:
+                    if box["durable"] and outcome_box is not None:
+                        # The completing fsync persisted the
+                        # verified trio: any pending
+                        # classification resolves as a
+                        # durable grant, and an earlier
+                        # proven denial is superseded.
+                        # Recorded here, at the fsync
+                        # boundary, so no interruptible
+                        # statement stands between the
+                        # completed fsync and its record.
+                        outcome_box["grant_fsync_completed"] = True
+                        outcome_box["denial_durable"] = False
+                        outcome_box[
+                            "denial_classification_pending"] = False
                     type(self)._durability_box_local.box = None
                 # Without a completed fsync, the commit may
                 # stand on the seal alone only when the seal
@@ -3500,6 +3619,32 @@ class NativeSupervisor:
                 if outcome_box is not None:
                     if self._commit_recorded(outcome_box):
                         return True
+                    grant_box = outcome_box.get(
+                        "grant_fsync_box") or {}
+                    if outcome_box.get("grant_fsync_completed") \
+                            or grant_box.get("durable"):
+                        # A grant fsync completed over the
+                        # verified trio — recorded into
+                        # shared state at the fsync itself —
+                        # but an interrupt preempted the
+                        # commit recording. The durable
+                        # state is the grant trio, so any
+                        # denial flag still standing is
+                        # stale: supersede it and record
+                        # the commit exactly as the success
+                        # path would have.
+                        outcome_box["grant_fsync_completed"] = True
+                        outcome_box["denial_durable"] = False
+                        outcome_box[
+                            "denial_classification_pending"] = False
+                        self._generation = generation
+                        self._attempt = attempt
+                        self._max_generation = max(
+                            self._max_generation, generation)
+                        self._state = target_state
+                        self._detail = target_detail
+                        outcome_box["committed"] = True
+                        return True
                     if outcome_box.get("committed"):
                         # Recorded beside an unresolved
                         # classification: not a commit.
@@ -3540,6 +3685,7 @@ class NativeSupervisor:
         outcome_box.setdefault("grant_overwrite_verified", False)
         outcome_box.setdefault("grant_avenues", set())
         outcome_box.setdefault("grant_overwrite_landed", False)
+        outcome_box.setdefault("grant_fsync_completed", False)
         outcome_box["denial_unknown"] = bool(
             outcome_box.get("denial_unknown")
             or outcome_box["denial_unknown_dirs"])
