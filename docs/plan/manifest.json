@@ -1,0 +1,741 @@
+{
+  "schema": "opg.principal-plan.v1",
+  "source": {
+    "repository": "https://github.com/openpolicygrid/openpolicygrid",
+    "ref": "preview-v0.75",
+    "commit": "729c849361b89388fab8581ec97c3824b7505e4f"
+  },
+  "tasks": [
+    {
+      "id": "T01",
+      "file": "tasks/01-source.md",
+      "title": "Reconcile the source baseline before dispatch",
+      "wave": 0,
+      "owner": "Release integrator",
+      "depends_on": [],
+      "write_scope": [
+        "docs/release/source-receipt.md"
+      ],
+      "environment": "Private source checkout; Python \u22653.10, no network necessary"
+    },
+    {
+      "id": "T02",
+      "file": "tasks/02-physics-host.md",
+      "title": "Select a compatible native simulator host",
+      "wave": 0,
+      "owner": "Native runtime lead",
+      "depends_on": [],
+      "write_scope": [
+        "docs/native/host-candidate.md"
+      ],
+      "environment": "Approved dedicated Linux x86-64 GPU host for execution; desk audit possible elsewhere"
+    },
+    {
+      "id": "T03",
+      "file": "tasks/03-research-protocol.md",
+      "title": "Pre-register the experiment and failure criterion",
+      "wave": 0,
+      "owner": "Research lead",
+      "depends_on": [],
+      "write_scope": [
+        "research/crosswalk/protocol.md"
+      ],
+      "environment": "Private design workstation; no simulator required"
+    },
+    {
+      "id": "T04",
+      "file": "tasks/04-dependency-rights.md",
+      "title": "Record reuse and redistribution boundaries",
+      "wave": 0,
+      "owner": "Release counsel liaison",
+      "depends_on": [],
+      "write_scope": [
+        "docs/release/third-party-inventory.tsv"
+      ],
+      "environment": "Read-only source and upstream review"
+    },
+    {
+      "id": "T05",
+      "file": "tasks/05-room-contract.md",
+      "title": "Freeze the local seat and tick contract",
+      "wave": 1,
+      "owner": "Protocol engineer",
+      "depends_on": [
+        "T01"
+      ],
+      "write_scope": [
+        "docs/contracts/room-v1-fixture.json",
+        "tests/test_room_contract_snapshot.py"
+      ],
+      "environment": "Local Linux stdlib, no live network beyond loopback"
+    },
+    {
+      "id": "T06",
+      "file": "tasks/06-archive.md",
+      "title": "Rebuild a portable trusted preview",
+      "wave": 1,
+      "owner": "Packaging engineer",
+      "depends_on": [
+        "T01"
+      ],
+      "write_scope": [
+        "docs/release/reproduce-preview.md",
+        "tests/test_release_inventory.py"
+      ],
+      "environment": "POSIX/Linux Python 3.10+, private temporary directories"
+    },
+    {
+      "id": "T07",
+      "file": "tasks/07-pi-lane.md",
+      "title": "Run trusted ARM jobs without coupling accounts",
+      "wave": 1,
+      "owner": "Build coordinator",
+      "depends_on": [
+        "T01"
+      ],
+      "write_scope": [
+        "docs/contributing/pi-work-order.md",
+        "tools/work_orders/FORMAT.md"
+      ],
+      "environment": "Pi/Linux ARM64 operator-owned; Linux local fallback"
+    },
+    {
+      "id": "T08",
+      "file": "tasks/08-role-perception.md",
+      "title": "Specify what a controller can observe",
+      "wave": 2,
+      "owner": "Policy SDK lead",
+      "depends_on": [
+        "T05"
+      ],
+      "write_scope": [
+        "docs/contracts/observability.md",
+        "tests/test_scoped_observation_examples.py"
+      ],
+      "environment": "Stdlib/Linux; no native agent or external model required"
+    },
+    {
+      "id": "T09",
+      "file": "tasks/09-scheduler.md",
+      "title": "Prove scheduling, fallback and application",
+      "wave": 2,
+      "owner": "Room runtime engineer",
+      "depends_on": [
+        "T05"
+      ],
+      "write_scope": [
+        "tests/test_schedule_contract_matrix.py",
+        "docs/contracts/tick-order.md"
+      ],
+      "environment": "Local Linux fake clock + private loopback"
+    },
+    {
+      "id": "T10",
+      "file": "tasks/10-termination.md",
+      "title": "Separate normal endings from broken trials",
+      "wave": 2,
+      "owner": "Evidence engineer",
+      "depends_on": [
+        "T05"
+      ],
+      "write_scope": [
+        "tests/test_strict_exit_matrix.py",
+        "docs/contracts/exit-matrix.md"
+      ],
+      "environment": "Local Linux strict two-seat room"
+    },
+    {
+      "id": "T11",
+      "file": "tasks/11-human-ui.md",
+      "title": "Make a human-ready schematic without extra policy data",
+      "wave": 3,
+      "owner": "Human interface engineer",
+      "depends_on": [
+        "T08",
+        "T09",
+        "T10"
+      ],
+      "write_scope": [
+        "opg/index.html",
+        "tests/browser_controls_harness.cjs",
+        "docs/pilot/manual-cues.md"
+      ],
+      "environment": "Local trusted loopback browser, keyboard first"
+    },
+    {
+      "id": "T12",
+      "file": "tasks/12-sdk.md",
+      "title": "Ship caller-owned policy examples for both roles",
+      "wave": 3,
+      "owner": "Policy SDK lead",
+      "depends_on": [
+        "T08",
+        "T09"
+      ],
+      "write_scope": [
+        "examples/policy_sdk_v1/",
+        "tests/test_sdk_quickstart.py"
+      ],
+      "environment": "POSIX trusted developer workstation"
+    },
+    {
+      "id": "T13",
+      "file": "tasks/13-traces.md",
+      "title": "Bind evidence without inventing a new trace format",
+      "wave": 3,
+      "owner": "Evidence engineer",
+      "depends_on": [
+        "T09",
+        "T10"
+      ],
+      "write_scope": [
+        "docs/contracts/trace-chain.md",
+        "tests/test_evidence_chain_matrix.py"
+      ],
+      "environment": "Linux synthetic fixtures; owner-private artifact path"
+    },
+    {
+      "id": "T14",
+      "file": "tasks/14-privacy.md",
+      "title": "Define consent and discard rules before human use",
+      "wave": 1,
+      "owner": "Pilot steward",
+      "depends_on": [
+        "T03",
+        "T04"
+      ],
+      "write_scope": [
+        "docs/pilot/consent-and-retention.md",
+        "tests/test_pilot_export_allowlist.py"
+      ],
+      "environment": "Private operator workstation; humans only after consent"
+    },
+    {
+      "id": "T15",
+      "file": "tasks/15-two-person.md",
+      "title": "Run the genuine two-person feasibility trial",
+      "wave": 4,
+      "owner": "Pilot steward",
+      "depends_on": [
+        "T06",
+        "T11",
+        "T14"
+      ],
+      "write_scope": [
+        "docs/pilot/two-person-receipt-template.md",
+        "docs/pilot/usability-script.md"
+      ],
+      "environment": "Authorized local machine and two consenting people; no remote transport implied"
+    },
+    {
+      "id": "T16",
+      "file": "tasks/16-case-start.md",
+      "title": "Define exactly what a captured start reconstructs",
+      "wave": 4,
+      "owner": "Experiment engineer",
+      "depends_on": [
+        "T13"
+      ],
+      "write_scope": [
+        "docs/research/case-invariants.md",
+        "tests/test_capture_start_contract.py"
+      ],
+      "environment": "Linux offline, synthetic trusted recordings"
+    },
+    {
+      "id": "T17",
+      "file": "tasks/17-matching.md",
+      "title": "Make fair responsive comparisons the default claim",
+      "wave": 5,
+      "owner": "Research lead",
+      "depends_on": [
+        "T03",
+        "T12",
+        "T16"
+      ],
+      "write_scope": [
+        "research/crosswalk/matching-matrix.md",
+        "tests/test_matched_responsive_comparison.py"
+      ],
+      "environment": "Offline kinematic Linux; caller-owned trusted controllers"
+    },
+    {
+      "id": "T18",
+      "file": "tasks/18-metrics.md",
+      "title": "Score progress and conflict without rewarding stalling",
+      "wave": 6,
+      "owner": "Measurement engineer",
+      "depends_on": [
+        "T03",
+        "T17"
+      ],
+      "write_scope": [
+        "opg/encounter_outcomes.py",
+        "tests/test_encounter_outcomes.py",
+        "docs/research/outcomes-v1.md"
+      ],
+      "environment": "Offline, synthetic golden trials only"
+    },
+    {
+      "id": "T19",
+      "file": "tasks/19-cohort.md",
+      "title": "Quantify uncertainty across encounters, not frames",
+      "wave": 7,
+      "owner": "Statistician",
+      "depends_on": [
+        "T17",
+        "T18"
+      ],
+      "write_scope": [
+        "research/crosswalk/cohort-analysis.md",
+        "tools/study/crosswalk_cohort.py",
+        "tests/test_crosswalk_cohort.py"
+      ],
+      "environment": "Local offline pre-registered pilot"
+    },
+    {
+      "id": "T20",
+      "file": "tasks/20-handoff.md",
+      "title": "Share the minimum reproducible artifact",
+      "wave": 6,
+      "owner": "Evidence engineer",
+      "depends_on": [
+        "T14",
+        "T17"
+      ],
+      "write_scope": [
+        "docs/research/handoff-examples.md",
+        "tests/test_handoff_privacy_contract.py"
+      ],
+      "environment": "Local/private derived-only handoff"
+    },
+    {
+      "id": "T21",
+      "file": "tasks/21-site-anchor.md",
+      "title": "Survey one native-map crossing before using coordinates",
+      "wave": 1,
+      "owner": "Native map lead",
+      "depends_on": [
+        "T02",
+        "T04"
+      ],
+      "write_scope": [
+        "docs/native/map-survey.md",
+        "native/fixtures/anchor-schema.json"
+      ],
+      "environment": "Authorized dedicated native GPU host only for survey"
+    },
+    {
+      "id": "T22",
+      "file": "tasks/22-native-lease.md",
+      "title": "Enforce sole tick ownership and quarantine bad hosts",
+      "wave": 2,
+      "owner": "Native runtime lead",
+      "depends_on": [
+        "T02",
+        "T05"
+      ],
+      "write_scope": [
+        "opg/native_supervisor.py",
+        "tests/test_native_supervisor.py",
+        "docs/native/ownership.md"
+      ],
+      "environment": "Private dedicated simulator host, loopback RPC only"
+    },
+    {
+      "id": "T23",
+      "file": "tasks/23-native-contact.md",
+      "title": "Make native contact evidence explicit and honest",
+      "wave": 3,
+      "owner": "Native evidence lead",
+      "depends_on": [
+        "T08",
+        "T21",
+        "T22"
+      ],
+      "write_scope": [
+        "opg/native_contact_evidence.py",
+        "tests/test_native_contact_evidence.py",
+        "docs/native/contact-calibration.md"
+      ],
+      "environment": "Fake adapter locally; physical sensor check on dedicated native host"
+    },
+    {
+      "id": "T24",
+      "file": "tasks/24-native-smoke.md",
+      "title": "Qualify the existing bounded CARLA runner",
+      "wave": 4,
+      "owner": "Native runtime lead",
+      "depends_on": [
+        "T21",
+        "T22",
+        "T23"
+      ],
+      "write_scope": [
+        "docs/native/qualification-receipt.md",
+        "tools/native/receipt_check.py",
+        "tests/test_native_receipt_check.py"
+      ],
+      "environment": "Authorized pinned native host; mock verification separately"
+    },
+    {
+      "id": "T25",
+      "file": "tasks/25-native-ports.md",
+      "title": "Adapt two independent policies to the guarded native runner",
+      "wave": 5,
+      "owner": "Native SDK integrator",
+      "depends_on": [
+        "T12",
+        "T24"
+      ],
+      "write_scope": [
+        "opg/native_policy_pair.py",
+        "tests/test_native_policy_pair.py",
+        "docs/native/policy-pair.md"
+      ],
+      "environment": "Private POSIX host; matching native qualification"
+    },
+    {
+      "id": "T26",
+      "file": "tasks/26-native-live.md",
+      "title": "Deliver simultaneous native manual and automatic seats",
+      "wave": 6,
+      "owner": "Native interaction lead",
+      "depends_on": [
+        "T11",
+        "T24",
+        "T25"
+      ],
+      "write_scope": [
+        "opg/native_live_room.py",
+        "tests/test_native_live_room.py",
+        "docs/native/live-room.md"
+      ],
+      "environment": "Local native host with trusted human/policy endpoints"
+    },
+    {
+      "id": "T27",
+      "file": "tasks/27-native-comparison.md",
+      "title": "Compare fresh native arms without cross-backend fiction",
+      "wave": 6,
+      "owner": "Research integrator",
+      "depends_on": [
+        "T17",
+        "T23",
+        "T24",
+        "T25"
+      ],
+      "write_scope": [
+        "opg/native_pair_profile.py",
+        "tests/test_native_pair_profile.py",
+        "docs/native/comparability.md"
+      ],
+      "environment": "Native host for episodes; offline verifier on Linux"
+    },
+    {
+      "id": "T28",
+      "file": "tasks/28-migration.md",
+      "title": "Decide simulator support and ScenarioRunner boundary",
+      "wave": 5,
+      "owner": "Principal reviewer",
+      "depends_on": [
+        "T04",
+        "T24"
+      ],
+      "write_scope": [
+        "docs/adr/native-backend-policy.md"
+      ],
+      "environment": "Read-only architecture review; second host only if authorized"
+    },
+    {
+      "id": "T29",
+      "file": "tasks/29-repro.md",
+      "title": "Obtain an independent reproduction before hosting",
+      "wave": 8,
+      "owner": "Developer experience lead",
+      "depends_on": [
+        "T06",
+        "T12",
+        "T19",
+        "T20"
+      ],
+      "write_scope": [
+        "docs/pilot/outsider-walkthrough.md",
+        "docs/pilot/reproduction-receipt.md"
+      ],
+      "environment": "Clean second Linux machine; privately shared synthetic example"
+    },
+    {
+      "id": "T30",
+      "file": "tasks/30-pilot-decision.md",
+      "title": "Decide whether there is an arena worth hosting",
+      "wave": 9,
+      "owner": "Product/research PI",
+      "depends_on": [
+        "T15",
+        "T19",
+        "T20",
+        "T29"
+      ],
+      "write_scope": [
+        "docs/pilot/arena-decision.md"
+      ],
+      "environment": "Private pilot review; no service provisioning"
+    },
+    {
+      "id": "T31",
+      "file": "tasks/31-gateway.md",
+      "title": "Provide a gateway without exposing the local preview server",
+      "wave": 10,
+      "owner": "Platform engineer",
+      "depends_on": [
+        "T08",
+        "T09",
+        "T10",
+        "T30"
+      ],
+      "write_scope": [
+        "services/arena_gateway/",
+        "tests/arena/test_gateway.py"
+      ],
+      "environment": "Isolated dev deployment; no publicly reachable service in design phase"
+    },
+    {
+      "id": "T32",
+      "file": "tasks/32-identity.md",
+      "title": "Separate signup, consent, session and seat authority",
+      "wave": 10,
+      "owner": "Identity engineer",
+      "depends_on": [
+        "T14",
+        "T30"
+      ],
+      "write_scope": [
+        "services/arena_identity/",
+        "tests/arena/test_identity.py"
+      ],
+      "environment": "Isolated gateway test tenant, synthetic identities"
+    },
+    {
+      "id": "T33",
+      "file": "tasks/33-allocation.md",
+      "title": "Allocate one authoritative owner per room",
+      "wave": 10,
+      "owner": "Control-plane lead",
+      "depends_on": [
+        "T30"
+      ],
+      "write_scope": [
+        "services/arena_registry/",
+        "tests/arena/test_registry.py"
+      ],
+      "environment": "Hosted pilot isolated test services; CPU room first"
+    },
+    {
+      "id": "T34",
+      "file": "tasks/34-backpressure.md",
+      "title": "Define latency classes and bounded streaming queues",
+      "wave": 11,
+      "owner": "Transport engineer",
+      "depends_on": [
+        "T09",
+        "T31",
+        "T32",
+        "T33"
+      ],
+      "write_scope": [
+        "services/arena_transport/",
+        "tests/arena/test_flow_control.py"
+      ],
+      "environment": "Isolated controlled-latency dev network, two role endpoints"
+    },
+    {
+      "id": "T35",
+      "file": "tasks/35-capacity.md",
+      "title": "Measure interactive pacing before saying real time",
+      "wave": 3,
+      "owner": "Performance lead",
+      "depends_on": [
+        "T09"
+      ],
+      "write_scope": [
+        "tools/perf/room_pacing.py",
+        "tests/test_room_pacing_summary.py",
+        "docs/native/pacing.md"
+      ],
+      "environment": "Private local CPU reference and qualified native GPU; hosted test later"
+    },
+    {
+      "id": "T36",
+      "file": "tasks/36-storage.md",
+      "title": "Maintain a private artifact lifecycle",
+      "wave": 10,
+      "owner": "Storage engineer",
+      "depends_on": [
+        "T14",
+        "T20",
+        "T30"
+      ],
+      "write_scope": [
+        "services/arena_artifacts/",
+        "tests/arena/test_artifacts.py"
+      ],
+      "environment": "Private dev storage, synthetic fixtures only"
+    },
+    {
+      "id": "T37",
+      "file": "tasks/37-isolation.md",
+      "title": "Prove multi-user boundaries before external access",
+      "wave": 12,
+      "owner": "Security reviewer",
+      "depends_on": [
+        "T31",
+        "T32",
+        "T33",
+        "T34",
+        "T36"
+      ],
+      "write_scope": [
+        "docs/ops/arena-boundaries.md",
+        "tests/arena/test_role_boundaries.py"
+      ],
+      "environment": "Isolated test environment; synthetic clients only"
+    },
+    {
+      "id": "T38",
+      "file": "tasks/38-observability.md",
+      "title": "Report useful metrics without leaking players",
+      "wave": 12,
+      "owner": "Reliability engineer",
+      "depends_on": [
+        "T34",
+        "T35",
+        "T36"
+      ],
+      "write_scope": [
+        "services/arena_telemetry/",
+        "tests/arena/test_telemetry.py",
+        "docs/ops/pilot-slo.md"
+      ],
+      "environment": "Synthetic staging telemetry first, then operator-approved pilot"
+    },
+    {
+      "id": "T39",
+      "file": "tasks/39-deployment.md",
+      "title": "Select and bound deployment topology and costs",
+      "wave": 13,
+      "owner": "Site reliability lead",
+      "depends_on": [
+        "T30",
+        "T33",
+        "T35",
+        "T37",
+        "T38"
+      ],
+      "write_scope": [
+        "deploy/pilot/",
+        "docs/ops/deployment-budget.md",
+        "tests/arena/test_deployment_policy.py"
+      ],
+      "environment": "Planning offline; private staging on approved resources only"
+    },
+    {
+      "id": "T40",
+      "file": "tasks/40-recovery.md",
+      "title": "Operate failures, upgrades and deletion",
+      "wave": 14,
+      "owner": "Operations lead",
+      "depends_on": [
+        "T36",
+        "T37",
+        "T38",
+        "T39"
+      ],
+      "write_scope": [
+        "docs/ops/recovery.md",
+        "tests/arena/test_recovery_drills.py"
+      ],
+      "environment": "Synthetic isolated staging with active operators"
+    },
+    {
+      "id": "T41",
+      "file": "tasks/41-conformance.md",
+      "title": "Make a release-specific verification matrix",
+      "wave": 7,
+      "owner": "QA integrator",
+      "depends_on": [
+        "T05",
+        "T06",
+        "T09",
+        "T10",
+        "T12",
+        "T13",
+        "T18",
+        "T20"
+      ],
+      "write_scope": [
+        "docs/release/test-matrix.md",
+        "tools/qa/plan_checks.py",
+        "tests/test_plan_checks.py"
+      ],
+      "environment": "Fresh POSIX CPU; capability jobs separately opted in"
+    },
+    {
+      "id": "T42",
+      "file": "tasks/42-release.md",
+      "title": "Prepare a local-first source PR and release candidate",
+      "wave": 8,
+      "owner": "Release integrator",
+      "depends_on": [
+        "T01",
+        "T04",
+        "T06",
+        "T20",
+        "T41"
+      ],
+      "write_scope": [
+        "docs/release/rc-checklist.md",
+        "docs/release/worker-handoff-template.md"
+      ],
+      "environment": "Private staging clone; remote changes only with owner authorization"
+    },
+    {
+      "id": "T43",
+      "file": "tasks/43-onboarding.md",
+      "title": "Run the hosted closed-alpha user journey",
+      "wave": 15,
+      "owner": "Product engineer",
+      "depends_on": [
+        "T29",
+        "T34",
+        "T37",
+        "T39",
+        "T40"
+      ],
+      "write_scope": [
+        "docs/pilot/closed-alpha.md",
+        "tests/arena/test_user_journey.py"
+      ],
+      "environment": "Private invite-only staging; approved participants, real devices"
+    },
+    {
+      "id": "T44",
+      "file": "tasks/44-public-decision.md",
+      "title": "Publish only the scope the evidence supports",
+      "wave": 16,
+      "owner": "Principal reviewer",
+      "depends_on": [
+        "T19",
+        "T30",
+        "T40",
+        "T42",
+        "T43"
+      ],
+      "write_scope": [
+        "docs/adr/arena-launch.md",
+        "docs/release/claims-ledger.md"
+      ],
+      "environment": "Review board; no provisioning or marketing required"
+    }
+  ]
+}
