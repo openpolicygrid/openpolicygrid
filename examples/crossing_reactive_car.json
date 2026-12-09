@@ -1,0 +1,14 @@
+{
+  "schema": "opg.rules.v1",
+  "role": "car",
+  "rules": [
+    {
+      "when": [
+        {"field": "walker.y", "op": "ge", "value": -3.6},
+        {"field": "walker.y", "op": "le", "value": -0.6}
+      ],
+      "action": {"steer": 0, "throttle": 0, "brake": 1}
+    }
+  ],
+  "fallback": {"steer": 0, "throttle": 0.65, "brake": 0}
+}

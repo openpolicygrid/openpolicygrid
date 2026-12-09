@@ -1,0 +1,22 @@
+{
+  "schema": "opg.rules.v1",
+  "role": "walker",
+  "rules": [
+    {
+      "when": [{"field": "walker.y", "op": "ge", "value": 5}],
+      "action": {"dx": 0, "dy": 0, "speed": 0}
+    },
+    {
+      "when": [{"field": "walker.y", "op": "ge", "value": -4}],
+      "action": {"dx": 0, "dy": 1, "speed": 1.4}
+    },
+    {
+      "when": [
+        {"field": "car.x", "op": "ge", "value": -8},
+        {"field": "car.speed", "op": "le", "value": 0.1}
+      ],
+      "action": {"dx": 0, "dy": 1, "speed": 1.4}
+    }
+  ],
+  "fallback": {"dx": 0, "dy": 0, "speed": 0}
+}
