@@ -55,9 +55,16 @@ said or did before receiving help.
   evidence, and an end accompanied by clean or interrupted termination
   evidence when available. Ask whether the room ended, whether the trial
   outcome is known, and what evidence supports their answer. Mark any
-  unavailable case untested. The current server writes termination
-  reasons to a local sidecar after shutdown. The harness supplies that
-  evidence to the page with scripted responses.
+  unavailable case untested. The shipped server writes termination
+  reasons to a local sidecar after HTTP shutdown and does not deliver
+  them to the browser today, so clean or interrupted outcomes appear in
+  the browser only when a reason-bearing response exists; without one
+  the page shows the outcome as unconfirmed. Delivering termination
+  evidence to the browser is a T15/runtime wiring item. The harness
+  supplies that evidence to the page with scripted responses. After the
+  room ends, start a fresh room at the same address and check that the
+  page returns to Waiting or Live and the role buttons work again
+  without reloading.
 
 The default paired browser test uses a non-strict room. For the scripted strict
 exit check, start a fresh server with `--paired-start --strict-paired-continuity`
