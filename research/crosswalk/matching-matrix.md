@@ -194,33 +194,54 @@ produced (policy callable invoked per tick, a recorded action
 list replayed, or a constant action), the counted policy
 invocations, an action-stream digest computed from the captured
 frames, the **executed counterpart identity digest derived from
-the policy object actually run** (builtin name; SDK code digest
-plus adapter configuration recovered from the executed policy;
-otherwise the local policy's name and factory descriptor), and
-a **capture** of the run: the scenario manifest, the full
-observation sequence (tick 0 through the horizon), and both
-roles' applied actions. The gate derives the mode from that
-evidence, recomputes the action-stream digest from the captured
-actions supplied with the arm, requires the invocation count to
-equal the horizon, requires the executed identity digest to
-equal the pair key's declared counterpart digest, and
-**recomputes the evaluator metrics from the captured
-observations, requiring exact equality with the scored
-metrics**. Execution evidence is required, never defaulted: an
-arm record built from metrics alone (no capture) is refused, a
-declared mode that disagrees with the execution — a replay
-tagged `fresh_responsive` — is refused as a primary contrast,
-a forged execution record whose action-stream digest does not
+the policy object actually run** — for a local policy, a digest
+of the factory's code (bytecode, constants, closure values, and
+referenced globals, so the SDK walker's call into the SDK code
+binds that code; module and qualified-name strings are excluded
+because a spoof can copy them) plus a digest of the produced
+policy's outputs over a fixed probe-observation set; for a
+builtin, its builtin identity — and a **capture** of the run:
+the scenario manifest, the full observation sequence (tick 0
+through the horizon), and both roles' applied actions. The
+gate derives the mode from that evidence, recomputes the
+action-stream digest from the captured actions supplied with
+the arm (an absent digest refuses as missing; a malformed
+stream never passes by digest-absence equality), requires the
+invocation count to equal the horizon, requires the executed
+identity digest to equal the pair key's declared counterpart
+digest, validates the capture manifest against the exact
+scenario schema (extra or non-finite fields refuse before any
+digest is computed), requires complete action coverage (both
+roles, every tick, finite in-bounds actions in the evaluator's
+applied form) and a complete observation sequence, and then
+**replays both action streams from the keyed manifest through
+a fresh engine, requiring the supplied observations to match
+the replay exactly; scored metrics are recomputed from the
+replayed observations, never from supplied ones**. Execution
+evidence is required, never defaulted: an arm record built
+from metrics alone (no capture) is refused, a declared mode
+that disagrees with the execution — a replay tagged
+`fresh_responsive` — is refused as a primary contrast, a
+forged execution record whose action-stream digest does not
 match the captured actions is refused, metrics lifted from a
 different run refuse even when every execution field is
-genuine, and a constant-output callable invoked every tick
-under another counterpart's key refuses on executed identity
-(invocation count does not establish identity). (A record
-fabricated consistently across every field — capture, digests,
-metrics, and identity all recomputed to agree — is
-self-asserted evidence of the same class as a reset receipt;
-binding execution evidence at the runtime source remains the
-runtime gap recorded below.) The gate
+genuine, foreign observations or a removed action refuse even
+when metrics and digests are rehashed to agree (the replay
+exposes them), and a constant-output callable invoked every
+tick under another counterpart's key refuses on executed
+identity — including one that copies the genuine factory's
+module, qualified name, policy name, and closure variable
+names (invocation count and copied labels do not establish
+identity). Residual boundaries, stated plainly: a clone with
+byte-identical code, closure values, globals, and probe
+behavior is indistinguishable because it is, on every probed
+input, the same policy; and a record fabricated consistently
+across every field — capture, digests, metrics, and identity
+all recomputed to agree, with observations that genuinely
+replay from the supplied actions — is self-asserted evidence
+of the same class as a reset receipt. Binding execution
+evidence at the runtime source remains the runtime gap
+recorded below. The gate
 requires the derived mode to be `fresh_responsive` in both arms;
 it does **not** require
 or validate a responsiveness witness, and a pair with no witness
@@ -315,12 +336,35 @@ this fixture).
   (pairs attempted, evaluable per stage, common starts, every
   exclusion with reason) govern any multi-encounter reporting. The
   independent unit is the encounter, never the tick.
+- **T19 handoff contract.** The T17 denominator
+  (`attempted` / `evaluable` / `missing` / `invalid`) is
+  gate-side accounting for one pair; it never rides on a
+  downstream encounter row (T19's encounter input is an
+  allowlist — `recording_id`, `encounter_id`, `changed_role`,
+  `counterpart_id`, `frame_count`, `baseline`, `candidate`,
+  `baseline_id`, `candidate_id` — and unrecognized fields such
+  as a `denominator` field are refused). A missing arm travels
+  downstream as a **null outcome** for that slot, from which
+  T19 counts `missing_arm_baseline` / `missing_arm_candidate`
+  and derives the base reason `arm_missing:<slot>`. The
+  reason string T17 requires downstream to preserve is
+  `arm_missing:<slot>` per missing slot, joined by `;` in
+  slot order, with **`:duplicate_arm` appended when the slot
+  failed as a duplicate** (e.g.
+  `arm_missing:candidate:duplicate_arm`), so a duplicate
+  failure is never silently reduced to a plain missing arm.
+  T19 currently derives only the base reason from the null
+  outcome; carrying the duplicate suffix through its
+  `missing_reason` reduction is a T19 consumption
+  requirement recorded here, fixture-simulated on the T17
+  side (null candidate + preserved reason + missing count).
 - T17 verifies **single-pair behaviour only**. Whether the
   downstream ≥10-evaluable-pair gate (T18/T19) correctly consumes
   these missing-pair records — counting them in attempted
-  denominators, applying common-start rules, and refusing stages
-  below the threshold — is **not verified by T17** and must be
-  established at that layer.
+  denominators, applying common-start rules, preserving the
+  handoff reason format above, and refusing stages below the
+  threshold — is **not verified by T17** beyond the handoff
+  fixture simulation and must be established at that layer.
 
 ## Gate procedure
 
@@ -331,7 +375,7 @@ order (the order fixes the reported reason when several fail):
 | --- | --- | --- |
 | 1 | Missing slots collected first (absent or non-complete arms), then present arms validated; both arms distinctly named | `missing_pair` (`arm_missing:<arm>` / `arm_error:<arm>`), all missing slots in the denominator with present-arm invalidity in `invalid`; a record claiming the other slot's name leaves its slot missing and refuses `duplicate_arm:<slot>` (foreign names: `arm_name_mismatch:<slot>`) |
 | 2 | Each arm's steps equal its pair-key horizon and metrics satisfy the evaluator schema bounds (real fields, mirroring `policy_compare._metrics`; safe numeric conversion — huge integers refuse, never raise) | `denominator_mismatch:<arm>` / `metric_out_of_bounds:<arm>:<field>` |
-| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (from the policy object run) equals the key's declared digest, and the scored metrics recompute exactly from the capture (scenario manifest, observation sequence, applied actions) | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `counterpart_identity_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
+| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest present and recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (factory code + probe behavior of the policy object run) equals the key's declared digest, the capture manifest matches the exact scenario schema and the key, action coverage is complete (both roles, every tick, applied form), both action streams replay from the keyed manifest to exactly the supplied observations, and the scored metrics recompute exactly from the replayed observations | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `missing_action_stream_digest:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `counterpart_identity_mismatch:<arm>` / `capture_replay_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
 | 4 | External stochasticity disclosed in both keys | `undisclosed_stochasticity:<arm>` |
 | 5 | Stateful controllers and stateful counterparts declare a non-empty fresh-state digest and present a matching reset/reseed receipt | `undeclared_fresh_state_digest:<arm>` / `missing_reset_receipt:<arm>` / `reset_receipt_mismatch:<arm>` / `missing_counterpart_reset_receipt:<arm>` / `counterpart_reset_receipt_mismatch:<arm>` |
 | 6 | Pair keys identical, field by field (counterpart compared on code+config digests and mode, never label) | `counterpart_identity_mismatch`, `latency_mode_mismatch`, `observation_capability_mismatch`, or `pair_key_mismatch:<field>` — a changed counterpart version or timing class refuses the contrast outright |
@@ -411,16 +455,19 @@ reported as such.
   between arms is not established.
 - The latency-class fixture supports the evaluator's modeled
   delay semantics, not real latency behaviour.
-- Denominators are verified at single-pair level only; correct
-  consumption of missing-pair records by the downstream
-  ≥10-evaluable-pair gate (T18/T19) is unverified by T17.
+- Denominators are verified at single-pair level only, plus
+  the T19 handoff row shape and reason format above
+  (fixture-simulated); correct consumption of missing-pair
+  records by the downstream ≥10-evaluable-pair gate (T18/T19)
+  — including preservation of the `:duplicate_arm` reason
+  suffix — is unverified by T17.
 - Kinematic preview only. No CARLA coordinate or physics
   translation, no human-session comparison, no delayed-timing
   pooling, and no T03 stage execution (see the rollout gate above).
 
 ## Verification
 
-`tests/test_matched_responsive_comparison.py` (36 tests) covers:
+`tests/test_matched_responsive_comparison.py` (40 tests) covers:
 the local reaction witness and fresh-trajectory property (the
 gate itself requires no witness); the valid pair contrast,
 including a witness-free pair of two genuinely fresh runs the
@@ -446,16 +493,31 @@ replay metrics without an execution capture refused (evidence
 is never defaulted), a forged execution record refused by
 action-digest cross-check against captured actions, scored
 metrics bound to their capture (another run's metrics refused
-by recomputation from the captured observations, genuine pair
-admitted), and executed counterpart identity bound to the
-policy object run (a constant-output callable under the SDK
-walker key refused, the genuine SDK walker admitted); the
+by recomputation from the replayed observations, genuine pair
+admitted), capture replay integrity (foreign observations, a
+removed tick-1 action, a tampered pose, and pre-validation
+actions all refused after rehashing, because the gate replays
+both action streams from the keyed manifest), executed
+counterpart identity bound to the policy object run (a
+constant-output callable under the SDK walker key refused,
+including a name-spoofed factory copying the genuine
+factory's module, qualified name, and closure names; the
+genuine SDK walker admitted), and clean refusal on forged
+captures (NaN in an extra or legitimate manifest field, an
+omitted action-stream digest paired with a malformed stream,
+and a malformed stream under a present digest — all refuse
+with named reasons, never exceptions, including with the
+other slot absent); the
 external-crossing fixed-action class; missing/errored/absent arms
 as recorded missing pairs, with missing slots collected before
 validation (both-absent and invalid-plus-absent orders);
 duplicate arm names, including an errored duplicate whose
 failed slot and duplicate reason are preserved in the
-denominator; gate-level metric bounds on the evaluator's
+denominator; the T19 handoff row shape (allowlisted fields
+only, no denominator field, null candidate outcome, missing
+count preserved, duplicate detail carried in the
+`arm_missing:candidate:duplicate_arm` reason); gate-level
+metric bounds on the evaluator's
 real schema fields (negative/NaN/string co-occupancy, zero and
 over-duration completion times, valid boundary values passing
 the bounds validator, and huge-integer/boolean values refusing

@@ -28,6 +28,7 @@ import io
 import json
 import math
 import random
+import types
 import unittest
 from dataclasses import asdict
 from pathlib import Path
@@ -38,6 +39,7 @@ from opg.evaluate import (
     RUNNER_VERSION,
     LocalPolicy,
     Observation,
+    PolicyContext,
     PolicyError,
     TimingDelay,
     _at_goal,
@@ -55,8 +57,10 @@ from opg.policy_compare import compare_arms
 from opg.policy_offline import RESULT_SCHEMA
 from opg.policy_plan import ARM_SCHEMA, build_plan, plan_digest, scenario_digest
 from opg.policy_spec import compile_spec, load_spec, spec_digest
-from opg.scenario import BACKEND, STEP_SECONDS, Pose, Scenario
+from opg.scenario import BACKEND, GEOMETRY, STEP_SECONDS, Pose, Scenario
+from opg.scenario import SCHEMA as SCENARIO_SCHEMA
 from opg.server import FALLBACK
+from opg.server import validate as validate_action
 
 _REPO = Path(__file__).resolve().parent.parent
 FROZEN_COHORT_SEEDS = range(12)  # T03 freeze: seeds 0-11; never used here.
@@ -151,16 +155,30 @@ def identity(label, code_descriptor, config=None):
 
 
 def _identity_digest(ident):
-    return _digest({"code_digest": ident["code_digest"],
-                    "config_digest": ident["config_digest"]})
+    # Safe on forged identities: a non-finite or missing digest
+    # field yields None, which never equals a genuine digest, so
+    # the gate refuses instead of raising.
+    try:
+        return _digest({"code_digest": ident["code_digest"],
+                        "config_digest": ident["config_digest"]})
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
 
 
 def sdk_walker_identity(radius=22.0, wait_band=8.0, label="sdk-walker"):
+    """Declared identity of the genuine SDK walker adapter.
+
+    Derived from the genuine policy object by the same
+    code+behavior derivation the gate applies to executed
+    counterparts, so the declared digest is exactly the digest a
+    genuine execution carries. The label is a human declaration
+    only and never enters the digest.
+    """
+    derived = _executed_counterpart_identity(
+        sdk_walker_policy(radius, wait_band), "walker")
     return {"label": label,
-            "code_digest": _file_digest("examples/policy_sdk_v1/common.py"),
-            "config_digest": _digest({"adapter": "scoped_nearby",
-                                      "nearby_radius_m": radius,
-                                      "wait_band_m": wait_band})}
+            "code_digest": derived["code_digest"],
+            "config_digest": derived["config_digest"]}
 
 
 def pair_key(*, scenario, role="car", counterpart=None,
@@ -226,31 +244,186 @@ def builtin_counterpart_identity(role, name):
     return identity(name, {"builtin": f"{role}:{name}"})
 
 
-def _executed_counterpart_identity(spec, role):
+def _canonical_value(value, depth=0):
+    """JSON-able canonical form of a code/closure/global value.
+
+    Functions bind by recursive code digest, modules and types
+    by qualified name, containers recursively (depth-capped);
+    anything else binds by type name and bounded repr. The
+    result is always digestible with allow_nan=False.
+    """
+    if value is None or type(value) in (str, bool):
+        return value
+    if type(value) is int:
+        return value if abs(value) < 2 ** 63 else {"bigint": str(value)}
+    if type(value) is float:
+        return value if math.isfinite(value) else {"nonfinite": repr(value)}
+    if depth >= 6:
+        return {"truncated": f"{type(value).__module__}."
+                              f"{type(value).__qualname__}"}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_value(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _canonical_value(item, depth + 1)
+                for key, item in sorted(value.items(),
+                                        key=lambda pair: str(pair[0]))}
+    if isinstance(value, (set, frozenset)):
+        return sorted(repr(item) for item in value)
+    if isinstance(value, bytes):
+        return {"bytes": value.hex()}
+    if isinstance(value, types.CodeType):
+        return {"code": _code_digest(value, depth + 1)}
+    if isinstance(value, types.FunctionType):
+        return {"function": _function_digest(value, depth + 1)}
+    if isinstance(value, types.ModuleType):
+        return {"module": value.__name__}
+    if isinstance(value, type):
+        return {"type": f"{value.__module__}.{value.__qualname__}"}
+    return {"object": f"{type(value).__module__}."
+                      f"{type(value).__qualname__}",
+            "repr": repr(value)[:200]}
+
+
+def _code_digest(code, depth=0):
+    """Digest of a code object: bytecode, constants, and names.
+
+    Module and qualified-name strings are deliberately excluded:
+    they are labels a spoof can copy. What binds is what the
+    code does — its bytecode, constants (nested code objects
+    recursively), referenced names, and variable layout.
+    """
+    return _digest({
+        "bytecode": code.co_code.hex(),
+        "consts": [_canonical_value(const, depth + 1)
+                   for const in code.co_consts],
+        "names": list(code.co_names),
+        "varnames": list(code.co_varnames),
+        "freevars": list(code.co_freevars),
+        "cellvars": list(code.co_cellvars),
+        "argcount": code.co_argcount,
+        "posonlyargcount": code.co_posonlyargcount,
+        "kwonlyargcount": code.co_kwonlyargcount,
+        "flags": code.co_flags,
+    })
+
+
+def _function_digest(fn, depth=0):
+    """Digest of a function: code, closure values, and globals.
+
+    Closure cells bind by value (adapter configuration such as
+    radius/wait_band), and globals named by the code bind by
+    recursive digest, so the SDK walker's call into
+    ``illustrative_action`` binds the SDK code it actually
+    runs. Recursion is depth-capped; beyond the cap a function
+    binds by qualified name only.
+    """
+    if depth >= 3:
+        return _digest({"function_name":
+                        f"{fn.__module__}.{fn.__qualname__}"})
+    closure = {}
+    cells = fn.__closure__ or ()
+    for var, cell in zip(fn.__code__.co_freevars, cells):
+        try:
+            closure[var] = _canonical_value(cell.cell_contents, depth + 1)
+        except ValueError:  # empty cell
+            closure[var] = {"empty_cell": True}
+    globals_digest = {}
+    for name in fn.__code__.co_names:
+        if name in fn.__globals__:
+            globals_digest[name] = _canonical_value(fn.__globals__[name],
+                                                    depth + 1)
+    return _digest({
+        "code": _code_digest(fn.__code__, depth + 1),
+        "closure": closure,
+        "defaults": _canonical_value(fn.__defaults__, depth + 1),
+        "kwdefaults": _canonical_value(fn.__kwdefaults__, depth + 1),
+        "globals": globals_digest,
+    })
+
+
+def _probe_observations():
+    """Fixed probe set for behavior identity: car approaches,
+    stops, and passes while the walker waits, steps off, and
+    crosses. Deterministic; no scenario seed is consumed."""
+    probes = []
+    for tick, car_x, car_speed in ((0, -20.0, 2.0), (0, -12.0, 2.0),
+                                   (1, -8.0, 4.0), (2, -4.0, 0.0),
+                                   (3, -2.0, 1.0), (4, 0.0, 2.0),
+                                   (5, 3.0, 3.0), (6, 8.0, 3.0)):
+        probes.append(Observation(
+            tick, Pose(car_x, -1.8, 0.0, car_speed),
+            Pose(0.0, -6.0, math.pi / 2, 0.0), 10.0, 5.0))
+    for tick, car_x, car_speed, walker_y, walker_speed in (
+            (7, -4.0, 0.0, -4.5, 0.0), (8, -8.0, 5.0, -4.5, 0.0),
+            (9, -12.0, 0.0, -2.0, 1.5), (10, 3.0, 3.0, 0.0, 1.5),
+            (11, -2.0, 1.0, 3.0, 1.5), (12, 8.0, 3.0, 4.5, 1.5)):
+        probes.append(Observation(
+            tick, Pose(car_x, -1.8, 0.0, car_speed),
+            Pose(0.0, walker_y, math.pi / 2, walker_speed), 10.0, 5.0))
+    return probes
+
+
+def _behavior_digest(spec, role, seed):
+    """Digest of the produced policy's outputs on fixed probes.
+
+    The factory is instantiated with the same per-role seed
+    derivation the evaluator uses, and the produced callable is
+    run over the probe observations. A constant-output callable
+    therefore carries a different behavior digest from any
+    responsive policy, whatever names it copies.
+    """
+    seed_key = f"opg.reactive.local.v1:{seed}:{role}".encode("ascii")
+    probe_seed = int.from_bytes(hashlib.sha256(seed_key).digest()[:8],
+                                "big")
+    try:
+        act = spec.factory(PolicyContext(role, probe_seed))
+    except Exception as exc:  # factory failure is part of identity
+        return _digest({"factory_error": type(exc).__name__})
+    outputs = []
+    for obs in _probe_observations():
+        try:
+            action = act(obs)
+        except Exception as exc:
+            outputs.append({"error": type(exc).__name__})
+            continue
+        if not isinstance(action, dict):
+            outputs.append({"invalid": type(action).__name__})
+            continue
+        row = {}
+        for field, value in sorted(action.items()):
+            if _is_finite_number(value):
+                row[field] = float(value)
+            else:
+                row[field] = {"nonfinite_or_invalid": repr(value)[:80]}
+        outputs.append(row)
+    return _digest(outputs)
+
+
+def _executed_counterpart_identity(spec, role, seed=FIXTURE_SEED):
     """Executable identity of the counterpart policy actually run.
 
     Derived from the policy object itself, never from the pair
-    key: a builtin name binds its builtin identity; the fixture
-    SDK walker binds the SDK code digest plus the adapter
-    configuration recovered from its factory closure; any other
-    local policy binds its name and factory descriptor. A
-    constant-output callable presented under the SDK walker key
-    therefore carries a different identity digest and the gate
-    refuses it.
+    key and never from copyable labels: a builtin name binds
+    its builtin identity; a local policy binds its factory's
+    code digest (bytecode, constants, closure values, globals —
+    module/qualname strings excluded) and the produced
+    policy's behavior digest over fixed probes. A
+    constant-output callable that copies the SDK factory's
+    module, qualified name, and closure variable names still
+    carries different code and behavior digests, so the gate
+    refuses it under the SDK key. Residual boundary: a clone
+    with byte-identical code, closure values, globals, and
+    probe behavior is indistinguishable because it is, on
+    every probed input, the same policy; a record fabricated
+    consistently across every field remains self-asserted
+    evidence (see the matching matrix).
     """
     if not isinstance(spec, LocalPolicy):
         return builtin_counterpart_identity(role, spec)
-    factory = spec.factory
-    if spec.name == "sdk-walker-fixture" \
-            and factory.__qualname__ == "sdk_walker_policy.<locals>.factory" \
-            and factory.__module__ == __name__:
-        captured = {}
-        closure = factory.__closure__ or ()
-        for var, cell in zip(factory.__code__.co_freevars, closure):
-            captured[var] = cell.cell_contents
-        return sdk_walker_identity(radius=captured["radius"],
-                                   wait_band=captured["wait_band"])
-    return identity(spec.name, {"local_policy": _policy_descriptor(spec)})
+    return identity(spec.name, {
+        "executed_function": _function_digest(spec.factory),
+        "behavior": _behavior_digest(spec, role, seed),
+    })
 
 
 def _capture_from_frames(scenario, frames):
@@ -402,7 +575,8 @@ def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
         # derived from the policy object; the gate requires it to
         # equal the pair key's declared counterpart digest.
         "counterpart_digest": _identity_digest(
-            _executed_counterpart_identity(executed_spec, counterpart_role)),
+            _executed_counterpart_identity(executed_spec, counterpart_role,
+                                           scenario.seed)),
         "executed_policy": _policy_descriptor(executed_spec),
         "policy_invocations": invocations["count"],
         "action_stream_digest": _actions_digest(actions),
@@ -573,18 +747,88 @@ def _receipt_refusal(name, record, *, stateful, receipt, fresh_digest,
     return None
 
 
-def _capture_refusal(name, record, execution):
-    """Scored metrics must be the metrics of the captured run.
+_POSE_FIELDS = {"x", "y", "yaw", "speed"}
+_ACTION_FIELDS = {"car": {"steer", "throttle", "brake"},
+                  "walker": {"dx", "dy", "speed"}}
 
-    The capture binds the scenario manifest, the full observation
-    sequence, and both roles' applied actions. The gate checks
-    the capture against the pair key (scenario digest, seed,
-    horizon), against the execution record (capture digest and
-    counterpart actions), and recomputes the evaluator metrics
-    from the captured observations, requiring exact equality
-    with the supplied metrics. Metrics lifted from a different
-    run therefore refuse even when every execution field is
-    genuine.
+
+def _finite_pose(row):
+    return isinstance(row, dict) and set(row) == _POSE_FIELDS \
+        and all(_is_finite_number(row[field]) for field in _POSE_FIELDS)
+
+
+def _manifest_valid(manifest):
+    """Exact-schema manifest validation, before any digesting.
+
+    Extra fields, missing fields, wrong types, and non-finite
+    numbers (including NaN in an undeclared field) are all
+    refused here, so canonicalization downstream never raises
+    on a forged manifest.
+    """
+    if not isinstance(manifest, dict) or set(manifest) != {
+            "schema", "backend", "step_seconds", "seed",
+            "horizon_ticks", "road", "initial", "goals", "source"}:
+        return False
+    if manifest["schema"] != SCENARIO_SCHEMA \
+            or manifest["backend"] != BACKEND:
+        return False
+    if not _is_finite_number(manifest["step_seconds"]) \
+            or manifest["step_seconds"] != STEP_SECONDS:
+        return False
+    if type(manifest["seed"]) is not int \
+            or not 0 <= manifest["seed"] < 2 ** 32:
+        return False
+    if type(manifest["horizon_ticks"]) is not int \
+            or not 1 <= manifest["horizon_ticks"] <= 12_000:
+        return False
+    if manifest["road"] != GEOMETRY:
+        return False
+    initial = manifest["initial"]
+    if not isinstance(initial, dict) or set(initial) != {"car", "walker"} \
+            or not all(_finite_pose(initial[role])
+                       for role in ("car", "walker")):
+        return False
+    goals = manifest["goals"]
+    if not isinstance(goals, dict) or set(goals) != {"car_x", "walker_y"} \
+            or not all(_is_finite_number(goals[field]) for field in goals):
+        return False
+    source = manifest["source"]
+    if source == {"kind": "seeded"}:
+        return True
+    return isinstance(source, dict) and set(source) == {"kind", "tick"} \
+        and source["kind"] == "kinematic_trace_state" \
+        and type(source["tick"]) is int and source["tick"] >= 0
+
+
+def _replay_observations(scenario, actions_by_tick):
+    """Replay both action streams from the keyed manifest
+    through a fresh engine — the same replay path
+    ``_capture_from_frames`` uses at capture time."""
+    engine = scenario.reset()
+    try:
+        observations = [_snapshot(engine, scenario, 0)]
+        for tick in range(1, scenario.horizon_ticks + 1):
+            engine.step(actions_by_tick[tick], STEP_SECONDS)
+            observations.append(_snapshot(engine, scenario, tick))
+    finally:
+        engine.close()
+    return observations
+
+
+def _capture_refusal(name, record, execution):
+    """The capture must replay to the scored run.
+
+    The gate validates the capture's manifest against the exact
+    scenario schema, requires complete action coverage (both
+    roles, every tick 1..horizon, finite in-bounds values) and
+    a complete observation sequence (ticks 0..horizon), then
+    **replays both action streams from the keyed manifest
+    through a fresh engine and requires the supplied
+    observations to match the replay exactly**. Scored metrics
+    are recomputed from the replayed observations, never from
+    supplied ones. Foreign observations rehashed with matching
+    metrics, or a capture with an action removed and rehashed,
+    therefore refuse: the replay exposes them.
     """
     capture = record.get("capture")
     key = record["pair_key"]
@@ -592,34 +836,105 @@ def _capture_refusal(name, record, execution):
     if not isinstance(capture, dict) \
             or set(capture) != {"scenario", "observations", "actions"}:
         return f"metrics_capture_mismatch:{name}"
+    if not _manifest_valid(capture["scenario"]):
+        return f"capture_scenario_mismatch:{name}"
     try:
         scenario = Scenario.from_manifest(capture["scenario"])
+        manifest_digest = scenario_digest(capture["scenario"])
     except (ValueError, TypeError, KeyError, AttributeError):
-        return f"metrics_capture_mismatch:{name}"
-    if scenario_digest(capture["scenario"]) != key["scenario_sha256"]:
+        return f"capture_scenario_mismatch:{name}"
+    if manifest_digest != key["scenario_sha256"]:
         return f"capture_scenario_mismatch:{name}"
     if scenario.seed != key["seed"]:
         return f"capture_seed_mismatch:{name}"
     if scenario.horizon_ticks != horizon:
         return f"capture_horizon_mismatch:{name}"
+
+    raw_actions = capture["actions"]
+    if not isinstance(raw_actions, dict) \
+            or set(raw_actions) != {str(tick)
+                                    for tick in range(1, horizon + 1)}:
+        return f"capture_replay_mismatch:{name}"
+    actions_by_tick = {}
+    for tick in range(1, horizon + 1):
+        row = raw_actions[str(tick)]
+        if not isinstance(row, dict) or set(row) != {"car", "walker"}:
+            return f"capture_replay_mismatch:{name}"
+        parsed = {}
+        for role in ("car", "walker"):
+            action = row[role]
+            if not isinstance(action, dict) \
+                    or set(action) != _ACTION_FIELDS[role] \
+                    or not all(_is_finite_number(action[field])
+                               for field in _ACTION_FIELDS[role]):
+                return f"capture_replay_mismatch:{name}"
+            try:
+                normalized = validate_action(role, dict(action))
+            except (ValueError, TypeError, OverflowError):
+                return f"capture_replay_mismatch:{name}"
+            # Captured actions are the evaluator's applied
+            # actions, i.e. already in validated form (walker
+            # direction normalized, speed zeroed at rest). A
+            # capture carrying pre-validation actions cannot be
+            # a genuine applied-action stream. Tolerance covers
+            # float renormalization drift only.
+            if any(abs(float(normalized[field]) - float(action[field]))
+                   > 1e-9 for field in _ACTION_FIELDS[role]):
+                return f"capture_replay_mismatch:{name}"
+            parsed[role] = {field: float(action[field])
+                            for field in _ACTION_FIELDS[role]}
+        actions_by_tick[tick] = parsed
+
     observations = capture["observations"]
-    if not isinstance(observations, list) \
-            or [row.get("tick") if isinstance(row, dict) else None
-                for row in observations] != list(range(horizon + 1)):
-        return f"metrics_capture_mismatch:{name}"
+    if not isinstance(observations, list) or len(observations) != horizon + 1:
+        return f"capture_replay_mismatch:{name}"
+    supplied = []
+    for tick, row in enumerate(observations):
+        if not isinstance(row, dict) \
+                or set(row) != {"tick", "car", "walker"} \
+                or type(row["tick"]) is not int or row["tick"] != tick \
+                or not _finite_pose(row["car"]) \
+                or not _finite_pose(row["walker"]):
+            return f"capture_replay_mismatch:{name}"
+        supplied.append({
+            "tick": tick,
+            "car": {field: float(row["car"][field])
+                    for field in _POSE_FIELDS},
+            "walker": {field: float(row["walker"][field])
+                       for field in _POSE_FIELDS}})
+
+    capture_digest = execution.get("capture_digest")
     try:
-        if _digest(capture) != execution.get("capture_digest"):
-            return f"metrics_capture_mismatch:{name}"
-        captured_actions = {
-            int(tick): dict(row[execution.get("counterpart_role")])
-            for tick, row in capture["actions"].items()}
+        digest_ok = isinstance(capture_digest, str) \
+            and _digest(capture) == capture_digest
     except (ValueError, TypeError, KeyError, AttributeError):
+        digest_ok = False
+    if not digest_ok:
         return f"metrics_capture_mismatch:{name}"
-    if _actions_digest(captured_actions) \
-            != execution.get("action_stream_digest"):
+    counterpart_role = execution.get("counterpart_role")
+    if counterpart_role not in ("car", "walker"):
         return f"metrics_capture_mismatch:{name}"
+    captured_stream = {tick: actions_by_tick[tick][counterpart_role]
+                       for tick in actions_by_tick}
+    stream_digest = _actions_digest(captured_stream)
+    if stream_digest is None \
+            or stream_digest != execution.get("action_stream_digest"):
+        return f"metrics_capture_mismatch:{name}"
+
     try:
-        recomputed = _metrics_from_capture(capture)
+        replayed = _replay_observations(scenario, actions_by_tick)
+    except (ValueError, TypeError, KeyError, AttributeError,
+            OverflowError):
+        return f"capture_replay_mismatch:{name}"
+    replayed_rows = [{"tick": obs.tick, "car": asdict(obs.car),
+                      "walker": asdict(obs.walker)} for obs in replayed]
+    if supplied != replayed_rows:
+        return f"capture_replay_mismatch:{name}"
+    try:
+        recomputed = _metrics_from_capture(
+            {"scenario": capture["scenario"],
+             "observations": replayed_rows,
+             "actions": capture["actions"]})
         if _digest(recomputed) != _digest(record["metrics"]):
             return f"metrics_capture_mismatch:{name}"
     except (ValueError, TypeError, KeyError, AttributeError,
@@ -644,7 +959,14 @@ def _execution_refusal(name, record):
     if not isinstance(actions, dict) \
             or set(actions) != set(range(1, horizon + 1)):
         return f"counterpart_actions_unbound:{name}"
-    if _actions_digest(actions) != execution.get("action_stream_digest"):
+    # An absent digest never compares equal to anything: a
+    # malformed stream (digest None) paired with an omitted
+    # execution digest refuses here, not by None == None.
+    execution_digest = execution.get("action_stream_digest")
+    if not isinstance(execution_digest, str) or not execution_digest:
+        return f"missing_action_stream_digest:{name}"
+    computed_digest = _actions_digest(actions)
+    if computed_digest is None or computed_digest != execution_digest:
         return f"counterpart_action_digest_mismatch:{name}"
     if execution.get("policy_invocations") != horizon:
         return f"counterpart_invocation_mismatch:{name}"
@@ -767,6 +1089,68 @@ def evaluate_pair(baseline, candidate):
     }
     return {"status": "evaluable", "reason": None, "contrast": contrast,
             "denominator": denominator}
+
+
+# ---------------------------------------------------------------------------
+# T19 handoff: gate denominator -> downstream encounter row
+# ---------------------------------------------------------------------------
+
+# T19's encounter input allowlist (tools/study/crosswalk_cohort.py
+# _ENCOUNTER_KEYS on work/T19-card). A downstream row carries no
+# denominator field — T19 refuses unrecognized fields — so a
+# missing arm travels as a null outcome plus a reason string.
+_T19_ENCOUNTER_KEYS = frozenset({
+    "recording_id", "encounter_id", "changed_role", "counterpart_id",
+    "frame_count", "baseline", "candidate", "baseline_id",
+    "candidate_id"})
+
+
+def handoff_missing_reason(verdict):
+    """Reason string a downstream encounter row must carry.
+
+    Format: ``arm_missing:<slot>`` per missing slot, joined by
+    ``;`` in slot order, with ``:duplicate_arm`` appended when
+    the slot failed as a duplicate (e.g.
+    ``arm_missing:candidate:duplicate_arm``). T19 derives the
+    base ``arm_missing:<slot>`` from the null outcome itself;
+    the duplicate suffix is the detail T19 must preserve so a
+    duplicate failure is never silently reduced to a plain
+    missing arm downstream.
+    """
+    denominator = verdict["denominator"]
+    reasons = []
+    for slot in denominator["missing"]:
+        reason = f"arm_missing:{slot}"
+        if f"duplicate_arm:{slot}" in denominator["invalid"]:
+            reason += ":duplicate_arm"
+        reasons.append(reason)
+    return ";".join(reasons) if reasons else None
+
+
+def t19_encounter_row(verdict, *, recording_id, encounter_id,
+                      changed_role, counterpart_id, frame_count,
+                      baseline_id, candidate_id,
+                      baseline_outcome, candidate_outcome):
+    """Build the T19-shaped encounter row for a gate verdict.
+
+    The T17 denominator is gate-side accounting only and never
+    rides on the row: missing slots carry a null outcome (T19
+    counts them from the null), and the missing detail travels
+    in the reason string returned alongside the row.
+    """
+    missing = set(verdict["denominator"]["missing"])
+    row = {
+        "recording_id": recording_id,
+        "encounter_id": encounter_id,
+        "changed_role": changed_role,
+        "counterpart_id": counterpart_id,
+        "frame_count": frame_count,
+        "baseline": None if "baseline" in missing else baseline_outcome,
+        "candidate": None if "candidate" in missing else candidate_outcome,
+        "baseline_id": baseline_id,
+        "candidate_id": candidate_id,
+    }
+    return {"row": row, "missing_reason": handoff_missing_reason(verdict)}
 
 
 def negative_control_report(record):
@@ -1474,6 +1858,94 @@ class ReplayControlTest(unittest.TestCase):
                          "metrics_capture_mismatch:candidate")
         self.assertIsNone(verdict["contrast"])
 
+    def test_capture_replay_binds_observations(self):
+        # The gate replays both action streams from the keyed
+        # manifest and requires the supplied observations to
+        # match the replay exactly; metrics are recomputed from
+        # the replayed observations. Foreign observations with
+        # rehashed metrics/digests, a removed action, or a
+        # tampered pose therefore refuse even when every digest
+        # in the record is internally consistent.
+        baseline_capture = execute_arm(self.scenario, STOP_CAR,
+                                       sdk_walker_policy(), key=self.key)
+        recorded = baseline_capture["counterpart_actions"]
+        fresh_capture = execute_arm(self.scenario, FAST_CAR,
+                                    sdk_walker_policy(), key=self.key)
+        replay_capture = execute_arm(self.scenario, FAST_CAR,
+                                     sdk_walker_policy(), key=self.key,
+                                     replay_actions=recorded)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, baseline_capture)
+
+        def forged_candidate(mutate):
+            capture = copy.deepcopy(fresh_capture["capture"])
+            mutate(capture)
+            execution = dict(fresh_capture["execution"],
+                             capture_digest=_digest(capture))
+            return arm_record(
+                "candidate", FAST_IDENTITY, self.key,
+                metrics=_metrics_from_capture(capture),
+                counterpart_execution=execution,
+                counterpart_actions=fresh_capture["counterpart_actions"],
+                capture=capture)
+
+        # Foreign observations (another run's, under this run's
+        # manifest and actions) with metrics and capture digest
+        # recomputed to agree: the replay exposes them.
+        def foreign_observations(capture):
+            capture["observations"] = copy.deepcopy(
+                replay_capture["capture"]["observations"])
+
+        verdict = evaluate_pair(baseline,
+                                forged_candidate(foreign_observations))
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "capture_replay_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+        # The changed role's tick-1 action removed, rehashed:
+        # action coverage is incomplete, so no replay can
+        # reproduce the observations.
+        def drop_tick_one(capture):
+            del capture["actions"]["1"]
+
+        verdict = evaluate_pair(baseline, forged_candidate(drop_tick_one))
+        self.assertEqual(verdict["reason"],
+                         "capture_replay_mismatch:candidate")
+
+        def drop_car_tick_one(capture):
+            del capture["actions"]["1"]["car"]
+
+        verdict = evaluate_pair(baseline,
+                                forged_candidate(drop_car_tick_one))
+        self.assertEqual(verdict["reason"],
+                         "capture_replay_mismatch:candidate")
+
+        # A single tampered pose, rehashed: replay disagrees.
+        def tamper_pose(capture):
+            capture["observations"][5]["walker"]["y"] += 0.5
+
+        verdict = evaluate_pair(baseline, forged_candidate(tamper_pose))
+        self.assertEqual(verdict["reason"],
+                         "capture_replay_mismatch:candidate")
+
+        # Pre-validation (unnormalized) walker actions are not
+        # an applied-action stream, rehashed or not.
+        def unnormalized(capture):
+            capture["actions"]["1"]["walker"] = {
+                "dx": 1, "dy": 1, "speed": 0.75}
+
+        verdict = evaluate_pair(baseline,
+                                forged_candidate(unnormalized))
+        self.assertEqual(verdict["reason"],
+                         "capture_replay_mismatch:candidate")
+
+        # The genuine capture replays exactly and is admitted.
+        genuine = arm_from_execution("candidate", FAST_IDENTITY,
+                                     self.key, fresh_capture)
+        verdict = evaluate_pair(baseline, genuine)
+        self.assertEqual(verdict["status"], "evaluable")
+
     def test_executed_counterpart_identity_must_match_key(self):
         # Invocation count does not establish identity: a
         # constant-output callable invoked every tick under the
@@ -1493,6 +1965,52 @@ class ReplayControlTest(unittest.TestCase):
             constant_capture["execution"]["policy_invocations"], 400)
         candidate = arm_from_execution("candidate", FAST_IDENTITY,
                                        self.key, constant_capture)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "counterpart_identity_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+        genuine_capture = execute_arm(self.scenario, FAST_CAR,
+                                      sdk_walker_policy(), key=self.key)
+        genuine = arm_from_execution("candidate", FAST_IDENTITY,
+                                     self.key, genuine_capture)
+        verdict = evaluate_pair(baseline, genuine)
+        self.assertEqual(verdict["status"], "evaluable")
+
+    def test_executed_identity_resists_name_spoof(self):
+        # A constant-output factory that copies the SDK
+        # factory's module, qualified name, policy name, and
+        # closure variable names (radius/wait_band cells with
+        # the genuine values) still refuses: identity binds the
+        # factory's code and the produced policy's probe
+        # behavior, never copyable labels.
+        def make_spoof():
+            radius, wait_band = 22.0, 8.0
+
+            def factory(ctx):
+                _ = (radius, wait_band)
+                return lambda obs: {"dx": 0, "dy": 1, "speed": 0.75}
+
+            factory.__module__ = __name__
+            factory.__qualname__ = "sdk_walker_policy.<locals>.factory"
+            return LocalPolicy("sdk-walker-fixture", factory)
+
+        spoof = make_spoof()
+        self.assertNotEqual(
+            _identity_digest(_executed_counterpart_identity(spoof,
+                                                            "walker")),
+            _identity_digest(sdk_walker_identity()))
+        baseline_capture = execute_arm(self.scenario, STOP_CAR,
+                                       sdk_walker_policy(), key=self.key)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, baseline_capture)
+        spoof_capture = execute_arm(self.scenario, FAST_CAR,
+                                    spoof, key=self.key)
+        self.assertEqual(
+            spoof_capture["execution"]["policy_invocations"], 400)
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       self.key, spoof_capture)
         verdict = evaluate_pair(baseline, candidate)
         self.assertEqual(verdict["status"], "non_evaluable")
         self.assertEqual(verdict["reason"],
@@ -1843,6 +2361,137 @@ class DenominatorTest(unittest.TestCase):
             ["metric_out_of_bounds:candidate:"
              "minimum_signed_point_to_car_box_clearance_m"])
         self.assertIsNone(verdict["contrast"])
+
+    def test_clean_refusal_manifest_nan_and_missing_digest(self):
+        # Forged captures refuse cleanly, never by exception:
+        # a NaN in an extra manifest field (or a legitimate
+        # one) fails exact-schema manifest validation before
+        # any digesting, and an omitted action-stream digest
+        # refuses as missing — a malformed stream never passes
+        # by None == None.
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
+
+        def candidate_with(capture=None, execution=None, actions=None):
+            return arm_record(
+                "candidate", FAST_IDENTITY, self.key,
+                metrics=self.metrics,
+                counterpart_execution=(self.executed["execution"]
+                                       if execution is None else execution),
+                counterpart_actions=(self.executed["counterpart_actions"]
+                                     if actions is None else actions),
+                capture=(self.executed["capture"]
+                         if capture is None else capture))
+
+        nan_extra = copy.deepcopy(self.executed["capture"])
+        nan_extra["scenario"]["undeclared"] = float("nan")
+        verdict = evaluate_pair(None, candidate_with(capture=nan_extra))
+        self.assertEqual(verdict["status"], "missing_pair")
+        self.assertEqual(verdict["reason"], "arm_missing:baseline")
+        self.assertEqual(verdict["denominator"]["missing"], ["baseline"])
+        self.assertEqual(verdict["denominator"]["invalid"],
+                         ["capture_scenario_mismatch:candidate"])
+        self.assertIsNone(verdict["contrast"])
+
+        nan_pose = copy.deepcopy(self.executed["capture"])
+        nan_pose["scenario"]["initial"]["car"]["x"] = float("nan")
+        verdict = evaluate_pair(baseline, candidate_with(capture=nan_pose))
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "capture_scenario_mismatch:candidate")
+
+        huge = 10 ** 400
+        malformed_actions = {
+            tick: {"dx": huge, "dy": 1, "speed": 0.75}
+            for tick in range(1, self.key["horizon_ticks"] + 1)}
+        omitted = dict(self.executed["execution"])
+        del omitted["action_stream_digest"]
+        verdict = evaluate_pair(
+            baseline,
+            candidate_with(execution=omitted, actions=malformed_actions))
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "missing_action_stream_digest:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+        none_digest = dict(self.executed["execution"],
+                           action_stream_digest=None)
+        verdict = evaluate_pair(
+            baseline,
+            candidate_with(execution=none_digest,
+                           actions=malformed_actions))
+        self.assertEqual(verdict["reason"],
+                         "missing_action_stream_digest:candidate")
+
+        # Digest present but stream malformed: the computed
+        # digest is None and refuses as a mismatch.
+        verdict = evaluate_pair(
+            baseline, candidate_with(actions=malformed_actions))
+        self.assertEqual(verdict["reason"],
+                         "counterpart_action_digest_mismatch:candidate")
+
+    def test_t19_handoff_row_preserves_missing_and_duplicate(self):
+        # The T17 denominator is gate-side accounting; the
+        # downstream T19 encounter row carries no denominator
+        # field (T19's allowlist refuses unrecognized fields).
+        # A missing arm travels as a null outcome — T19 counts
+        # missing arms from the null — plus a reason string in
+        # which duplicate detail survives as a :duplicate_arm
+        # suffix instead of being reduced to a plain missing.
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
+        errored_duplicate = arm_record("baseline", FAST_IDENTITY,
+                                       self.key, status="error")
+        verdict = evaluate_pair(baseline, errored_duplicate)
+        handoff = t19_encounter_row(
+            verdict, recording_id="rec-1", encounter_id="enc-1",
+            changed_role="car", counterpart_id="sdk-walker",
+            frame_count=121, baseline_id="slow-v1",
+            candidate_id="fast-v1",
+            baseline_outcome={"status": "complete"},
+            candidate_outcome={"status": "complete"})
+        row = handoff["row"]
+        self.assertLessEqual(set(row), _T19_ENCOUNTER_KEYS)
+        self.assertNotIn("denominator", row)
+        self.assertIsNone(row["candidate"])
+        self.assertEqual(row["baseline"], {"status": "complete"})
+        # Simulated T19 derivation: missing counts come from
+        # the null outcome; the base reason is arm_missing.
+        missing_arm_candidate = int(row["candidate"] is None)
+        self.assertEqual(missing_arm_candidate, 1)
+        self.assertEqual(handoff["missing_reason"],
+                         "arm_missing:candidate:duplicate_arm")
+
+        # A plain missing candidate carries the base reason.
+        missing = arm_record("candidate", FAST_IDENTITY, self.key,
+                             status="missing")
+        verdict = evaluate_pair(baseline, missing)
+        handoff = t19_encounter_row(
+            verdict, recording_id="rec-1", encounter_id="enc-2",
+            changed_role="car", counterpart_id="sdk-walker",
+            frame_count=121, baseline_id="slow-v1",
+            candidate_id="fast-v1",
+            baseline_outcome={"status": "complete"},
+            candidate_outcome={"status": "complete"})
+        self.assertIsNone(handoff["row"]["candidate"])
+        self.assertEqual(handoff["missing_reason"],
+                         "arm_missing:candidate")
+
+        # An evaluable pair hands off both outcomes, no reason.
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       self.key, self.executed)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "evaluable")
+        handoff = t19_encounter_row(
+            verdict, recording_id="rec-1", encounter_id="enc-3",
+            changed_role="car", counterpart_id="sdk-walker",
+            frame_count=121, baseline_id="slow-v1",
+            candidate_id="fast-v1",
+            baseline_outcome={"status": "complete"},
+            candidate_outcome={"status": "complete"})
+        self.assertEqual(handoff["row"]["candidate"],
+                         {"status": "complete"})
+        self.assertIsNone(handoff["missing_reason"])
 
     def test_errored_arm_is_missing_pair(self):
         def broken_factory(ctx):
