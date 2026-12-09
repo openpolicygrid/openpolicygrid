@@ -175,7 +175,27 @@ said or did before receiving help.
   belongs to that next room even when it was requested
   before the room before it ended, and two receipts
   requested after that snapshot end the two rooms in
-  delivery order, never request order. Once
+  delivery order, never request order. The close holds
+  however many rooms later the receipt arrives: a room
+  that ran past an implied room closes it at its first
+  snapshot even after that room is itself confirmed, so
+  a later room's own receipt confirms the later room
+  and the next snapshot recovers instead of the receipt
+  being spent on the already-closed implied room. A
+  stop requested before a room's first snapshot can
+  still be that room's ending stop when no earlier room
+  consumed it, and its tick closes earlier implied
+  rooms the same way. Snapshots delivered out of
+  request order still count: a room's first snapshot
+  delivered after its continuation snapshot still fixes
+  its start boundary, so receipts requested between the
+  two belong to that room. And a snapshot requested
+  after a tickless receipt was delivered never raises
+  the final tick that receipt is judged against: the
+  receipt binds at the room's last known tick when it
+  was delivered, so a room below its predecessor's
+  final tick at that moment stays live and recovers on
+  the later snapshot. Once
   that implied room is confirmed — including by a loss whose
   record migrated with its boundary when a delayed report
   joined it, or by a loss contradicted by the recovery
