@@ -58,7 +58,7 @@ record a new tuple; the digests below then no longer apply.
 | T01 source inventory | 347 files, SHA-256 `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4` (see `docs/release/source-receipt.md`) |
 | Python requirement | `>=3.10` (pyproject `requires-python`, METADATA `Requires-Python`, and the bootstrap guard all agree) |
 | Archive SHA-256 (recorded build) | `d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b` |
-| Current receipt (post-T11, 2026-12-09) | source `e921f0d`; inventory `a4924a8781ad13dc72f45c10bd85758274fc940f19cc8c67ec228abab99823e8`; archive `5db0cdb39c6245a25c090c7dd87960c8a3be61eda9fad1def521a8487203b819` (476332 bytes); member-inventory `897247247a76f09ffb0bd5391193c4c411bbf1cde4750d0fed9b9b591ffd3c74`; changed pinned paths `opg/index.html`, `tests/browser_controls_harness.cjs` (see `docs/release/source-receipt.md`) |
+| Current receipt (post-T11, 2026-12-09) | source `24d6fd2`; inventory `583b3a0b10e5be114be488115278189d65c67adfe482a3c1bbe995795633d79f`; archive `5db0cdb39c6245a25c090c7dd87960c8a3be61eda9fad1def521a8487203b819` (476332 bytes); member-inventory `897247247a76f09ffb0bd5391193c4c411bbf1cde4750d0fed9b9b591ffd3c74`; changed pinned paths `opg/index.html`, `tests/browser_controls_harness.cjs` (see `docs/release/source-receipt.md`) |
 | Archive size | 411430 bytes |
 | Member-inventory SHA-256 | `4f4dd08b24c740782ce35e47b6818d8e5215caaeb90e7c44bb5be491a5fdc607` (SHA-256 of sorted `<member-sha256>  <member>` lines) |
 | Build environment (recorded) | Linux x86_64, Python 3.12.3, 2026-12-09T06:10Z |
@@ -195,7 +195,7 @@ python3 -m unittest discover -s tests -p test_release_inventory.py -v
 
 The current receipt's test constants live in the receipt commit
 (the commit that last renewed the constants below); the source
-commit `e921f0d` alone still carries the previous constants, so
+commit `24d6fd2` alone still carries the previous constants, so
 check out the receipt commit to run tests.
 The archive bytes are identical at both (the receipt commit changes
 only tests/docs outside the inventory selector and archive).
@@ -203,7 +203,7 @@ only tests/docs outside the inventory selector and archive).
 ```sh
 git checkout f015c39
 git rev-parse HEAD
-# expect the receipt commit (source commit e921f0d)
+# expect the receipt commit (source commit 24d6fd2)
 git cat-file -e 729c849361b89388fab8581ec97c3824b7505e4f^{commit}
 
 WORK=$(mktemp -d)
