@@ -2680,6 +2680,210 @@ async function assertLatchRaces(script) {
       'Waiting · Watching the room at tick 0.');
     assert.ok(rolesEnabled(r.roomElements));
   }
+
+  // Sol r16 defect 1 (immediate): a termination report voids
+  // same-room continuation whatever the incoming tick. B
+  // recovers at tick 2 and settles at tick 3; B's termination
+  // poll is issued, then B's second poll fails. The termination
+  // (final tick 5) is delivered before the next snapshot: the
+  // tick-6 snapshot stays Ended at reference 5 with roles
+  // disabled instead of continuing B past its termination, and
+  // only B's own 503 plus a tick-0 restart recovers.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    await r.world().answer(3); // B settles at tick 3
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const bTerm = r.issue('B-term'); // termination poll issued, held
+    await r.issue('B-loss').lose(); // B's second poll fails: loss latches
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await bTerm.answer(term(5)); // B's termination: final tick 5
+    assert.equal(r.roomElements.status.textContent,
+      'Ended · Room stopped cleanly.');
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 5);
+    await r.world().answer(6); // continuation must not bypass the termination
+    assert.equal(r.roomElements.status.textContent,
+      'Ended · Room stopped cleanly.');
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 5);
+    await r.issue('B-confirm').answer(s503(5)); // B's own 503 confirms B
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // tick restart after confirmation recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r16 defect 1 (held): the same bypass through the held
+  // continuation path. The tick-6 snapshot is held while a
+  // benign B poll is outstanding; B's termination then arrives,
+  // and the benign settle must not apply the held continuation.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    await r.world().answer(3); // B settles at tick 3
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const bTerm = r.issue('B-term'); // termination poll issued, held
+    await r.issue('B-loss').lose(); // B's second poll fails: loss latches
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    const benign = r.issue('B-benign'); // benign poll outstanding
+    await r.world().answer(6); // continuation snapshot held by the poll
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await bTerm.answer(term(5)); // termination arrives while held
+    assert.equal(r.roomElements.status.textContent,
+      'Ended · Room stopped cleanly.');
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 5);
+    await benign.answer({status: 200, ok: true, json: async () => ({})});
+    // Benign settle: the voided continuation must not apply.
+    assert.equal(r.roomElements.status.textContent,
+      'Ended · Room stopped cleanly.');
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 5);
+    await r.issue('B-confirm').answer(s503(5)); // B's own 503 confirms B
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // tick restart after confirmation recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r16 defect 1 (provisional): the termination is a
+  // post-latch stop report while B is only provisionally
+  // recovered. The tick-6 snapshot is judged as a candidate and
+  // stays Ended at reference 5.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B provisionally recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const bTerm = r.issue('B-term'); // termination poll issued, held
+    await r.issue('B-loss').lose(); // B's poll fails: loss latches Ended
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await bTerm.answer(term(5)); // B's termination delivered after the loss
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(6); // continuation must not bypass the termination
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 5);
+    await r.issue('B-confirm').answer(s503(5)); // B's own 503 confirms B
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // tick restart after confirmation recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r16 defect 1 (tick below the loss): a termination whose
+  // final tick is below the failed poll's tick is still B's own
+  // stop report and still voids continuation.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    await r.world().answer(2); // B settles at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const bTerm = r.issue('B-term'); // termination poll issued, held
+    await r.issue('B-loss').lose(); // B's tick-2 poll fails: loss latches
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await bTerm.answer(term(1)); // termination final tick below the loss
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 2);
+    await r.world().answer(6); // continuation is void: stays Ended
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('B-confirm').answer(s503(2)); // B's own 503 confirms B
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // tick restart after confirmation recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r16 defect 2: replay must not move B's loss report past
+  // an implied room. B recovers at tick 2; a tick-2 termination
+  // poll and a tick-1 termination poll are issued, then B's
+  // loss poll fails first. The tick-2 report ends B and the
+  // tick-1 report implies a later room: both tick-0 snapshots
+  // stay Ended with roles disabled — B's loss confirms B only,
+  // never the tick-1 room — until that room's own 503 confirms
+  // it and a fresh tick-0 snapshot recovers.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const bTerm = r.issue('B-term'); // will report B's final tick 2
+    const implied = r.issue('implied-1'); // will report a later room at 1
+    await r.issue('B-loss').lose(); // B's loss poll fails first
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await bTerm.answer(term(2)); // B's termination ends B
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await implied.answer(term(1)); // later implied room ends at tick 1
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // B's loss must not authorize this recovery
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 1);
+    await r.world().answer(0); // replay must not move the loss report
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('C-confirm').answer(s503(1)); // tick-1 room's own 503
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // snapshot after that confirmation recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r16 defect 3: a delayed connection failure from an
+  // earlier room must not latch the room now live. B's /world
+  // request and an old-generation poll are both pending; B's
+  // tick-2 snapshot recovers Live, and rejecting the old poll
+  // leaves B Live with roles enabled. A failure of B's own
+  // generation still latches, and pure-loss continuation still
+  // recovers the same room.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const b = r.world(), old = r.issue('A-old');
+    await b.answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await old.lose(); // delayed A-generation failure: B stays Live
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.equal(r.roomElements.tick.textContent, 'Map tick: 2');
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.issue('B-loss').lose(); // B's own failure still latches Ended
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(3); // pure-loss continuation recovers B
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
 }
 
 (async () => {

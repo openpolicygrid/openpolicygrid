@@ -188,6 +188,7 @@ function latchEnded(reference,confirmation){
   confirm503Seq:confirmation==='503'?requestSeq:Infinity,
   lossConfirmed:confirmation==='loss',lossBodyCounter:bodyCounter,lossContradictedSeq:undefined,
   lossStopSet:confirmation==='loss'?new Set([null]):new Set(),
+  ownStopReported:false,
   continuationTick:null,continuationSeq:null,recoveryHighWater:-1};
  stopConfirmed=confirmation==='503';lossSinceLatch=confirmation==='loss';
  confirmSeq=confirmation?requestSeq:-1;
@@ -385,7 +386,8 @@ function adjudicate(ep){
    if(live){
     if(bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.predStopSet,live.latestSeq))
      live.confirmSeq=s.receiptSeq??Infinity;
-    else if(qualifies(s,live.startTick,liveStartR,live.startSeq))
+    else if(qualifies(s,live.startTick,liveStartR,live.startSeq)
+     &&!(s.loss&&s.roomStart!==live.startSeq))
      endRoom(s,s.tick??ticklessReference(live.startSeq,live.startTick,s.seq),live.startSeq,live.confirmSeq,live.predBoundary,live.predStopSet,live.latestSeq);
     else{
      // A 503 that does not end the live room (the first tickless
@@ -483,6 +485,14 @@ function adjudicate(ep){
     let end=null;
     for(const s of stops){
      if(used.has(s.seq)||!qualifies(s,c.tick,R,c.seq))continue;
+     // A loss stop is bound at receipt to the room whose poll
+     // failed (roomStart): it ends only that room, or joins that
+     // room's stop set as a repeat report when another report
+     // ended the room first. It never ends a later candidate
+     // room, so replay cannot move the loss report past an
+     // implied room and let a later candidate inherit the loss
+     // confirmation through stop-set intersection.
+     if(s.loss&&s.roomStart!==c.seq)continue;
      // A tickless 503 that binds to the still-unconfirmed
      // predecessor room confirms that room at its implied tick
      // instead of ending this candidate's room.
@@ -519,7 +529,8 @@ function adjudicate(ep){
   if(used.has(s.seq))continue;
   if(live&&bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.predStopSet,live.latestSeq))
    live.confirmSeq=s.receiptSeq??Infinity;
-  else if(live&&qualifies(s,live.startTick,liveStartR,live.startSeq))
+  else if(live&&qualifies(s,live.startTick,liveStartR,live.startSeq)
+   &&!(s.loss&&s.roomStart!==live.startSeq))
    endRoom(s,s.tick??live.latestTick,live.startSeq,live.confirmSeq,live.predBoundary,live.predStopSet,live.latestSeq);
   else if(live){
    // Same predecessor scoping as in advanceBefore: only a receipt
@@ -541,23 +552,46 @@ function latchedPollOutstanding(exceptSeq){
  // candidate snapshot's own request is not a blocker.
  return [...inFlight].some(([seq,gen])=>gen===latchedGeneration&&seq!==exceptSeq);
 }
+// Same-room continuation is valid only while the room whose poll
+// failed has no stop report of its own. Any termination or 503
+// report belonging to that room — requested for its generation
+// after its first snapshot, at any tick, including a final tick
+// below the incoming snapshot or below the failed poll's tick —
+// means the room genuinely stopped: continuation is void, the
+// room stays ended at its stop reference, and the snapshot is
+// judged as a fresh-room candidate through adjudication and the
+// confirmation gate. The comparison is against the room's own
+// stop evidence, never against the incoming snapshot's tick. A
+// delayed termination record for the latched room (requested
+// before the latch, delivered after) is recorded as
+// ownStopReported when it belongs to the continuation room.
+function continuationVoided(ep){
+ if(!recovery)return true;
+ return ep.ownStopReported
+  ||ep.stops.some(s=>!s.loss&&s.seq>recovery.seq&&s.gen===recovery.generation);
+}
 function applyChain(fromSnapshot,arrivingSeq=-1){
  if(!episode)return;
  const ep=episode, out=adjudicate(ep);
  // A held same-room continuation snapshot applies on settle: it
  // was deferred only because a latched-room poll was outstanding
  // at its delivery, so once no such poll remains, no loss has
- // been received after its body completed, and no stop evidence
- // for the continued room at or after its tick has arrived, the
- // room recovers as continuation exactly as if the snapshot had
- // just been delivered — no fresh snapshot needed.
+ // been received after its body completed, and the continued
+ // room has no stop report of its own, the room recovers as
+ // continuation exactly as if the snapshot had just been
+ // delivered — no fresh snapshot needed. A stop report of the
+ // continued room arriving while the snapshot was held voids
+ // the continuation: the held snapshot is judged as a candidate
+ // in the chain below instead of resurrecting the room.
  const cont=ep.continuationCandidate;
+ if(roomEnded&&ep.continuationTick!==null&&ep.continuationSeq===recovery?.seq
+    &&cont&&continuationVoided(ep)){
+  ep.continuationTick=null;ep.continuationSeq=null;ep.continuationCandidate=null;
+ }
  if(roomEnded&&ep.continuationTick!==null&&ep.continuationSeq===recovery?.seq
     &&cont&&cont.seq===lastSnapshotSeq
     &&cont.tick>=ep.continuationTick&&ep.lossBodyCounter<cont.bodyCounter
-    &&!latchedPollOutstanding(cont.seq)
-    &&!ep.stops.some(s=>s.tick!==null&&!s.loss&&s.tick>=cont.tick
-      &&s.seq>(recovery?.seq??ep.startSeq))){
+    &&!latchedPollOutstanding(cont.seq)){
   roomEnded=false;endedLastTick=null;terminationMessage='';
   stopConfirmed=false;lossSinceLatch=false;latchSeq=-1;confirmSeq=-1;
   episode=null;
@@ -817,18 +851,19 @@ function noteLiveSnapshot(path,httpStatus,data,seq){
    // (continuationSeq). A snapshot for any later room is judged
    // as a candidate below, so an earlier room's transient loss
    // can never clear this room's latch or enable roles while
-   // the banner reads Ended. Stop evidence for the continued
-   // room at or after this tick
-   // (a termination record; a 503 already cancels continuation)
-   // means the room genuinely stopped: the snapshot is judged as
-   // a candidate instead of resurrecting the room. Otherwise the
-   // outstanding-poll check applies before the episode clears:
-   // while a latched-room poll that could still deliver the
-   // room's stop is in flight, the continuation snapshot is held
-   // and applyChain applies it when the poll settles.
-   const blocked=episode.stops.some(s=>s.tick!==null&&!s.loss&&s.tick>=data.tick
-    &&s.seq>(recovery?.seq??episode.startSeq));
-   if(blocked)episode.continuationCandidate=null;
+   // the banner reads Ended. Any stop report of the continued
+   // room itself — a termination record at any tick, even below
+   // this snapshot's tick, or a 503 — means the room genuinely
+   // stopped: continuation is void, its state is retired, and
+   // the snapshot is judged as a candidate instead of
+   // resurrecting the room. Otherwise the outstanding-poll
+   // check applies before the episode clears: while a
+   // latched-room poll that could still deliver the room's stop
+   // is in flight, the continuation snapshot is held and
+   // applyChain applies it when the poll settles.
+   if(continuationVoided(episode)){
+    episode.continuationTick=null;episode.continuationSeq=null;episode.continuationCandidate=null;
+   }
    else if(latchedPollOutstanding(seq)){
     episode.continuationCandidate={seq,tick:data.tick,frame,bodyCounter};
    }else{
@@ -942,7 +977,14 @@ function recordRoomEnd(httpStatus,data,seq,gen){
   if(seq<=episode.startSeq){
    // Delayed evidence for the ended room: raise its final tick only
    // when the stop was issued in that room's generation. The reference
-   // never drops below the last displayed tick.
+   // never drops below the last displayed tick. A termination
+   // record belonging to the room whose poll failed is that
+   // room's own stop report however low its final tick: it voids
+   // same-room continuation, so a later snapshot at or after the
+   // last live tick is judged as a candidate instead of
+   // resurrecting the room.
+   if(candidate&&recovery&&gen===recovery.generation
+      &&episode.continuationSeq===recovery.seq)episode.ownStopReported=true;
    if(tickEvidence!==null&&gen===latchedGeneration)
     episode.baseRef=Math.max(episode.baseRef,lastLiveTick??0,tickEvidence);
    if(candidate&&gen===latchedGeneration&&tickEvidence!==null&&tickEvidence>=episode.baseRef)
@@ -1008,7 +1050,15 @@ async function request(path,method='GET',body,token,invite){
   // the same room recovers as continuation on its next snapshot at or
   // after the last live tick, and a fresh room recovers on a tick restart.
   if(e.disconnected&&e.name!=='AbortError'){
-   if(episode&&seq>episode.startSeq){
+   // Loss evidence is generation-scoped: only a failure of a
+   // request issued for the current room generation counts. A
+   // delayed failure from an earlier room's generation — issued
+   // before a replacement room recovered, delivered after —
+   // confirms nothing about the room now live: it creates no
+   // loss stop, sets no continuation state, and never latches
+   // the replacement room. The superseded room's stop was
+   // already confirmed by the recovery that replaced it.
+   if(episode&&seq>episode.startSeq&&gen===roomGeneration){
     confirmSeq=requestSeq;
     // Loss evidence binds to the room whose poll failed,
     // identified by that room's stop reports: the failed poll's
@@ -1018,14 +1068,16 @@ async function request(path,method='GET',body,token,invite){
     // stop reports of the same room join its set without
     // displacing the confirmation; recovery past any later
     // room needs that room's own confirmation, and this loss
-    // confirms no later room.
+    // confirms no later room. The loss stop records the failed
+    // room's start sequence (roomStart) so adjudication binds
+    // it to that room in every replay.
     const lossStopSet=(!roomEnded&&recovery&&seq>recovery.seq)?new Set([seq])
      :new Set(adjudicate(episode).RStopSet);
     episode.lossConfirmed=true;episode.lossBodyCounter=bodyCounter;episode.lossContradictedSeq=undefined;
     episode.lossStopSet=lossStopSet;
     lossSinceLatch=true;
     if(!roomEnded&&recovery&&seq>recovery.seq){
-     upsertStop(seq,lastLiveTick,'',{loss:true,gen,receiptSeq:requestSeq,bodySettled:true});
+     upsertStop(seq,lastLiveTick,'',{loss:true,gen,roomStart:recovery.seq,receiptSeq:requestSeq,bodySettled:true});
      episode.continuationTick=lastLiveTick;
      episode.continuationSeq=recovery.seq;
     }
