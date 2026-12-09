@@ -58,7 +58,7 @@ record a new tuple; the digests below then no longer apply.
 | T01 source inventory | 347 files, SHA-256 `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4` (see `docs/release/source-receipt.md`) |
 | Python requirement | `>=3.10` (pyproject `requires-python`, METADATA `Requires-Python`, and the bootstrap guard all agree) |
 | Archive SHA-256 (recorded build) | `d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b` |
-| Current receipt (post-T11, 2026-12-08) | source `9d0e22b`; inventory `7b9cadae9f6e57deaa5ccc7547f05e96dcb3cf549d8a1622689a4f563e781b44`; archive `8f019248279eb03501d5958d629d441b3f38afbf192d5919b078720d33ef5428` (419936 bytes); member-inventory `34e4811a66905122c9105ade02b4ebd499f636827f4356184529208553b88ad2`; changed pinned paths `opg/index.html`, `tests/browser_controls_harness.cjs` (see `docs/release/source-receipt.md`) |
+| Current receipt (post-T11, 2026-12-08) | source `7003b76`; inventory `7b9cadae9f6e57deaa5ccc7547f05e96dcb3cf549d8a1622689a4f563e781b44`; archive `8f019248279eb03501d5958d629d441b3f38afbf192d5919b078720d33ef5428` (419936 bytes); member-inventory `34e4811a66905122c9105ade02b4ebd499f636827f4356184529208553b88ad2`; changed pinned paths `opg/index.html`, `tests/browser_controls_harness.cjs` (see `docs/release/source-receipt.md`) |
 | Archive size | 411430 bytes |
 | Member-inventory SHA-256 | `4f4dd08b24c740782ce35e47b6818d8e5215caaeb90e7c44bb5be491a5fdc607` (SHA-256 of sorted `<member-sha256>  <member>` lines) |
 | Build environment (recorded) | Linux x86_64, Python 3.12.3, 2026-12-09T06:10Z |
@@ -241,9 +241,11 @@ cd "$WORK/clean"
 env -u PYTHONPATH -u PYTHONHOME python3 -I "$WORK/first/openpolicygrid.pyz" --version
 env -u PYTHONPATH -u PYTHONHOME python3 -I "$WORK/first/openpolicygrid.pyz" --help
 env -u PYTHONPATH -u PYTHONHOME python3 -I "$WORK/first/openpolicygrid.pyz" preview-doctor ./preview-session
+cd - >/dev/null
 ```
 
-Run the tests (from the source root):
+Run the tests (from the source root — the `cd -` above returns
+there; the test commands below assume the source root):
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_portable*.py' -v
