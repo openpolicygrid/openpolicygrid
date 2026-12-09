@@ -459,7 +459,16 @@ the failure that prompted it is reported against the
 restored tree: the diagnostic names the canonical path
 the tree was restored to, never the quarantine name
 the pending error was raised under, and no link of
-its exception chain resurrects the stale location. A
+its exception chain resurrects the stale location.
+The quarantine path is recognized structurally — by
+the error's filename and argument paths — as well as
+in its rendered text, raw or repr-escaped, so a
+canonical path containing a backslash is rewritten
+the same way and the correction itself never fails
+on the path's spelling; a failure that names only a
+sibling staging location, which the restore does not
+rename, propagates as the original exception with
+its traceback and cause intact. A
 backup substituted during abort cleanup itself is
 therefore preserved, never deleted by pathname on an
 earlier token read. A crash during quarantine removal

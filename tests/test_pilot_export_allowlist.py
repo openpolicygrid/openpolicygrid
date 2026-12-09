@@ -5565,33 +5565,194 @@ class ConsentFixture:
         that never named the trash path — the
         tree-relative and staging diagnostics —
         propagates unchanged.
+
+        Round 37 (Sol r36 defects 1-2): the trash
+        path is matched structurally as well as
+        textually. An ``OSError`` renders its
+        filename with ``repr``, so a path
+        containing a backslash reaches the text
+        escaped and a raw substring check misses
+        it; the ``filename``/``filename2``
+        attributes and the exception ``args`` are
+        therefore inspected by path components,
+        and the rendered text is rewritten in
+        both its raw and its repr-escaped form.
+        Replacements are supplied as functions,
+        never as replacement strings, so a
+        backslash in the restored path is never
+        read as a regex escape. Correction runs
+        only when a boundary-aware rewrite
+        actually occurs or a structured
+        attribute names the trash tree: a
+        staging-only failure, whose text merely
+        contains the trash name as a prefix of
+        its staging sibling, propagates as the
+        original exception with its traceback
+        and cause intact. The correction itself
+        never raises; on any unexpected failure
+        it falls back to a message built from
+        parts, without regex.
         """
-        detail = str(error)
-        trash_text = str(trash)
-        if trash_text not in detail:
-            return error
-        detail = detail.replace(
-            f"tree remains at {trash_text}",
-            f"tree restored at {backup}")
-        detail = detail.replace(
-            f"{trash_text}/", f"{backup}/")
-        detail = re.sub(
-            r"(?<![\w.\-])" + re.escape(trash_text)
-            + r"(?![\w.\-])",
-            str(backup), detail)
-        message = (
-            f"raw backup discard failed; tree restored "
-            f"at {backup}: {detail}")
+        trash_path = Path(trash)
+        backup_path = Path(backup)
+        trash_text = str(trash_path)
+        backup_text = str(backup_path)
+
+        def restored_for(value):
+            try:
+                relative = Path(value).relative_to(trash_path)
+            except Exception:
+                return None
+            if str(relative) == ".":
+                return backup_path
+            return backup_path / relative
+
+        def repr_interior(text):
+            rendered = repr(text)
+            if len(rendered) >= 2:
+                return rendered[1:-1]
+            return rendered
+
+        forms = [(trash_text, backup_text)]
+        escaped_trash = repr_interior(trash_text)
+        if escaped_trash != trash_text:
+            forms.append(
+                (escaped_trash, repr_interior(backup_text)))
+
+        def text_names_trash(text):
+            if not isinstance(text, str):
+                return False
+            for old, _new in forms:
+                if re.search(
+                        r"(?<![\w.\-])" + re.escape(old)
+                        + r"(?![\w.\-])", text):
+                    return True
+                if re.search(
+                        r"(?<![\w.\-])" + re.escape(old)
+                        + r"/", text):
+                    return True
+            return False
+
+        def value_names_trash(value):
+            if isinstance(value, (str, os.PathLike)):
+                if restored_for(value) is not None:
+                    return True
+                return text_names_trash(str(value))
+            if isinstance(value, (tuple, list)):
+                return any(
+                    value_names_trash(item) for item in value)
+            if isinstance(value, dict):
+                return any(
+                    value_names_trash(item)
+                    for item in value.values())
+            return False
+
+        def build_corrected(detail):
+            message = (
+                f"raw backup discard failed; tree restored "
+                f"at {backup_path}: {detail}")
+            try:
+                corrected = type(error)(message)
+            except Exception:
+                corrected = OSError(message)
+            try:
+                renders_restored = (
+                    backup_text in str(corrected))
+            except Exception:
+                renders_restored = False
+            if not renders_restored:
+                # A subclass whose rendering hides its
+                # message (a custom __str__) would
+                # defeat the correction; report
+                # through a plain OSError instead.
+                corrected = OSError(message)
+            for attr in ("stranded_locations",
+                         "placeholder_location"):
+                if hasattr(error, attr):
+                    try:
+                        setattr(corrected, attr,
+                                getattr(error, attr))
+                    except Exception:
+                        pass
+            return corrected
+
         try:
-            corrected = type(error)(message)
+            structured = False
+            restored_filename = None
+            for attr in ("filename", "filename2"):
+                original = getattr(error, attr, None)
+                if original is not None:
+                    restored = restored_for(original)
+                    if restored is not None:
+                        structured = True
+                        if attr == "filename":
+                            restored_filename = restored
+            if value_names_trash(getattr(error, "args", ())):
+                structured = True
+            try:
+                detail = str(error)
+            except Exception:
+                detail = ""
+            rewritten = False
+            for old, new in forms:
+                phrase_old = f"tree remains at {old}"
+                if phrase_old in detail:
+                    detail = detail.replace(
+                        phrase_old,
+                        f"tree restored at {new}")
+                    rewritten = True
+                detail, count = re.subn(
+                    r"(?<![\w.\-])" + re.escape(old) + r"/",
+                    lambda _match, new=new: new + "/",
+                    detail)
+                rewritten = rewritten or count > 0
+                detail, count = re.subn(
+                    r"(?<![\w.\-])" + re.escape(old)
+                    + r"(?![\w.\-/])",
+                    lambda _match, new=new: new,
+                    detail)
+                rewritten = rewritten or count > 0
+            if not rewritten and not structured:
+                return error
+            if not rewritten:
+                # The path is exposed only through
+                # structured attributes (a custom
+                # __str__, or args the rendered text
+                # hides): rebuild the detail from
+                # parts so no stale rendering of the
+                # quarantine path survives.
+                if (restored_filename is not None
+                        and isinstance(error, OSError)
+                        and error.errno is not None):
+                    detail = (
+                        f"[Errno {error.errno}] "
+                        f"{error.strerror or 'error'}: "
+                        f"{str(restored_filename)!r}")
+                else:
+                    detail = (
+                        "the original failure named the "
+                        "quarantine path")
+            return build_corrected(detail)
         except Exception:
-            corrected = OSError(message)
-        for attr in ("stranded_locations",
-                     "placeholder_location"):
-            if hasattr(error, attr):
-                setattr(corrected, attr,
-                        getattr(error, attr))
-        return corrected
+            # Correction must never raise while the
+            # original failure is being reported:
+            # fall back to a message built from
+            # parts, without regex.
+            try:
+                if isinstance(error, OSError) \
+                        and error.errno is not None:
+                    detail = (
+                        f"[Errno {error.errno}] "
+                        f"{error.strerror or 'error'}")
+                else:
+                    detail = (
+                        f"original failure of type "
+                        f"{type(error).__name__}")
+                return build_corrected(detail)
+            except Exception:
+                return OSError(
+                    f"raw backup discard failed; tree "
+                    f"restored at {backup_path}")
 
     def _discard_attempt_backup(self, backup, proof):
         """Remove an attempt-owned backup via rename quarantine.
@@ -17427,6 +17588,195 @@ class ConsentDryRunTest(unittest.TestCase):
                          "quarantine name still present "
                          "after restore")
 
+    def test_backslash_parent_root_rmdir_names_restored_tree(self):
+        # Round 37 (Sol r36 defect 1): with a
+        # backslash in the backup parent's name,
+        # the root-rmdir OSError renders its
+        # filename repr-escaped, so the raw trash
+        # path never appears in the error text and
+        # a substring guard returned the stale
+        # error. The corrected diagnostic names
+        # the restored tree.
+        parent = self.root / "team\\qa"
+        parent.mkdir()
+        backup = parent / "raw-backup"
+        backup.mkdir()
+        target = backup / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(
+                    os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        token = "backslash-rmdir-token-0123456789ab"
+        candidate = backup.with_name(
+            ".opg-discard-" + token[:16])
+        proof = (
+            ConsentFixture._backup_path_identity(backup),
+            token, True, created_entries)
+        real_rmdir = Path.rmdir
+        rmdir_failed = []
+
+        def rmdir_root_fails(path_self, *args, **kwargs):
+            if path_self == candidate and not rmdir_failed:
+                rmdir_failed.append(True)
+                raise OSError(
+                    errno.EIO, "Input/output error",
+                    str(candidate))
+            return real_rmdir(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "rmdir",
+                               rmdir_root_fails):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(rmdir_failed,
+                        "root rmdir failure not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(
+            f"tree restored at {backup}", diagnostic,
+            "diagnostic does not name the restored tree")
+        self.assertNotIn(
+            ".opg-discard-", diagnostic,
+            "diagnostic carries stale quarantine path")
+        self.assertTrue(backup.is_dir(),
+                        "tree not restored to canonical path")
+        self.assertFalse(candidate.exists(),
+                         "quarantine name still present "
+                         "after restore")
+
+    def test_backslash_parent_restore_retry_names_restored_tree(self):
+        # Round 37 (Sol r36 defect 1): on the
+        # restore-retry path the raw trash path
+        # reaches the rewrite, and a plain
+        # re.sub replacement string reads the
+        # restored path's backslash as a regex
+        # escape, raising re.error while the
+        # original exception is active. The
+        # corrected diagnostic reports the tree
+        # restored, with no regex failure.
+        parent = self.root / "team\\qa"
+        parent.mkdir()
+        backup = parent / "raw-backup"
+        backup.mkdir()
+        (backup / "trace.jsonl").write_bytes(
+            b"attempt-bytes")
+        token = "backslash-retry-token-0123456789a"
+        candidate = backup.with_name(
+            ".opg-discard-" + token[:16])
+        proof = (
+            ConsentFixture._backup_path_identity(backup),
+            token, True, {})
+        real_rename = ConsentFixture._rename_noreplace
+        restore_failed = []
+
+        def rename_restore_transient(cls, src, dst):
+            if dst == backup and not restore_failed:
+                restore_failed.append(True)
+                raise OSError(
+                    errno.EIO, "Input/output error",
+                    str(src))
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                self.fx, "_backup_owned_by_attempt",
+                side_effect=[True, False]), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace",
+                    classmethod(rename_restore_transient)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(restore_failed,
+                        "transient restore failure not "
+                        "exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(
+            f"tree restored at {backup}", diagnostic,
+            "diagnostic does not report the restored "
+            "tree")
+        self.assertNotIn(
+            "tree remains at", diagnostic,
+            "diagnostic still claims the tree remains "
+            "quarantined")
+        self.assertNotIn(
+            ".opg-discard-", diagnostic,
+            "diagnostic carries stale quarantine path")
+        self.assertEqual(
+            (backup / "trace.jsonl").read_bytes(),
+            b"attempt-bytes",
+            "tree not restored to canonical path")
+        self.assertFalse(candidate.exists(),
+                         "quarantine name still present "
+                         "after restore")
+
+    def test_staging_failure_propagates_original_error(self):
+        # Round 37 (Sol r36 defect 2): a staging
+        # mkdir failure names the staging sibling
+        # (<trash>.stage), whose text contains
+        # the trash name as a prefix. No boundary
+        # rewrite applies, so the original wrapper
+        # exception — with its traceback and its
+        # filesystem-error cause — propagates
+        # unchanged instead of being rebuilt.
+        trash = self.root / ".opg-discard-staging-token"
+        backup = self.root / "staging-backup"
+        staging_path = trash.with_name(trash.name + ".stage")
+        cause = OSError(
+            errno.EIO, "Input/output error",
+            str(staging_path))
+        captured = []
+        try:
+            raise OSError(
+                f"removal staging unavailable: {cause}"
+            ) from cause
+        except OSError as raised_wrapper:
+            captured.append(raised_wrapper)
+        wrapper = captured[0]
+        corrected = ConsentFixture._restored_discard_error(
+            wrapper, trash, backup)
+        self.assertIs(
+            corrected, wrapper,
+            "staging-only failure was rebuilt instead "
+            "of propagating the original exception")
+        self.assertIs(
+            corrected.__cause__, cause,
+            "staging failure lost its filesystem cause")
+        self.assertIsNotNone(
+            corrected.__traceback__,
+            "staging failure lost its traceback")
+        self.assertIn(
+            ".stage", str(corrected),
+            "staging location dropped from diagnostic")
+
+    def test_args_only_trash_path_is_corrected(self):
+        # Round 37 (Sol r36 defect 2 audit): an
+        # error exposing the quarantine path only
+        # through its args and filename — its
+        # rendered text hides it — is still
+        # corrected to name the restored tree.
+        trash = self.root / ".opg-discard-args-token"
+        backup = self.root / "args-backup"
+
+        class ArgsOnlyError(OSError):
+            def __str__(self):
+                return "discard failed"
+
+        error = ArgsOnlyError(str(trash))
+        error.filename = str(trash)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "args-only quarantine path not corrected")
+        self.assertIn(
+            f"tree restored at {backup}", str(corrected),
+            "corrected diagnostic does not name the "
+            "restored tree")
+        self.assertNotIn(
+            ".opg-discard-", str(corrected),
+            "corrected diagnostic carries stale "
+            "quarantine path")
+
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
         # substituted for the verified file after
@@ -17847,6 +18197,9 @@ class DocumentTieInTest(unittest.TestCase):
                        "reported against the\nrestored tree",
                        "never the quarantine name\nthe pending error was raised under",
                        "no link of\nits exception chain resurrects",
+                       "recognized structurally",
+                       "canonical path containing a backslash",
+                       "propagates as the original exception with\nits traceback and cause intact",
                        "identity is sampled from\nits held descriptor",
                        "unlinked only on an identity match",
                        "substituted for the placeholder\nis renamed back and preserved",
