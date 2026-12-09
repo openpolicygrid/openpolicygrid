@@ -643,3 +643,5 @@ not established by this card:
 
 Until that host work runs, native execution remains blocked and this
 supervisor is a fake-verified lease core awaiting its host.
+
+- Delivery and durability classification are interrupt-exact at return boundaries: tokens and leases are delivered through pending slots with frame locals cleared, so a retained traceback cannot pin an undelivered flock; descriptor release verifies the descriptor identity before closing, so a retry never closes a reused descriptor number; directory-fsync durability is recorded by a confirming retry fsync, so an interrupt after a completed sync is never misclassified as undurable; a verified reset reports its recorded success even if final reporting is interrupted; and reset failure reporting works on Python 3.10 (no `sys.exception()`).

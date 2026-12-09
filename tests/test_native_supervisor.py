@@ -2730,6 +2730,176 @@ class NativeSupervisorTest(unittest.TestCase):
             durable["snapshot"], record_paths))
         self.clean_run(fresh)
 
+
+    def test_fsync_completion_recorded_despite_interrupt_at_recording(self):
+        # An interrupt delivered after os.fsync completes but
+        # before its recording must not misclassify the sync:
+        # _fsync_dir retries a confirming fsync, records
+        # durability exactly, and only then propagates.
+        import sys
+        box = {"landed": False, "durable": False}
+        NativeSupervisor._durability_box_local.box = box
+        real_fsync = os.fsync
+        calls = {"count": 0}
+
+        def interrupting_fsync(fd):
+            calls["count"] += 1
+            result = real_fsync(fd)
+            if calls["count"] == 1:
+                raise KeyboardInterrupt
+            return result
+
+        try:
+            with mock.patch.object(os, "fsync", interrupting_fsync):
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(os.path.dirname(self.state_path))
+        finally:
+            NativeSupervisor._durability_box_local.box = None
+        self.assertTrue(box["durable"])
+        self.assertGreaterEqual(calls["count"], 2)
+
+    def test_undelivered_token_traceback_does_not_pin_flock(self):
+        # Interrupt at _HostLock.acquire()'s return and at
+        # acquire_lease()'s return; retain the caught
+        # exceptions (and their tracebacks). A rival must
+        # still flock immediately: handlers clear strong
+        # token/lease references before propagating.
+        import sys
+        from opg.native_supervisor import _HostLock
+        supervisor = self.supervisor()
+        self.assertEqual(supervisor.status()["state"], "idle")
+        lock_path = supervisor._lock._path
+
+        def interrupt_at_return(code):
+            def tracer(frame, event, arg):
+                if frame.f_code is code:
+                    if event == "return":
+                        sys.settrace(None)
+                        raise KeyboardInterrupt
+                    return tracer
+                return None
+            return tracer
+
+        retained = []
+        # Interrupt at the delivery call's return: the
+        # exception lands inside acquire()'s guard, whose
+        # handler abandons the hold and clears every strong
+        # token reference before propagating.
+        sys.settrace(interrupt_at_return(
+            _HostLock._take_pending_token.__code__))
+        try:
+            supervisor._lock.acquire()
+        except KeyboardInterrupt as exc:
+            retained.append(exc)
+        finally:
+            sys.settrace(None)
+        self.assertEqual(len(retained), 1)
+        self._assert_rival_can_flock(lock_path)
+
+        sys.settrace(interrupt_at_return(
+            NativeSupervisor._take_pending_lease.__code__))
+        try:
+            supervisor.acquire_lease(horizon_ticks=4)
+        except KeyboardInterrupt as exc:
+            retained.append(exc)
+        finally:
+            sys.settrace(None)
+        self.assertEqual(len(retained), 2)
+        self._assert_rival_can_flock(lock_path)
+        self.assertFalse(supervisor._lock.held)
+        # The interrupted lease left a persisted leased
+        # state: a fresh supervisor quarantines it, reset
+        # after reinspection, then run clean.
+        fresh = self.supervisor()
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        fresh.operator_reset("undelivered lease investigated")
+        self.clean_run(fresh)
+
+    def test_close_retry_never_closes_reused_descriptor(self):
+        # Interrupt after os.close succeeds but before the
+        # close is recorded; another opener reuses the
+        # descriptor number. The retry must recognize the
+        # identity change and leave the unrelated
+        # descriptor open.
+        from opg.native_supervisor import _HostLock
+        supervisor = self.supervisor()
+        token = supervisor._lock.acquire()
+        fd = supervisor._lock._fd
+        real_close = os.close
+        reused = {}
+
+        def interrupting_close(close_fd):
+            result = real_close(close_fd)
+            if close_fd == fd and "fd" not in reused:
+                reused["fd"] = os.open(self.state_path, os.O_RDONLY)
+                raise KeyboardInterrupt
+            return result
+
+        box = {}
+        with mock.patch.object(os, "close", interrupting_close):
+            _HostLock._unlock_close(fd, box)
+        self.assertTrue(box.get("closed"))
+        self.assertEqual(reused["fd"], fd)
+        # The reused descriptor is still open and readable.
+        os.fstat(reused["fd"])
+        os.close(reused["fd"])
+        supervisor._lock._fd = None
+        supervisor._lock._token_ref = None
+        del token
+
+    def test_finally_guard_entry_interrupt_reports_verified_reset(self):
+        # Interrupt on entry to _reset_finally_guard after
+        # the commit is verified: operator_reset returns
+        # its recorded success instead of raising over
+        # grantable records.
+        import sys
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        fired = []
+
+        def interrupt_at_guard(frame, event, arg):
+            if frame.f_code is NativeSupervisor \
+                    ._reset_finally_guard.__code__ and event == "call":
+                fired.append(frame.f_locals["outcome_box"]["committed"])
+                sys.settrace(None)
+                raise KeyboardInterrupt
+            return None
+
+        sys.settrace(interrupt_at_guard)
+        try:
+            status = restarted.operator_reset(
+                "init marker corrupt; reinspected")
+        finally:
+            sys.settrace(None)
+        self.assertEqual(fired, [True])
+        self.assertEqual(status["state"], "idle")
+        self.assertFalse(status["lock_held"])
+        fresh = self.supervisor()
+        self.assertTrue(self._replay_grants(
+            self._durable_snapshot(record_paths), record_paths))
+        self.clean_run(fresh)
+
+    def test_reset_refusal_not_masked_without_sys_exception(self):
+        # Python 3.10 has no sys.exception(); the reset
+        # finalizer must fall back to exc_info so a refusal
+        # raises the original SupervisorError, never an
+        # AttributeError masking it.
+        import sys
+        supervisor = self.supervisor()
+        self._quarantine(supervisor)
+        self.world.tick_owners = [{"kind": "client", "owned": False}]
+        saved = sys.exception
+        del sys.exception
+        try:
+            with self.assertRaises(SupervisorError):
+                supervisor.operator_reset("foreign owner remains")
+        finally:
+            sys.exception = saved
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+
     def _assert_rival_can_flock(self, lock_path):
         import fcntl
         probe_fd = os.open(lock_path, os.O_RDWR)
