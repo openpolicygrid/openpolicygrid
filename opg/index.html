@@ -6,10 +6,10 @@
 </style></head><body><header><small>LOCAL DEVELOPMENT ROOM</small><h1>OpenPolicyGrid</h1><p>One crosswalk. Drive, walk, or watch an external Python policy.</p></header>
 <label for="seat-invite">Seat invite (only if required)</label>
 <input id="seat-invite" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="64">
-<button id="car" aria-describedby="seat-release-help">Drive a car</button><button id="walker" aria-describedby="seat-release-help">Walk</button>
+<button id="car">Drive a car</button><button id="walker">Walk</button>
 <p id="seat-release-help">Once tick 1 has run in a strict trial, leaving your seat or switching roles interrupts the trial. An interrupted trial is ineligible for comparison.</p>
 <p id="role" aria-live="polite">Role: Spectator</p>
-<p id="status" role="status">Waiting · Connecting to the room…</p>
+<output id="status" aria-live="polite">Waiting · Connecting to the room…</output>
 <p id="goals">Car goal: drive along the road past the crossing. Pedestrian goal: use the marked crossing to reach the opposite side of the road.</p>
 <p id="key-map">Car: Up accelerates, Down brakes, Left and Right steer. Pedestrian: the arrow keys move in the corresponding map directions.</p>
 <p id="paired-help">In paired start, hold the desired arrows and activate Ready with Enter or Space. With no arrows held, Ready stages brake or stop. The room advances when both roles are ready.</p>
@@ -329,7 +329,11 @@ async function change(role){
   if(returnFocus)roleButtons[previous.role].focus();
  }
 }
-for(const [role,b] of Object.entries(roleButtons))b.onclick=()=>change(role);
+// Replay uses the literal car button tag as a cut point.
+for(const [role,b] of Object.entries(roleButtons)){
+ b.setAttribute('aria-describedby','seat-release-help');
+ b.onclick=()=>change(role);
+}
 leaveButton.onclick=()=>change(null);
 addEventListener('keydown',e=>{
  if(e.target===marks||e.target===seatInvite||!acceptsInput()||!arrows.has(e.key)||e.altKey||e.ctrlKey||e.metaKey)return;
