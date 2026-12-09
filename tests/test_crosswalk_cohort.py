@@ -84,16 +84,19 @@ def analyze(manifest, rows):
         expected_manifest_sha256=manifest["manifest_sha256"])
 
 
-def verify(manifest, rows, report, expected_report_sha256=None):
-    # Verification is anchored to the original report: by default the
-    # digest bound in the report under check (a tampered body then fails
-    # its own bound digest); the round-5 regression passes the ORIGINAL
-    # report's digest explicitly while checking a recomputed report.
-    if expected_report_sha256 is None:
-        expected_report_sha256 = report["report_sha256"]
+def verify(manifest, rows, report, *, expected_manifest_sha256,
+           expected_report_sha256):
+    # Both anchors are required and explicit (Sol r6 item 3):
+    # verification is only as strong as the independently retained
+    # digests supplied here. This helper never derives an expected
+    # digest from the manifest or report under test -- copying the
+    # expected report digest from the report under review would let a
+    # consistently recomputed replacement pass (anchor substitution;
+    # see test_anchor_substitution_boundary). Callers pass the digests
+    # retained at the original report's issuance.
     return cohort.verify_report(
         manifest, rows, report,
-        expected_manifest_sha256=manifest["manifest_sha256"],
+        expected_manifest_sha256=expected_manifest_sha256,
         expected_report_sha256=expected_report_sha256)
 
 
@@ -428,15 +431,24 @@ class RecomputeAndCli(unittest.TestCase):
         rows = [encounter("r1", "e0", outcome(False), outcome(True)),
                 encounter("r2", "e0", outcome(True), None)]
         report = analyze(manifest, rows)
-        self.assertTrue(verify(manifest, rows, report))
+        retained_manifest = manifest["manifest_sha256"]
+        retained_report = report["report_sha256"]
+        self.assertTrue(verify(
+            manifest, rows, report,
+            expected_manifest_sha256=retained_manifest,
+            expected_report_sha256=retained_report))
         tampered = copy.deepcopy(report)
         tampered["pairs_evaluable"] = 2
         with self.assertRaises(ValueError):
-            verify(manifest, rows, tampered)
+            verify(manifest, rows, tampered,
+                   expected_manifest_sha256=retained_manifest,
+                   expected_report_sha256=retained_report)
         changed_rows = copy.deepcopy(rows)
         changed_rows[0]["frame_count"] = 999
         with self.assertRaises(ValueError):
-            verify(manifest, changed_rows, report)
+            verify(manifest, changed_rows, report,
+                   expected_manifest_sha256=retained_manifest,
+                   expected_report_sha256=retained_report)
 
     def test_report_is_json_serializable_and_scoped(self):
         manifest = manifest_for([recording("r1")], [pair("r1")])
@@ -563,17 +575,26 @@ class FrozenDesignVerification(unittest.TestCase):
         manifest = manifest_for([recording("r1")], [pair("r1")])
         rows = [encounter("r1", "e0", outcome(False), outcome(True))]
         report = analyze(manifest, rows)
-        self.assertTrue(verify(manifest, rows, report))
+        retained_manifest = manifest["manifest_sha256"]
+        retained_report = report["report_sha256"]
+        self.assertTrue(verify(
+            manifest, rows, report,
+            expected_manifest_sha256=retained_manifest,
+            expected_report_sha256=retained_report))
         # true -> 1 must fail: canonical-JSON comparison is type-sensitive.
         tampered = copy.deepcopy(report)
         tampered["strata"][0]["raw_pairs"][0][
             "candidate_joint_completion"] = 1
         with self.assertRaises(ValueError):
-            verify(manifest, rows, tampered)
+            verify(manifest, rows, tampered,
+                   expected_manifest_sha256=retained_manifest,
+                   expected_report_sha256=retained_report)
         tampered = copy.deepcopy(report)
         tampered["bootstrap_seed"] = 999
         with self.assertRaises(ValueError):
-            verify(manifest, rows, tampered)
+            verify(manifest, rows, tampered,
+                   expected_manifest_sha256=retained_manifest,
+                   expected_report_sha256=retained_report)
 
 
 class StrataPoolingRegressions(unittest.TestCase):
@@ -845,8 +866,14 @@ class NestedAllowlistRound2(unittest.TestCase):
         # Inputs are not mutated by normalization, and a second operator
         # verifying from pristine inputs still reproduces the report.
         self.assertEqual(row, pristine)
-        self.assertTrue(verify(self.manifest, [row], report))
-        self.assertTrue(verify(self.manifest, [pristine], report))
+        self.assertTrue(verify(
+            self.manifest, [row], report,
+            expected_manifest_sha256=self.manifest["manifest_sha256"],
+            expected_report_sha256=report["report_sha256"]))
+        self.assertTrue(verify(
+            self.manifest, [pristine], report,
+            expected_manifest_sha256=self.manifest["manifest_sha256"],
+            expected_report_sha256=report["report_sha256"]))
 
     def test_known_same_class_contact_difference_still_numeric(self):
         row = encounter(
@@ -916,9 +943,19 @@ class Round3Regressions(unittest.TestCase):
             split_report["denominators"]["unknown_contact_trials"], 2)
         # Cross-verification agrees both ways: each input form verifies
         # the other form's report.
-        self.assertTrue(verify(self.manifest, split, plain_report))
-        self.assertTrue(verify(self.manifest, plain, split_report))
-        self.assertTrue(verify(self.manifest, split, split_report))
+        retained_manifest = self.manifest["manifest_sha256"]
+        self.assertTrue(verify(
+            self.manifest, split, plain_report,
+            expected_manifest_sha256=retained_manifest,
+            expected_report_sha256=plain_report["report_sha256"]))
+        self.assertTrue(verify(
+            self.manifest, plain, split_report,
+            expected_manifest_sha256=retained_manifest,
+            expected_report_sha256=split_report["report_sha256"]))
+        self.assertTrue(verify(
+            self.manifest, split, split_report,
+            expected_manifest_sha256=retained_manifest,
+            expected_report_sha256=split_report["report_sha256"]))
 
     def test_non_json_inputs_rejected_at_entry(self):
         rows = self._unknown_claiming_rows()
@@ -936,7 +973,9 @@ class Round3Regressions(unittest.TestCase):
         bad_report = copy.deepcopy(report)
         bad_report["bootstrap_seed"] = object()
         with self.assertRaises(ValueError):
-            verify(self.manifest, self._unknown_claiming_rows(), bad_report)
+            verify(self.manifest, self._unknown_claiming_rows(), bad_report,
+                   expected_manifest_sha256=self.manifest["manifest_sha256"],
+                   expected_report_sha256=report["report_sha256"])
 
     def test_manifest_subclass_cannot_diverge_from_hashed_json(self):
         class SplitManifest(dict):
@@ -1164,6 +1203,16 @@ class Round4Regressions(unittest.TestCase):
         self.assertIn("does not verify", doc)
         self.assertIn("manifest digest alone does not bind encounters",
                       doc)
+        # Anchor provenance (Sol r6 item 3): the doc must state that
+        # verification depends on an independently retained digest and
+        # that copying the digest from the report under review lets a
+        # recomputed replacement pass; the output attests consistency
+        # with supplied anchors, not their provenance.
+        self.assertIn("independently retained digest", doc)
+        self.assertIn("copied\nfrom the report under review", doc)
+        self.assertIn("operator-procedure failure", doc)
+        self.assertIn("attests only consistency with the anchors", doc)
+        self.assertNotIn("the supplied expected digests matched", doc)
         # Emitted fields: the subgroup label is the timing-neutral one
         # and no emitted field presents declaration timing as verified.
         report = analyze(self.manifest, [encounter(
@@ -1226,8 +1275,13 @@ class Round5Regressions(unittest.TestCase):
         self.assertEqual(
             original["encounter_digests"][0]["encounter_sha256"],
             cohort._digest(self.rows[0]))
+        retained_manifest = manifest["manifest_sha256"]
+        retained_report = original["report_sha256"]
         # Unchanged encounters verify against the original report.
-        self.assertTrue(verify(manifest, self.rows, original))
+        self.assertTrue(verify(
+            manifest, self.rows, original,
+            expected_manifest_sha256=retained_manifest,
+            expected_report_sha256=retained_report))
         # Change one encounter and recompute: the recomputed report is
         # internally consistent but carries different bound digests.
         changed = [encounter("r1", "e0", outcome(True), outcome(False))]
@@ -1243,34 +1297,50 @@ class Round5Regressions(unittest.TestCase):
         # the recomputed report is checked against the original
         # report's recorded digest.
         with self.assertRaisesRegex(ValueError, "original report"):
-            verify(manifest, changed, original)
+            verify(manifest, changed, original,
+                   expected_manifest_sha256=retained_manifest,
+                   expected_report_sha256=retained_report)
         with self.assertRaisesRegex(ValueError, "original report"):
             verify(manifest, changed, recomputed,
-                   expected_report_sha256=original["report_sha256"])
+                   expected_manifest_sha256=retained_manifest,
+                   expected_report_sha256=retained_report)
         # Even a frame-count-only change (estimates unchanged) is
         # detected, because the bound digests cover encounter content.
         reframed = copy.deepcopy(self.rows)
         reframed[0]["frame_count"] = 999
         with self.assertRaisesRegex(ValueError, "original report"):
-            verify(manifest, reframed, original)
+            verify(manifest, reframed, original,
+                   expected_manifest_sha256=retained_manifest,
+                   expected_report_sha256=retained_report)
 
     def test_tampered_report_body_fails_bound_digest(self):
         manifest = manifest_for([recording("r1")], [pair("r1")])
         original = analyze(manifest, self.rows)
         # Alter the body without updating report_sha256.
+        retained_manifest = manifest["manifest_sha256"]
+        retained_report = original["report_sha256"]
         tampered = copy.deepcopy(original)
         tampered["pairs_evaluable"] = 99
         with self.assertRaisesRegex(ValueError, "bound report_sha256"):
-            verify(manifest, self.rows, tampered)
+            verify(manifest, self.rows, tampered,
+                   expected_manifest_sha256=retained_manifest,
+                   expected_report_sha256=retained_report)
         # Recompute report_sha256 over the tampered body: still refuses
-        # against the original report's recorded digest, and against
-        # recomputation.
+        # against the original report's retained digest. Even anchored
+        # to the tampered report's own recomputed digest it refuses,
+        # because the tampered body is not what recomputation from the
+        # encounters produces -- unlike a consistently recomputed
+        # replacement report, which self-anchoring cannot catch (see
+        # test_anchor_substitution_boundary).
         tampered["report_sha256"] = cohort._report_digest(tampered)
         with self.assertRaisesRegex(ValueError, "original report"):
             verify(manifest, self.rows, tampered,
-                   expected_report_sha256=original["report_sha256"])
+                   expected_manifest_sha256=retained_manifest,
+                   expected_report_sha256=retained_report)
         with self.assertRaises(ValueError):
-            verify(manifest, self.rows, tampered)
+            verify(manifest, self.rows, tampered,
+                   expected_manifest_sha256=retained_manifest,
+                   expected_report_sha256=tampered["report_sha256"])
 
     def test_verify_requires_original_report_anchor(self):
         # Without the original report anchor, verification of a
@@ -1282,6 +1352,43 @@ class Round5Regressions(unittest.TestCase):
             cohort.verify_report(
                 manifest, self.rows, report,
                 expected_manifest_sha256=manifest["manifest_sha256"])
+        # The test helper likewise refuses to run without explicit
+        # anchors; it never derives one from the report under test.
+        with self.assertRaises(TypeError):
+            verify(manifest, self.rows, report)
+
+    def test_anchor_substitution_boundary(self):
+        # Sol r6 item 3: pin the exact guarantee boundary. Verification
+        # depends on an independently retained digest from the original
+        # report's issuance. Anchored to that retained digest, a
+        # consistently recomputed replacement is refused; anchored to
+        # a digest copied from the report under review, the same
+        # replacement passes -- anchor substitution is an
+        # operator-procedure failure the tool cannot detect, because
+        # the verifier checks consistency with the supplied anchor,
+        # not the anchor's provenance.
+        manifest = manifest_for([recording("r1")], [pair("r1")])
+        original = analyze(manifest, self.rows)
+        # Digests retained independently at issuance, outside any
+        # report under review.
+        retained_manifest = manifest["manifest_sha256"]
+        retained_report = original["report_sha256"]
+        changed = [encounter("r1", "e0", outcome(True), outcome(False))]
+        replacement = analyze(manifest, changed)
+        self.assertNotEqual(replacement["report_sha256"], retained_report)
+        # (a) Independently retained original digest: refused.
+        with self.assertRaisesRegex(ValueError, "original report"):
+            verify(manifest, changed, replacement,
+                   expected_manifest_sha256=retained_manifest,
+                   expected_report_sha256=retained_report)
+        # (b) Digest copied from the report under review: passes. This
+        # outcome is asserted deliberately -- it documents the
+        # operator-procedure boundary rather than claiming a detection
+        # the tool cannot make.
+        self.assertTrue(verify(
+            manifest, changed, replacement,
+            expected_manifest_sha256=retained_manifest,
+            expected_report_sha256=replacement["report_sha256"]))
 
 
 class BootstrapRegressions(unittest.TestCase):

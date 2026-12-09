@@ -282,12 +282,27 @@ report exactly. A tampered report body (including one whose
 `report_sha256` was recomputed over the tampered body), a changed or
 re-hashed partition or pairing, altered encounter rows, or a
 substituted seed all fail verification against the original report's
-bound digests and the originally recorded manifest digest. The
-report's `manifest_digest_anchor` and `encounter_binding` state the
-provenance honestly: the supplied expected digests matched, and
-independent pre-results recording of those digests is an operator
-obligation the code cannot establish — digest equality is checked,
-recording provenance is procedural.
+bound digests and the originally recorded manifest digest.
+
+Verification depends on an **independently retained digest**: the
+`expected_report_sha256` (and `expected_manifest_sha256`) supplied to
+`verify_report` must be the digests recorded independently when the
+original report was issued and retained outside the report under
+review. The analysis output attests only consistency with the anchors
+supplied at analysis time — `manifest_digest_anchor` states that the
+supplied expected manifest digest matched, and `encounter_binding`
+states which encounter snapshot was bound — it does not attest the
+provenance of either anchor, and it cannot attest an expected report
+digest at all, since `report_sha256` is an output of the analysis,
+not an input checked by it. If the expected digest is instead copied
+from the report under review, a consistently recomputed replacement —
+changed encounters re-analyzed under the same manifest — passes
+verification, because the verifier can only check consistency with
+the anchor it is supplied. That anchor substitution is an
+operator-procedure failure, not something the tool can detect:
+digest equality is checked, recording provenance is procedural, and
+independent retention of the issuance digests is an operator
+obligation the code cannot establish.
 
 ## Verification
 
@@ -327,9 +342,13 @@ was viewed (the post-hoc freeze carries the same timing-neutral label,
 and no emitted field or document text presents declaration timing as
 tool-verified); encounter-change detection tied to the original report
 (changing one encounter and recomputing refuses verification against
-the original report and against its recorded `report_sha256`, while
-unchanged encounters verify, and verification without the original
-report anchor is refused); control loss counts scoped as `baseline_*` beside paired
+the original report and against its independently retained
+`report_sha256`, while unchanged encounters verify, verification
+without the original report anchor is refused, and the
+anchor-substitution boundary is pinned: the same recomputed
+replacement passes when anchored to a digest copied from the report
+under review, documenting that independent anchor retention is an
+operator-procedure obligation the tool cannot enforce); control loss counts scoped as `baseline_*` beside paired
 denominator counts (measurable baseline, interrupted unknown-contact
 candidate: baseline 0, paired 1); unfrozen pairing and
 duplicate encounter refusal; reversed changed role and mixed partitions
