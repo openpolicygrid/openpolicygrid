@@ -212,7 +212,22 @@ created before it. Filled file descriptors and created
 directory descriptors stay open through the post-copy
 sweep, so no recorded inode can be recycled while the
 sweep compares it, and the sweep verifies each
-entry's full signature and content digest. Abort
+entry's full signature and content digest. A created
+directory is held only after the directory opened
+for holding is verified to be the directory sampled
+immediately after its exclusive creation; a
+replacement in between is foreign, never held or
+recorded, and fails the copy closed. Parent-directory
+records refresh only through the held parent
+descriptor while the path still names the held
+inode, so a replaced parent is never recorded as
+attempt-owned. On a copy failure, held file and
+directory records refresh from their held
+descriptors under the same check before cleanup, so
+a destination directory whose times the failed copy
+itself updated (its final metadata copy runs before
+the failure surfaces) remains recognizable as the
+attempt's own and discardable. Abort
 cleanup removes only those attempt-created entries
 (the owner marker included), verifying each entry's
 recorded full signature — and, for files, its content
@@ -224,7 +239,16 @@ creation fails that signature-and-digest comparison —
 a recreated entry carries its own creation time, so
 its change time and digest differ even when its inode
 number was recycled — and is foreign: preserved and
-reported. The copy itself fails closed when a fill
+reported. Cleanup verifies every recorded entry
+before removing anything, holds verified directories
+open so their inodes cannot be recycled while
+children are removed, and re-verifies each entry
+immediately before its removal — directories by
+full-signature equality between the path and the
+held descriptor — so an entry replaced between the
+verification and removal phases is preserved and
+named in the report, never removed and never
+silently omitted from it. The copy itself fails closed when a fill
 or the post-copy sweep observes such a replacement,
 so a foreign file renamed over a placeholder is
 neither overwritten by the copy nor deleted by the

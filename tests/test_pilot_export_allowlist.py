@@ -3330,6 +3330,24 @@ class ConsentFixture:
         sampled at creation (recorded signature
         ``None``) is never removed: it is preserved
         and reported as foreign.
+
+        Round 25 (Sol r24 defect 3): an entry that
+        fails its second-phase re-verification is
+        preserved AND reported — it leaves the owned
+        set, so the foreign report names it instead
+        of the caller surfacing a bare ``ENOTEMPTY``
+        from the quarantine root. Verified
+        directories are also held open from the first
+        phase: the held descriptor pins the verified
+        inode against recycling while children are
+        removed, and ``rmdir`` re-verifies the full
+        signature — the path's signature must equal
+        the held descriptor's signature at that
+        moment — immediately before removing, so a
+        directory swapped in during the between-phase
+        window, even one reporting the same device
+        and inode, is preserved and reported rather
+        than removed.
         """
         def verified(entry):
             rel = entry.relative_to(trash).as_posix()
@@ -3374,46 +3392,104 @@ class ConsentFixture:
             key=lambda entry: len(entry.relative_to(trash).parts),
             reverse=True)
         owned = {}
-        for entry in entries:
-            entry_stat = verified(entry)
-            if entry_stat is not None:
-                owned[entry.relative_to(trash).as_posix()] = entry_stat
-        removed = set()
-        for entry in entries:
-            rel = entry.relative_to(trash).as_posix()
-            if rel not in owned:
-                continue
-            if stat.S_ISDIR(owned[rel].st_mode):
-                continue
-            if verified(entry) is None:
-                continue
-            cls._remove_tree(entry)
-            removed.add(rel)
-        for entry in entries:
-            rel = entry.relative_to(trash).as_posix()
-            if rel not in owned or rel in removed:
-                continue
-            if not stat.S_ISDIR(owned[rel].st_mode):
-                continue
-            try:
-                entry_stat = os.lstat(entry)
-            except OSError:
-                continue
-            signature = created_entries[rel][0]
-            if (entry_stat.st_dev, entry_stat.st_ino) != (
-                    signature[0], signature[1]):
-                continue
-            if not stat.S_ISDIR(entry_stat.st_mode):
-                continue
-            try:
-                entry.rmdir()
+        held_dirs = {}
+        try:
+            for entry in entries:
+                entry_stat = verified(entry)
+                if entry_stat is None:
+                    continue
+                rel = entry.relative_to(trash).as_posix()
+                if stat.S_ISDIR(entry_stat.st_mode):
+                    # Round 25: hold the verified
+                    # directory open from phase one. The
+                    # descriptor's own signature must
+                    # match the record, and holding it
+                    # pins the inode against recycling
+                    # while phase two removes children.
+                    try:
+                        dir_fd = os.open(
+                            entry,
+                            os.O_RDONLY | os.O_DIRECTORY
+                            | os.O_NOFOLLOW)
+                    except OSError:
+                        continue
+                    try:
+                        if cls._entry_signature(
+                                os.fstat(dir_fd)) != (
+                                    created_entries[rel][0]):
+                            os.close(dir_fd)
+                            continue
+                    except OSError:
+                        os.close(dir_fd)
+                        continue
+                    held_dirs[rel] = dir_fd
+                owned[rel] = entry_stat
+            removed = set()
+            for entry in entries:
+                rel = entry.relative_to(trash).as_posix()
+                if rel not in owned:
+                    continue
+                if stat.S_ISDIR(owned[rel].st_mode):
+                    continue
+                if verified(entry) is None:
+                    # Round 25: a second-phase
+                    # replacement is preserved and
+                    # reported, never silently dropped
+                    # from the foreign report.
+                    owned.pop(rel, None)
+                    continue
+                cls._remove_tree(entry)
                 removed.add(rel)
-            except OSError:
-                # A created directory still holding
-                # foreign entries is preserved with
-                # them; the foreign report below names
-                # what remains.
-                pass
+            for entry in entries:
+                rel = entry.relative_to(trash).as_posix()
+                if rel not in owned or rel in removed:
+                    continue
+                if not stat.S_ISDIR(owned[rel].st_mode):
+                    continue
+                dir_fd = held_dirs.get(rel)
+                preserved = True
+                if dir_fd is not None:
+                    try:
+                        held_stat = os.fstat(dir_fd)
+                        entry_stat = os.lstat(entry)
+                    except OSError:
+                        entry_stat = None
+                    # Round 25: full-signature
+                    # re-verification immediately
+                    # before rmdir — the path must
+                    # still name the held inode with
+                    # the held descriptor's exact
+                    # signature (removing children
+                    # legitimately changed the held
+                    # directory's times, so the
+                    # comparison is path against held
+                    # descriptor, whose identity was
+                    # bound to the record in phase
+                    # one and whose inode cannot be
+                    # recycled while held).
+                    if entry_stat is not None and stat.S_ISDIR(
+                            entry_stat.st_mode) and (
+                                cls._entry_signature(entry_stat)
+                                == cls._entry_signature(held_stat)):
+                        try:
+                            entry.rmdir()
+                            removed.add(rel)
+                            preserved = False
+                        except OSError:
+                            # A created directory still
+                            # holding foreign entries is
+                            # preserved with them; the
+                            # foreign report below names
+                            # what remains.
+                            pass
+                if preserved:
+                    owned.pop(rel, None)
+        finally:
+            for dir_fd in held_dirs.values():
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
         foreign = []
         for root, dirs, files in os.walk(trash):
             for name in dirs + files:
@@ -4024,12 +4100,44 @@ class ConsentFixture:
                             return
                         if created_entries[parent_rel][1] is not None:
                             return
+                        # Round 25 (Sol r24 defect 1):
+                        # sample through the held parent
+                        # descriptor, never the path
+                        # alone. A pathname sample trusts
+                        # whichever directory the path
+                        # names at refresh time, so a
+                        # parent replaced before the
+                        # refresh was recorded as
+                        # attempt-owned and cleanup could
+                        # delete it. The path must still
+                        # name the held inode (itself
+                        # verified against the mkdir
+                        # sample at creation); on any
+                        # mismatch the prior record stands
+                        # and cleanup preserves the
+                        # replacement as foreign.
+                        dir_fd = created_dirs.get(parent_rel)
+                        if dir_fd is None:
+                            return
+                        recorded = created_entries[parent_rel][0]
                         try:
-                            parent_stat = os.lstat(backup / parent_rel)
+                            held_stat = os.fstat(dir_fd)
+                            placed_stat = os.lstat(
+                                backup / parent_rel)
                         except OSError:
                             return
+                        if (placed_stat.st_dev,
+                                placed_stat.st_ino) != (
+                                    held_stat.st_dev,
+                                    held_stat.st_ino):
+                            return
+                        if recorded is not None and (
+                                recorded[0], recorded[1]) != (
+                                    held_stat.st_dev,
+                                    held_stat.st_ino):
+                            return
                         created_entries[parent_rel] = (
-                            self._entry_signature(parent_stat), None)
+                            self._entry_signature(held_stat), None)
 
                     try:
                         for root, dirs, files in os.walk(raw_active):
@@ -4080,10 +4188,48 @@ class ConsentFixture:
                                             destination,
                                             os.O_RDONLY | os.O_DIRECTORY
                                             | os.O_NOFOLLOW)
+                                        # Round 25 (Sol r24
+                                        # defect 1): the opened
+                                        # directory must be
+                                        # the one sampled
+                                        # right after mkdir.
+                                        # Round 24 overwrote
+                                        # the mkdir sample
+                                        # with whichever
+                                        # directory open
+                                        # found, so a
+                                        # replacement in
+                                        # between became the
+                                        # held, attempt-owned
+                                        # directory. A
+                                        # mismatch (or an
+                                        # unsampled mkdir
+                                        # identity) is
+                                        # foreign: never
+                                        # held, never
+                                        # recorded, and the
+                                        # copy fails closed.
+                                        try:
+                                            held_stat = os.fstat(
+                                                dir_fd)
+                                        except OSError:
+                                            held_stat = None
+                                        if dir_signature is None \
+                                                or held_stat is None \
+                                                or (held_stat.st_dev,
+                                                    held_stat.st_ino) \
+                                                != (dir_signature[0],
+                                                    dir_signature[1]):
+                                            os.close(dir_fd)
+                                            del created_entries[rel]
+                                            raise OSError(
+                                                "raw backup entry "
+                                                "replaced during "
+                                                f"copy: {rel}")
                                         created_dirs[rel] = dir_fd
                                         created_entries[rel] = (
-                                            sampled_signature(
-                                                dir_fd, destination),
+                                            self._entry_signature(
+                                                held_stat),
                                             None)
                                         refresh_parent_signature(rel)
                             dirs[:] = kept_dirs
@@ -4279,6 +4425,23 @@ class ConsentFixture:
                         # verified copy skips the refresh:
                         # its records already describe the
                         # swept state.
+                        #
+                        # Round 25 (Sol r24 defect 2): the
+                        # refresh covers created directories
+                        # too. copytree collects a child
+                        # fill's OSError and still runs
+                        # copystat on the destination
+                        # directory before raising, changing
+                        # its recorded times; refreshing
+                        # only files left the directory's
+                        # stale signature failing cleanup's
+                        # first phase, so the attempt's own
+                        # directory survived as foreign.
+                        # Directory records refresh from
+                        # their held descriptors under the
+                        # same path-names-held-inode check,
+                        # and only when the held inode is
+                        # the recorded one.
                         for rel, held_fd in (
                                 [] if copy_verified else
                                 list(placeholders.items())
@@ -4299,6 +4462,29 @@ class ConsentFixture:
                                     self._descriptor_digest(held_fd))
                             except OSError:
                                 continue
+                        for rel, dir_fd in (
+                                [] if copy_verified else
+                                list(created_dirs.items())):
+                            recorded = created_entries.get(rel)
+                            if recorded is None or recorded[0] is None:
+                                continue
+                            try:
+                                held_stat = os.fstat(dir_fd)
+                                placed_stat = os.lstat(backup / rel)
+                            except OSError:
+                                continue
+                            if (placed_stat.st_dev,
+                                    placed_stat.st_ino) != (
+                                        held_stat.st_dev,
+                                        held_stat.st_ino):
+                                continue
+                            if (recorded[0][0], recorded[0][1]) != (
+                                    held_stat.st_dev,
+                                    held_stat.st_ino):
+                                continue
+                            created_entries[rel] = (
+                                self._entry_signature(held_stat),
+                                None)
                         for held_fd in (
                                 list(placeholders.values())
                                 + list(filled.values())
@@ -12531,6 +12717,298 @@ class ConsentDryRunTest(unittest.TestCase):
                          "aborted capture left its recording behind")
         self.assertFalse(self.fx.records[SESSION_ID]["completed"])
         self._assert_attempt_bindings_cleared()
+
+    def test_replacement_directory_between_mkdir_and_open_never_adopted(self):
+        # Round 25 (Sol r24 defect 1): the attempt
+        # mkdirs nested/, samples it, and a foreign
+        # directory replaces it before the holding
+        # open. The opened directory must be verified
+        # against the mkdir sample: the replacement is
+        # foreign, never held or recorded, the copy
+        # fails closed, and abort cleanup preserves
+        # the replacement with its foreign content.
+        # (Round 24 overwrote the mkdir sample with
+        # the opened directory's signature, adopting
+        # the replacement as attempt-owned; the sweep
+        # accepted it and the trial completed.)
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        nested = backup / "nested"
+        real_open = os.open
+        replaced = []
+        replacement_identity = []
+
+        def open_replacing_directory(path, flags, mode=0o777, *,
+                                     dir_fd=None):
+            if (flags & os.O_DIRECTORY) and Path(path) == nested \
+                    and not replaced:
+                replaced.append(True)
+                os.rmdir(nested)
+                os.mkdir(nested)
+                (nested / "foreign.txt").write_bytes(b"foreign-bytes")
+                replacement_identity.append(
+                    (nested.stat().st_dev, nested.stat().st_ino))
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        def runner(path):
+            sources = capture_inputs(path)
+            extra_dir = Path(path) / "nested"
+            extra_dir.mkdir()
+            (extra_dir / "extra.txt").write_bytes(b"nested-bytes")
+            return sources
+
+        with mock.patch.object(os, "open", open_replacing_directory):
+            with self.assertRaises(OSError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(replaced, "directory replacement not exercised")
+        self.assertTrue(nested.is_dir(),
+                        "abort cleanup removed the replacement "
+                        "directory")
+        self.assertEqual((nested.stat().st_dev, nested.stat().st_ino),
+                         replacement_identity[0],
+                         "replacement directory was substituted")
+        self.assertEqual((nested / "foreign.txt").read_bytes(),
+                         b"foreign-bytes",
+                         "abort deleted foreign content in the "
+                         "replacement directory")
+        self.assertFalse((backup / ".opg-attempt-owner").exists(),
+                         "attempt owner marker survived abort")
+        self.assertFalse(
+            (self.root / "pilot" / SESSION_ID / "recording").exists(),
+            "aborted capture left its recording behind")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_parent_replaced_before_refresh_never_recorded_owned(self):
+        # Round 25 (Sol r24 defect 1): nested/ is
+        # replaced after its subdir is created, before
+        # the parent-signature refresh that follows.
+        # The refresh samples through the held parent
+        # descriptor and requires the path to still
+        # name the held inode, so the replacement is
+        # never recorded as attempt-owned; the copy
+        # then fails in precreation and abort cleanup
+        # preserves the replacement directory while
+        # discarding the attempt's own entries.
+        # (Round 24 refreshed from a pathname sample,
+        # recording the replacement's signature as
+        # owned; cleanup verified it and rmdir'd the
+        # foreign directory once empty.)
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        nested = backup / "nested"
+        moved = self.root / "moved-nested"
+        real_lstat = os.lstat
+        nested_lstats = []
+        replaced = []
+        replacement_identity = []
+
+        def lstat_replacing_parent(path, *args, **kwargs):
+            if Path(path) == nested:
+                nested_lstats.append(True)
+                # First lstat: the mkdir sample. Second:
+                # the parent refresh after subdir
+                # creation — replace the parent there.
+                if len(nested_lstats) == 2 and not replaced:
+                    replaced.append(True)
+                    os.rename(nested, moved)
+                    os.mkdir(nested)
+                    replacement_identity.append(
+                        (nested.stat().st_dev, nested.stat().st_ino))
+            return real_lstat(path, *args, **kwargs)
+
+        def runner(path):
+            sources = capture_inputs(path)
+            sub_dir = Path(path) / "nested" / "subdir"
+            sub_dir.mkdir(parents=True)
+            (Path(path) / "nested" / "extra.txt").write_bytes(
+                b"nested-bytes")
+            (sub_dir / "zzz.txt").write_bytes(b"deep-bytes")
+            return sources
+
+        with mock.patch.object(os, "lstat", lstat_replacing_parent):
+            with self.assertRaises(OSError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(replaced, "parent replacement not exercised")
+        self.assertTrue(nested.is_dir(),
+                        "abort cleanup removed the replacement "
+                        "parent directory")
+        self.assertEqual((nested.stat().st_dev, nested.stat().st_ino),
+                         replacement_identity[0],
+                         "replacement parent was substituted")
+        self.assertFalse((nested / "extra.txt").exists(),
+                         "attempt placeholder survived abort")
+        self.assertFalse((backup / ".opg-attempt-owner").exists(),
+                         "attempt owner marker survived abort")
+        self.assertFalse(
+            (self.root / "pilot" / SESSION_ID / "recording").exists(),
+            "aborted capture left its recording behind")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_failed_copy_copystat_directory_still_discarded(self):
+        # Round 25 (Sol r24 defect 2): a child fill
+        # raises OSError; copytree collects it and
+        # still runs copystat on nested/, changing its
+        # recorded times before raising. The failure
+        # path refreshes created-directory records
+        # from their held descriptors, so abort
+        # cleanup still recognizes nested/ as the
+        # attempt's own and discards the whole backup.
+        # (Round 24 refreshed only files: the stale
+        # directory signature failed cleanup's first
+        # phase and the attempt's own directory
+        # survived as foreign.)
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        recording = self.root / "pilot" / SESSION_ID / "recording"
+        real_lstat = os.lstat
+        failed = []
+
+        def lstat_failing_source(path, *args, **kwargs):
+            if Path(path) == recording / "nested" / "extra.txt" \
+                    and not failed:
+                failed.append(True)
+                raise OSError("source entry vanished")
+            return real_lstat(path, *args, **kwargs)
+
+        def runner(path):
+            sources = capture_inputs(path)
+            extra_dir = Path(path) / "nested"
+            extra_dir.mkdir()
+            (extra_dir / "extra.txt").write_bytes(b"nested-bytes")
+            (extra_dir / "other.txt").write_bytes(b"other-bytes")
+            old = 1_600_000_000_000_000_000
+            os.utime(extra_dir, ns=(old, old))
+            return sources
+
+        with mock.patch.object(os, "lstat", lstat_failing_source):
+            with self.assertRaises(shutil.Error):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(failed, "child fill failure not exercised")
+        self.assertFalse(backup.exists(),
+                         "attempt-created directory survived "
+                         "abort as foreign")
+        self.assertFalse(recording.exists(),
+                         "aborted capture left its recording behind")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_phase_two_file_replacement_reported_as_foreign(self):
+        # Round 25 (Sol r24 defect 3): trace.jsonl
+        # verifies in cleanup's first phase and is
+        # replaced before its second-phase removal.
+        # The re-verification preserves it, and the
+        # foreign report names it. (Round 24 left the
+        # path in the owned set, so the report omitted
+        # it and the caller surfaced a bare ENOTEMPTY
+        # from the quarantine root.)
+        trash = self.root / "phase-two-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        real_digest = ConsentFixture._descriptor_digest
+        replaced = []
+
+        def digest_then_replace(fd):
+            result = real_digest(fd)
+            if not replaced:
+                replaced.append(True)
+                target.unlink()
+                target.write_bytes(b"foreign-replacement-bytes")
+                bumped = target.stat().st_mtime_ns + 1_000_000_000
+                os.utime(target, ns=(bumped, bumped))
+            return result
+
+        with mock.patch.object(ConsentFixture, "_descriptor_digest",
+                               staticmethod(digest_then_replace)):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(replaced, "phase-two replacement not exercised")
+        self.assertEqual(foreign, ["trace.jsonl"],
+                         "phase-two replacement omitted from "
+                         "the foreign report")
+        self.assertEqual(target.read_bytes(),
+                         b"foreign-replacement-bytes",
+                         "cleanup deleted the phase-two "
+                         "replacement")
+
+    def test_phase_two_recycled_directory_preserved_and_reported(self):
+        # Round 25 (Sol r24 defect 3): nested/
+        # verifies in cleanup's first phase; after its
+        # child is removed, a foreign directory takes
+        # its place reporting the same device and
+        # inode (simulated recycling) with its own
+        # times. Directory removal re-verifies the
+        # full signature against the held descriptor
+        # immediately before rmdir, so the recycled
+        # directory is preserved and reported.
+        # (Round 24 re-checked only device, inode, and
+        # type, and rmdir'd the foreign directory.)
+        trash = self.root / "phase-two-dir-trash"
+        trash.mkdir()
+        nested = trash / "nested"
+        nested.mkdir()
+        extra = nested / "extra.txt"
+        extra.write_bytes(b"nested-bytes")
+        created_entries = {
+            "nested": (
+                ConsentFixture._entry_signature(os.lstat(nested)), None),
+            "nested/extra.txt": (
+                ConsentFixture._entry_signature(os.lstat(extra)),
+                hashlib.sha256(b"nested-bytes").hexdigest()),
+        }
+        original_identity = (nested.stat().st_dev, nested.stat().st_ino)
+        real_remove = ConsentFixture._remove_tree
+        real_lstat = os.lstat
+        replaced = []
+        replacement_identity = []
+
+        def remove_then_replace(entry):
+            result = real_remove(entry)
+            if Path(entry).name == "extra.txt" and not replaced:
+                replaced.append(True)
+                nested.rmdir()
+                nested.mkdir()
+                replacement_identity.append(
+                    (nested.stat().st_dev, nested.stat().st_ino))
+                bumped = nested.stat().st_mtime_ns + 5_000_000_000
+                os.utime(nested, ns=(bumped, bumped))
+            return result
+
+        def lstat_with_recycled_inode(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if replaced and Path(path) == nested:
+                fake = types.SimpleNamespace(**{
+                    field: getattr(result, field)
+                    for field in dir(result)
+                    if field.startswith("st_")})
+                fake.st_dev, fake.st_ino = original_identity
+                return fake
+            return result
+
+        with mock.patch.object(ConsentFixture, "_remove_tree",
+                               staticmethod(remove_then_replace)), \
+                mock.patch.object(os, "lstat",
+                                  lstat_with_recycled_inode):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(replaced, "directory replacement not exercised")
+        self.assertIn("nested", foreign,
+                      "recycled directory omitted from the "
+                      "foreign report")
+        self.assertTrue(nested.is_dir(),
+                        "cleanup removed the recycled directory")
+        self.assertEqual((nested.stat().st_dev, nested.stat().st_ino),
+                         replacement_identity[0],
+                         "recycled directory was substituted")
+        self.assertFalse(extra.exists(),
+                         "attempt-created child survived cleanup")
 
     def test_consent_record_holds_opaque_per_seat_fields_only(self):
         record = self.fx.records[SESSION_ID]
