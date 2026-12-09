@@ -186,10 +186,16 @@ Transitions to quarantine:
   after its deadline (`elapsed >= timeout`, matching the gated
   session's own expiry comparison). A hard process timeout cannot
   prove the world was restored, so a late result is not trusted
-  either. A clock that raises or returns a non-finite reading after
-  invocation is treated the same way — deadline compliance is
-  unproven — and the flock is still released on that path. No
-  automatic retry follows.
+  either. No automatic retry follows.
+- **Clock fault.** Clock readings are validated like the gated
+  session's: a start reading that raises or is non-finite refuses
+  before invocation (the runner never executes; the persisted
+  `running` record quarantines the next claim), and a post-run
+  reading that raises, is non-finite, or runs backwards
+  (`elapsed < 0`) quarantines with a persisted `run clock fault`
+  detail — distinct from a hard timeout, because deadline
+  compliance is unproven through the clock itself, not through a
+  long run. The flock is released on every clock-fault path.
 - **Verification failure.** Snapshotted settings subset not restored,
   handles changed, foreign tick owners reported, tick/snapshot
   mismatch, a frame advance or guard record that does not match the
@@ -226,19 +232,28 @@ Transitions to quarantine:
   including a failure entering `running` and a failure writing the
   lock holder record — so a persistence failure can never strand the
   lock, and `close()` can always free a lease whose run never
-  started. Reset ordering keeps every prefix of steps
-  non-claimable, including under combined failures: reset asserts
-  the quarantine marker first, repairs the initialization marker,
-  writes a quarantined state record (which denies claims on its own
-  once the marker is unlinked), unlinks the marker, and writes the
-  idle record last. If the marker-unlink fsync fails, the
-  quarantined state record still denies claims with no marker
-  restore needed; if the idle write fails, non-claimable visibility
-  is restored through either record before the failure propagates.
-  A failed reset therefore never reopens claims — in particular,
-  repairing a corrupt initialization marker cannot combine with a
-  stale idle state file into a claimable world before the reset
-  completes durably.
+  started. Reset is generation-bound: claims require the state
+  record and the initialization marker to carry the same generation
+  with no quarantine marker present. Reset asserts the quarantine
+  marker, repairs the initialization marker on the committed
+  generation, writes a quarantined state record, writes the idle
+  record under the next generation (visible but non-claimable: the
+  marker is present and the generations disagree), advances the
+  initialization marker, and removes the quarantine marker last —
+  that removal is the single commit point, verified by a re-read
+  under the flock before success is reported. Every prefix is
+  therefore non-claimable by construction, including an idle rename
+  whose directory fsync fails with restore writes also failing; a
+  crash before the commit fsync can only resurrect the marker,
+  which denies claims. On any failure, non-claimable visibility is
+  restored through independent records (quarantined state record,
+  quarantine marker, initialization re-base), each attempted even
+  when another raises a raw `OSError`. A failed reset therefore
+  never reopens claims — in particular, repairing a corrupt
+  initialization marker cannot combine with a stale idle state file
+  into a claimable world before the reset completes durably, and an
+  idle record whose generation the initialization marker has not
+  committed fails closed.
 
 Pre-mutation refusals (foreign tick owners, incompatible substepping,
 frame-pair mismatch, handle or settings drift before the run) are not
@@ -272,14 +287,17 @@ path back to idle.
    and corrupt evidence is **repaired**: the initialization marker is
    rewritten and the state file replaced, so a completed reset
    actually re-enables claims instead of leaving a corrupt marker
-   reporting quarantined forever. The write order asserts the
-   quarantine marker first, repairs the init marker, writes a
-   quarantined state record, unlinks the marker, and writes idle
-   last (directory fsync after every step), so a reset that fails
-   partway — including after the init-marker repair, and including
-   combined failures of the unlink fsync and any restore write —
-   leaves the world quarantined rather than briefly claimable. The
-   next lease proceeds through the normal inspection path.
+   reporting quarantined forever. The write order is
+   generation-bound (directory fsync after every step): assert the
+   quarantine marker, repair the init marker on the committed
+   generation, write a quarantined state record, write idle under
+   the next generation, advance the init marker, and remove the
+   quarantine marker last as the commit point, verified by re-read
+   under the flock. A reset that fails partway — including at the
+   idle rename's fsync with restore writes also failing — leaves
+   the world quarantined rather than briefly claimable, because
+   claims require generation agreement with no marker present.
+   The next lease proceeds through the normal inspection path.
 
 Reset destroys nothing and changes no settings; it records that a human
 reinspected the world and that machine inspection agrees the world is
