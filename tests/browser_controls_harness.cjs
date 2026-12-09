@@ -3254,9 +3254,33 @@ async function assertLatchRaces(script) {
     // eligible for the stop-set intersection check).
     for (let i = 0; i < records.length; i++)
       for (let j = i + 1; j < records.length; j++)
-        assert.ok(!records[i].stopSet.some(seq =>
-          records[j].stopSet.includes(seq)),
+        assert.ok(!records[i].stopSet.some(tok =>
+          records[j].stopSet.includes(tok)),
           'loss records split one room: ' + JSON.stringify(records));
+    // Room-identity uniqueness (Sol r21): distinct rooms'
+    // typed stop sets are disjoint, so no record may
+    // intersect two different rooms' stop sets — a record
+    // matching two rooms would confirm both. The visible
+    // room sets are the chain-end room's, its predecessor's,
+    // and a live candidate's predecessor set.
+    const roomSets = JSON.parse(vm.runInContext(
+      'JSON.stringify((() => { const o = adjudicate(episode);' +
+      ' const sets = [[...o.RStopSet], [...(o.RPredStopSet ?? [])]];' +
+      ' if (o.live) sets.push([...o.live.predStopSet]);' +
+      ' return sets; })())', r.ctx))
+      .filter(set => set.length)
+      .filter((set, i, all) => all.findIndex(other =>
+        other.length === set.length &&
+        other.every(tok => set.includes(tok))) === i);
+    for (let i = 0; i < roomSets.length; i++)
+      for (let j = i + 1; j < roomSets.length; j++)
+        assert.ok(!roomSets[i].some(tok => roomSets[j].includes(tok)),
+          'two rooms share a stop token: ' + JSON.stringify(roomSets));
+    for (const rec of records)
+      assert.ok(roomSets.filter(set =>
+        rec.stopSet.some(tok => set.includes(tok))).length <= 1,
+        'loss record matches two rooms: ' + JSON.stringify(records) +
+        ' rooms: ' + JSON.stringify(roomSets));
     return records;
   };
   const stopSeqAtTick = (r, tick) => vm.runInContext(
@@ -3289,7 +3313,7 @@ async function assertLatchRaces(script) {
     assert.ok(rolesDisabled(r.roomElements));
     let records = lossRecords(r);
     assert.deepEqual(records.map(rec => rec.key), ['i:' + xSeq]);
-    assert.deepEqual(records[0].stopSet, [xSeq]);
+    assert.deepEqual(records[0].stopSet, ['term:' + xSeq]);
     assert.equal(records[0].contradictedSeq, null);
     const xBodyCounter = records[0].bodyCounter;
     await r.world().answer(10); // body contradicts X's loss; still Ended
@@ -3312,8 +3336,8 @@ async function assertLatchRaces(script) {
       ['i:' + xSeq, 'i:' + ySeq].sort());
     const xRec = records.find(rec => rec.key === 'i:' + xSeq);
     const yRec = records.find(rec => rec.key === 'i:' + ySeq);
-    assert.deepEqual(xRec.stopSet, [xSeq]); // Y's loss did not union into X
-    assert.deepEqual(yRec.stopSet, [ySeq]);
+    assert.deepEqual(xRec.stopSet, ['term:' + xSeq]); // Y's loss did not union into X
+    assert.deepEqual(yRec.stopSet, ['term:' + ySeq]);
     assert.equal(xRec.bodyCounter, xBodyCounter); // nor replace X's counter
     assert.equal(xRec.contradictedSeq, xContradicted); // nor clear X's sequence
     assert.equal(yRec.contradictedSeq, null);
@@ -3347,7 +3371,7 @@ async function assertLatchRaces(script) {
     assert.ok(rolesDisabled(r.roomElements));
     let records = lossRecords(r);
     assert.deepEqual(records.map(rec => rec.key), ['i:' + xSeq]);
-    assert.deepEqual(records[0].stopSet, [xSeq]);
+    assert.deepEqual(records[0].stopSet, ['term:' + xSeq]);
     const xBodyCounter = records[0].bodyCounter;
     await r.issue('Y-term').answer(term(2)); // chain end moves to implied Y
     assert.match(r.roomElements.status.textContent, /^Ended/);
@@ -3362,8 +3386,8 @@ async function assertLatchRaces(script) {
       ['i:' + xSeq, 'i:' + ySeq].sort());
     const xRec = records.find(rec => rec.key === 'i:' + xSeq);
     const yRec = records.find(rec => rec.key === 'i:' + ySeq);
-    assert.deepEqual(xRec.stopSet, [xSeq]); // Y's loss did not union into X
-    assert.deepEqual(yRec.stopSet, [ySeq]);
+    assert.deepEqual(xRec.stopSet, ['term:' + xSeq]); // Y's loss did not union into X
+    assert.deepEqual(yRec.stopSet, ['term:' + ySeq]);
     assert.equal(xRec.bodyCounter, xBodyCounter); // nor replace X's counter
   }
 
@@ -3442,9 +3466,9 @@ async function assertLatchRaces(script) {
     const records = lossRecords(r);
     assert.deepEqual(records.map(rec => rec.key).sort(),
       ['i:' + xSeq, 'i:' + ySeq, 'c:' + c1Seq].sort());
-    assert.deepEqual(records.find(rec => rec.key === 'i:' + xSeq).stopSet, [xSeq]);
-    assert.deepEqual(records.find(rec => rec.key === 'i:' + ySeq).stopSet, [ySeq]);
-    assert.deepEqual(records.find(rec => rec.key === 'c:' + c1Seq).stopSet, [zSeq]);
+    assert.deepEqual(records.find(rec => rec.key === 'i:' + xSeq).stopSet, ['term:' + xSeq]);
+    assert.deepEqual(records.find(rec => rec.key === 'i:' + ySeq).stopSet, ['term:' + ySeq]);
+    assert.deepEqual(records.find(rec => rec.key === 'c:' + c1Seq).stopSet, ['term:' + zSeq]);
     await held.answer({status: 200, ok: true, json: async () => ({})});
     await r.world().answer(3); // recovers past the tick-4 room on its loss
     assert.match(r.roomElements.status.textContent, /^Live/);
@@ -3477,7 +3501,7 @@ async function assertLatchRaces(script) {
     await r.issue('X-loss').lose(); // X confirmed by loss
     let records = lossRecords(r);
     assert.deepEqual(records.map(rec => rec.key), ['i:' + xSeq2]);
-    assert.deepEqual(records[0].stopSet, [xSeq2]);
+    assert.deepEqual(records[0].stopSet, ['term:' + xSeq2]);
     const firstBodyCounter = records[0].bodyCounter;
     await heldTerm.answer(term(6)); // delayed same-tick report joins X
     records = lossRecords(r);
@@ -3486,8 +3510,8 @@ async function assertLatchRaces(script) {
     await r.issue('X-loss-2').lose(); // must re-arm X's one record
     records = lossRecords(r);
     assert.equal(records.length, 1);
-    assert.deepEqual([...records[0].stopSet].sort((a, b) => a - b),
-      [xSeq1, xSeq2].sort((a, b) => a - b));
+    assert.deepEqual([...records[0].stopSet].sort(),
+      ['term:' + xSeq1, 'term:' + xSeq2].sort());
     assert.ok(records[0].bodyCounter >= firstBodyCounter); // re-armed
     assert.equal(records[0].bodyCounter,
       vm.runInContext('bodyCounter', r.ctx)); // armed at the fresh loss
@@ -3589,8 +3613,148 @@ async function assertLatchRaces(script) {
     const records = lossRecords(r);
     assert.equal(records.length, 1);
     assert.equal(records[0].key, 'c:' + mixedSeq);
-    assert.deepEqual(records[0].stopSet, [mixedSeq]);
+    assert.deepEqual(records[0].stopSet, ['term:' + mixedSeq]);
     await r.world().answer(3); // recovers past the candidate room
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r21 defect: a mixed HTTP 200 body makes two rooms
+  // share a loss identity. A /world response carries a
+  // tick-6 snapshot and a tick-4 termination under one
+  // sequence: the snapshot starts room B, the termination
+  // ends the next room C after a tick-3 snapshot regresses
+  // B. Pre-fix, B's synthetic stop set {seq} (its start
+  // sequence, no stop evidence of its own) equalled C's
+  // actual stop set {seq}, so C's latched loss record
+  // matched B as well and B counted as loss-confirmed.
+  // Typed tokens keep them apart: B is 'snap:<seq>', C is
+  // 'term:<seq>'. The loss confirms C only, and a tick-2
+  // candidate recovers past C on C's loss.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const mixed = r.world();
+    const mixedSeq = vm.runInContext('requestSeq', r.ctx);
+    await mixed.answerBody({
+      tick: 6, actors: [],
+      road: {crossing_x: 0, half_width: 4, crossing_half_width: 1.6},
+      termination: {termination_schema: 1,
+        kind: 'opg_paired_trial_termination', last_tick: 4,
+        stage: 'started', trace_sha256: 'a'.repeat(64),
+        reason: 'graceful_stop'}}); // B starts at tick 6; term-4 rides along
+    await r.world().answer(3); // tick regression: B ends synthetically, C ends at 4
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 4);
+    const cSeq = vm.runInContext('lastSnapshotSeq', r.ctx);
+    const held = r.issue('held-poll'); // latched poll, held then lost
+    await held.lose(); // latched loss confirms C, the chain-end room
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    const records = lossRecords(r);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].key, 'c:' + cSeq);
+    assert.deepEqual(records[0].stopSet, ['term:' + mixedSeq]);
+    await r.world().answer(2); // recovers past C on C's loss
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    // B's synthetic set is not confirmed by C's record; C's
+    // typed set is.
+    assert.equal(vm.runInContext(
+      `lossConfirmsRoom(episode, new Set(['snap:' + ${mixedSeq}]), 999)`,
+      r.ctx), false);
+    assert.equal(vm.runInContext(
+      `lossConfirmsRoom(episode, new Set(['term:' + ${mixedSeq}]), 999)`,
+      r.ctx), true);
+  }
+
+  // Sol r21 variant (503 stop): room B starts from a plain
+  // tick-6 snapshot; a 503 stop reporting tick 4 ends the
+  // next room C after B regresses. C's stop token is
+  // '503:<seq>', B's synthetic token 'snap:<seq>' — distinct
+  // kinds — so C's latched loss confirms C only and a
+  // tick-2 candidate recovers past C. D then ends on its
+  // own 503 stop, and its loss record carries the 503
+  // token.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const b = r.world();
+    const bSeq = vm.runInContext('requestSeq', r.ctx);
+    await b.answer(6); // B recovers at tick 6
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const stop503 = r.issue('C-503');
+    const stopSeq = vm.runInContext('requestSeq', r.ctx);
+    await stop503.answer(s503(4)); // 503 stop reporting tick 4
+    await r.world().answer(3); // regression: B synthetic, C ends at 4
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 4);
+    const cSeq = vm.runInContext('lastSnapshotSeq', r.ctx);
+    const held = r.issue('held-poll'); // latched poll, held then lost
+    await held.lose(); // C confirmed by loss
+    let records = lossRecords(r);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].key, 'c:' + cSeq);
+    assert.deepEqual(records[0].stopSet, ['503:' + stopSeq]);
+    await r.world().answer(2); // recovers past C on C's loss
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    assert.equal(vm.runInContext(
+      `lossConfirmsRoom(episode, new Set(['snap:' + ${bSeq}]), 999)`,
+      r.ctx), false);
+    assert.equal(vm.runInContext(
+      `lossConfirmsRoom(episode, new Set(['503:' + ${stopSeq}]), 999)`,
+      r.ctx), true);
+    const dStop = r.issue('D-503');
+    const dStopSeq = vm.runInContext('requestSeq', r.ctx);
+    await dStop.answer(s503(2)); // D ends at tick 2 on its 503 stop
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('D-loss').lose(); // D confirmed by its own loss
+    records = lossRecords(r);
+    const dRec = records.find(rec => rec.stopSet.includes('503:' + dStopSeq));
+    assert.ok(dRec);
+    await r.world().answer(0); // recovers past D
+    assert.match(r.roomElements.status.textContent, /^Waiting/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r21 base-room probe: the base room's record gains a
+  // corrected-final termination report, typed 'term:<seq>'
+  // beside the null latch token, and stays base-only: a
+  // tick-2 candidate recovers past the base room on the
+  // base loss, and no other room's set intersects it.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(term(10)); // base room ends at tick 10
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    const correction = r.issue('A-correction');
+    const corrSeq = vm.runInContext('requestSeq', r.ctx);
+    await correction.answer(term(12)); // corrected final tick 12
+    await r.world().answer(3); // candidate held: base stop unconfirmed
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 12);
+    await r.issue('base-loss').lose(); // base room confirmed by loss
+    let records = lossRecords(r);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].key, null);
+    assert.deepEqual([...records[0].stopSet].sort(),
+      [null, 'term:' + corrSeq].sort());
+    const baseBodyCounter = records[0].bodyCounter;
+    await r.world().answer(2); // predecessor is the regressed tick-3 room: still Ended
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('regressed-loss').lose(); // tick-3 room confirmed by its own loss
+    records = lossRecords(r);
+    assert.equal(records.length, 2);
+    assert.equal(records.find(rec => rec.key === null).bodyCounter,
+      baseBodyCounter); // base record untouched
+    await r.world().answer(2); // recovers past the tick-3 room
     assert.match(r.roomElements.status.textContent, /^Live/);
     assert.ok(rolesEnabled(r.roomElements));
   }

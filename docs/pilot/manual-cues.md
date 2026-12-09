@@ -152,7 +152,13 @@ said or did before receiving help.
   same-tick report joining the room re-arms that room's
   single record rather than splitting it, so recovery past
   the room still requires a snapshot body received after
-  the confirming loss.
+  the confirming loss. Stop evidence is identified by kind
+  as well as by request: when one response carries both a
+  snapshot starting a room and a termination ending the
+  next, the first room's stop remains unconfirmed until
+  its own evidence arrives — the second room's loss never
+  confirms the first, and recovery past each room is gated
+  on that room's own confirmation.
   Further stop reports of that same room do not displace its
   loss confirmation: a room that recovers at tick 2, loses
   its connection, and then also reports a corrected final
