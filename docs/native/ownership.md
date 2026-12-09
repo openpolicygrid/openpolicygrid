@@ -593,12 +593,19 @@ Transitions to quarantine:
   under interrupt or storage error, with neither
   positive landing proof nor proof it did not land
   (a surviving temp link after a rename, a record
-  still present after an unlink) — counts as a denial
-  landing for classification and invalidates every
+  still present after an unlink) — invalidates every
   earlier grant proof, because it may have replaced
   the visible state those proofs described; only a
   mutation proven not landed leaves grant proof
-  intact. The durability box, however, records the
+  intact. It never counts as a landing for durable
+  resolution, though: in the fallback, an unresolved
+  mutation (interrupted, or recorded uncertain, with
+  its destination unobservable) keeps the
+  classification open — grant proofs stay revoked,
+  the durable state is classified by re-read, and
+  an unreadable classification stays pending with
+  ambiguity recorded instead of resolving as durable
+  denial over a state that may grant on replay. The durability box, however, records the
   uncertainty alone — never a landing: an
   uncertain-only box proves no durable denial after
   a confirming fsync, however the fsync completed,
@@ -753,7 +760,16 @@ Transitions to quarantine:
   ordered against the fsync by a grant-event
   sequence stamped into the box at completion, so
   avenues landing only after the fsync can never
-  borrow its completion. An interrupt preempting
+  borrow its completion. Every fsync box also
+  carries the identity of the directory it synced,
+  sampled from the open descriptor, and the
+  decision's outcome carries the record directory's
+  identity: grant and denial proofs alike accept
+  only boxes whose proven directory identity
+  matches the record directory's, so a same-thread
+  fsync of an unrelated directory mints no proof
+  and supersedes none — it persisted some other
+  directory's state. An interrupt preempting
   the grant recording therefore cannot lose the
   completed grant fsync: recovery proves it from
   the witness, records the completion, and the

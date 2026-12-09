@@ -1532,6 +1532,17 @@ class NativeSupervisor:
                 # thread (same-thread reentrancy) must never
                 # clear the state directory's ambiguity.
                 dir_identity = cls._dir_identity(dir_fd, parent)
+                # Stamp the box with the directory this
+                # fsync actually syncs, sampled from the
+                # open descriptor before the sync runs:
+                # completion proofs consult the stamp, so
+                # a same-thread fsync of an unrelated
+                # directory can never mint a grant or
+                # denial proof for the record directory
+                # (see _box_dir_matches).
+                box["fsync_dir_identity"] = dir_identity
+                box["fsync_dir_path"] = os.path.realpath(
+                    str(parent))
                 interrupt = None
                 saw_interrupt = False
                 for _ in range(3):
@@ -2089,6 +2100,12 @@ class NativeSupervisor:
             return
         if sink.get("grant_fsync_box") is box:
             return
+        if not cls._box_dir_matches(sink, box):
+            # This fsync synced some other directory (or
+            # its directory identity is unproven): it
+            # persisted nothing about the record
+            # directory, so it records no denial proof.
+            return
         covered = sorted(
             f"{op}:{name}"
             for (op, name, _attempt), state
@@ -2118,6 +2135,62 @@ class NativeSupervisor:
             "grant_avenues_complete_seq": 0,
             "grant_verified_box": {},
         })
+
+    @classmethod
+    def _box_dir_matches(cls, sink, box):
+        """Whether the box's fsync synced the record directory.
+
+        Every fsync box is stamped at its fsync with the
+        identity of the directory it synced (see
+        _fsync_dir), and the decision's outcome carries
+        the record directory's identity (see
+        _stamp_record_dir_identity). A box proves a
+        completion for this decision only when the two
+        proven identities match: a same-thread fsync of
+        an unrelated directory — its box shared into the
+        outcome by the denial-side sharing in _fsync_dir
+        — must never supersede a durable denial or mint
+        one, because it persisted some other directory's
+        state. An unknown identity on either side proves
+        nothing and matches nothing, failing closed
+        exactly like the ambiguity keying.
+        """
+        if sink is None or box is None:
+            return False
+        expected = sink.get("record_dir_identity")
+        if expected is None or expected[0] == "unknown":
+            return False
+        return box.get("fsync_dir_identity") == expected
+
+    def _stamp_record_dir_identity(self, outcome_box):
+        """Record the record directory's identity in shared state.
+
+        Fsync completion proofs are directory-scoped
+        (see _box_dir_matches): the outcome carries the
+        identity every proof box must match, sampled
+        from the state directory itself. Stamped once
+        per decision — a directory replaced mid-decision
+        leaves earlier boxes mismatched and unproven,
+        failing closed — and re-stamped only while the
+        recorded identity is still unknown, so a
+        transient stat failure does not pin the
+        decision to an unprovable identity.
+        """
+        if outcome_box is None:
+            return
+        existing = outcome_box.get("record_dir_identity")
+        if existing is not None and existing[0] != "unknown":
+            return
+        parent = self._state_path.parent
+        try:
+            stat = os.stat(parent)
+            identity = (stat.st_dev, stat.st_ino)
+        except BaseException:
+            identity = ("unknown",
+                        os.path.realpath(str(parent)))
+        outcome_box["record_dir_identity"] = identity
+        outcome_box["record_dir_path"] = os.path.realpath(
+            str(parent))
 
     @classmethod
     def _box_covered_denial(cls, box):
@@ -2172,8 +2245,10 @@ class NativeSupervisor:
         if sink.get("grant_mutation_uncertain"):
             return None
         grant_box = sink.get("grant_fsync_box") or {}
-        if sink.get("grant_fsync_completed") \
-                or grant_box.get("durable"):
+        if sink.get("grant_fsync_completed"):
+            return grant_box
+        if grant_box.get("durable") \
+                and cls._box_dir_matches(sink, grant_box):
             return grant_box
         boxes = list(sink.get("denial_fsync_boxes") or [])
         latest = sink.get("denial_fsync_box") or {}
@@ -2186,6 +2261,7 @@ class NativeSupervisor:
             for box in boxes:
                 if box is verified_box \
                         and box.get("durable") \
+                        and cls._box_dir_matches(sink, box) \
                         and not cls._box_covered_denial(box) \
                         and not box.get(
                             "denial_confirmed_visible"):
@@ -2196,6 +2272,7 @@ class NativeSupervisor:
                 sink):
             for box in boxes:
                 if box.get("durable") \
+                        and cls._box_dir_matches(sink, box) \
                         and not cls._box_covered_denial(box) \
                         and not box.get(
                             "denial_confirmed_visible") \
@@ -2242,7 +2319,8 @@ class NativeSupervisor:
                           for existing in boxes):
             boxes.append(latest)
         return any(
-            box.get("durable") and (
+            box.get("durable")
+            and cls._box_dir_matches(sink, box) and (
                 cls._box_landed(box)
                 or box.get("denial_confirmed_visible"))
             for box in boxes)
@@ -2273,6 +2351,13 @@ class NativeSupervisor:
         fsync until a new denial fsync completes).
         """
         if sink is None:
+            return
+        if box is not None \
+                and sink.get("record_dir_identity") is not None \
+                and not cls._box_dir_matches(sink, box):
+            # The supplied box's fsync synced some other
+            # directory: it persisted no grant trio here
+            # and supersedes no denial proof.
             return
         sink.update({
             "grant_fsync_completed": True,
@@ -3520,6 +3605,7 @@ class NativeSupervisor:
         # reset decision (the shared outcome box, updated at
         # the fsync itself) carries into this fallback: a
         # retry must never re-derive it from a fresh local.
+        self._stamp_record_dir_identity(outcome_box)
         denial_unknown = denial_unknown or bool(
             outcome_box and outcome_box.get("denial_unknown"))
         # A classification left pending by an interrupted
@@ -3685,17 +3771,30 @@ class NativeSupervisor:
             # destination proves nothing either way, so
             # the box record governs there, while a
             # proven non-landing above excuses its
-            # mutation even when its stat fails.
+            # mutation even when its stat fails. An
+            # unresolved mutation — interrupted, or
+            # recorded uncertain, with its destination
+            # unobservable — is NOT a landing: it proves
+            # neither presence nor absence, so it must
+            # never promote to ``landed`` here (a
+            # confirming fsync over it would otherwise
+            # record durable denial over a state that
+            # may grant on replay). Uncertainty instead
+            # keeps the classification open below:
+            # grant proofs stay revoked, the durable
+            # state is classified by re-read, and an
+            # unreadable classification stays pending
+            # for a retry whose stats can settle it.
             landed = bool(
                 marker_visible
                 or commit_identity is None
-                or marker_unresolved
-                or unlink_unresolved
                 or (marker_state == "landed"
                     and marker_identity is not None)
                 or (unlink_state == "landed"
                     and not isinstance(commit_identity, tuple)))
-            if not landed:
+            unresolved = bool(
+                marker_unresolved or unlink_unresolved)
+            if not landed and not unresolved:
                 cls._restore_grant_proofs(
                     outcome_box, grant_snapshot)
             if landed:
@@ -3710,6 +3809,24 @@ class NativeSupervisor:
                         "grant_avenues_complete_seq": 0,
                         "grant_verified_box": {},
                     })
+            elif unresolved and outcome_box is not None:
+                # The mutation may have landed: grant
+                # proofs describing the undisturbed trio
+                # cannot stand beside it, but no landing
+                # is recorded either — uncertainty is
+                # recorded as uncertainty, and the
+                # classification below decides by
+                # re-read or stays pending.
+                outcome_box.update({
+                    "grant_overwrite_verified": False,
+                    "grant_avenues": set(),
+                    "grant_overwrite_landed": False,
+                    "grant_fsync_completed": False,
+                    "grant_fsync_box": {},
+                    "grant_avenues_complete_seq": 0,
+                    "grant_verified_box": {},
+                    "denial_unknown": True,
+                })
             type(self)._durability_box_local.box = None
             side_local.side = previous_side
             # Denial accounting is attempt-wide: a denial
@@ -3772,7 +3889,16 @@ class NativeSupervisor:
                 if denial_box["durable"] and landed:
                     outcome_box["denial_durable"] = True
                 elif denial_box["durable"] \
-                        and denial_outstanding:
+                        and (denial_outstanding or unresolved):
+                    # The fsync persisted a state whose
+                    # denial content is unproven (an
+                    # earlier outstanding denial, or this
+                    # fallback's own unresolved mutation):
+                    # classification by re-read must
+                    # decide, and until it does the
+                    # classification stays pending —
+                    # never resolved as durable denial on
+                    # uncertainty alone.
                     outcome_box[
                         "denial_classification_pending"] = True
                 if denial_box.get("unknown"):
@@ -3791,7 +3917,7 @@ class NativeSupervisor:
                     # clears it again.
                     outcome_box["denial_durable"] = True
         denial_ambiguous = bool(denial_box.get("unknown")) \
-            or denial_unknown
+            or denial_unknown or unresolved
         # Verification, with bounded retries for transient
         # read failures. ``verified`` stays None when reads
         # fail or records are unreadable; ``grant_verified``
@@ -3834,7 +3960,7 @@ class NativeSupervisor:
                 "grant_verified_box": denial_box,
             })
         if denial_box["durable"] and (
-                landed or denial_outstanding
+                landed or unresolved or denial_outstanding
                 or classification_pending_entry
                 or (outcome_box is not None
                     and outcome_box.get("denial_durable"))):
@@ -3881,6 +4007,7 @@ class NativeSupervisor:
                     generation, attempt, target_state,
                     target_detail, outcome_box)
             if verified is None and not landed \
+                    and not unresolved \
                     and outcome_box is not None \
                     and not outcome_box.get(
                         "grant_mutation_uncertain") \
@@ -3909,16 +4036,34 @@ class NativeSupervisor:
                     generation, attempt, target_state,
                     target_detail, outcome_box)
             if outcome_box is not None:
-                outcome_box["denial_durable"] = True
-                outcome_box[
-                    "denial_classification_pending"] = False
+                if verified is None and unresolved \
+                        and not landed:
+                    # The fsync completed over a mutation
+                    # whose landing is unproven and the
+                    # re-read cannot classify the durable
+                    # state: recording resolved durable
+                    # denial would report denial over a
+                    # state that may grant on replay (the
+                    # marker write may never have landed
+                    # over the sealed trio). The
+                    # classification stays pending with
+                    # ambiguity recorded, claims deny, and
+                    # a retry whose stats and reads
+                    # recover settles it.
+                    outcome_box[
+                        "denial_classification_pending"] = True
+                    outcome_box["denial_unknown"] = True
+                else:
+                    outcome_box["denial_durable"] = True
+                    outcome_box[
+                        "denial_classification_pending"] = False
             self._state = "quarantined"
             self._detail = ("operator reset could not durably clear "
                             "quarantine evidence; world remains "
                             "quarantined")
             return False
         if verified is None:
-            if landed or denial_outstanding:
+            if landed or unresolved or denial_outstanding:
                 # A denial mutation landed — here, or
                 # earlier in this attempt during rollback
                 # without a verified grant overwrite since —
@@ -4586,6 +4731,7 @@ class NativeSupervisor:
         # reset decision (the shared outcome box, updated at
         # the fsync itself) carries into every round and
         # every retry; a fresh local must never lose it.
+        self._stamp_record_dir_identity(outcome_box)
         denial_unknown = denial_unknown or bool(
             outcome_box and outcome_box.get("denial_unknown"))
         for _round in range(3):
@@ -4890,6 +5036,7 @@ class NativeSupervisor:
         visible-but-undurable rollback whose durable replay
         grants.
         """
+        self._stamp_record_dir_identity(outcome_box)
         pending = None
         for _ in range(3):
             try:
@@ -4991,6 +5138,7 @@ class NativeSupervisor:
         sink_local = type(self)._ambiguity_sink_local
         previous_sink = getattr(sink_local, "box", None)
         sink_local.box = outcome_box
+        self._stamp_record_dir_identity(outcome_box)
         outcome_box.setdefault("denial_unknown_dirs", set())
         outcome_box.setdefault("denial_landed", False)
         outcome_box.setdefault("grant_overwrite_verified", False)
