@@ -90,32 +90,40 @@ let lastLiveTick=null, endedLastTick=null;
 // room generation as an implied intermediate room that recovered below
 // the reference and ran to that tick, so two stops at tick 4 after a
 // final tick of 10 imply two rooms ending at 4 and a later snapshot at
-// tick 3 starts a third room; a stop above the current reference is a
-// conflicting later report of the same room and ends the candidate's
-// room at its tick instead. The outcome (reference, live room or Ended)
-// is the same for every delivery order of the same evidence set. A
-// snapshot issued at or before the latch (seq<=episode.startSeq) is a
+// tick 3 starts a third room. A stop issued before a candidate whose
+// tick is above the current reference was requested for the ended room,
+// not the candidate's room: it is that room's corrected final tick, so
+// it raises the reference to its tick and never ends the candidate's
+// room, in either delivery order. The outcome (reference, live room or
+// Ended) is the same for every delivery order of the same evidence set.
+// A snapshot issued at or before the latch (seq<=episode.startSeq) is a
 // pre-end response and is never a candidate. Recovery applies on any
 // evidence receipt whose re-adjudication leaves a room live and the stop
 // confirmed — including a 503 body receipt that only enriches tick
-// evidence — not only on snapshot receipts. A stop is confirmed by a
-// 503 issued in the latched room's generation or the current room's
-// generation (a delayed 503 from an older room neither confirms nor
-// authorizes recovery for the current generation), or by a connection
-// failure contradicted by a snapshot body that completes after the
-// failure was received (body completion counts at completion time, not
-// header time; a timeout never confirms). A candidate at or beyond the
-// reference above tick 0 cannot distinguish a fresh room from the ended
-// one, so the latch holds and a reload is required. Final-tick raises
-// from delayed stop evidence apply only to the room generation the stop
-// was issued in: a stop issued before the current room's recovery never
-// raises the current room's reference. A transient connection-failure
-// latch of a running recovered room recovers as same-room continuation
-// when a same-generation snapshot at or after the last live tick
-// arrives; the reference is unchanged. A 503 is recorded as stop
-// evidence when its headers arrive, before its body is read; the body
-// only enriches the tick evidence afterward, and that enrichment
-// re-adjudicates the set and applies the outcome.
+// evidence — not only on snapshot receipts, and recovery redisplays the
+// held snapshot's map so the map and tick readout match the recovered
+// room in either delivery order. Confirmation is scoped per room: a
+// candidate recovers only when it was issued after the 503 confirmation
+// recorded for the room it replaces (the receipt sequence of that room's
+// confirming 503, carried through the chain), so an earlier room's
+// confirmation never authorizes recovery past a later room's stop, and
+// a delayed 503 from an older room neither confirms nor authorizes
+// recovery for the current room. Without a 503 confirmation for that
+// room, a connection failure contradicted by a snapshot body that
+// completes after the failure was received confirms instead (body
+// completion counts at completion time, not header time; a timeout
+// never confirms). A candidate at or beyond the reference above tick 0
+// cannot distinguish a fresh room from the ended one, so the latch
+// holds and a reload is required. Final-tick raises from delayed stop
+// evidence apply only to the room generation the stop was issued in: a
+// stop issued before the current room's recovery never raises the
+// current room's reference. A transient connection-failure latch of a
+// running recovered room recovers as same-room continuation when a
+// same-generation snapshot at or after the last live tick arrives; the
+// reference is unchanged. A 503 is recorded as stop evidence when its
+// headers arrive, before its body is read; the body only enriches the
+// tick evidence afterward, and that enrichment re-adjudicates the set
+// and applies the outcome.
 let requestSeq=0, latchSeq=-1, confirmSeq=-1, lastSnapshotSeq=-1;
 let stopConfirmed=false, lossSinceLatch=false;
 let recovery=null, episode=null, roomGeneration=0, latchedGeneration=0;
@@ -125,6 +133,8 @@ function latchEnded(reference,confirmation){
  session=null;trialGeneration++;
  endedLastTick=reference;
  episode={startSeq:latchSeq,baseRef:reference??lastLiveTick??0,candidates:[],stops:[],
+  baseGen:latchedGeneration,
+  baseConfirm503Seq:confirmation==='503'?requestSeq:Infinity,
   confirmed503:confirmation==='503',confirmed503AtStart:confirmation==='503',
   confirm503Seq:confirmation==='503'?requestSeq:Infinity,
   lossConfirmed:confirmation==='loss',lossBodyCounter:bodyCounter,lossContradictedSeq:undefined,
@@ -145,22 +155,28 @@ function latchFromChain(reference,message){
  }
  showText(status,'Ended · '+(terminationMessage||'Room stopped. Trial outcome unconfirmed.'));
 }
-function addCandidate(seq,tick){
+function addCandidate(seq,tick,frame){
  // Compress each non-decreasing run to its first and latest snapshots:
  // the first starts a room in adjudication, the latest continues it.
+ // The latest snapshot's frame is retained so recovery applied on a
+ // later evidence receipt (a 503 body) can redisplay its map.
  const list=episode.candidates, last=list[list.length-1];
  if(last&&tick>=last.tick){
   const prev=list[list.length-2];
-  if(prev&&prev.tick<=last.tick)list[list.length-1]={seq,tick};
-  else list.push({seq,tick});
- }else list.push({seq,tick});
+  if(prev&&prev.tick<=last.tick)list[list.length-1]={seq,tick,frame};
+  else list.push({seq,tick,frame});
+ }else list.push({seq,tick,frame});
 }
 function upsertStop(seq,tick,msg,extra={}){
  let stop=episode.stops.find(s=>s.seq===seq);
  if(!stop){stop={seq,tick:null,msg:''};episode.stops.push(stop);}
  if(tick!==null&&tick!==undefined)stop.tick=tick;
  if(msg)stop.msg=msg;
- Object.assign(stop,extra);
+ const {receiptSeq,...rest}=extra;
+ Object.assign(stop,rest);
+ // A 503 confirms at header receipt: the first receipt sequence is
+ // kept when the body later enriches the same stop.
+ if(receiptSeq!==undefined&&stop.receiptSeq===undefined)stop.receiptSeq=receiptSeq;
  return stop;
 }
 function adjudicate(ep){
@@ -173,14 +189,22 @@ function adjudicate(ep){
  // are consumed in request order first (advanceBefore): each stop at
  // or below the reference above the candidate's tick consumes one
  // implied room generation, so equal stops from successive rooms
- // cannot attach to a later room's snapshot. When a candidate is at
- // or beyond the reference, a stop issued before the candidate that
- // reports a tick below the base reference implies an intermediate
- // room that recovered below the reference and ran to that tick, so
- // the reference advances and the candidate is retried. A tickless
- // stop ends a room only when an earlier 503 already confirmed the
- // base stop; the first tickless 503 is that confirmation itself.
- let R=ep.baseRef, live=null, liveStartR=R, endMsg='';
+ // cannot attach to a later room's snapshot; a stop above the
+ // reference was requested for the ended room, so it raises the
+ // reference to its corrected final tick instead of ending the
+ // candidate's room. When a candidate is at or beyond the reference,
+ // a stop issued before the candidate that reports a tick below the
+ // base reference implies an intermediate room that recovered below
+ // the reference and ran to that tick, so the reference advances and
+ // the candidate is retried. A tickless stop ends a room only when an
+ // earlier 503 already confirmed the base stop; the first tickless
+ // 503 is that confirmation itself. RConfirmSeq tracks the 503
+ // confirmation receipt for the room the current reference belongs
+ // to: each room carries the receipt sequence of its predecessor's
+ // confirming 503, so a candidate issued before that receipt cannot
+ // recover past that room's stop.
+ let R=ep.baseRef, RConfirmSeq=ep.baseConfirm503Seq??Infinity;
+ let live=null, liveStartR=R, endMsg='';
  const stops=[...ep.stops].sort((a,b)=>(a.tick??Infinity)-(b.tick??Infinity)||a.seq-b.seq);
  const used=new Set();
  const ticklessEndsRooms=stop=>ep.confirmed503AtStart
@@ -188,7 +212,21 @@ function adjudicate(ep){
  const qualifies=(s,startTick,startR,startSeq)=>s.tick!==null
   ?s.tick>=startTick
   :s.seq>startSeq&&ticklessEndsRooms(s);
- const endRoom=(s,reference)=>{used.add(s.seq);R=reference;live=null;if(s.msg)endMsg=s.msg;};
+ // The 503 receipt confirming a room's stop: the ending stop's own
+ // receipt when it is a 503, else a 503 issued for that room (at or
+ // after its first snapshot) reporting the same final tick, else a
+ // tickless 503 issued for that room whose body has not arrived yet.
+ const confirmFor=(s,roomStartSeq)=>{
+  if(s.is503)return s.receiptSeq??Infinity;
+  if(s.tick!==null){
+   const match=stops.find(t=>t.is503&&t.seq>=roomStartSeq&&t.tick===s.tick)
+    ||stops.find(t=>t.is503&&t.seq>=roomStartSeq&&t.tick===null);
+   if(match)return match.receiptSeq??Infinity;
+  }
+  return Infinity;
+ };
+ const endRoom=(s,reference,roomStartSeq=-1)=>{used.add(s.seq);R=reference;
+  RConfirmSeq=confirmFor(s,roomStartSeq);live=null;if(s.msg)endMsg=s.msg;};
  const ticklessReference=(startSeq,startTick,stopSeq)=>{
   let reference=startTick;
   for(const c2 of [...ep.candidates].sort((a,b)=>a.seq-b.seq)){
@@ -204,23 +242,47 @@ function adjudicate(ep){
  // stops at tick 4 after a final tick of 10 are two rooms ending at 4,
  // so c at tick 3 starts a third room and recovers at once); a stop
  // below c's tick implies an earlier room as before; a stop above the
- // reference is a conflicting later report of the candidate's own room
- // and stays available to end it; a stop at c's tick is the equality
- // boundary and likewise stays available.
+ // reference was requested before c's room was ever snapshotted, so it
+ // belongs to the ended room: it raises the reference to that room's
+ // corrected final tick and never ends c's room; a stop at c's tick
+ // is the equality boundary and stays available to end c's room.
  const advanceBefore=c=>{
   for(const s of [...stops].sort((a,b)=>a.seq-b.seq)){
    if(used.has(s.seq)||s.seq>=c.seq)continue;
    if(live){
     if(qualifies(s,live.startTick,liveStartR,live.startSeq))
-     endRoom(s,s.tick??ticklessReference(live.startSeq,live.startTick,s.seq));
-    else if(s.tick!==null&&s.tick<c.tick)used.add(s.seq);
+     endRoom(s,s.tick??ticklessReference(live.startSeq,live.startTick,s.seq),live.startSeq);
+    else{
+     // A 503 that does not end the live room (the first tickless
+     // 503, or a stop below its start tick) confirms the predecessor
+     // room's stop for a candidate buffered before it arrived.
+     if(live.confirmSeq===Infinity&&s.is503)live.confirmSeq=s.receiptSeq??Infinity;
+     if(s.tick!==null&&s.tick<c.tick)used.add(s.seq);
+    }
     continue;
    }
-   if(s.tick===null)continue;
+   if(s.tick===null){
+    // A tickless 503 issued before the candidate cannot end the
+    // candidate's room; it confirms the predecessor room's stop, so
+    // its receipt gates recovery when nothing confirmed it earlier.
+    if(RConfirmSeq===Infinity&&s.is503)RConfirmSeq=s.receiptSeq??Infinity;
+    continue;
+   }
    if(s.tick>c.tick){
-    if(s.tick<=R){used.add(s.seq);R=s.tick;if(s.msg)endMsg=s.msg;}
+    if(s.tick<=R){used.add(s.seq);R=s.tick;RConfirmSeq=s.is503?(s.receiptSeq??Infinity):Infinity;if(s.msg)endMsg=s.msg;}
+    else if(s.tick>ep.baseRef){
+     // Above the base reference, a stop requested before c belongs
+     // to the ended room: raise the reference to its corrected
+     // final tick. At or below the base reference it is a
+     // conflicting report of an implied or candidate room and stays
+     // available to end c's room.
+     used.add(s.seq);R=s.tick;
+     if(RConfirmSeq===Infinity&&s.is503)RConfirmSeq=s.receiptSeq??Infinity;
+     if(s.msg)endMsg=s.msg;
+    }
    }else if(s.tick<c.tick){
-    used.add(s.seq);if(s.tick<ep.baseRef)R=s.tick;
+    used.add(s.seq);
+    if(s.tick<ep.baseRef){R=s.tick;RConfirmSeq=s.is503?(s.receiptSeq??Infinity):Infinity;}
    }
   }
  };
@@ -228,7 +290,7 @@ function adjudicate(ep){
   advanceBefore(c);
   if(live){
    if(c.tick>=live.latestTick){live.latestSeq=c.seq;live.latestTick=c.tick;continue;}
-   R=live.latestTick;live=null; // tick regression: a new room
+   R=live.latestTick;RConfirmSeq=live.confirmSeq;live=null; // tick regression: a new room
   }
   for(;;){
    if(c.tick===0||c.tick<R){
@@ -246,23 +308,29 @@ function adjudicate(ep){
       if(c2.seq>=end.seq||c2.tick<reference)break;
       reference=c2.tick;
      }
-     endRoom(end,reference);break;
+     endRoom(end,reference,c.seq);break;
     }
-    live={startSeq:c.seq,startTick:c.tick,latestSeq:c.seq,latestTick:c.tick};
+    live={startSeq:c.seq,startTick:c.tick,latestSeq:c.seq,latestTick:c.tick,confirmSeq:RConfirmSeq};
     liveStartR=R;
     break;
    }
    const implied=stops.find(s=>!used.has(s.seq)&&s.tick!==null
     &&s.tick<ep.baseRef&&s.seq<c.seq);
    if(!implied)break;
-   used.add(implied.seq);R=implied.tick;if(implied.msg)endMsg=implied.msg;
+   used.add(implied.seq);R=implied.tick;
+   RConfirmSeq=implied.is503?(implied.receiptSeq??Infinity):Infinity;
+   if(implied.msg)endMsg=implied.msg;
   }
  }
  for(const s of stops){
   if(used.has(s.seq))continue;
   if(live&&qualifies(s,live.startTick,liveStartR,live.startSeq))
-   endRoom(s,s.tick??live.latestTick);
-  else if(!live&&s.tick!==null&&s.tick<ep.baseRef){R=s.tick;if(s.msg)endMsg=s.msg;}
+   endRoom(s,s.tick??live.latestTick,live.startSeq);
+  else if(live){
+   if(live.confirmSeq===Infinity&&s.is503)live.confirmSeq=s.receiptSeq??Infinity;
+  }
+  else if(s.tick!==null&&s.tick<ep.baseRef){R=s.tick;
+   RConfirmSeq=s.is503?(s.receiptSeq??Infinity):Infinity;if(s.msg)endMsg=s.msg;}
   used.add(s.seq);
  }
  return {R,live,liveStartR,endMsg};
@@ -270,20 +338,24 @@ function adjudicate(ep){
 function applyChain(fromSnapshot,arrivingSeq=-1){
  if(!episode)return;
  const ep=episode, out=adjudicate(ep);
- // Recovery eligibility is ordered by confirmation receipt. A 503
- // confirms at header receipt: only a candidate issued after that
- // receipt can recover on it, so a snapshot buffered before the 503
+ // Recovery eligibility is ordered by confirmation receipt, scoped
+ // to the room being replaced. A 503 confirms at header receipt:
+ // only a candidate issued after the receipt that confirmed its
+ // predecessor room's stop (live.confirmSeq, carried through the
+ // chain) can recover on it, so a snapshot buffered before that 503
  // stays Ended and the next snapshot recovers, while a snapshot
  // issued after the headers is eligible the moment the body enriches
- // the tick evidence. A connection failure confirms only while no
- // snapshot body has completed after it was received; the candidate
- // snapshot's own body completion counts at completion time, so a
- // failure between its headers and its body cannot starve recovery,
- // and the snapshot whose body contradicts the loss (or a later one)
- // is eligible. A generation-scoped 503 confirmation is
- // unconditional and distinct from the loss gate.
- const confirmed=out.live&&(ep.confirmed503
-  ?out.live.latestSeq>ep.confirm503Seq
+ // the tick evidence. An earlier room's confirmation never carries
+ // over: when a recovered room stops again before settling, its own
+ // 503 receipt governs the next recovery. A connection failure
+ // confirms only while no snapshot body has completed after it was
+ // received; the candidate snapshot's own body completion counts at
+ // completion time, so a failure between its headers and its body
+ // cannot starve recovery, and the snapshot whose body contradicts
+ // the loss (or a later one) is eligible. A room-scoped 503
+ // confirmation is unconditional and distinct from the loss gate.
+ const confirmed=out.live&&(out.live.confirmSeq!==Infinity
+  ?out.live.latestSeq>out.live.confirmSeq
   :ep.lossConfirmed&&bodyCounter>ep.lossBodyCounter
    &&out.live.latestSeq>=ep.lossContradictedSeq);
  if(out.live&&confirmed){
@@ -302,6 +374,12 @@ function applyChain(fromSnapshot,arrivingSeq=-1){
    notice='';spectatorAt=0;trialGeneration++;
    clearInput();trialUI(null);invalidateCapture();syncButtons();
    showText(status,out.live.latestTick===0?'Waiting · Watching the room at tick 0.':'Live · Watching the room.');
+   // Recovery may apply on a non-snapshot receipt (a 503 body) after
+   // the snapshot itself was held while Ended, so redisplay the held
+   // snapshot's map: banner, buttons, map, and tick readout agree in
+   // either delivery order.
+   const held=ep.candidates.find(c=>c.seq===out.live.latestSeq);
+   if(held?.frame){draw(held.frame);observeTick(out.live.latestTick);}
   }else if(out.live.startSeq!==recovery?.seq){
    roomGeneration++;
    recovery={seq:out.live.startSeq,tick:out.live.startTick,latchSeq:ep.startSeq,
@@ -445,7 +523,9 @@ function noteLiveSnapshot(path,httpStatus,data,seq){
    lastLiveTick=data.tick;
    return;
   }
-  addCandidate(seq,data.tick);
+  const frame=data.road&&Array.isArray(data.actors)?data
+   :(data.road&&data.ego?{road:data.road,actors:[data.ego,...(data.nearby||[])]}:null);
+  addCandidate(seq,data.tick,frame);
   applyChain(true,seq);
   if(!roomEnded)lastLiveTick=data.tick;
   return;
@@ -461,16 +541,22 @@ function recordStopHeader(seq,gen){
  // parse afterward only enriches this stop's tick evidence.
  confirmSeq=requestSeq;
  if(episode){
-  // 503 confirmation is generation-scoped like final-tick raises: only
-  // stop evidence issued in the latched room's generation or the
-  // current room's generation confirms the stop or cancels same-room
-  // continuation; a delayed 503 from an older room does neither.
-  if(gen===latchedGeneration||gen===roomGeneration){
-   if(!episode.confirmed503){episode.confirmed503=true;episode.confirm503Seq=requestSeq;}
-   episode.continuationTick=null;
+  // 503 confirmation is scoped to the room it was requested for: a
+  // delayed 503 for the base room confirms the base stop at its
+  // header receipt, and a post-latch 503 carries its receipt
+  // sequence into the chain, where it confirms only its own room's
+  // stop. Only stop evidence issued in the latched room's generation
+  // or the current room's generation cancels same-room continuation;
+  // a delayed 503 from an older room does neither.
+  if(gen===latchedGeneration||gen===roomGeneration)episode.continuationTick=null;
+  if(seq<=episode.startSeq){
+   if(gen===episode.baseGen&&episode.baseConfirm503Seq===Infinity){
+    episode.baseConfirm503Seq=requestSeq;
+    episode.confirmed503=true;episode.confirm503Seq=requestSeq;
+   }
+   applyChain(false);return; // delayed stop for the ended room
   }
-  if(seq<=episode.startSeq){applyChain(false);return;} // delayed stop for the ended room
-  upsertStop(seq,null,'',{is503:true});
+  upsertStop(seq,null,'',{is503:true,gen,receiptSeq:requestSeq});
   applyChain(false);
   return;
  }
@@ -495,8 +581,9 @@ function recordRoomEnd(httpStatus,data,seq,gen){
  // only when it was issued in the latched room's generation — a delayed
  // stop from an older room never raises the current room's reference,
  // never ends a replacement, and never confirms the stop for the
- // current generation (503 confirmation is generation-scoped the same
- // way). Body enrichment of an already-recorded stop re-adjudicates
+ // current room (503 confirmation is scoped to the room it was
+ // requested for the same way, and each room's confirmation receipt
+ // is carried through the chain). Body enrichment of an already-recorded stop re-adjudicates
  // the set and applies the outcome, including recovery. After the recovered room settles, a stop
  // latches it when it was issued in the current generation after the
  // recovery snapshot was issued with tick evidence at/after the
@@ -521,9 +608,12 @@ function recordRoomEnd(httpStatus,data,seq,gen){
   :Number.isSafeInteger(data?.tick)&&data.tick>=0?data.tick:null;
  if(episode){
   confirmSeq=requestSeq;
-  if(httpStatus===503&&(gen===latchedGeneration||gen===roomGeneration)){
-   if(!episode.confirmed503){episode.confirmed503=true;episode.confirm503Seq=requestSeq;}
-   episode.continuationTick=null;}
+  if(httpStatus===503){
+   if(seq<=episode.startSeq&&gen===episode.baseGen&&episode.baseConfirm503Seq===Infinity){
+    episode.baseConfirm503Seq=requestSeq;
+    episode.confirmed503=true;episode.confirm503Seq=requestSeq;
+   }
+   if(gen===latchedGeneration||gen===roomGeneration)episode.continuationTick=null;}
   if(seq<=episode.startSeq){
    // Delayed evidence for the ended room: raise its final tick only
    // when the stop was issued in that room's generation. The reference
@@ -535,7 +625,7 @@ function recordRoomEnd(httpStatus,data,seq,gen){
    applyChain(false);
    return;
   }
-  upsertStop(seq,tickEvidence,candidate,httpStatus===503?{is503:true}:{});
+  upsertStop(seq,tickEvidence,candidate,httpStatus===503?{is503:true,gen,receiptSeq:requestSeq}:{gen,receiptSeq:requestSeq});
   if(candidate&&tickEvidence!==null&&tickEvidence>=episode.baseRef)
    terminationMessage=candidate;
   applyChain(false);
@@ -597,7 +687,7 @@ async function request(path,method='GET',body,token,invite){
     episode.lossConfirmed=true;episode.lossBodyCounter=bodyCounter;episode.lossContradictedSeq=undefined;
     lossSinceLatch=true;
     if(!roomEnded&&recovery&&seq>recovery.seq){
-     upsertStop(seq,lastLiveTick,'',{loss:true});
+     upsertStop(seq,lastLiveTick,'',{loss:true,gen,receiptSeq:requestSeq});
      episode.continuationTick=lastLiveTick;
     }
     applyChain(false);
