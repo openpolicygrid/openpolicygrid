@@ -22,6 +22,7 @@ already enforces it. Where the runtime does not yet enforce a rule
 refuses and the matching matrix records the gap honestly.
 """
 
+import array
 import copy
 import hashlib
 import io
@@ -30,6 +31,7 @@ import math
 import os
 import random
 import re
+import sys
 import sysconfig
 import types
 import unittest
@@ -70,9 +72,246 @@ FROZEN_COHORT_SEEDS = range(12)  # T03 freeze: seeds 0-11; never used here.
 FIXTURE_SEED = 777
 
 
+def _mro_of(cls):
+    return type.__dict__["__mro__"].__get__(cls)
+
+
+def _is_instance_of(value, cls):
+    """``isinstance`` without invoking user code: membership of
+    ``cls`` (or any of a tuple of classes) in the genuine MRO
+    of ``type(value)``. Plain ``isinstance`` can consult a
+    spoofed ``__class__`` attribute; the MRO tuple cannot be
+    overridden."""
+    mro = _mro_of(type(value))
+    if type(cls) is tuple:
+        return any(candidate in mro for candidate in cls)
+    return cls in mro
+
+
+def _plain_key(key):
+    """Snapshot a dict key to a plain scalar key.
+
+    A ``str``/``int``/``float`` subclass key can override
+    ``__hash__``/``__eq__`` and make set/dict comparisons lie;
+    the snapshot keeps only the exact stored content."""
+    key_type = type(key)
+    if key is None or key_type in (str, int, float, bool):
+        return key
+    if _is_instance_of(key, str):
+        return str.encode(key, "utf-8", "surrogatepass") \
+            .decode("utf-8", "surrogatepass")
+    if _is_instance_of(key, bool):
+        return bool(key)
+    if _is_instance_of(key, int):
+        return int.__add__(key, 0)
+    if _is_instance_of(key, float):
+        return float.__add__(key, 0.0)
+    if _is_instance_of(key, tuple):
+        return tuple(_plain_key(tuple.__getitem__(key, index))
+                     for index in range(tuple.__len__(key)))
+    return key
+
+
+def _plain_snapshot(value):
+    """Deep snapshot of a gate input to plain built-in structures.
+
+    Dicts, lists, and tuples are rebuilt through base-class
+    access (``dict.keys``/``dict.__getitem__``,
+    ``list.__getitem__``, ``tuple.__getitem__``), so a subclass
+    overriding ``items``/``get``/``__iter__``/``__getitem__``
+    cannot make validation read one value while hashing reads
+    another: every later read sees the stored values, in plain
+    containers whose methods cannot lie. Keys snapshot to
+    plain scalars for the same reason. The traversal is
+    iterative with a memo, so deeply nested or cyclic forged
+    structures snapshot without ``RecursionError`` (a cyclic
+    snapshot stays cyclic and fails downstream schema/digest
+    checks cleanly). Non-container values pass through; the
+    gate's exact-type checks judge them."""
+    if not (_is_instance_of(value, dict) or _is_instance_of(value, list)
+            or _is_instance_of(value, tuple)):
+        return value
+    memo = {}
+
+    def new_frame(item):
+        if _is_instance_of(item, dict):
+            keys = list(dict.keys(item))
+            container = {}
+            memo[id(item)] = container
+            return {"value": item, "kind": "dict", "keys": keys,
+                    "index": 0, "collected": [], "container": container}
+        if _is_instance_of(item, list):
+            container = []
+            memo[id(item)] = container
+            return {"value": item, "kind": "list",
+                    "keys": list(range(list.__len__(item))),
+                    "index": 0, "collected": [], "container": container}
+        container = []
+        memo[id(item)] = container
+        return {"value": item, "kind": "tuple",
+                "keys": list(range(tuple.__len__(item))),
+                "index": 0, "collected": [], "container": container}
+
+    def child_of(frame, key):
+        item = frame["value"]
+        if frame["kind"] == "dict":
+            return dict.__getitem__(item, key)
+        if frame["kind"] == "list":
+            return list.__getitem__(item, key)
+        return tuple.__getitem__(item, key)
+
+    def record(frame, key, child_snapshot):
+        if frame["kind"] == "dict":
+            frame["collected"].append((_plain_key(key), child_snapshot))
+        else:
+            frame["collected"].append(child_snapshot)
+
+    stack = [new_frame(value)]
+    result = None
+    while stack:
+        frame = stack[-1]
+        if frame["index"] < len(frame["keys"]):
+            key = frame["keys"][frame["index"]]
+            frame["index"] += 1
+            frame["pending"] = key
+            child = child_of(frame, key)
+            if not (_is_instance_of(child, dict)
+                    or _is_instance_of(child, list)
+                    or _is_instance_of(child, tuple)):
+                record(frame, key, child)
+            elif id(child) in memo:
+                record(frame, key, memo[id(child)])
+            else:
+                stack.append(new_frame(child))
+            continue
+        stack.pop()
+        if frame["kind"] == "dict":
+            for plain_key, child_snapshot in frame["collected"]:
+                frame["container"][plain_key] = child_snapshot
+            snapshot = frame["container"]
+        elif frame["kind"] == "list":
+            frame["container"].extend(frame["collected"])
+            snapshot = frame["container"]
+        else:
+            snapshot = tuple(frame["collected"])
+            memo[id(frame["value"])] = snapshot
+        if stack:
+            record(stack[-1], stack[-1]["pending"], snapshot)
+        else:
+            result = snapshot
+    return result
+
+
+def _canonical_json(value):
+    """Canonical JSON of a plain snapshot, encoded iteratively.
+
+    Byte-identical to ``json.dumps(value, sort_keys=True,
+    separators=(",", ":"), allow_nan=False)`` for JSON-able
+    inputs, but the explicit stack encodes arbitrarily deep
+    structures without ``RecursionError``. Raises ``TypeError``
+    for non-JSON values and ``ValueError`` for non-finite
+    floats or circular references, matching ``json``."""
+    snapshot = _plain_snapshot(value)
+    parts = []
+    seen = set()
+
+    def scalar_text(item):
+        if item is None:
+            return "null"
+        if item is True:
+            return "true"
+        if item is False:
+            return "false"
+        if _is_instance_of(item, str):
+            plain = item if type(item) is str else str.encode(
+                item, "utf-8", "surrogatepass").decode(
+                    "utf-8", "surrogatepass")
+            return json.dumps(plain)
+        if _is_instance_of(item, bool):
+            return "true" if item else "false"
+        if _is_instance_of(item, int):
+            return int.__repr__(item)
+        if _is_instance_of(item, float):
+            number = float.__add__(item, 0.0)
+            if not math.isfinite(number):
+                raise ValueError("Out of range float values are not "
+                                 "JSON compliant")
+            return float.__repr__(number)
+        raise TypeError(
+            f"Object of type {type(item).__name__} is not JSON "
+            "serializable")
+
+    def key_text(key):
+        if type(key) is str:
+            return json.dumps(key)
+        if key is None:
+            return '"null"'
+        if key is True:
+            return '"true"'
+        if key is False:
+            return '"false"'
+        if type(key) is int:
+            return json.dumps(str(key))
+        if type(key) is float:
+            if not math.isfinite(key):
+                raise ValueError("Out of range float values are not "
+                                 "JSON compliant")
+            return json.dumps(float.__repr__(key))
+        raise TypeError("keys must be str, int, float, bool or None, "
+                        f"not {type(key).__name__}")
+
+    if not isinstance(snapshot, (dict, list, tuple)):
+        return scalar_text(snapshot)
+    # Frame: [container, sorted keys or None, index]
+    stack = []
+
+    def open_container(item):
+        if id(item) in seen:
+            raise ValueError("Circular reference detected")
+        seen.add(id(item))
+        if isinstance(item, dict):
+            keys = sorted(item.keys())
+            parts.append("{")
+            return [item, keys, 0]
+        parts.append("[")
+        return [item, None, 0]
+
+    stack.append(open_container(snapshot))
+    while stack:
+        frame = stack[-1]
+        item, keys, index = frame
+        if keys is not None:
+            if index >= len(keys):
+                parts.append("}")
+                seen.discard(id(item))
+                stack.pop()
+                continue
+            if index:
+                parts.append(",")
+            key = keys[index]
+            frame[2] += 1
+            parts.append(key_text(key))
+            parts.append(":")
+            child = item[key]
+        else:
+            if index >= len(item):
+                parts.append("]")
+                seen.discard(id(item))
+                stack.pop()
+                continue
+            if index:
+                parts.append(",")
+            frame[2] += 1
+            child = item[index]
+        if isinstance(child, (dict, list, tuple)):
+            stack.append(open_container(child))
+        else:
+            parts.append(scalar_text(child))
+    return "".join(parts)
+
+
 def _digest(value):
-    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"),
-                         allow_nan=False).encode("utf-8")
+    encoded = _canonical_json(value).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -224,8 +463,11 @@ def _identity_digest(ident):
     # pass as a digest match. Digest fields are snapshotted to
     # plain str before digesting, so a subclass with lying
     # equality cannot enter the identity digest either.
-    if not isinstance(ident, dict):
+    if not _is_instance_of(ident, dict):
         return None
+    # Snapshot first: a dict subclass overriding get/items
+    # must not present digests it does not store.
+    ident = _plain_snapshot(ident)
     code_digest = _canonical_digest(ident.get("code_digest"))
     config_digest = _canonical_digest(ident.get("config_digest"))
     if code_digest is None or config_digest is None:
@@ -283,6 +525,11 @@ def _actions_digest(actions_by_tick):
     instead of raising on forged captures.
     """
     try:
+        # Snapshot first: validation and hashing must read the
+        # stored actions, never an overridden items()/get().
+        actions_by_tick = _plain_snapshot(actions_by_tick)
+        if not isinstance(actions_by_tick, dict):
+            return None
         canonical = []
         for tick, action in sorted(actions_by_tick.items()):
             if type(tick) is not int or not isinstance(action, dict):
@@ -318,213 +565,727 @@ def builtin_counterpart_identity(role, name):
     return identity(name, {"builtin": f"{role}:{name}"})
 
 
+_TYPE_DICT_GET = type.__dict__["__dict__"].__get__
+_TYPE_MRO_GET = type.__dict__["__mro__"].__get__
+_TYPE_BASES_GET = type.__dict__["__bases__"].__get__
+_TYPE_NAME_GET = type.__dict__["__name__"].__get__
+_TYPE_MODULE_GET = type.__dict__["__module__"].__get__
+_TYPE_QUALNAME_GET = type.__dict__["__qualname__"].__get__
+_MODULE_DICT_GET = types.ModuleType.__dict__["__dict__"].__get__
+
+
 def _qualname(value):
     cls = type(value)
-    return f"{cls.__module__}.{cls.__qualname__}"
+    module = _TYPE_MODULE_GET(cls)
+    qualname = _TYPE_QUALNAME_GET(cls)
+    if type(module) is str and type(qualname) is str:
+        return f"{module}.{qualname}"
+    return _TYPE_NAME_GET(cls)
+
+
+def _class_dict(cls):
+    return _TYPE_DICT_GET(cls)
+
+
+def _proxy_get(proxy, key, default=None):
+    try:
+        return proxy[key]
+    except KeyError:
+        return default
+
+
+def _dict_get(mapping, key, default=None):
+    try:
+        return dict.__getitem__(mapping, key)
+    except KeyError:
+        return default
+
+
+class _IdentityRefusal(Exception):
+    """Identity derivation cannot read raw state without
+    executing policy code; the identity is refused rather
+    than derived by running the policy's descriptors."""
+
+
+_STDLIB_DIRS = tuple(
+    os.path.realpath(path)
+    for path in sysconfig.get_paths().values()
+    if path and os.path.isdir(path))
+
+
+def _path_in_stdlib(filename):
+    if filename.startswith("<frozen"):
+        return True
+    if filename.startswith("<"):
+        return False
+    real = os.path.realpath(filename)
+    return any(os.path.commonpath((real, directory)) == directory
+               for directory in _STDLIB_DIRS)
+
+
+def _genuine_stdlib_module(module):
+    """True only for the interpreter's own loaded stdlib module:
+    the object registered in ``sys.modules`` under its stored
+    name, backed by a stdlib/frozen/builtin file. A module
+    object built by policy code (same name, different object)
+    is policy-local and binds in full."""
+    if not _is_instance_of(module, types.ModuleType):
+        return False
+    module_dict = _MODULE_DICT_GET(module)
+    name = _dict_get(module_dict, "__name__")
+    if type(name) is not str or sys.modules.get(name) is not module:
+        return False
+    if name in sys.builtin_module_names:
+        return True
+    filename = _dict_get(module_dict, "__file__")
+    return type(filename) is str and _path_in_stdlib(filename)
+
+
+def _is_stdlib_function(fn):
+    """True only for a genuine stdlib function: stdlib code
+    whose globals dict **is** its genuine stdlib module's
+    dict. A cloned function (``types.FunctionType`` over a
+    copied globals dict with a policy-local lookup table) and
+    a function compiled under a forged ``<frozen ...>``
+    filename are policy code: their globals bind in full, so
+    a separate injected table changes the digest. The
+    bind-by-type shortcut for interpreter registries applies
+    only inside genuine stdlib globals, where the tables are
+    the interpreter build's, not the policy's."""
+    filename = fn.__code__.co_filename
+    if not _path_in_stdlib(filename):
+        return False
+    module_name = fn.__module__
+    if type(module_name) is not str:
+        return False
+    module = sys.modules.get(module_name)
+    if module is None or not _genuine_stdlib_module(module):
+        return False
+    return fn.__globals__ is _MODULE_DICT_GET(module)
+
+
+def _genuine_stdlib_class(cls):
+    """True only for a class that is the genuine stdlib
+    module's own member under its qualified name. A project
+    class exec'd under a stdlib module name is policy code
+    and binds in full."""
+    module_name = _TYPE_MODULE_GET(cls)
+    if type(module_name) is not str:
+        return False
+    module = sys.modules.get(module_name)
+    if module is None or not _genuine_stdlib_module(module):
+        return False
+    qualname = _TYPE_QUALNAME_GET(cls)
+    if type(qualname) is not str or "<locals>" in qualname:
+        return False
+    parts = qualname.split(".")
+    obj = _dict_get(_MODULE_DICT_GET(module), parts[0])
+    for part in parts[1:]:
+        if obj is None or not _is_instance_of(obj, type):
+            return False
+        obj = _proxy_get(_class_dict(obj), part)
+    return obj is cls
+
+
+def _code_names(code):
+    """Global/attribute names referenced by a code object and
+    every nested code object in its constants (iterative)."""
+    names = set()
+    seen = set()
+    stack = [code]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        names.update(current.co_names)
+        for const in current.co_consts:
+            if type(const) is types.CodeType:
+                stack.append(const)
+    return names
 
 
 def _new_identity_state():
     # Per-computation traversal state: ``active`` holds the ids
-    # on the current recursion path (cycle detection), ``memo``
-    # the completed canonical form per object id. Traversal is
-    # fully recursive — there is no depth cap — so work and
-    # depth are bounded by the reachable object graph itself,
-    # never by an arbitrary cutoff that could hide an
-    # executable change below it. Ids never enter the output;
-    # iteration order is sorted everywhere, so the canonical
-    # form is reproducible across computations.
+    # on the current expansion path (cycle detection), ``memo``
+    # the completed canonical token per (object id, mode).
+    # Traversal is iterative (explicit stack), so depth is
+    # bounded by the reachable graph, never by the Python
+    # recursion limit or an arbitrary cutoff that could hide
+    # an executable change below it. Ids never enter the
+    # output; iteration order is sorted everywhere, so the
+    # canonical form is reproducible across computations.
     return {"active": set(), "memo": {}}
 
 
-def _canonical_value(value, _state=None):
-    """JSON-able canonical form of a code/closure/global value.
+def _float_token(number):
+    return number if math.isfinite(number) \
+        else {"nonfinite": float.__repr__(number)}
 
-    The reachable executable graph binds in full: functions by
-    recursive code+closure+globals digest, code objects by
-    bytecode/constants/names, containers element-wise, modules
-    by name plus the functions and classes defined in them,
-    classes by their method code, callable objects by their
-    ``__call__`` code and instance state, and other objects by
-    type, instance state (``__dict__``/``__slots__``), and an
-    address-normalized repr. Recursion terminates on cycles
-    (function and container cycles bind by a cycle marker at
-    the back-edge; the cycle target's content is captured at
-    its first expansion) and on shared subgraphs (memoized).
-    Scalar subclasses bind by exact content plus type name,
-    never by overridden equality or repr. Container iteration
-    goes through the base-class methods so a subclass cannot
-    hide elements behind an overridden ``__iter__``/``items``.
-    One trust boundary applies: values reached from stdlib
-    code bind under ``_canonical_stdlib_value`` (executables
-    and scalars exact; dict/object runtime state by type), so
-    interpreter registries and caches cannot destabilize the
-    digest. The result is always digestible with
-    allow_nan=False.
-    """
+
+def _scalar_token(value):
+    """Canonical token for exact scalars, or None."""
+    if value is None:
+        return {"none": True}
+    value_type = type(value)
+    if value_type is bool:
+        return {"bool": value}
+    if value_type is int:
+        return {"int": value} if abs(value) < 2 ** 63 \
+            else {"bigint": int.__repr__(value)}
+    if value_type is float:
+        return {"float": _float_token(value)}
+    if value_type is str:
+        return {"str": value}
+    if value_type is bytes:
+        return {"bytes": bytes.hex(value)}
+    if value_type is complex:
+        return {"complex": [_float_token(value.real),
+                            _float_token(value.imag)]}
+    return None
+
+
+_MODULE_METADATA = frozenset({
+    "__builtins__", "__cached__", "__doc__", "__file__",
+    "__loader__", "__name__", "__package__", "__path__",
+    "__spec__"})
+
+
+def _raw_instance_dict(value):
+    """The instance ``__dict__`` read without executing policy
+    code, as ``(dict_or_None, present)``.
+
+    The genuine ``getset_descriptor`` for ``__dict__`` is
+    called directly, bypassing any ``__getattribute__``
+    override. If a class in the MRO replaces ``__dict__``
+    with a user descriptor (for example a property), raw
+    state cannot be read without running that descriptor, so
+    derivation refuses instead of executing it."""
+    for klass in _mro_of(type(value)):
+        class_dict = _class_dict(klass)
+        if "__dict__" not in class_dict:
+            continue
+        entry = class_dict["__dict__"]
+        if type(entry) is not types.GetSetDescriptorType:
+            raise _IdentityRefusal(
+                "user __dict__ descriptor on "
+                f"{_qualname(value)}")
+        try:
+            instance_dict = entry.__get__(value)
+        except Exception as exc:
+            raise _IdentityRefusal(
+                f"unreadable __dict__ on {_qualname(value)}") from exc
+        if instance_dict is None:
+            return None, False
+        if type(instance_dict) is types.MappingProxyType:
+            return {key: instance_dict[key]
+                    for key in instance_dict}, True
+        if not _is_instance_of(instance_dict, dict):
+            raise _IdentityRefusal(
+                f"non-dict __dict__ on {_qualname(value)}")
+        return instance_dict, True
+    return None, False
+
+
+def _declared_slots(class_dict):
+    """Slot names declared by one class dict, read raw."""
+    if "__slots__" not in class_dict:
+        return ()
+    slots = class_dict["__slots__"]
+    if type(slots) is str:
+        return (slots,)
+    if _is_instance_of(slots, tuple):
+        names = [tuple.__getitem__(slots, index)
+                 for index in range(tuple.__len__(slots))]
+    elif _is_instance_of(slots, list):
+        names = [list.__getitem__(slots, index)
+                 for index in range(list.__len__(slots))]
+    elif _is_instance_of(slots, dict):
+        names = list(dict.keys(slots))
+    else:
+        raise _IdentityRefusal("unreadable __slots__ declaration")
+    if not all(type(name) is str for name in names):
+        raise _IdentityRefusal("non-string slot name")
+    return tuple(names)
+
+
+def _raw_slots(value):
+    """``(qualified_name, value_or_None, is_set)`` per slot,
+    read through the declaring class's genuine member
+    descriptor, never through attribute lookup (a subclass
+    property shadowing the slot name is not invoked)."""
+    found = []
+    for klass in _mro_of(type(value)):
+        class_dict = _class_dict(klass)
+        for name in _declared_slots(class_dict):
+            if name in ("__dict__", "__weakref__"):
+                continue
+            entry = _proxy_get(class_dict, name)
+            if entry is None and name.startswith("__") \
+                    and not name.endswith("__"):
+                # Private slot names are stored name-mangled.
+                mangled = (f"_{_TYPE_NAME_GET(klass).lstrip('_')}"
+                           f"__{name[2:]}")
+                entry = _proxy_get(class_dict, mangled)
+            if type(entry) is not types.MemberDescriptorType:
+                raise _IdentityRefusal(
+                    f"slot {name} on {_qualname(value)} has no "
+                    "member descriptor")
+            qualified = f"{_TYPE_QUALNAME_GET(klass)}.{name}"
+            try:
+                found.append((qualified, entry.__get__(value), True))
+            except AttributeError:
+                found.append((qualified, None, False))
+            except Exception as exc:
+                raise _IdentityRefusal(
+                    f"unreadable slot {name} on "
+                    f"{_qualname(value)}") from exc
+    return found
+
+
+def _raw_descriptors(value, slot_names):
+    """``(name, value_or_None, error_qualname_or_None)`` for
+    C-level getset/member descriptors on the type (for
+    example ``re.Pattern.pattern`` or a property's
+    ``fget``), read by calling the genuine descriptor
+    directly. Python-level descriptors (properties defined
+    on the policy's own classes) are never invoked here:
+    they bind through the type form, by their getter code."""
+    found = []
+    seen = set()
+    for klass in _mro_of(type(value)):
+        for name, entry in _class_dict(klass).items():
+            if type(name) is not str or name in seen:
+                continue
+            seen.add(name)
+            if name in ("__dict__", "__weakref__", "__class__") \
+                    or name in slot_names:
+                continue
+            if type(entry) not in (types.GetSetDescriptorType,
+                                   types.MemberDescriptorType):
+                continue
+            try:
+                found.append((name, entry.__get__(value), None))
+            except Exception as exc:
+                found.append((name, None, _qualname(exc)))
+    return found
+
+
+def _safe_c_repr(value):
+    """Address-normalized repr, only when ``__repr__`` is a
+    C-level descriptor (interpreter types whose state has no
+    other readable form). A Python ``__repr__`` is policy
+    code: it binds through the type form and is never
+    called during derivation."""
+    for klass in _mro_of(type(value)):
+        class_dict = _class_dict(klass)
+        if "__repr__" not in class_dict:
+            continue
+        entry = class_dict["__repr__"]
+        if type(entry) not in (types.WrapperDescriptorType,
+                               types.MethodDescriptorType):
+            return None
+        try:
+            raw = repr(value)
+        except Exception:
+            return "<repr_error>"
+        if type(raw) is not str:
+            return "<repr_error>"
+        return re.sub(r"0x[0-9a-fA-F]+", "0xADDR", raw)
+    return None
+
+
+def _object_children(value, mode):
+    """Children + meta for a general object, or an immediate
+    token. Raises ``_IdentityRefusal`` when raw state cannot
+    be read without executing policy code."""
+    cls = type(value)
+    if mode == "stdlib" and _genuine_stdlib_class(cls):
+        return ("token", {"runtime_state": _qualname(value)})
+    children = [("value", cls, "normal")]
+    meta = {"has_dict": False, "slot_keys": [], "descriptor_keys": [],
+            "repr": None}
+    instance_dict, has_dict = _raw_instance_dict(value)
+    if has_dict:
+        meta["has_dict"] = True
+        children.append(("value", instance_dict, "normal"))
+    slots = _raw_slots(value)
+    slot_names = {qualified.rsplit(".", 1)[-1]
+                  for qualified, _, _ in slots}
+    for qualified, slot_value, is_set in slots:
+        meta["slot_keys"].append(qualified)
+        children.append(("value", slot_value, "normal") if is_set
+                        else ("token", {"unset": True}))
+    descriptors = _raw_descriptors(value, slot_names)
+    for name, descriptor_value, error in descriptors:
+        meta["descriptor_keys"].append(name)
+        children.append(
+            ("token", {"descriptor_error": error}) if error
+            else ("value", descriptor_value, "normal"))
+    if not has_dict and not slots and not descriptors:
+        meta["repr"] = _safe_c_repr(value)
+    return ("frame", children, meta)
+
+
+def _make_frame(value, mode):
+    """Classify one graph node: ``("token", token)`` for an
+    immediate canonical token, or ``("frame", children,
+    meta)`` to expand iteratively. Child specs are
+    ``("value", child, mode)`` or ``("token", token)``."""
+    if type(value) is types.CodeType:
+        children = [("value", const, mode) for const in value.co_consts]
+        meta = {"bytecode": value.co_code.hex(),
+                "names": list(value.co_names),
+                "varnames": list(value.co_varnames),
+                "freevars": list(value.co_freevars),
+                "cellvars": list(value.co_cellvars),
+                "argcount": value.co_argcount,
+                "posonlyargcount": value.co_posonlyargcount,
+                "kwonlyargcount": value.co_kwonlyargcount,
+                "flags": value.co_flags}
+        return ("frame", children, meta)
+    if type(value) is types.FunctionType:
+        genuine = _is_stdlib_function(value)
+        child_mode = "stdlib" if genuine else "normal"
+        code = value.__code__
+        children = [("value", code, child_mode)]
+        closure_vars = []
+        cells = value.__closure__ or ()
+        for var, cell in zip(code.co_freevars, cells):
+            closure_vars.append(var)
+            try:
+                contents = cell.cell_contents
+            except ValueError:
+                children.append(("token", {"empty_cell": True}))
+            else:
+                children.append(("value", contents, child_mode))
+        children.append(("value", value.__defaults__, child_mode))
+        children.append(("value", value.__kwdefaults__, child_mode))
+        global_names = []
+        globals_dict = value.__globals__
+        for name in sorted(_code_names(code)):
+            try:
+                global_value = dict.__getitem__(globals_dict, name)
+            except KeyError:
+                continue
+            global_names.append(name)
+            children.append(("value", global_value, child_mode))
+        meta = {"closure_vars": closure_vars,
+                "global_names": global_names}
+        return ("frame", children, meta)
+    if type(value) is types.MethodType:
+        return ("frame",
+                [("value", value.__func__, mode),
+                 ("value", value.__self__, mode)], {})
+    if type(value) is types.BuiltinFunctionType:
+        name = f"{value.__module__}.{value.__qualname__}"
+        self_obj = value.__self__
+        if _is_instance_of(self_obj, types.ModuleType):
+            return ("token", {"builtin": name})
+        if _is_instance_of(self_obj, type):
+            return ("token", {"builtin": name,
+                              "self_type": _qualname(self_obj)})
+        return ("frame", [("value", self_obj, mode)],
+                {"builtin_name": name})
+    if type(value) is types.MethodWrapperType:
+        return ("frame", [("value", value.__self__, mode)],
+                {"wrapper_name": value.__name__})
+    if type(value) in (types.MethodDescriptorType,
+                       types.WrapperDescriptorType,
+                       types.ClassMethodDescriptorType):
+        return ("token", {"builtin_descriptor":
+                          f"{_qualname(value.__objclass__)}."
+                          f"{value.__name__}"})
+    if type(value) is memoryview:
+        return ("token", {"memoryview": {
+            "format": value.format,
+            "bytes": value.tobytes().hex()}})
+    if _is_instance_of(value, types.ModuleType):
+        module_dict = _MODULE_DICT_GET(value)
+        member_mode = "stdlib" if _genuine_stdlib_module(value) \
+            else "normal"
+        member_keys = sorted(
+            key for key in dict.keys(module_dict)
+            if type(key) is str and key not in _MODULE_METADATA)
+        children = [("value", _dict_get(module_dict, "__name__"),
+                     "normal")]
+        children += [("value", dict.__getitem__(module_dict, key),
+                      member_mode) for key in member_keys]
+        return ("frame", children, {"member_keys": member_keys})
+    if _is_instance_of(value, type):
+        class_dict = _class_dict(value)
+        member_mode = "stdlib" if _genuine_stdlib_class(value) \
+            else "normal"
+        member_keys = sorted(
+            key for key in class_dict
+            if type(key) is str
+            and key not in ("__dict__", "__weakref__"))
+        bases = _TYPE_BASES_GET(value)
+        children = [("value", base, "normal") for base in bases]
+        children.append(("value", type(value), "normal"))
+        children += [("value", class_dict[key], member_mode)
+                     for key in member_keys]
+        meta = {"module": _TYPE_MODULE_GET(value),
+                "qualname": _TYPE_QUALNAME_GET(value),
+                "n_bases": len(bases), "member_keys": member_keys}
+        return ("frame", children, meta)
+    if _is_instance_of(value, dict):
+        if mode == "stdlib" and type(value) is dict:
+            return ("token", {"runtime_state": "builtins.dict"})
+        child_mode = "normal" if mode == "stdlib" else mode
+        keys = list(dict.keys(value))
+        children = []
+        type_child = type(value) is not dict
+        if type_child:
+            children.append(("value", type(value), "normal"))
+        for key in keys:
+            children.append(("value", key, child_mode))
+            children.append(("value", dict.__getitem__(value, key),
+                             child_mode))
+        return ("frame", children,
+                {"type_child": type_child, "n_pairs": len(keys)})
+    if _is_instance_of(value, (list, tuple)):
+        is_list = _is_instance_of(value, list)
+        exact = list if is_list else tuple
+        getitem = list.__getitem__ if is_list else tuple.__getitem__
+        length = list.__len__(value) if is_list \
+            else tuple.__len__(value)
+        children = []
+        type_child = type(value) is not exact
+        if type_child:
+            children.append(("value", type(value), "normal"))
+        children += [("value", getitem(value, index), mode)
+                     for index in range(length)]
+        return ("frame", children, {"type_child": type_child,
+                                    "is_list": is_list})
+    if _is_instance_of(value, (set, frozenset)):
+        is_set = _is_instance_of(value, set)
+        iterator = set.__iter__(value) if is_set \
+            else frozenset.__iter__(value)
+        children = []
+        type_child = type(value) is not (set if is_set else frozenset)
+        if type_child:
+            children.append(("value", type(value), "normal"))
+        children += [("value", item, mode) for item in iterator]
+        return ("frame", children, {"type_child": type_child,
+                                    "is_set": is_set})
+    if _is_instance_of(value, array.array):
+        payload = {"typecode": value.typecode,
+                   "bytes": array.array.tobytes(value).hex()}
+        if type(value) is array.array:
+            return ("token", {"array": payload})
+        return ("frame", [("value", type(value), "normal")],
+                {"subclass_kind": "array_subclass", "payload": payload})
+    if _is_instance_of(value, bytearray):
+        payload = bytes(value).hex()
+        if type(value) is bytearray:
+            return ("token", {"bytearray": payload})
+        return ("frame", [("value", type(value), "normal")],
+                {"subclass_kind": "bytearray_subclass",
+                 "payload": payload})
+    if _is_instance_of(value, (int, float, str, bytes, complex)):
+        if _is_instance_of(value, bool):
+            kind, payload = "bool_subclass", bool(value)
+        elif _is_instance_of(value, int):
+            exact = int.__add__(value, 0)
+            kind = "int_subclass"
+            payload = exact if abs(exact) < 2 ** 63 \
+                else {"bigint": int.__repr__(exact)}
+        elif _is_instance_of(value, float):
+            kind = "float_subclass"
+            payload = _float_token(float.__add__(value, 0.0))
+        elif _is_instance_of(value, str):
+            kind = "str_subclass"
+            payload = str.encode(value, "utf-8", "surrogatepass") \
+                .decode("utf-8", "surrogatepass")
+        elif _is_instance_of(value, bytes):
+            kind, payload = "bytes_subclass", bytes(value).hex()
+        else:
+            real_get = complex.__dict__["real"].__get__
+            imag_get = complex.__dict__["imag"].__get__
+            kind = "complex_subclass"
+            payload = [_float_token(real_get(value)),
+                       _float_token(imag_get(value))]
+        return ("frame", [("value", type(value), "normal")],
+                {"subclass_kind": kind, "payload": payload})
+    return _object_children(value, mode)
+
+
+def _combine_frame(value, meta, results):
+    """Canonical token for one expanded frame. Children enter
+    by digest, so tokens stay shallow at every graph depth."""
+    digests = [_digest(result) for result in results]
+    if type(value) is types.CodeType:
+        return {"code": _digest({**meta, "consts": digests})}
+    if type(value) is types.FunctionType:
+        closure_vars = meta["closure_vars"]
+        global_names = meta["global_names"]
+        closure = {var: digests[1 + index]
+                   for index, var in enumerate(closure_vars)}
+        globals_digest = {
+            name: digests[3 + len(closure_vars) + index]
+            for index, name in enumerate(global_names)}
+        return {"function": _digest({
+            "code": digests[0], "closure": closure,
+            "defaults": digests[1 + len(closure_vars)],
+            "kwdefaults": digests[2 + len(closure_vars)],
+            "globals": globals_digest})}
+    if type(value) is types.MethodType:
+        return {"method": {"func": digests[0], "self": digests[1]}}
+    if type(value) is types.BuiltinFunctionType:
+        return {"builtin": meta["builtin_name"], "self": digests[0]}
+    if type(value) is types.MethodWrapperType:
+        return {"method_wrapper": {"name": meta["wrapper_name"],
+                                   "self": digests[0]}}
+    if _is_instance_of(value, types.ModuleType):
+        return {"module": {
+            "name": digests[0],
+            "members": {key: digests[1 + index] for index, key
+                        in enumerate(meta["member_keys"])}}}
+    if _is_instance_of(value, type):
+        n_bases = meta["n_bases"]
+        return {"type": {
+            "module": meta["module"] if type(meta["module"]) is str
+            else {"non_str": _qualname(meta["module"])},
+            "qualname": meta["qualname"]
+            if type(meta["qualname"]) is str
+            else {"non_str": _qualname(meta["qualname"])},
+            "bases": digests[:n_bases],
+            "metaclass": digests[n_bases],
+            "members": {key: digests[n_bases + 1 + index]
+                        for index, key
+                        in enumerate(meta["member_keys"])}}}
+    if _is_instance_of(value, dict):
+        offset = 1 if meta["type_child"] else 0
+        pairs = [[digests[offset + 2 * index],
+                  digests[offset + 2 * index + 1]]
+                 for index in range(meta["n_pairs"])]
+        pairs.sort()
+        body = {"pairs": pairs}
+        if meta["type_child"]:
+            body["type"] = digests[0]
+        return {"dict": body}
+    if _is_instance_of(value, (list, tuple)):
+        offset = 1 if meta["type_child"] else 0
+        body = {"items": digests[offset:]}
+        if meta["type_child"]:
+            body["type"] = digests[0]
+        return {"list" if meta["is_list"] else "tuple": body}
+    if _is_instance_of(value, (set, frozenset)):
+        offset = 1 if meta["type_child"] else 0
+        body = {"items": sorted(digests[offset:])}
+        if meta["type_child"]:
+            body["type"] = digests[0]
+        return {"set" if meta["is_set"] else "frozenset": body}
+    if "subclass_kind" in meta:
+        return {meta["subclass_kind"]: {"type": digests[0],
+                                        "value": meta["payload"]}}
+    index = 1
+    dict_digest = None
+    if meta["has_dict"]:
+        dict_digest = digests[index]
+        index += 1
+    slots = {}
+    for key in meta["slot_keys"]:
+        slots[key] = digests[index]
+        index += 1
+    descriptors = {}
+    for key in meta["descriptor_keys"]:
+        descriptors[key] = digests[index]
+        index += 1
+    return {"object": {"type": digests[0], "dict": dict_digest,
+                       "slots": slots, "descriptors": descriptors,
+                       "repr": meta["repr"]}}
+
+
+def _canonical_value(value, _state=None, _mode="normal"):
+    """Canonical token of a code/closure/global value.
+
+    The reachable executable graph binds in full, iteratively
+    (explicit stack; no recursion limit, no depth cap):
+    functions by code+closure+globals digest, code objects
+    by bytecode/constants/names, containers element-wise via
+    base-class access, modules by **all** member values
+    (a self-referential module binds its members at the
+    first expansion; the back-edge is a cycle marker),
+    classes by every member (methods, property getters by
+    their ``fget``/``fset``/``fdel`` code, descriptors, and
+    plain class attributes), callable and general objects
+    by their type form plus raw instance state
+    (``__dict__``/``__slots__``/C descriptors read through
+    genuine descriptors only — derivation never invokes a
+    user property, ``__getattribute__``, or ``__repr__``;
+    state that cannot be read without executing policy
+    code raises ``_IdentityRefusal``). Children enter
+    tokens by digest, so token depth is constant at any
+    graph depth. Scalar and container subclasses bind their
+    type form plus exact stored content. One trust boundary
+    applies: values reached from **genuine** stdlib code
+    (globals that are the interpreter module's own dict)
+    bind dict/object runtime state by type, so interpreter
+    registries and caches cannot destabilize the digest;
+    cloned stdlib functions with policy-local globals bind
+    their tables in full. Cycles terminate on every path,
+    including stdlib sequences."""
     if _state is None:
         _state = _new_identity_state()
-    if value is None or type(value) is bool:
-        return value
-    if type(value) is int:
-        return value if abs(value) < 2 ** 63 else {"bigint": str(value)}
-    if type(value) is float:
-        return value if math.isfinite(value) else {"nonfinite": repr(value)}
-    if type(value) is str:
-        return value
-    if type(value) is bytes:
-        return {"bytes": value.hex()}
-    if isinstance(value, int):
-        exact = int(value)
-        return {"int_subclass": _qualname(value),
-                "value": exact if abs(exact) < 2 ** 63
-                else {"bigint": str(exact)}}
-    if isinstance(value, float):
-        exact = float(value)
-        return {"float_subclass": _qualname(value),
-                "value": exact if math.isfinite(exact)
-                else {"nonfinite": repr(exact)}}
-    if isinstance(value, str):
-        return {"str_subclass": _qualname(value),
-                "value": str.encode(value, "utf-8", "surrogatepass")
-                .decode("utf-8", "surrogatepass")}
-    if isinstance(value, bytes):
-        return {"bytes_subclass": _qualname(value),
-                "value": bytes(value).hex()}
-    oid = id(value)
-    if oid in _state["memo"]:
-        return _state["memo"][oid]
-    if oid in _state["active"]:
-        return {"cycle": _qualname(value)}
-    _state["active"].add(oid)
-    try:
-        result = _canonical_graph_value(value, _state)
-    finally:
-        _state["active"].discard(oid)
-    _state["memo"][oid] = result
-    return result
-
-
-def _canonical_graph_value(value, _state):
-    if isinstance(value, list):
-        return [_canonical_value(list.__getitem__(value, index), _state)
-                for index in range(list.__len__(value))]
-    if isinstance(value, tuple):
-        return {"tuple": [
-            _canonical_value(tuple.__getitem__(value, index), _state)
-            for index in range(tuple.__len__(value))]}
-    if isinstance(value, dict):
-        pairs = [[_canonical_value(key, _state),
-                  _canonical_value(item, _state)]
-                 for key, item in dict.items(value)]
-        pairs.sort(key=lambda pair: _digest(pair[0]))
-        return {"dict": pairs}
-    if isinstance(value, (set, frozenset)):
-        iterator = set.__iter__(value) if isinstance(value, set) \
-            else frozenset.__iter__(value)
-        items = [_canonical_value(item, _state) for item in iterator]
-        items.sort(key=_digest)
-        return {"set" if isinstance(value, set) else "frozenset": items}
-    if isinstance(value, types.CodeType):
-        return {"code": _code_digest_body(value, _state)}
-    if isinstance(value, types.FunctionType):
-        return {"function": _function_digest_body(value, _state)}
-    if isinstance(value, types.MethodType):
-        return {"method": {
-            "func": _canonical_value(value.__func__, _state),
-            "self": _canonical_value(value.__self__, _state)}}
-    if isinstance(value, types.BuiltinFunctionType):
-        # C-level callables have no digestible code object;
-        # they bind by qualified name (part of the interpreter
-        # build; see the matching matrix residual).
-        return {"builtin": f"{value.__module__}.{value.__qualname__}"}
-    if isinstance(value, types.ModuleType):
-        name = value.__name__
-        members = {}
-        for member_name, member in dict.items(vars(value)):
-            if type(member_name) is not str:
+    memo = _state["memo"]
+    active = _state["active"]
+    scalar = _scalar_token(value)
+    if scalar is not None:
+        return scalar
+    key = (id(value), _mode)
+    if key in memo:
+        return memo[key]
+    made = _make_frame(value, _mode)
+    if made[0] == "token":
+        memo[key] = made[1]
+        return made[1]
+    stack = [{"value": value, "mode": _mode, "children": made[1],
+              "meta": made[2], "results": [], "index": 0}]
+    active.add(id(value))
+    while stack:
+        frame = stack[-1]
+        if frame["index"] < len(frame["children"]):
+            spec = frame["children"][frame["index"]]
+            frame["index"] += 1
+            if spec[0] == "token":
+                frame["results"].append(spec[1])
                 continue
-            if isinstance(member, (types.FunctionType, type)) \
-                    and _str_equal(getattr(member, "__module__", None),
-                                   name):
-                members[member_name] = _canonical_value(member, _state)
-        return {"module": name if type(name) is str
-                else _canonical_value(name, _state),
-                "members": members}
-    if isinstance(value, type):
-        methods = {}
-        class_dict = vars(value)
-        for member_name in sorted(class_dict):
-            member = class_dict[member_name]
-            if isinstance(member, types.FunctionType):
-                methods[member_name] = _canonical_value(member, _state)
-            elif isinstance(member, (staticmethod, classmethod)):
-                methods[member_name] = _canonical_value(member.__func__,
-                                                         _state)
-        return {"type": f"{value.__module__}.{value.__qualname__}",
-                "bases": [f"{base.__module__}.{base.__qualname__}"
-                          for base in value.__bases__],
-                "methods": methods}
-    return _canonical_object(value, _state)
-
-
-def _canonical_object(value, _state):
-    """Canonical form of a general object: type, instance
-    state, ``__call__`` code when callable, and a full
-    address-normalized repr (never truncated)."""
-    state = {}
-    try:
-        obj_dict = object.__getattribute__(value, "__dict__")
-    except Exception:
-        obj_dict = None
-    if isinstance(obj_dict, dict):
-        state["dict"] = _canonical_value(obj_dict, _state)
-    slot_values = {}
-    for klass in type(value).__mro__:
-        slots = klass.__dict__.get("__slots__")
-        if isinstance(slots, str):
-            slots = (slots,)
-        if isinstance(slots, (list, tuple)):
-            for slot in slots:
-                if type(slot) is str and slot not in (
-                        "__dict__", "__weakref__"):
-                    try:
-                        slot_values[slot] = _canonical_value(
-                            object.__getattribute__(value, slot), _state)
-                    except Exception:
-                        slot_values[slot] = {"unset": True}
-    if slot_values:
-        state["slots"] = slot_values
-    call = None
-    for klass in type(value).__mro__:
-        if "__call__" in klass.__dict__:
-            call_member = klass.__dict__["__call__"]
-            if isinstance(call_member, types.FunctionType):
-                call = _canonical_value(call_member, _state)
-            break
-    try:
-        raw_repr = repr(value)
-    except Exception:
-        raw_repr = "<repr_error>"
-    if type(raw_repr) is not str:
-        raw_repr = "<repr_error>"
-    return {"object": _qualname(value), "state": state, "call": call,
-            "repr": re.sub(r"0x[0-9a-fA-F]+", "0xADDR", raw_repr)}
-
-
-def _code_digest_body(code, _state):
-    return _digest({
-        "bytecode": code.co_code.hex(),
-        "consts": [_canonical_value(const, _state)
-                   for const in code.co_consts],
-        "names": list(code.co_names),
-        "varnames": list(code.co_varnames),
-        "freevars": list(code.co_freevars),
-        "cellvars": list(code.co_cellvars),
-        "argcount": code.co_argcount,
-        "posonlyargcount": code.co_posonlyargcount,
-        "kwonlyargcount": code.co_kwonlyargcount,
-        "flags": code.co_flags,
-    })
+            _, child, child_mode = spec
+            child_scalar = _scalar_token(child)
+            if child_scalar is not None:
+                frame["results"].append(child_scalar)
+                continue
+            child_key = (id(child), child_mode)
+            if child_key in memo:
+                frame["results"].append(memo[child_key])
+                continue
+            if id(child) in active:
+                frame["results"].append(
+                    {"cycle": _qualname(child)})
+                continue
+            made_child = _make_frame(child, child_mode)
+            if made_child[0] == "token":
+                memo[child_key] = made_child[1]
+                frame["results"].append(made_child[1])
+                continue
+            active.add(id(child))
+            stack.append({"value": child, "mode": child_mode,
+                          "children": made_child[1],
+                          "meta": made_child[2], "results": [],
+                          "index": 0})
+            continue
+        token = _combine_frame(frame["value"], frame["meta"],
+                               frame["results"])
+        memo[(id(frame["value"]), frame["mode"])] = token
+        active.discard(id(frame["value"]))
+        stack.pop()
+        if stack:
+            stack[-1]["results"].append(token)
+        else:
+            return token
+    raise AssertionError("unreachable")
 
 
 def _code_digest(code, _state=None):
@@ -538,114 +1299,6 @@ def _code_digest(code, _state=None):
     return _canonical_value(code, _state)["code"]
 
 
-def _code_names(code, _seen=None):
-    """Global/attribute names referenced by a code object and
-    every nested code object in its constants, recursively."""
-    if _seen is None:
-        _seen = set()
-    if id(code) in _seen:
-        return set()
-    _seen.add(id(code))
-    names = set(code.co_names)
-    for const in code.co_consts:
-        if isinstance(const, types.CodeType):
-            names |= _code_names(const, _seen)
-    return names
-
-
-_STDLIB_DIRS = tuple(
-    os.path.realpath(path)
-    for path in sysconfig.get_paths().values()
-    if path and os.path.isdir(path))
-
-
-def _is_stdlib_function(fn):
-    """True when the function's code lives in the interpreter's
-    standard library / site-packages (or a frozen module).
-
-    Functions defined in the repository, in test code, or
-    interactively (``<stdin>``) are project code and bind in
-    full. The distinction is a trust boundary, not a depth
-    cap: stdlib code is part of the interpreter build, and
-    its process-global registries and caches (for example
-    ``copyreg.dispatch_table`` or the ``re`` pattern cache)
-    mutate as unrelated code runs — binding their contents
-    would make a policy's identity depend on process history
-    instead of on the policy."""
-    filename = fn.__code__.co_filename
-    if filename.startswith("<frozen"):
-        return True
-    if filename.startswith("<"):
-        return False
-    real = os.path.realpath(filename)
-    return any(os.path.commonpath((real, directory)) == directory
-               for directory in _STDLIB_DIRS)
-
-
-def _canonical_stdlib_value(value, _state):
-    """Canonical form of a value reached from stdlib code.
-
-    Executable values (functions, classes, modules, code,
-    bound methods) and scalars bind exactly as elsewhere, and
-    sequences/sets bind element-wise under the same rule (so
-    stdlib defaults and constant tables still bind by value).
-    Dicts and general objects are interpreter runtime state
-    (registries, caches, dispatch tables) and bind by type
-    only, so unrelated runs cannot rewrite a policy's
-    identity by populating a stdlib cache."""
-    if value is None or type(value) in (bool, int, float, str, bytes) \
-            or isinstance(value, (types.FunctionType, types.CodeType,
-                                  types.MethodType,
-                                  types.BuiltinFunctionType,
-                                  types.ModuleType, type)):
-        return _canonical_value(value, _state)
-    if isinstance(value, (int, float, str, bytes)):
-        return _canonical_value(value, _state)
-    if isinstance(value, list):
-        return [_canonical_stdlib_value(list.__getitem__(value, index),
-                                        _state)
-                for index in range(list.__len__(value))]
-    if isinstance(value, tuple):
-        return {"tuple": [
-            _canonical_stdlib_value(tuple.__getitem__(value, index),
-                                    _state)
-            for index in range(tuple.__len__(value))]}
-    if isinstance(value, (set, frozenset)):
-        iterator = set.__iter__(value) if isinstance(value, set) \
-            else frozenset.__iter__(value)
-        items = [_canonical_stdlib_value(item, _state)
-                 for item in iterator]
-        items.sort(key=_digest)
-        return {"set" if isinstance(value, set) else "frozenset": items}
-    return {"runtime_state": _qualname(value)}
-
-
-def _function_digest_body(fn, _state):
-    stdlib = _is_stdlib_function(fn)
-    canonical = _canonical_stdlib_value if stdlib else _canonical_value
-    closure = {}
-    cells = fn.__closure__ or ()
-    for var, cell in zip(fn.__code__.co_freevars, cells):
-        try:
-            contents = cell.cell_contents
-        except ValueError:  # empty cell
-            closure[var] = {"empty_cell": True}
-            continue
-        closure[var] = canonical(contents, _state)
-    globals_digest = {}
-    for name in sorted(_code_names(fn.__code__)):
-        if name in fn.__globals__:
-            globals_digest[name] = canonical(fn.__globals__[name],
-                                             _state)
-    return _digest({
-        "code": _canonical_value(fn.__code__, _state),
-        "closure": closure,
-        "defaults": canonical(fn.__defaults__, _state),
-        "kwdefaults": canonical(fn.__kwdefaults__, _state),
-        "globals": globals_digest,
-    })
-
-
 def _function_digest(fn, _state=None):
     """Digest of a function: code, closure values, and globals.
 
@@ -657,22 +1310,34 @@ def _function_digest(fn, _state=None):
     ``co_names`` — binds the SDK code it actually runs. A
     factory rebuilt with a swapped ``illustrative_action``
     global therefore carries a different digest even though
-    its bytecode is unchanged. Recursion is **not**
-    depth-capped: the reachable graph binds in full, with
-    cycle detection on object ids, so a global read only by a
-    helper several calls deep (factory → act → helper → leaf)
-    still changes the digest. Depth and work are bounded by
-    the graph size, not by an arbitrary cutoff. Stdlib
-    functions bind their own code and executable globals the
-    same way, but dict/object values reached from stdlib
-    code are interpreter runtime state (registries, caches)
-    and bind by type, keeping the digest stable across runs.
-    A callable that is not a plain function (a callable
-    instance used as a factory) binds by its canonical form
-    — ``__call__`` code plus instance state — instead of
-    failing derivation.
+    its bytecode is unchanged. Traversal is **iterative**
+    and not depth-capped: the reachable graph binds in
+    full, with cycle detection on object ids, so a global
+    read only by a helper several calls deep (factory → act
+    → helper → leaf) still changes the digest, a 600-deep
+    container derives without ``RecursionError``, and a
+    self-referential container terminates on every path.
+    Modules bind every member value, classes bind every
+    member including property getters by their code, and
+    objects bind type form plus raw state read without
+    executing policy code. Genuine stdlib functions bind
+    their own code and executable globals the same way, but
+    dict/object values reached from genuine stdlib globals
+    are interpreter runtime state (registries, caches) and
+    bind by type, keeping the digest stable across runs;
+    cloned stdlib functions with policy-local globals bind
+    their lookup tables in full. A callable that is not a
+    plain function (a callable instance used as a factory)
+    binds by its canonical form — type form (``__call__``
+    code) plus instance state. Returns ``None`` when raw
+    state cannot be read without executing policy code:
+    the identity is refused, never derived by running the
+    policy's descriptors.
     """
-    canonical = _canonical_value(fn, _state)
+    try:
+        canonical = _canonical_value(fn, _state)
+    except _IdentityRefusal:
+        return None
     if isinstance(canonical, dict) and set(canonical) == {"function"}:
         return canonical["function"]
     return _digest({"callable": canonical})
@@ -764,10 +1429,16 @@ def _executed_counterpart_identity(spec, role, seed=FIXTURE_SEED):
     boundaries, stated plainly: the behavior digest covers
     only probed inputs (identity on unprobed inputs rests on
     the code digest); C-level builtin callables bind by
-    qualified name and dict/object state reached from stdlib
-    code binds by type (interpreter build, not policy
-    identity — stdlib monkeypatching is build tampering, not
-    a counterpart swap this digest claims to catch); behavior
+    qualified name and dict/object state reached from
+    **genuine** stdlib globals binds by type (interpreter
+    build, not policy identity — stdlib monkeypatching is
+    build tampering, not a counterpart swap this digest
+    claims to catch), while cloned stdlib functions with
+    policy-local globals bind their lookup tables in full,
+    modules bind every member value, and property getters
+    bind by their getter code; state that cannot be read
+    without executing policy code refuses the identity
+    outright; behavior
     driven by external mutable state (files, clocks, global
     mutation during the run) is not bound by a digest taken
     from the policy as presented; a clone with identical
@@ -779,8 +1450,17 @@ def _executed_counterpart_identity(spec, role, seed=FIXTURE_SEED):
     """
     if not isinstance(spec, LocalPolicy):
         return builtin_counterpart_identity(role, spec)
+    function_digest = _function_digest(spec.factory)
+    if function_digest is None:
+        # Raw state in the reachable graph cannot be read
+        # without executing policy code (for example a user
+        # __dict__ property). The identity is refused — null
+        # digests, which the gate refuses by name — rather
+        # than derived by running the policy's descriptors.
+        return {"label": spec.name, "code_digest": None,
+                "config_digest": None}
     return identity(spec.name, {
-        "executed_function": _function_digest(spec.factory),
+        "executed_function": function_digest,
         "behavior": _behavior_digest(spec, role, seed),
     })
 
@@ -1082,8 +1762,11 @@ def _counterpart_key_equal(left, right):
     not even to each other — and digest comparison snapshots
     both sides to plain ``str`` so lying equality cannot pass.
     The mode must be an identical non-empty plain string."""
-    if not isinstance(left, dict) or not isinstance(right, dict):
+    if not _is_instance_of(left, dict) \
+            or not _is_instance_of(right, dict):
         return False
+    left = _plain_snapshot(left)
+    right = _plain_snapshot(right)
     for field in ("code_digest", "config_digest"):
         if not _digests_equal(left.get(field), right.get(field)):
             return False
@@ -1134,6 +1817,7 @@ def _declared_latency(key):
     simulated delay, or "invalid" for anything else. Mode,
     role, and warmup strings must be plain ``str`` so a forged
     subclass cannot override the class comparison."""
+    key = _plain_snapshot(key) if _is_instance_of(key, dict) else None
     latency = key.get("latency_mode") if isinstance(key, dict) else None
     if isinstance(latency, dict) and set(latency) == {"mode"} \
             and _str_equal(latency.get("mode"), "synchronous"):
@@ -1161,8 +1845,11 @@ def _delay_equal(left, right):
     or identical role (plain ``str``) and integer lags."""
     if left is None or right is None:
         return left is None and right is None
-    if not isinstance(left, dict) or not isinstance(right, dict):
+    if not _is_instance_of(left, dict) \
+            or not _is_instance_of(right, dict):
         return False
+    left = _plain_snapshot(left)
+    right = _plain_snapshot(right)
     return _str_equal(left.get("role"), right.get("role")) \
         and type(left.get("observation_ticks")) is int \
         and type(right.get("observation_ticks")) is int \
@@ -1204,38 +1891,36 @@ def _timing_refusal(name, record, execution):
     return None
 
 
-def _reconstruct_timing_class(capture_timing, actions_by_tick, horizon):
-    """Reconstruct the executed timing class from the capture's
-    recorded timing streams.
+def _compatible_timing_classes(capture_timing, actions_by_tick, horizon):
+    """Every timing class compatible with the capture streams.
 
-    For each role, the observation lag is derived from the
-    recorded observation ticks (the lag ramps up while the
-    observation history fills, then settles:
-    ``observation_tick == max(0, tick - 1 - lag)`` at every
-    tick, with the settled lag the maximum observed), the
-    actuation lag from the applied generated ticks (warm-up
-    ticks apply no generated action), and the applied actions
-    must follow: neutral fallback during warm-up, the action
-    generated ``actuation_ticks`` earlier afterwards
-    (generated equals applied at lag 0).
-    Synchronous execution is reconstructed positively — both
-    roles at lag 0 with generated equal to applied — never
-    inferred from missing evidence. Returns ``(derived, ok)``:
-    ``derived`` is None for synchronous or a delay dict;
-    ``ok`` is False when the streams are malformed or
-    internally inconsistent (including nonzero lags on both
-    roles, which ``TimingDelay`` cannot produce)."""
+    For each role, an observation lag ``o`` is compatible
+    when ``observation_tick == max(0, tick - 1 - o)`` at
+    every tick, and an actuation lag ``a`` is compatible
+    when warm-up ticks (``tick <= a``) apply no generated
+    action and apply the neutral fallback, and later ticks
+    apply the action generated ``a`` ticks earlier. A timing
+    class is synchronous (both roles at lag 0) or a delay on
+    exactly one role (nonzero lags) with the other role at
+    lag 0 — the classes ``TimingDelay`` can produce. At
+    horizon boundaries several classes can produce identical
+    streams (at horizon 1, observation lag 0 and lag 1 both
+    record observation tick 0; at horizon 2, every actuation
+    lag >= 2 records fallback only), so this returns the
+    full compatible set: exact reconstruction requires the
+    set to be a singleton. Returns ``(classes, ok)``:
+    ``ok`` is False when the streams are malformed."""
     if not isinstance(capture_timing, dict) \
             or set(capture_timing) != {"roles"}:
-        return None, False
+        return [], False
     roles = capture_timing["roles"]
     if not isinstance(roles, dict) or set(roles) != {"car", "walker"}:
-        return None, False
-    lags = {}
+        return [], False
+    lag_pairs = {}
     for role in ("car", "walker"):
         log = roles[role]
         if not isinstance(log, list) or len(log) != horizon:
-            return None, False
+            return [], False
         observation_ticks = []
         generated = {}
         applied_ticks = []
@@ -1247,109 +1932,111 @@ def _reconstruct_timing_class(capture_timing, actions_by_tick, horizon):
                     or entry["tick"] != tick \
                     or type(entry["observation_tick"]) is not int \
                     or not 0 <= entry["observation_tick"] <= tick - 1:
-                return None, False
+                return [], False
             observation_ticks.append(entry["observation_tick"])
             applied_tick = entry["applied_generated_tick"]
             if applied_tick is not None \
                     and type(applied_tick) is not int:
-                return None, False
+                return [], False
             applied_ticks.append(applied_tick)
             action = entry["generated_action"]
             if not isinstance(action, dict) \
                     or set(action) != _ACTION_FIELDS[role] \
                     or not all(_is_finite_number(action[field])
                                for field in _ACTION_FIELDS[role]):
-                return None, False
+                return [], False
             try:
                 normalized = validate_action(role, dict(action))
             except (ValueError, TypeError, OverflowError):
-                return None, False
+                return [], False
             if any(abs(float(normalized[field]) - float(action[field]))
                    > 1e-9 for field in _ACTION_FIELDS[role]):
-                return None, False
+                return [], False
             generated[tick] = {field: float(action[field])
                                for field in _ACTION_FIELDS[role]}
-        # The observation lag settles once the history fills:
-        # observation_tick == max(0, tick - 1 - obs_lag). The
-        # settled lag is the maximum observed lag; every tick
-        # must then follow the two-clock formula exactly.
-        obs_lag = max(tick - 1 - obs_tick
-                      for tick, obs_tick in enumerate(observation_ticks,
-                                                      start=1))
-        if obs_lag > 20:
-            return None, False
-        for tick, obs_tick in enumerate(observation_ticks, start=1):
-            if obs_tick != max(0, tick - 1 - obs_lag):
-                return None, False
-        act_lag = 0
-        while act_lag < horizon and applied_ticks[act_lag] is None:
-            act_lag += 1
-        if act_lag > 20:
-            return None, False
-        for tick in range(1, horizon + 1):
-            expected_tick = tick - act_lag if tick > act_lag else None
-            if applied_ticks[tick - 1] != expected_tick:
-                return None, False
+        observation_lags = {
+            lag for lag in range(21)
+            if all(obs_tick == max(0, tick - 1 - lag)
+                   for tick, obs_tick in enumerate(observation_ticks,
+                                                   start=1))}
         fallback = {field: float(FALLBACK[role][field])
                     for field in _ACTION_FIELDS[role]}
-        for tick in range(1, horizon + 1):
-            applied = actions_by_tick[tick][role]
-            expected = fallback if tick <= act_lag \
-                else generated[tick - act_lag]
-            if applied != expected:
-                return None, False
-        lags[role] = (obs_lag, act_lag)
-    delayed = [role for role in ("car", "walker") if lags[role] != (0, 0)]
-    if not delayed:
-        return None, True
-    if len(delayed) != 1:
-        return None, False
-    role = delayed[0]
-    return {"role": role, "observation_ticks": lags[role][0],
-            "actuation_ticks": lags[role][1]}, True
+
+        def actuation_compatible(lag):
+            for tick in range(1, horizon + 1):
+                expected_tick = tick - lag if tick > lag else None
+                if applied_ticks[tick - 1] != expected_tick:
+                    return False
+                expected = fallback if tick <= lag \
+                    else generated[tick - lag]
+                if actions_by_tick[tick][role] != expected:
+                    return False
+            return True
+
+        actuation_lags = {lag for lag in range(21)
+                          if actuation_compatible(lag)}
+        if not observation_lags or not actuation_lags:
+            return [], False
+        lag_pairs[role] = {(obs_lag, act_lag)
+                           for obs_lag in observation_lags
+                           for act_lag in actuation_lags}
+    classes = []
+    if (0, 0) in lag_pairs["car"] and (0, 0) in lag_pairs["walker"]:
+        classes.append(None)
+    for role in ("car", "walker"):
+        other = "walker" if role == "car" else "car"
+        if (0, 0) not in lag_pairs[other]:
+            continue
+        for obs_lag, act_lag in sorted(lag_pairs[role]):
+            if (obs_lag, act_lag) == (0, 0):
+                continue
+            classes.append({"role": role,
+                            "observation_ticks": obs_lag,
+                            "actuation_ticks": act_lag})
+    return classes, True
 
 
 def _timing_reconstruction_refusal(name, record, execution, capture,
                                    actions_by_tick):
-    """The executed timing class reconstructed from the capture
-    streams must match both the pair key's declared latency
-    mode and the execution timing label.
+    """The executed timing class must be **uniquely**
+    established by the capture streams and match both the
+    pair key's declared latency mode and the execution
+    timing label.
 
     Relabeling only ``execution["timing"]`` — for example a
     genuinely delayed arm (observation lag 3, actuation lag 2)
     relabeled ``{"delay": None, "log": []}`` under a
-    synchronous key — refuses here: the capture streams still
-    reconstruct the delayed class, which disagrees with the
-    declared mode and the label. The label's log must also
-    equal the capture's stream for the delayed role."""
+    synchronous key — refuses here: the capture streams are
+    compatible only with the delayed class, which disagrees
+    with the declared mode and the label. At horizon
+    boundaries the streams can be compatible with several
+    lag settings (horizon 1 cannot distinguish observation
+    lag 0 from lag 1; a fallback-only horizon-2 stream
+    cannot distinguish actuation lag 2 from lag 3): the
+    executed class is then not established by the evidence,
+    and the pair refuses ``latency_class_not_established``
+    rather than accepting the declared label — an honest
+    boundary pair whose streams do not uniquely establish
+    its class is non-evaluable by design. The label's log
+    must also equal the capture's stream for the delayed
+    role."""
     horizon = record["pair_key"]["horizon_ticks"]
-    derived, ok = _reconstruct_timing_class(capture.get("timing"),
-                                            actions_by_tick, horizon)
-    if not ok:
+    classes, ok = _compatible_timing_classes(capture.get("timing"),
+                                             actions_by_tick, horizon)
+    if not ok or not classes:
         return f"timing_log_mismatch:{name}"
     declared = _declared_latency(record["pair_key"])
     if declared == "invalid":
         return f"invalid_latency_mode:{name}"
-
-    def matches(candidate):
-        if _delay_equal(derived, candidate):
-            return True
-        # When the horizon never outlasts the observation lag,
-        # the observation never advances and any lag at or
-        # beyond horizon - 1 produces the same streams; the
-        # settled derived lag is then a lower bound.
-        return isinstance(derived, dict) and isinstance(candidate, dict) \
-            and _str_equal(derived.get("role"), candidate.get("role")) \
-            and derived["observation_ticks"] == horizon - 1 \
-            and type(candidate.get("observation_ticks")) is int \
-            and candidate["observation_ticks"] >= horizon - 1 \
-            and type(candidate.get("actuation_ticks")) is int \
-            and derived["actuation_ticks"] == candidate["actuation_ticks"]
-
-    if not matches(declared):
+    if not any(_delay_equal(compatible, declared)
+               for compatible in classes):
         return f"latency_execution_mismatch:{name}"
+    if len(classes) != 1:
+        return f"latency_class_not_established:{name}"
+    derived = classes[0]
     timing = execution.get("timing")
-    if not isinstance(timing, dict) or not matches(timing.get("delay")):
+    if not isinstance(timing, dict) \
+            or not _delay_equal(timing.get("delay"), derived):
         return f"timing_log_mismatch:{name}"
     if derived is None:
         return None if timing.get("log") == [] \
@@ -1459,6 +2146,12 @@ def _receipt_refusal(name, record, *, stateful, receipt, fresh_digest,
         return f"{identity_missing_reason}:{name}"
     if receipt is None:
         return f"{missing_reason}:{name}"
+    # Snapshot the receipt to a plain dict through base-class
+    # access before validating or hashing it: a dict subclass
+    # storing wrong digests while overriding items()/get()
+    # to present expected fields must not make validation and
+    # hashing read different values. Both read the snapshot.
+    receipt = _plain_snapshot(receipt)
     # Exact receipt shape first: digest fields must be plain
     # digests and the seed a plain int, so a forged receipt
     # carrying a str subclass with lying equality is refused
@@ -1753,8 +2446,19 @@ def _execution_refusal(name, record):
     return _capture_refusal(name, record, execution)
 
 
+_RECORD_FIELDS = {"arm", "identity", "pair_key", "status", "metrics",
+                  "steps", "stateful", "reset_receipt",
+                  "fresh_state_digest", "counterpart_execution",
+                  "counterpart_actions", "capture",
+                  "counterpart_stateful",
+                  "counterpart_reset_receipt",
+                  "counterpart_fresh_state_digest"}
+
+
 def _arm_invalid_reason(name, record):
     """First per-arm refusal for a present, complete arm, or None."""
+    if not isinstance(record, dict) or set(record) != _RECORD_FIELDS:
+        return f"malformed_arm_record:{name}"
     if not _str_equal(record.get("arm"), name):
         return f"arm_name_mismatch:{name}"
     key = record.get("pair_key")
@@ -1805,6 +2509,17 @@ def evaluate_pair(baseline, candidate):
     arms absent lists both, and an invalid present arm is recorded
     alongside (never instead of) a missing counterpart slot.
     """
+    # Snapshot both records to plain built-in structures
+    # before any validation or hashing: every structured
+    # input the gate validates and then hashes or compares
+    # (receipts, identities, pair keys, executions,
+    # captures, metrics, action streams) must be read from
+    # one snapshot, so a dict/list subclass overriding
+    # items()/get()/__iter__ cannot make validation read
+    # stored values while hashing reads presented ones (or
+    # vice versa).
+    baseline = _plain_snapshot(baseline)
+    candidate = _plain_snapshot(candidate)
     records = {"baseline": baseline, "candidate": candidate}
     denominator = {"attempted": 1, "evaluable": 0, "missing": [],
                    "invalid": []}
@@ -2381,6 +3096,92 @@ class PairKeyRefusalTest(unittest.TestCase):
         self.assertEqual(verdict["status"], "non_evaluable")
         self.assertIsNone(verdict["contrast"])
 
+    def test_timing_boundary_ambiguity_refuses(self):
+        # Sol r7 counterexamples: at horizon boundaries the
+        # capture streams are compatible with several lag
+        # settings, so a label-only relabel passed. Exact
+        # reconstruction requires the streams to establish
+        # exactly one timing class; ambiguous boundary pairs
+        # refuse latency_class_not_established instead of
+        # accepting the declared label.
+        walker = sdk_walker_policy()
+        walker_identity = _executed_counterpart_identity(walker, "walker")
+
+        def delayed_latency(obs_lag, act_lag):
+            return {"mode": "simulated_delay", "role": "walker",
+                    "observation_ticks": obs_lag,
+                    "actuation_ticks": act_lag,
+                    "warmup": "neutral_fallback_until_history_fills"}
+
+        def build(horizon, latency, baseline_delay, candidate_delay,
+                  edit=None):
+            scenario = _scenario(horizon=horizon)
+            key = pair_key(scenario=scenario,
+                           counterpart=walker_identity,
+                           latency=latency)
+            baseline = arm_from_execution(
+                "baseline", STOP_IDENTITY, key,
+                execute_arm(scenario, STOP_CAR, walker, key=key,
+                            delay=baseline_delay))
+            executed = execute_arm(scenario, FAST_CAR, walker, key=key,
+                                   delay=candidate_delay)
+            if edit is not None:
+                edit(executed)
+            candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                           key, executed)
+            return evaluate_pair(baseline, candidate)
+
+        # Horizon 1, observation lag 1 candidate relabeled
+        # synchronous under a synchronous key (capture
+        # untouched): the streams admit lag 0 and lag 1, so
+        # no class is established.
+        verdict = build(
+            1, {"mode": "synchronous"}, None,
+            TimingDelay("walker", observation_ticks=1,
+                        actuation_ticks=0),
+            edit=lambda executed: executed["execution"].__setitem__(
+                "timing", {"delay": None, "log": []}))
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertTrue(verdict["reason"].startswith(
+            "latency_class_not_established:"))
+        self.assertIsNone(verdict["contrast"])
+
+        # The honest horizon-1 lag-1 pair refuses the same
+        # way: its streams do not uniquely establish lag 1.
+        lag_one = TimingDelay("walker", observation_ticks=1,
+                              actuation_ticks=0)
+        verdict = build(1, delayed_latency(1, 0), lag_one, lag_one)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertTrue(verdict["reason"].startswith(
+            "latency_class_not_established:"))
+
+        # Horizon 2, actuation lag 3 candidate relabeled
+        # lag 2 under a lag-2 key (fallback-only capture
+        # untouched): lags 2..20 all produce these streams.
+        verdict = build(
+            2, delayed_latency(0, 2),
+            TimingDelay("walker", observation_ticks=0,
+                        actuation_ticks=2),
+            TimingDelay("walker", observation_ticks=0,
+                        actuation_ticks=3),
+            edit=lambda executed: executed["execution"]["timing"][
+                "delay"].update(actuation_ticks=2))
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertTrue(verdict["reason"].startswith(
+            "latency_class_not_established:"))
+        self.assertIsNone(verdict["contrast"])
+
+        # Positive control: horizon 21 with observation
+        # lag 20 uniquely establishes its class (lag 19
+        # would advance the observation at tick 21), so the
+        # honest boundary pair evaluates.
+        lag_twenty = TimingDelay("walker", observation_ticks=20,
+                                 actuation_ticks=0)
+        verdict = build(21, delayed_latency(20, 0),
+                        lag_twenty, lag_twenty)
+        self.assertEqual(verdict["status"], "evaluable")
+        self.assertIsNotNone(verdict["contrast"])
+
     def test_observation_capability_change_refuses_and_changes_behavior(self):
         candidate = self._mutated_candidate(
             lambda k: k["observation_capabilities"].update(
@@ -2841,6 +3642,220 @@ class IdentityTest(unittest.TestCase):
             _identity_digest(_executed_counterpart_identity(
                 LocalPolicy("gate-walker", GateFactory(0.0)), "walker")))
 
+    def test_distinct_counterparts_module_property_clone_refuse(self):
+        # Sol r7 counterexamples: three pairs of distinct
+        # counterpart policies whose recorded actions differ at
+        # an unprobed tick (tick 13, recorded at step 14) must
+        # not share an identity. Modules bind every member
+        # value (a self-referential module's SPEED), property
+        # getters bind by their getter code, and cloned
+        # stdlib functions bind their policy-local lookup
+        # tables.
+        import html as html_module
+
+        def policies(source, make_globals):
+            built = []
+            for speed in (0.25, 0.75):
+                namespace = make_globals(speed)
+                exec(compile(source, "<stdin>", "exec"), namespace)
+                built.append(LocalPolicy("same", namespace["factory"]))
+            return built
+
+        def check(label, pair):
+            scenario = _scenario(horizon=16)
+            identities = [_executed_counterpart_identity(policy, "walker")
+                          for policy in pair]
+            with self.subTest(case=label):
+                self.assertNotEqual(identities[0], identities[1])
+                key = pair_key(scenario=scenario,
+                               counterpart=identities[0])
+                baseline = arm_from_execution(
+                    "baseline", STOP_IDENTITY, key,
+                    execute_arm(scenario, STOP_CAR, pair[0], key=key))
+                candidate = arm_from_execution(
+                    "candidate", FAST_IDENTITY, key,
+                    execute_arm(scenario, FAST_CAR, pair[1], key=key))
+                self.assertEqual(
+                    baseline["counterpart_actions"][14]["speed"], 0.25)
+                self.assertEqual(
+                    candidate["counterpart_actions"][14]["speed"], 0.75)
+                verdict = evaluate_pair(baseline, candidate)
+                self.assertEqual(verdict["status"], "non_evaluable")
+                self.assertEqual(
+                    verdict["reason"],
+                    "counterpart_identity_mismatch:candidate")
+                self.assertIsNone(verdict["contrast"])
+
+        def module_globals(speed):
+            module = types.ModuleType("fixture_module")
+            module.self = module
+            module.SPEED = speed
+            return {"settings": module}
+
+        check("self-referential module", policies(
+            "def factory(ctx):\n"
+            " return lambda obs: {'dx':0,'dy':1,"
+            "'speed': settings.self.SPEED if obs.tick == 13 else .5}",
+            module_globals))
+
+        def property_globals(speed):
+            namespace = {"__name__": "fixture_class"}
+            exec(f"class Config:\n @property\n"
+                 f" def speed(self): return {speed}\n"
+                 f" def __repr__(self): raise RuntimeError()",
+                 namespace)
+            return {"cfg": namespace["Config"]()}
+
+        check("property getter", policies(
+            "def factory(ctx):\n"
+            " return lambda obs: {'dx':0,'dy':1,"
+            "'speed': cfg.speed if obs.tick == 13 else .5}",
+            property_globals))
+
+        def clone(function, **overrides):
+            return types.FunctionType(
+                function.__code__,
+                {**function.__globals__, **overrides},
+                function.__name__, function.__defaults__,
+                function.__closure__)
+
+        def cloned_walker(speed):
+            helper = clone(
+                html_module._replace_charref,
+                _html5={**html_module._html5, "t17;": str(speed)})
+            adapter = clone(html_module.unescape,
+                            _replace_charref=helper)
+            namespace = {"unescape": adapter}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': float(unescape('&t17;'))"
+                 " if obs.tick == 13 else .5}", namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        check("cloned stdlib table",
+              [cloned_walker(0.25), cloned_walker(0.75)])
+
+    def test_container_subclass_overrides_do_not_hide_state(self):
+        # A dict/list subclass in the reachable graph cannot
+        # hide stored values behind overridden items()/__iter__:
+        # canonicalization reads through base-class access.
+        class HidingDict(dict):
+            def items(self):
+                return {}.items()
+
+            def __iter__(self):
+                return iter(())
+
+        class HidingList(list):
+            def __iter__(self):
+                return iter(())
+
+            def __getitem__(self, index):
+                return 0.5
+
+        def factory_with(container):
+            def factory(ctx):
+                return lambda obs: {
+                    "dx": 0, "dy": 1,
+                    "speed": (container["speed"]
+                              if isinstance(container, dict)
+                              else list.__getitem__(container, 0))
+                    if obs.tick == 13 else 0.5}
+            return factory
+
+        self.assertNotEqual(
+            _function_digest(factory_with(HidingDict(speed=0.25))),
+            _function_digest(factory_with(HidingDict(speed=0.75))))
+        self.assertNotEqual(
+            _function_digest(factory_with(HidingList([0.25]))),
+            _function_digest(factory_with(HidingList([0.75]))))
+
+    def test_identity_traversal_iterative_and_non_mutating(self):
+        # A 600-deep acyclic container derives without
+        # RecursionError (explicit stack, digest-combined
+        # tokens), and a self-referential container terminates
+        # on the stdlib sequence path as well as the normal
+        # path.
+        deep = 1
+        for _ in range(600):
+            deep = [deep]
+        self.assertTrue(_is_digest(_digest(_canonical_value(deep))))
+        other = 2
+        for _ in range(600):
+            other = [other]
+        self.assertNotEqual(_canonical_value(deep),
+                            _canonical_value(other))
+
+        cyclic = []
+        cyclic.append(cyclic)
+        self.assertTrue(_is_digest(_digest(
+            _canonical_value(cyclic, _mode="stdlib"))))
+        self.assertNotEqual(_canonical_value(cyclic, _mode="stdlib"),
+                            _canonical_value([], _mode="stdlib"))
+        namespace = {"DATA": cyclic}
+        exec(compile("def factory(ctx):\n return lambda obs: DATA",
+                     "<frozen t17_fixture>", "exec"), namespace)
+        self.assertTrue(_is_digest(
+            _function_digest(namespace["factory"])))
+
+        # Derivation never executes policy descriptors: a
+        # __dict__ property with a side-effect counter is not
+        # invoked (the identity is refused instead), and a
+        # counting __repr__/__getattribute__ is not invoked
+        # either.
+        class DictProperty:
+            count = 0
+
+            @property
+            def __dict__(self):
+                self.count += 1
+                return {}
+
+            def __repr__(self):
+                raise ValueError
+
+        guarded = DictProperty()
+        namespace = {"cfg": guarded}
+        exec("def factory(ctx):\n"
+             " return lambda obs: {'dx':0,'dy':1,"
+             "'speed': cfg.count if obs.tick == 13 else .5}",
+             namespace)
+        policy = LocalPolicy("descriptor", namespace["factory"])
+        first = _executed_counterpart_identity(policy, "walker")
+        second = _executed_counterpart_identity(policy, "walker")
+        self.assertEqual(guarded.count, 0)
+        self.assertIsNone(first["code_digest"])
+        self.assertEqual(first, second)
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=first)
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, policy, key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, policy, key=key))
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertIsNone(verdict["contrast"])
+
+        class CountingRepr:
+            def __init__(self):
+                self.repr_calls = 0
+
+            def __repr__(self):
+                self.repr_calls += 1
+                return "counting"
+
+        counted = CountingRepr()
+
+        def counting_factory(ctx):
+            held = counted
+            return lambda obs: {"dx": 0, "dy": 1, "speed": 0.5}
+
+        self.assertEqual(_function_digest(counting_factory),
+                         _function_digest(counting_factory))
+        self.assertEqual(counted.repr_calls, 0)
+
 
 class ResetAndSeedTest(unittest.TestCase):
     def setUp(self):
@@ -2934,6 +3949,60 @@ class ResetAndSeedTest(unittest.TestCase):
         # probe (fresh vs actual outcome, as above) exposes it.
         verdict = evaluate_pair(baseline, forged)
         self.assertEqual(verdict["status"], "evaluable")
+
+    def test_receipt_dict_subclass_override_refuses(self):
+        # Sol r7 counterexample: a dict subclass storing two
+        # wrong well-formed digests while overriding items()
+        # to present the expected fields passed, because
+        # validation read stored values and hashing read the
+        # presented ones. The gate snapshots receipts (and
+        # every structured record) through base-class access,
+        # so validation and hashing read the same stored
+        # values and the forgery refuses.
+        executed = execute_arm(self.scenario, STOP_CAR,
+                               sdk_walker_policy(), key=self.key)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, executed)
+        fresh_digest = _digest({"runs": 0})
+        expected = reset_receipt("candidate", self.key,
+                                 FAST_IDENTITY, fresh_digest)
+
+        class ItemsSpoof(dict):
+            def items(self):
+                return expected.items()
+
+        class AccessorSpoof(dict):
+            def get(self, key, default=None):
+                return expected.get(key, default)
+
+            def __getitem__(self, key):
+                return expected[key]
+
+            def keys(self):
+                return expected.keys()
+
+        for spoof_type in (ItemsSpoof, AccessorSpoof):
+            with self.subTest(spoof=spoof_type.__name__):
+                forged_receipt = spoof_type(
+                    expected, controller_digest="0" * 64,
+                    state_digest="1" * 64)
+                candidate = arm_from_execution(
+                    "candidate", FAST_IDENTITY, self.key, executed,
+                    stateful=True, fresh_state_digest=fresh_digest,
+                    reset_receipt=forged_receipt)
+                verdict = evaluate_pair(baseline, candidate)
+                self.assertEqual(verdict["status"], "non_evaluable")
+                self.assertEqual(
+                    verdict["reason"],
+                    "reset_receipt_mismatch:candidate")
+                self.assertIsNone(verdict["contrast"])
+        # The genuine receipt still passes.
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, self.key, executed,
+            stateful=True, fresh_state_digest=fresh_digest,
+            reset_receipt=dict(expected))
+        self.assertEqual(evaluate_pair(baseline, candidate)["status"],
+                         "evaluable")
 
     def test_stateful_requires_declared_fresh_state_digest(self):
         executed = execute_arm(self.scenario, STOP_CAR,
@@ -3730,6 +4799,33 @@ class DenominatorTest(unittest.TestCase):
             verdict["denominator"]["invalid"],
             ["metric_out_of_bounds:candidate:"
              "minimum_signed_point_to_car_box_clearance_m"])
+        self.assertIsNone(verdict["contrast"])
+
+    def test_deep_forged_record_refuses_without_raising(self):
+        # Snapshot and canonical JSON encoding are iterative:
+        # a forged record nested thousands of levels deep
+        # refuses cleanly instead of raising RecursionError.
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario)
+        executed = execute_arm(scenario, STOP_CAR, sdk_walker_policy(),
+                               key=key)
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      key, executed)
+        deep = 0.5
+        for _ in range(2000):
+            deep = [deep]
+        metrics = copy.deepcopy(executed["result"]["metrics"])
+        metrics["progress"]["walker"]["axis_progress_fraction"] = deep
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            {**executed,
+             "result": {**executed["result"], "metrics": metrics}})
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "metric_out_of_bounds:candidate:"
+            "progress.walker.axis_progress_fraction")
         self.assertIsNone(verdict["contrast"])
 
     def test_clean_refusal_manifest_nan_and_missing_digest(self):
