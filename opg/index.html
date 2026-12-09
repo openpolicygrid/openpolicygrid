@@ -79,19 +79,28 @@ let lastLiveTick=null, endedLastTick=null;
 // then (seq<=latchSeq) is a pre-end request whose snapshot can never clear
 // the latch or re-enable roles, however late it arrives — including one
 // issued after the stopping request but before its response landed.
-// confirmSeq is the high-water mark when stop confirmation (a 503, or a
-// connection failure — never a timeout) was RECEIVED: only snapshots issued
-// after that moment (seq>confirmSeq) may clear the latch, so a snapshot the
-// server selected before the stop cannot revive the room merely because a
-// confirming 503 was delivered while it was in flight.
+// confirmSeq is the high-water mark when the most recent stop evidence (a
+// 503, termination evidence, or a connection failure — never a timeout)
+// was RECEIVED while latched: every such receipt refreshes it, so only
+// snapshots issued after all stop evidence received so far
+// (seq>confirmSeq) may clear the latch. A snapshot issued between a
+// connection failure and a later 503 was selected before that 503's stop
+// and cannot revive the room.
 // Stop responses are governed against the recovered room, not discarded
-// wholesale: recovery records {seq, tick, latchSeq, reference}, and a stop
-// from a request issued after the recovery snapshot was issued, or carrying
-// tick evidence at/after the recovered tick and below the ended room's
-// final tick, is evidence about the recovered room and latches Ended. A
-// stop issued at or before latchSeq belongs to the ended room and never
+// wholesale: recovery records {seq, tick, latchSeq, reference}, and one
+// predicate decides both stops adjudicated from the queue at recovery and
+// stops arriving after recovery, so delivery order cannot change the
+// outcome: a stop from a post-latch request latches Ended when it was
+// issued after the recovery snapshot was issued and its tick evidence is
+// consistent with the recovered room (no tick, or a tick at/after the
+// recovered tick — a tick equal to the previous final tick still counts
+// when the request order postdates the recovery snapshot), or when its
+// tick is at/after the recovered tick and below the previous final tick.
+// A stop issued at or before latchSeq belongs to the ended room and never
 // ends the replacement. Stops received while latched from post-latch
-// requests are held in pendingStops and adjudicated at recovery.
+// requests are held in pendingStops; at recovery every qualifying queued
+// stop is adjudicated and the new ended-tick reference is the maximum
+// qualifying final tick among them, independent of delivery order.
 let requestSeq=0, latchSeq=-1, confirmSeq=-1, lastSnapshotSeq=-1;
 let stopConfirmed=false, lossSinceLatch=false;
 let pendingStops=[], recovery=null;
@@ -230,10 +239,14 @@ function noteLiveSnapshot(path,httpStatus,data,seq){
   recovery={seq,tick:data.tick,latchSeq:clearedLatchSeq,reference};
   notice='';spectatorAt=0;trialGeneration++;
   clearInput();trialUI(null);invalidateCapture();syncButtons();
-  const genuine=pendingStops.find(p=>p.seq>clearedLatchSeq&&(p.tick!==null
-   ?p.tick>=data.tick&&p.tick<reference:p.seq>seq));
+  const queued=pendingStops.filter(p=>p.seq>clearedLatchSeq&&((p.seq>seq
+   &&(p.tick===null||p.tick>=data.tick))||(p.tick!==null&&p.tick>=data.tick&&p.tick<reference)));
   pendingStops=[];
-  if(genuine){terminationMessage=genuine.msg||'';latchEnded(genuine.tick??data.tick,'503');}
+  if(queued.length){
+   const ref=Math.max(...queued.map(p=>p.tick??data.tick));
+   const chosen=queued.filter(p=>(p.tick??data.tick)===ref).sort((a,b)=>b.seq-a.seq)[0];
+   terminationMessage=chosen.msg||'';latchEnded(ref,'503');
+  }
  }
  lastSnapshotSeq=seq;
  lastLiveTick=data.tick;
@@ -252,11 +265,13 @@ function recordRoomEnd(httpStatus,data,seq){
  // Governance: a stop from a request issued at or before the latch mark
  // belongs to the ended room — it may confirm that stop or upgrade its
  // evidence, but it never ends a replacement room. A stop from a post-latch
- // request received while latched is held for adjudication at recovery. A
- // stop arriving after recovery latches when its request was issued after
- // the recovery snapshot was issued, or when its tick is at/after the
- // recovered tick and below the previous final tick (evidence about the
- // recovered room, not the ended one).
+ // request received while latched is held for adjudication at recovery. The
+ // same predicate governs queued and post-recovery stops: a stop latches
+ // the recovered room when its request was issued after the recovery
+ // snapshot was issued with tick evidence at/after the recovered tick (a
+ // tick equal to the previous final tick qualifies on request order), or
+ // when its tick is at/after the recovered tick and below the previous
+ // final tick (evidence about the recovered room, not the ended one).
  const end=data?.termination??data;
  const validTermination=end?.termination_schema===1&&end.kind==='opg_paired_trial_termination'
     &&Number.isSafeInteger(end.last_tick)&&end.last_tick>=0
@@ -274,13 +289,19 @@ function recordRoomEnd(httpStatus,data,seq){
   :Number.isSafeInteger(data?.snapshot_tick)&&data.snapshot_tick>=0?data.snapshot_tick
   :Number.isSafeInteger(data?.tick)&&data.tick>=0?data.tick:null;
  if(roomEnded){
-  // confirmSeq marks the FIRST confirmation receipt for this latch; later
-  // duplicate stops do not move it (they are held as pending evidence).
-  if(httpStatus===503){if(!stopConfirmed&&!lossSinceLatch)confirmSeq=requestSeq;stopConfirmed=true;}
-  if(seq>latchSeq){
-   if(tickEvidence!==null)endedLastTick=Math.max(endedLastTick??0,tickEvidence);
-   pendingStops.push({seq,tick:tickEvidence,msg:candidate});
-  }
+  // Every stop-evidence receipt while latched refreshes confirmSeq to the
+  // current high-water mark: a 503 arriving after a loss confirmation
+  // supersedes it, so snapshots issued between the two cannot clear the
+  // latch. Recovery snapshots must postdate all stop evidence received.
+  confirmSeq=requestSeq;
+  if(httpStatus===503)stopConfirmed=true;
+  // Final-tick evidence arriving while latched raises the ended-tick
+  // reference even from a request issued before the latch (a delayed
+  // /status reporting the ended room's actual final tick); the reference
+  // never drops below the last displayed tick, so a stale low report
+  // cannot lower it.
+  if(tickEvidence!==null)endedLastTick=Math.max(endedLastTick??0,lastLiveTick??0,tickEvidence);
+  if(seq>latchSeq)pendingStops.push({seq,tick:tickEvidence,msg:candidate});
   // Termination evidence at/after the ended tick upgrades the ended room's
   // own outcome text; evidence below it belongs to a replacement room and
   // is adjudicated at recovery, not displayed as this room's outcome.
@@ -290,8 +311,9 @@ function recordRoomEnd(httpStatus,data,seq){
   showText(status,'Ended · '+(terminationMessage||'Room stopped. Trial outcome unconfirmed.'));
   return;
  }
- if(recovery&&seq<=recovery.seq&&!(seq>recovery.latchSeq&&tickEvidence!==null
-    &&tickEvidence>=recovery.tick&&tickEvidence<recovery.reference))return;
+ if(recovery&&!(seq>recovery.latchSeq&&((seq>recovery.seq
+    &&(tickEvidence===null||tickEvidence>=recovery.tick))||(tickEvidence!==null
+    &&tickEvidence>=recovery.tick&&tickEvidence<recovery.reference))))return;
  if(candidate)terminationMessage=candidate;
  latchEnded(tickEvidence===null?lastLiveTick:Math.max(tickEvidence,lastLiveTick??0),
   httpStatus===503?'503':null);
@@ -301,21 +323,32 @@ async function request(path,method='GET',body,token,invite){
   throw new Error('Seat invites can only be used to join a local room at 127.0.0.1.');
  const seq=++requestSeq;
  const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),REQUEST_TIMEOUT_MS);
+ let responseReceived=false;
  try{
   const r=await fetch(path,{method,signal:abort.signal,...(invite?{redirect:'error',cache:'no-store'}:{}),...(['/capture-status','/capture-ticket'].includes(path)?{cache:'no-store'}:{}),headers:{...(invite?{'X-OPG-Seat-Invite':invite}:{}),...(token?{Authorization:'Bearer '+token}:{}),...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});
+  responseReceived=true;
   let data;
   try{data=await r.json();}
-  catch(e){if(r.status!==503)throw e;}
+  catch(e){
+   // A received response whose body cannot be parsed is a protocol error,
+   // not a connection failure: mark it so it never counts as loss or stop
+   // confirmation. A 503 status is stop evidence regardless of its body.
+   if(r.status!==503){if(e.name!=='AbortError')e.bodyError=true;throw e;}
+  }
   noteLiveSnapshot(path,r.status,data,seq);
   recordRoomEnd(r.status,data,seq);
   if(!r.ok||roomEnded)throw Object.assign(new Error(invite?'Seat invite not accepted. Check the role and use an unused invite.':data?.error||'Room request failed'),{status:r.status});
   return data;
  }catch(e){
   if(invite&&!e.status)throw new Error('Could not complete the local invite request. Check the room before trying again.');
-  if(e instanceof TypeError&&!e.status)e.disconnected=true;
-  // Only an actual connection failure (refused/closed listener) is loss
-  // evidence; a timeout is a slow server, not a stopped room, and never
-  // confirms a stop. A connection failure after the latch permits recovery
+  // Only a fetch rejection before any response arrives is a connection
+  // failure; errors after a response was received (body parsing) are not.
+  if(e instanceof TypeError&&!e.status&&!responseReceived)e.disconnected=true;
+  // Only an actual connection failure (refused/closed listener, no
+  // response received) is loss evidence; a timeout is a slow server, not a
+  // stopped room, and never confirms a stop, and a received response with
+  // an unparseable body is a protocol error that is ignored, never loss.
+  // A connection failure after the latch permits recovery
   // when a later post-confirmation snapshot shows a tick restart (see
   // noteLiveSnapshot); only failures of requests issued after the latch was
   // set count (seq>latchSeq). A connection failure after the page has
@@ -325,7 +358,9 @@ async function request(path,method='GET',body,token,invite){
   // room at the same address can still recover the page on a tick restart;
   // a merely transient failure needs a reload.
   if(e.disconnected&&e.name!=='AbortError'){
-   if(roomEnded&&seq>latchSeq){if(!stopConfirmed&&!lossSinceLatch)confirmSeq=requestSeq;lossSinceLatch=true;}
+   // A loss receipt while latched is stop evidence and refreshes
+   // confirmSeq like a 503 receipt does.
+   if(roomEnded&&seq>latchSeq){confirmSeq=requestSeq;lossSinceLatch=true;}
    else if(!roomEnded&&recovery&&seq>recovery.seq){terminationMessage='';latchEnded(lastLiveTick,'loss');}
   }
   if(e.name==='AbortError')throw Object.assign(new Error('Room request timed out.'),{disconnected:true,timedOut:true});
@@ -569,6 +604,7 @@ async function tick(){
   }
  }catch(e){
   if(roomEnded||session!==s||changing)return;
+  if(e.bodyError)return; // unparseable body: ignore this response, keep polling
   if(s&&e.status===401){
    session=null;spectatorAt=0;clearInput();trialUI(null);syncButtons();
    notice='Controller disconnected. Trial outcome unconfirmed. Join again to take control.';

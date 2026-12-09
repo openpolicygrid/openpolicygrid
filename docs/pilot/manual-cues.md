@@ -66,18 +66,33 @@ said or did before receiving help.
   page returns to Waiting or Live and the role buttons work again
   without reloading. Recovery without a reload happens only when all
   of these hold: the stop was confirmed, and a snapshot requested
-  after that confirmation was received (not merely after the Ended
-  status appeared) shows tick 0 or a tick below the ended room's
-  final tick, so a fresh staging room at tick 0 recovers even after a
-  staging end at tick 0. The final tick is the termination record's
-  last tick or the `snapshot_tick` supplied by `/status` when a stop
-  response carries one, and otherwise the last tick the page
-  displayed; for example, a room last displayed at tick 5 whose stop
-  reports tick 8 recovers into a fresh room at tick 7. Stop
-  confirmation is a 503 response, or a connection failure (the
-  listener refused or closed the connection) on a request made after
-  the Ended status appeared; a request timeout alone is not
-  confirmation, because a slow server is not a stopped room.
+  after the most recent stop confirmation was received (not merely
+  after the Ended status appeared) shows tick 0 or a tick below the
+  ended room's final tick, so a fresh staging room at tick 0 recovers
+  even after a staging end at tick 0. Stop confirmation is refreshed
+  by every later stop-evidence receipt while the page is Ended: a
+  recovery snapshot must be requested after all stop evidence
+  received so far, so a snapshot requested between a connection
+  failure and a later 503 must never revive the page, while a
+  snapshot requested after that 503 still recovers. The final tick is
+  the termination record's last tick or the `snapshot_tick` supplied
+  by `/status` when a stop response carries one, and otherwise the
+  last tick the page displayed; for example, a room last displayed
+  at tick 5 whose stop reports tick 8 recovers into a fresh room at
+  tick 7. Final-tick evidence that arrives after the Ended status
+  appeared, from a request made before it, still raises the final
+  tick: a room displayed at tick 5 and ended by a tickless stop
+  whose delayed status then reports tick 8 recovers into a fresh
+  room at tick 7. The final tick never drops below the last
+  displayed tick, so a stale report below it does not lower the
+  final tick. Stop confirmation is a 503 response, or a connection
+  failure (the listener refused or closed the connection, so no
+  response was received) on a request made after the Ended status
+  appeared; a request timeout alone is not confirmation, because a
+  slow server is not a stopped room. A response that arrives with a
+  body the page cannot parse is a protocol error, not a connection
+  failure: the page ignores that response, stays Live with the role
+  buttons enabled, and the next good poll proceeds normally.
   Snapshots carry no room identity, so a fresh room already above
   tick 0 and at or beyond the final tick cannot be told apart from
   the ended room; the page stays Ended and needs a reload in that
@@ -89,7 +104,19 @@ said or did before receiving help.
   of the recovered room does end it: a stop response to a request
   made after the recovery snapshot was requested, or stop evidence
   whose tick is at or after the recovered tick and below the
-  previous final tick, returns the page to Ended. Two residuals are
+  previous final tick, returns the page to Ended. Stop evidence
+  received while the page is Ended is judged at recovery by the
+  same request-order and tick rules as stop evidence arriving after
+  recovery, so delivery order cannot change the outcome: a stop
+  requested after the recovery snapshot was requested, reporting a
+  tick at or after the recovered tick — including a tick equal to
+  the previous final tick — ends the recovered room whichever
+  response arrives first. When several queued stops qualify, the
+  new final tick is the maximum qualifying final tick among them,
+  in either delivery order: queued stops at ticks 4 and 7 after a
+  previous final tick of 10 leave a final tick of 7, so a later
+  fresh room at tick 5 recovers and one at tick 8 does not. Two
+  residuals are
   expected behaviour, not failures: stop evidence requested before
   the recovery snapshot and carrying no tick that distinguishes it
   from the ended room (no tick, or a tick at or beyond the previous
