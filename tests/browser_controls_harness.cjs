@@ -4490,6 +4490,170 @@ async function assertLatchRaces(script) {
     assert.ok(rolesEnabled(r.roomElements));
   }
 
+  // Sol r27 defect: predecessor-first spending consumed
+  // every eligible tickless receipt. X ends at tick 6
+  // unconfirmed, C's tick-3 snapshot stays Ended, C ends
+  // at tick 6, and two tickless 503s follow. Pre-fix
+  // confirmFor spent both receipts on X — predUnconfirmed
+  // never cleared inside the scan — so C stayed
+  // unconfirmed and D's tick-2 snapshot stayed Ended.
+  // Post-fix exactly the earliest receipt confirms X,
+  // the second confirms C, and D recovers Live on it.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(6)); // X implied room, unconfirmed
+    await r.world().answer(3); // C snapshot held Ended behind X
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('C-term').answer(term(6)); // C ends at tick 6
+    const a = r.issue('C-503-a'), b = r.issue('C-503-b');
+    await a.answer(s503());
+    await r.issue('neutral').answer({status: 200, ok: true, json: async () => ({})});
+    await b.answer(s503());
+    const tickless = JSON.parse(vm.runInContext(
+      'JSON.stringify(episode.stops.filter(s => s.is503 && s.tick === null)' +
+      '.sort((x, y) => x.seq - y.seq).map(s => [s.seq, s.receiptSeq]))',
+      r.ctx));
+    assert.equal(tickless.length, 2);
+    assert.ok(tickless[0][1] < tickless[1][1], 'distinct receipt sequences');
+    await r.world().answer(2); // D recovers past C
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      tickless[1][1]);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r27 defect, reverse delivery: the later request's
+  // receipt arrives first. The predecessor still binds the
+  // earliest receipt sequence and C the next one, so D
+  // recovers on the later receipt sequence either way.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(6));
+    await r.world().answer(3); // C snapshot held Ended behind X
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    await r.issue('C-term').answer(term(6));
+    const a = r.issue('C-503-a'), b = r.issue('C-503-b');
+    await b.answer(s503()); // later request returns first
+    await r.issue('neutral').answer({status: 200, ok: true, json: async () => ({})});
+    await a.answer(s503());
+    const tickless = JSON.parse(vm.runInContext(
+      'JSON.stringify(episode.stops.filter(s => s.is503 && s.tick === null)' +
+      '.sort((x, y) => x.seq - y.seq).map(s => [s.seq, s.receiptSeq]))',
+      r.ctx));
+    assert.equal(tickless.length, 2);
+    assert.ok(tickless[1][1] < tickless[0][1], 'reverse delivery order');
+    await r.world().answer(2); // D recovers past C
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      tickless[0][1]);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r27 three receipts: X, C, and a spare requested
+  // after D's snapshot. The spare sits past C's interval
+  // boundary, so C's confirmation does not spend it. With
+  // C confirmed by the second receipt, the spare ends D
+  // instead of binding to C, and E recovers on it.
+  // Pre-fix the spare bound to the still-unconfirmed C,
+  // D recovered on the spare receipt itself, and E
+  // stayed Ended.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(6));
+    await r.world().answer(3); // C snapshot held Ended behind X
+    await r.issue('C-term').answer(term(6));
+    const a = r.issue('C-503-a'), b = r.issue('C-503-b');
+    await a.answer(s503());
+    await r.issue('neutral').answer({status: 200, ok: true, json: async () => ({})});
+    await b.answer(s503());
+    const dWorld = r.world(); // D's snapshot requested, held
+    await r.issue('D-503').answer(s503()); // spare, issued for D
+    const tickless = JSON.parse(vm.runInContext(
+      'JSON.stringify(episode.stops.filter(s => s.is503 && s.tick === null)' +
+      '.sort((x, y) => x.seq - y.seq).map(s => [s.seq, s.receiptSeq]))',
+      r.ctx));
+    assert.equal(tickless.length, 3);
+    await dWorld.answer(2); // D admitted past C, ended by the spare
+    assert.match(r.roomElements.status.textContent, /Room stopped cleanly/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(1); // E recovers past D on the spare receipt
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      tickless[2][1]);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r27 control: a predecessor already confirmed by
+  // its own receipt spends nothing further — C recovers
+  // on X's receipt and D on C's single receipt.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(6));
+    await r.issue('X-503').answer(s503()); // X's own tickless 503
+    const xReceipt = vm.runInContext(
+      'episode.stops.find(s => s.is503 && s.tick === null).receiptSeq',
+      r.ctx);
+    await r.world().answer(3); // C recovers past X
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      xReceipt);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    await r.issue('C-term').answer(term(6));
+    await r.issue('C-503').answer(s503());
+    const cReceipt = vm.runInContext(
+      'episode.stops.filter(s => s.is503 && s.tick === null)' +
+      '.map(s => s.receiptSeq).find(seq => seq !== ' + xReceipt + ')',
+      r.ctx);
+    await r.world().answer(2); // D recovers past C
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      cReceipt);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r27 repeat-after-lower-candidate probe: B ends at
+  // 6, corrects to 9, and its tickless 503 returns before
+  // C's tick-7 snapshot. Replay reads the correction as
+  // an implied room past B and resets its confirmation,
+  // losing the receipt the chain had applied to B; while
+  // C is live the final sweep still binds that receipt
+  // to the predecessor, so C displays Live. Once the
+  // post-C tick-9 report ends C inside the candidate
+  // loop, that sweep binding never runs and the lost
+  // predecessor confirmation resurfaces: with no receipt
+  // issued for C, D correctly stays Ended — but once
+  // C's own receipt arrives, B's earlier receipt must
+  // confirm the predecessor instead of C's receipt being
+  // spent on it, and D recovers on C's receipt.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('B-term').answer(term(6));
+    await r.issue('B-corrected').answer(term(9));
+    await r.issue('B-503').answer(s503());
+    await r.world().answer(7); // C recovers: sweep binds B's receipt
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    await r.issue('post-C-9').answer(term(9)); // ends C
+    await r.world().answer(2); // D: C has no receipt yet
+    assert.equal(vm.runInContext(
+      'String(adjudicate(episode).live.confirmSeq)', r.ctx), 'Infinity');
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    await r.issue('C-503').answer(s503()); // C's own receipt
+    const cReceipt = vm.runInContext(
+      'episode.stops.filter(s => s.is503 && s.tick === null)' +
+      '.sort((x, y) => x.seq - y.seq)[1].receiptSeq',
+      r.ctx);
+    await r.world().answer(2); // D recovers past C
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      cReceipt);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
   // Sol r24 helper-level gap (loss-only rival overlap): an
   // orphan loss record captured against the unsplit room
   // carries {term:6, loss:11}; the predecessor room holds

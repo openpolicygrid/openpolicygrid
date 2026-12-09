@@ -487,7 +487,12 @@ function adjudicate(ep){
   // predecessor's stop binds to the predecessor and is spent, so
   // selecting this room's ticked stop first can never reassign
   // the receipt to this room — the receipt confirms this room
-  // only once every earlier room is confirmed. A spent tickless
+  // only once every earlier room is confirmed. The predecessor
+  // spend consumes exactly one receipt, the earliest by receipt
+  // sequence: spending every eligible receipt would leave the
+  // ending room unconfirmed even when a second receipt was
+  // issued for it, while the earliest receipt is the one that
+  // satisfied the predecessor. A spent tickless
   // receipt (already bound to an earlier room) confirms nothing.
   // The room this stop ends is itself a rival for the
   // predecessor's confirmation: a loss record spanning both
@@ -561,7 +566,6 @@ function adjudicate(ep){
   const predUnconfirmed=predConfirmSeq===Infinity
    &&!lossConfirmsFor(predKey,predStopSet,latestSeq,
     [{key:'c:'+roomStartSeq,set:rivalSet}]);
-  if(s.tick===null&&predUnconfirmed&&s.seq>predBoundary)return Infinity;
   // A receipt confirms this room only inside this room's
   // interval: requested after its first snapshot and before
   // the next room starts. The next room starts at the first
@@ -580,10 +584,20 @@ function adjudicate(ep){
   // boundary was issued for the later room: consuming it
   // here would spend the later room's own confirmation on
   // this room and leave the later room unconfirmed.
-  // Predecessor-first spending above is not bounded this
-  // way: while the predecessor is unconfirmed the receipt
-  // binds that earlier room first, whichever later room it
-  // was requested after.
+  // Predecessor-first spending is not bounded this way: while
+  // the predecessor is unconfirmed the earliest tickless
+  // receipt past its boundary binds that earlier room first,
+  // whichever later room it was requested after — including a
+  // receipt requested before this room started, which the
+  // chain state can lose when an implied advance resets the
+  // predecessor's confirmation after the receipt was applied.
+  // Exactly that one receipt is spent: the predecessor is
+  // confirmed within this scan, and every remaining receipt
+  // inside this room's interval confirms this room. A ticked
+  // 503 needs no predecessor spend: it carries its final tick
+  // and the interval test below already attributes it to the
+  // room it was issued for, so it confirms this room directly
+  // and is consumed once, as this room's report.
   let nextStartSeq=Infinity;
   for(const c2 of ep.candidates)if(c2.seq>s.seq
    &&(c2.tick===0||c2.tick<referenceAt(c2.seq))&&c2.seq<nextStartSeq)
@@ -591,12 +605,22 @@ function adjudicate(ep){
   for(const t of stops)if(!t.loss&&t.tick!==null&&t.seq>s.seq
    &&!attributed.has(t.seq)
    &&t.tick<finalReference&&t.seq<nextStartSeq)nextStartSeq=t.seq;
+  let predSpent=null;
+  if(predUnconfirmed){
+   for(const t of stops){
+    if(!t.is503||t.tick!==null||t.seq<=predBoundary)continue;
+    if(used.has(t.seq)&&t!==s)continue; // spent on an earlier room
+    if(!predSpent||(t.receiptSeq??Infinity)<(predSpent.receiptSeq??Infinity)
+     ||((t.receiptSeq??Infinity)===(predSpent.receiptSeq??Infinity)
+      &&t.seq<predSpent.seq))predSpent=t;
+   }
+   if(predSpent)used.add(predSpent.seq);
+  }
   let best=Infinity;
   for(const t of stops){
    if(!t.is503||t.seq<=roomStartSeq)continue;
    if(t.tick===null){
     if(used.has(t.seq))continue; // spent on an earlier room
-    if(predUnconfirmed&&t.seq>predBoundary){used.add(t.seq);continue;}
     if(t.seq>=nextStartSeq)continue; // issued for a later room
     best=Math.min(best,t.receiptSeq??Infinity);
     used.add(t.seq); // consumed as this room's confirmation report
@@ -605,7 +629,7 @@ function adjudicate(ep){
     used.add(t.seq); // consumed as this room's confirmation report
    }
   }
-  if(s.is503)best=Math.min(best,s.receiptSeq??Infinity);
+  if(s.is503&&predSpent!==s)best=Math.min(best,s.receiptSeq??Infinity);
   return best;
  };
  const endRoom=(s,reference,roomStartSeq,predConfirmSeq,predBoundary,predKey,predStopSet,latestSeq)=>{used.add(s.seq);
