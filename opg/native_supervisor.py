@@ -16,7 +16,10 @@ Ownership model, stated plainly:
   horizon): the expected native tick count — plan horizon plus the one
   priming tick the gated episode executes first — is bound at grant
   time, never declared by the caller at run time. A run cannot certify
-  a short or zero-tick execution against a count it chose itself.
+  a short or zero-tick execution against a count it chose itself. Plan
+  identity is bound too: the run's result must echo the grant-bound
+  plan digest, and the run-time timeout may not exceed the plan
+  timeout bound at grant time.
 - Before a lease is granted, injected read-only inspections must show a
   dedicated world under operator control: no TrafficManager or
   ScenarioRunner auto-ticker, no unowned clients, settings compatible with
@@ -24,9 +27,15 @@ Ownership model, stated plainly:
 - The supervisor snapshots the clock-related settings subset and handle
   fingerprints before the run and re-verifies them afterwards. A run is
   only "cleaned" when cleanup is verified (snapshotted settings subset
-  restored, handles unchanged, frame advance exact); settings outside
-  the snapshotted subset are not verified by the supervisor. A hard
-  timeout or any verification failure quarantines the world.
+  restored, handles unchanged, frame advance exact) and the runner
+  positively confirms teardown: a success result must carry
+  ``cleanup_status == "complete"``, and a runner failure returns the
+  world to idle only when the failure itself carries teardown
+  confirmation (``cleanup_error is False`` or ``cleanup_status ==
+  "complete"``) — a plain exception supplies no teardown evidence and
+  quarantines. Settings outside the snapshotted subset are not
+  verified by the supervisor. A hard timeout or any verification
+  failure quarantines the world.
 - Quarantine is persisted durably, separately from the mutable state
   file: an initialization marker and a quarantine marker live beside the
   state file and are fsynced with state transitions. Deleting the state
@@ -36,7 +45,10 @@ Ownership model, stated plainly:
   inspections, and that reset also repairs corrupt markers so a
   completed reset actually re-enables claims. A persistence step whose
   fsync fails is never treated as durable: the transition fails closed
-  into quarantine. A supervisor that starts and finds a previous lease
+  into quarantine, and the host flock is released on every failure
+  path — a persistence failure can never strand the lock. Reset
+  asserts quarantine evidence first and removes it last, so a failed
+  reset can never briefly reopen claims. A supervisor that starts and finds a previous lease
   interrupted mid-flight (leased/running/cleaned) re-reads the state
   under the host lock before recovering, so it cannot overwrite a
   rival's completed cleanup, and quarantines only a lease that is
@@ -295,13 +307,20 @@ class _HostLock:
         except OSError as exc:
             os.close(fd)
             raise SupervisorError(f"host lock could not be acquired: {exc}") from exc
-        self._fd = fd
         # Informational only: who holds the lock. This record is never used
-        # as ownership proof and grants no clock authority.
+        # as ownership proof and grants no clock authority. If recording
+        # it fails, the flock must not leak: closing the descriptor
+        # releases the flock, so close it before reporting failure.
         record = json.dumps({"pid": os.getpid(), "schema": SCHEMA}).encode("ascii")
-        os.ftruncate(fd, 0)
-        os.write(fd, record)
-        os.fsync(fd)
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, record)
+            os.fsync(fd)
+        except OSError as exc:
+            os.close(fd)
+            raise SupervisorError(
+                f"host lock holder record could not be written: {exc}") from exc
+        self._fd = fd
 
     def release(self):
         if self._fd is None:
@@ -547,6 +566,21 @@ class NativeSupervisor:
         # restrictive record behind, never a clean slate. Every write is
         # fsynced (file and directory); any failure propagates so the
         # caller fails closed instead of treating the step as durable.
+        if clear_quarantine:
+            # Reset ordering: quarantine evidence is asserted FIRST and
+            # removed LAST, with a directory fsync after every step, so
+            # no intermediate visible state reads as claimable. Without
+            # this, repairing a corrupt init marker (rename visible
+            # before its directory fsync) could briefly combine with a
+            # stale idle state file into a claimable world even though
+            # the reset then fails. Any failure below leaves this
+            # marker in place and the world quarantined.
+            self._write_json_atomic(
+                self._quarantine_marker_path,
+                {"schema": QUARANTINE_SCHEMA,
+                 "detail": "operator reset in progress; reset did not "
+                           "complete durably",
+                 "pid": os.getpid()})
         if repair_init or not self._init_marker_path.exists():
             # repair_init is operator-reset only: a corrupt init marker
             # otherwise reports quarantined forever with no repair path.
@@ -789,16 +823,38 @@ class NativeSupervisor:
 
         The gated episode raises ``EpisodeCleanupError``
         (``opg.carla_episode``) when actor destruction or engine close
-        cannot be confirmed; any runner failure exposing a
-        ``cleanup_error`` is the same signal. Such a failure quarantines
-        the world regardless of supervisor inspections: settings,
-        handles, and frames matching cannot prove owned actors were
-        destroyed.
+        cannot be confirmed; detection matches the class name anywhere
+        in the failure's MRO, so a renamed subclass is still a teardown
+        failure report. Any runner failure carrying a ``cleanup_error``
+        other than an explicit ``False`` is the same signal. Such a
+        failure quarantines the world regardless of supervisor
+        inspections: settings, handles, and frames matching cannot
+        prove owned actors were destroyed.
         """
         if failure is None:
             return False
-        return type(failure).__name__ == "EpisodeCleanupError" \
-            or getattr(failure, "cleanup_error", None) is not None
+        if any(cls.__name__ == "EpisodeCleanupError"
+               for cls in type(failure).__mro__):
+            return True
+        cleanup_error = getattr(failure, "cleanup_error", None)
+        return cleanup_error is not None and cleanup_error is not False
+
+    @staticmethod
+    def _teardown_confirmed(failure):
+        """Positive runner evidence that teardown completed.
+
+        Returning to idle after a runner failure requires the runner
+        to affirm teardown: ``cleanup_error is False`` or a
+        ``cleanup_status == "complete"`` attribute on the failure. A
+        plain exception carries no such evidence — the supervisor's
+        inspections cannot prove actor destruction — so it cannot
+        release the world.
+        """
+        if failure is None:
+            return False
+        if getattr(failure, "cleanup_error", None) is False:
+            return True
+        return getattr(failure, "cleanup_status", None) == "complete"
 
     def _refuse_run(self, lease, detail):
         """Return an unused lease to idle and release the lock.
@@ -813,33 +869,71 @@ class NativeSupervisor:
         finally:
             self._lock.release()
 
+    @staticmethod
+    def _validate_timeout(timeout_seconds, bound_timeout):
+        """Return the effective timeout, or raise ValueError.
+
+        Conversion is bounded: an oversized integer raises OverflowError
+        on float conversion, which is a refusal, not a strand. When
+        the grant bound a plan timeout, a run-time timeout may not
+        exceed it — the plan timeout fixed at grant time cannot be
+        extended at run time.
+        """
+        if type(timeout_seconds) not in (int, float):
+            raise ValueError(
+                "timeout_seconds must be a positive finite number "
+                "(supply it, or bind a plan with a timeout)")
+        try:
+            value = float(timeout_seconds)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(
+                f"timeout_seconds is not a usable duration: {exc}") from exc
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(
+                "timeout_seconds must be a positive finite number "
+                "(supply it, or bind a plan with a timeout)")
+        if bound_timeout is not None and value > bound_timeout:
+            raise ValueError(
+                f"timeout_seconds {value} exceeds the grant-bound plan "
+                f"timeout {bound_timeout}: the plan timeout bound at "
+                "grant time cannot be extended at run time")
+        return value
+
     def _execute(self, lease, run_episode, *, timeout_seconds, expected_ticks,
-                 expected_frame_advance):
+                 expected_frame_advance, extra_args=(), extra_kwargs=None):
         with self._mutex:
             if lease._consumed:
                 raise SupervisorError("this lease has already been used")
             if self._state != "leased" or not self._lock.held:
                 lease._consumed = True
                 raise SupervisorError("lease is no longer active")
+            # A malformed call — extra positional or keyword arguments
+            # a misspelling would produce — refuses cleanly instead of
+            # raising TypeError at argument binding with the lease and
+            # flock stranded.
+            if extra_args or extra_kwargs:
+                self._refuse_run(lease, "run refused: malformed run call")
+                raise TypeError(
+                    "Lease.run accepts only run_episode, timeout_seconds, "
+                    "expected_ticks, and expected_frame_advance")
             # Run parameters resolve against the grant binding before
             # any mutation. Omitted values fall back to the binding; a
             # supplied count that differs from the grant-bound count —
-            # zero, short, or long — refuses the run. Every refusal
-            # returns the world to idle and releases the lock.
+            # zero, short, or long — refuses the run, as does a timeout
+            # above the grant-bound plan timeout. Every refusal returns
+            # the world to idle and releases the lock.
             bound_ticks = lease._binding["expected_ticks"]
+            bound_timeout = lease._binding["timeout_seconds"]
             if not callable(run_episode):
                 self._refuse_run(lease, "run refused: run_episode not callable")
                 raise TypeError("run_episode must be callable")
             if timeout_seconds is None:
-                timeout_seconds = lease._binding["timeout_seconds"]
+                timeout_seconds = bound_timeout
             if expected_ticks is None:
                 expected_ticks = bound_ticks
             try:
-                if type(timeout_seconds) not in (int, float) \
-                        or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-                    raise ValueError(
-                        "timeout_seconds must be a positive finite number "
-                        "(supply it, or bind a plan with a timeout)")
+                timeout_seconds = self._validate_timeout(
+                    timeout_seconds, bound_timeout)
                 if type(expected_ticks) is not int or expected_ticks != bound_ticks:
                     raise ValueError(
                         f"expected_ticks {expected_ticks!r} does not match "
@@ -853,32 +947,44 @@ class NativeSupervisor:
                         "expected_frame_advance must equal the grant-bound "
                         f"native tick count {bound_ticks} or be None: each "
                         "bound tick advances the frame by exactly one")
-            except ValueError:
+            except (ValueError, OverflowError, TypeError):
                 self._refuse_run(lease, "run refused: invalid lease parameters")
                 raise
             lease._consumed = True
-            # Handles must not have drifted between lease inspection and run.
             try:
-                current = self._inspect_world()
-                self._require_dedicated(current)
-            except LeaseRefused:
-                self._refuse_run(
-                    lease, "world changed before run; refused before mutation")
+                # Handles must not have drifted between lease inspection
+                # and run.
+                try:
+                    current = self._inspect_world()
+                    self._require_dedicated(current)
+                except LeaseRefused:
+                    self._refuse_run(
+                        lease, "world changed before run; refused before mutation")
+                    raise
+                except Exception as exc:
+                    self._refuse_run(
+                        lease, "pre-run inspection failed before mutation")
+                    raise LeaseRefused(f"pre-run inspection failed: {exc}") from exc
+                if current["handles"] != lease._inspection["handles"]:
+                    self._refuse_run(lease, "inspected handles changed before run")
+                    raise LeaseRefused("inspected handles changed between lease and run")
+                if not _settings_equal(current["settings"], lease._inspection["settings"]):
+                    self._refuse_run(lease, "world settings changed before run")
+                    raise LeaseRefused("world settings changed between lease and run")
+                baseline = current
+                guard = FrameGuard(baseline["frame"])
+                lease._guard = guard
+                self._transition("running", "gated run executing under lease")
+            except BaseException:
+                # A failure before the runner starts — above all a
+                # persistence failure entering "running" — must not
+                # strand the flock. Refusals above already released it
+                # via _refuse_run (releasing again is a no-op); a
+                # persistence failure leaves the persisted record
+                # interrupted (leased/running), so the next claim
+                # quarantines. Here we only guarantee the lock is free.
+                self._lock.release()
                 raise
-            except Exception as exc:
-                self._refuse_run(
-                    lease, "pre-run inspection failed before mutation")
-                raise LeaseRefused(f"pre-run inspection failed: {exc}") from exc
-            if current["handles"] != lease._inspection["handles"]:
-                self._refuse_run(lease, "inspected handles changed before run")
-                raise LeaseRefused("inspected handles changed between lease and run")
-            if not _settings_equal(current["settings"], lease._inspection["settings"]):
-                self._refuse_run(lease, "world settings changed before run")
-                raise LeaseRefused("world settings changed between lease and run")
-            baseline = current
-            guard = FrameGuard(baseline["frame"])
-            lease._guard = guard
-            self._transition("running", "gated run executing under lease")
         # The mutex is not held across the run: status stays readable and a
         # same-process rival observes state "running" and is refused. The
         # host flock, held throughout, excludes cooperating processes.
@@ -886,6 +992,7 @@ class NativeSupervisor:
         result = None
         failure = None
         timed_out = False
+        lease._started = True
         try:
             result = run_episode(guard)
         except TimeoutError as exc:
@@ -908,7 +1015,8 @@ class NativeSupervisor:
                         "run timed out; a hard timeout cannot prove the world was restored")
                     raise failure
                 problems = self._verify_cleanup(
-                    baseline, guard, result, failure, expected_ticks)
+                    baseline, guard, result, failure, expected_ticks,
+                    lease._binding)
                 if problems:
                     self._transition(
                         "quarantined",
@@ -930,16 +1038,21 @@ class NativeSupervisor:
             return result
 
     def _verify_cleanup(self, baseline, guard, result, failure,
-                        expected_ticks):
+                        expected_ticks, binding):
         problems = []
         # A runner-reported teardown failure quarantines regardless of
         # inspections: matching settings, handles, and frames cannot
         # prove owned actors were destroyed. Idle requires verified
-        # cleanup AND no teardown error reported.
+        # cleanup AND positive teardown evidence from the runner.
         if self._is_teardown_error(failure):
             problems.append(
                 "runner reported teardown failure (cleanup unconfirmed); "
                 "world restoration is not independently verified")
+        elif failure is not None and not self._teardown_confirmed(failure):
+            problems.append(
+                "runner failed without confirming teardown; a plain "
+                "exception supplies no teardown evidence, so world "
+                "restoration is not independently verified")
         if failure is None:
             # The success path must carry the runner's own cleanup
             # confirmation; an absent or non-complete status means
@@ -951,6 +1064,26 @@ class NativeSupervisor:
                 problems.append(
                     "runner result does not confirm cleanup "
                     f"(cleanup_status={status!r})")
+            # Plan identity is enforced, not just the tick count: the
+            # result must echo the grant-bound plan digest. A plan
+            # mutated after grant (same horizon, different digest)
+            # executed a different plan than the one granted. Under a
+            # horizon-only grant there is no bound digest, so a result
+            # carrying one executed an unverifiable plan; absent or
+            # None marks the run plan-less.
+            bound_digest = binding["plan_sha256"]
+            result_digest = result.get("plan_sha256") \
+                if isinstance(result, dict) else None
+            if bound_digest is not None and result_digest != bound_digest:
+                problems.append(
+                    "runner result plan_sha256 does not match the "
+                    "grant-bound plan digest; the executed plan is not "
+                    "the granted plan")
+            if bound_digest is None and result_digest is not None:
+                problems.append(
+                    "runner result carries a plan_sha256 under a "
+                    "horizon-only grant; the executed plan cannot be "
+                    "verified against any grant-bound digest")
         # A latched guard failure is permanent frame evidence: even a
         # runner that caught the guard's exception and returned a
         # clean-looking result quarantines.
@@ -1001,7 +1134,21 @@ class NativeSupervisor:
 
     def _release_unused_lease(self, lease):
         with self._mutex:
+            if lease._consumed and lease._started:
+                # The run executed (or is executing); its own path owns
+                # verification, quarantine, and lock release. close()
+                # during a run must not release the flock early.
+                return
             if lease._consumed:
+                # The run was refused or failed before the runner
+                # started. _execute releases the lock on those paths;
+                # if it is somehow still held, release it here so
+                # close() can always free a lease whose run never
+                # started. The persisted record is left as the refusal
+                # path left it — an interrupted record quarantines the
+                # next claim rather than claiming nothing mutated.
+                if self._lock.held:
+                    self._lock.release()
                 return
             lease._consumed = True
             if self._state == "leased" and self._lock.held:
@@ -1020,6 +1167,7 @@ class Lease:
         self._inspection = inspection
         self._binding = binding
         self._consumed = False
+        self._started = False
         self._guard = None
 
     @property
@@ -1040,8 +1188,8 @@ class Lease:
         """Digest of the validated grant plan, or None for horizon grants."""
         return self._binding["plan_sha256"]
 
-    def run(self, run_episode=None, *, timeout_seconds=None,
-            expected_ticks=None, expected_frame_advance=None):
+    def run(self, run_episode=None, *args, timeout_seconds=None,
+            expected_ticks=None, expected_frame_advance=None, **kwargs):
         """Execute ``run_episode(guard)`` once under this lease.
 
         The expected native tick count was bound at grant time from the
@@ -1051,7 +1199,12 @@ class Lease:
         short, or long — refuses the run before mutation.
         ``expected_frame_advance`` likewise must equal the bound count
         or be omitted. ``timeout_seconds`` defaults to the grant
-        plan's timeout when a plan was bound.
+        plan's timeout when a plan was bound and may not exceed it:
+        the plan timeout fixed at grant time cannot be extended at
+        run time. Extra positional or keyword arguments are refused
+        the same way, so a malformed call (a misspelled keyword, an
+        oversized timeout) returns the lease to idle and releases the
+        lock instead of stranding both.
 
         The callable receives a ``FrameGuard`` it must call once per
         native tick with the tick/snapshot frame pair; the supervisor
@@ -1059,19 +1212,24 @@ class Lease:
         advance to equal the bound count, and a latched guard failure
         quarantines even when the runner catches the guard's exception.
         The callable must perform the existing gated run and return its
-        result mapping with ``cleanup_status == "complete"``; a runner
+        result mapping with ``cleanup_status == "complete"`` and, under
+        a plan grant, ``plan_sha256`` echoing the grant-bound digest —
+        a result executing a different plan quarantines. A runner
         that cannot confirm teardown must raise ``EpisodeCleanupError``
         (``opg.carla_episode``), which quarantines regardless of
-        inspections. The supervisor never retries: any failure
-        propagates after the world is either verified cleaned (back to
-        idle) or quarantined. Argument errors refuse cleanly — the
-        lease returns to idle and the lock is released — so a malformed
-        call can never strand the lease.
+        inspections; a runner that fails after confirming teardown
+        must carry that confirmation on the failure
+        (``cleanup_error is False`` or ``cleanup_status ==
+        "complete"``), because a plain exception supplies no teardown
+        evidence and quarantines. The supervisor never retries: any
+        failure propagates after the world is either verified cleaned
+        (back to idle) or quarantined.
         """
         return self._supervisor._execute(
             self, run_episode, timeout_seconds=timeout_seconds,
             expected_ticks=expected_ticks,
-            expected_frame_advance=expected_frame_advance)
+            expected_frame_advance=expected_frame_advance,
+            extra_args=args, extra_kwargs=kwargs)
 
     def release(self):
         self._supervisor._release_unused_lease(self)

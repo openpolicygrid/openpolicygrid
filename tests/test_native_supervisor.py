@@ -451,14 +451,88 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertFalse(supervisor.status()["lock_held"])
         self.clean_run(supervisor)
 
+    def test_oversized_timeout_refused_without_stranding_lease(self):
+        # float(10**1000) raises OverflowError; that must refuse
+        # cleanly (idle, lock released), not strand the lease.
+        supervisor = self.supervisor()
+        lease = supervisor.acquire_lease(horizon_ticks=4)
+        with self.assertRaises(ValueError):
+            lease.run(self.world.make_runner(), timeout_seconds=10 ** 1000)
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.assertFalse(supervisor.status()["lock_held"])
+        self.assertEqual(self.world.runner_calls, 0)
+        self.clean_run(supervisor)
+
+    def test_misspelled_keyword_refused_without_stranding_lease(self):
+        supervisor = self.supervisor()
+        lease = supervisor.acquire_lease(horizon_ticks=4)
+        with self.assertRaises(TypeError):
+            lease.run(self.world.make_runner(), timeout_second=30)
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.assertFalse(supervisor.status()["lock_held"])
+        self.assertEqual(self.world.runner_calls, 0)
+        self.clean_run(supervisor)
+
+    def test_extra_positional_argument_refused_without_stranding_lease(self):
+        supervisor = self.supervisor()
+        lease = supervisor.acquire_lease(horizon_ticks=4)
+        with self.assertRaises(TypeError):
+            lease.run(self.world.make_runner(), 30)
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.assertFalse(supervisor.status()["lock_held"])
+        self.assertEqual(self.world.runner_calls, 0)
+        self.clean_run(supervisor)
+
+    def test_non_finite_or_bool_timeout_refused_without_stranding_lease(self):
+        supervisor = self.supervisor()
+        for bad_timeout in (float("inf"), float("nan"), True, "30"):
+            with self.subTest(timeout_seconds=bad_timeout):
+                lease = supervisor.acquire_lease(horizon_ticks=4)
+                with self.assertRaises(ValueError):
+                    lease.run(self.world.make_runner(),
+                              timeout_seconds=bad_timeout)
+                self.assertEqual(supervisor.status()["state"], "idle")
+                self.assertFalse(supervisor.status()["lock_held"])
+        self.assertEqual(self.world.runner_calls, 0)
+        self.clean_run(supervisor)
+
+    def test_close_during_run_preserves_flock_until_verification(self):
+        # close() from inside the runner must not release the flock
+        # early: the run's own verification path owns release.
+        supervisor = self.supervisor()
+        lease = supervisor.acquire_lease(horizon_ticks=4)
+        base_runner = self.world.make_runner()
+        observed = {}
+
+        def closing_runner(guard):
+            lease.close()
+            observed["lock_held"] = supervisor.status()["lock_held"]
+            observed["state"] = supervisor.status()["state"]
+            return base_runner(guard)
+
+        result = lease.run(closing_runner, timeout_seconds=30)
+        self.assertEqual(result["cleanup_status"], "complete")
+        self.assertTrue(observed["lock_held"])
+        self.assertEqual(observed["state"], "running")
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.assertFalse(supervisor.status()["lock_held"])
+
     def test_plan_grant_binds_ticks_digest_and_timeout(self):
         supervisor = self.supervisor()
         plan = make_plan(horizon_ticks=4, timeout_seconds=30.0)
         with supervisor.acquire_lease(plan=plan) as lease:
             self.assertEqual(lease.expected_ticks, 5)
             self.assertEqual(lease.plan_sha256, plan_digest(validate_plan(plan)))
+            base_runner = self.world.make_runner()
+
+            def echoing_runner(guard):
+                # The gated episode echoes the executed plan's digest.
+                result = base_runner(guard)
+                result["plan_sha256"] = lease.plan_sha256
+                return result
+
             # Timeout omitted: the plan-bound timeout applies.
-            result = lease.run(self.world.make_runner())
+            result = lease.run(echoing_runner)
         self.assertEqual(result["cleanup_status"], "complete")
         self.assertEqual(supervisor.status()["state"], "idle")
         with open(self.state_path, encoding="utf-8") as stream:
@@ -481,6 +555,81 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(supervisor.status()["state"], "idle")
         self.assertFalse(supervisor.status()["lock_held"])
         self.clean_run(supervisor)
+
+    def test_mutated_plan_digest_quarantines(self):
+        # Same horizon, plan mutated after grant: the result echoes a
+        # different plan digest than the grant-bound one. The tick
+        # count matches, but the executed plan is not the granted
+        # plan, so the world quarantines.
+        supervisor = self.supervisor()
+        plan = make_plan(horizon_ticks=4, timeout_seconds=30.0)
+        mutated = make_plan(horizon_ticks=4, timeout_seconds=30.0)
+        mutated["goals"] = dict(car_x=11.0, walker_y=9.0)
+        mutated_digest = plan_digest(validate_plan(mutated))
+        with supervisor.acquire_lease(plan=plan) as lease:
+            self.assertNotEqual(lease.plan_sha256, mutated_digest)
+            base_runner = self.world.make_runner()
+
+            def mutated_runner(guard):
+                result = base_runner(guard)
+                result["plan_sha256"] = mutated_digest
+                return result
+
+            with self.assertRaises(VerificationError):
+                lease.run(mutated_runner)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease(horizon_ticks=4)
+
+    def test_missing_plan_digest_under_plan_grant_quarantines(self):
+        supervisor = self.supervisor()
+        plan = make_plan(horizon_ticks=4, timeout_seconds=30.0)
+        with supervisor.acquire_lease(plan=plan) as lease:
+            with self.assertRaises(VerificationError):
+                lease.run(self.world.make_runner())  # echoes no digest
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+
+    def test_horizon_grant_rejects_plan_digest_result(self):
+        # A horizon-only grant binds no plan digest; a result carrying
+        # one executed a plan nothing can verify.
+        supervisor = self.supervisor()
+        with supervisor.acquire_lease(horizon_ticks=4) as lease:
+            base_runner = self.world.make_runner()
+
+            def digest_runner(guard):
+                result = base_runner(guard)
+                result["plan_sha256"] = "0" * 64
+                return result
+
+            with self.assertRaises(VerificationError):
+                lease.run(digest_runner, timeout_seconds=30)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+
+    def test_timeout_override_above_plan_bound_refused(self):
+        supervisor = self.supervisor()
+        plan = make_plan(horizon_ticks=4, timeout_seconds=1.0)
+        with supervisor.acquire_lease(plan=plan) as lease:
+            with self.assertRaises(ValueError):
+                lease.run(self.world.make_runner(), timeout_seconds=3)
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.assertFalse(supervisor.status()["lock_held"])
+        self.assertEqual(self.world.runner_calls, 0)
+
+    def test_overrun_beyond_plan_timeout_quarantines(self):
+        supervisor = self.supervisor()
+        plan = make_plan(horizon_ticks=4, timeout_seconds=1.0)
+        with supervisor.acquire_lease(plan=plan) as lease:
+            base_runner = self.world.make_runner(
+                clock=self.clock, clock_advance=2)
+
+            def echoing_runner(guard):
+                result = base_runner(guard)
+                result["plan_sha256"] = lease.plan_sha256
+                return result
+
+            with self.assertRaises(TimeoutError):
+                lease.run(echoing_runner)  # plan-bound 1 s deadline
+        self.assertEqual(supervisor.status()["state"], "quarantined")
 
     # -- timeout and teardown ------------------------------------------------------
 
@@ -513,25 +662,71 @@ class NativeSupervisorTest(unittest.TestCase):
             supervisor.acquire_lease(horizon_ticks=4)
 
     def test_runner_failure_with_verified_cleanup_returns_to_idle(self):
-        supervisor = self.supervisor()
-        with supervisor.acquire_lease(horizon_ticks=4) as lease:
-            with self.assertRaises(RuntimeError):
-                lease.run(
-                    self.world.make_runner(failure=RuntimeError("episode refused")),
-                    timeout_seconds=30, expected_ticks=5, expected_frame_advance=5)
-        # Cleanup was verified against the snapshot, so the world is reusable.
-        self.assertEqual(supervisor.status()["state"], "idle")
-        self.clean_run(supervisor)
+        # Idle after a runner failure requires positive teardown
+        # evidence on the failure itself, plus verified inspections.
+        for evidence in ("cleanup_error_false", "cleanup_status_complete"):
+            with self.subTest(evidence=evidence):
+                supervisor = self.supervisor()
+                failure = RuntimeError("episode refused")
+                if evidence == "cleanup_error_false":
+                    failure.cleanup_error = False
+                else:
+                    failure.cleanup_status = "complete"
+                with supervisor.acquire_lease(horizon_ticks=4) as lease:
+                    with self.assertRaises(RuntimeError):
+                        lease.run(
+                            self.world.make_runner(failure=failure),
+                            timeout_seconds=30, expected_ticks=5,
+                            expected_frame_advance=5)
+                # Teardown was confirmed by the runner and verified
+                # against the snapshot, so the world is reusable.
+                self.assertEqual(supervisor.status()["state"], "idle")
+                self.clean_run(supervisor)
 
     def test_runner_failure_with_unverified_cleanup_quarantines(self):
         supervisor = self.supervisor()
+        failure = RuntimeError("cleanup unknown")
+        failure.cleanup_error = False  # teardown confirmed; inspections fail
         with supervisor.acquire_lease(horizon_ticks=4) as lease:
             with self.assertRaises(RuntimeError):
                 lease.run(
-                    self.world.make_runner(failure=RuntimeError("cleanup unknown"),
-                                           restore=False),
+                    self.world.make_runner(failure=failure, restore=False),
                     timeout_seconds=30, expected_ticks=5, expected_frame_advance=5)
         self.assertEqual(supervisor.status()["state"], "quarantined")
+
+    def test_plain_runner_failure_quarantines_without_teardown_evidence(self):
+        # A plain exception supplies no teardown evidence: even with
+        # matching inspections and a full frame record, the world
+        # quarantines rather than returning to idle.
+        supervisor = self.supervisor()
+        with supervisor.acquire_lease(horizon_ticks=4) as lease:
+            with self.assertRaises(RuntimeError):
+                lease.run(
+                    self.world.make_runner(
+                        failure=RuntimeError(
+                            "runner aborted without cleanup confirmation")),
+                    timeout_seconds=30)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease(horizon_ticks=4)
+
+    def test_renamed_cleanup_error_subclass_quarantines(self):
+        # Teardown-error detection follows the class MRO: a renamed
+        # EpisodeCleanupError subclass is still a teardown failure
+        # report, even with cleanup_error=None.
+        class RenamedCleanupError(EpisodeCleanupError):
+            pass
+
+        supervisor = self.supervisor()
+        with supervisor.acquire_lease(horizon_ticks=4) as lease:
+            with self.assertRaises(RenamedCleanupError):
+                lease.run(
+                    self.world.make_runner(
+                        failure=RenamedCleanupError(None, None)),
+                    timeout_seconds=30)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease(horizon_ticks=4)
 
     def test_cleanup_error_quarantines_despite_matching_inspections(self):
         # Full bound tick count, settings restored, handles and frames
@@ -771,6 +966,115 @@ class NativeSupervisorTest(unittest.TestCase):
             supervisor.acquire_lease(horizon_ticks=4)
         supervisor.operator_reset("fsync healthy again; reinspected")
         self.clean_run(supervisor)
+
+    def test_running_transition_fsync_failure_releases_flock(self):
+        # A directory fsync failure entering "running" must release
+        # the flock and leave a fail-closed record: the runner never
+        # starts, close() frees the lease, and the next claim
+        # quarantines instead of finding the lock stranded.
+        supervisor = self.supervisor()
+        lease = supervisor.acquire_lease(horizon_ticks=4)
+        real_persist = supervisor._persist_state
+
+        def fail_running(**kwargs):
+            real_persist(**kwargs)
+            if supervisor._state == "running":
+                raise SupervisorError("directory fsync failed (injected)")
+
+        with mock.patch.object(supervisor, "_persist_state", fail_running):
+            with self.assertRaises(SupervisorError):
+                lease.run(self.world.make_runner(), timeout_seconds=30)
+        self.assertEqual(self.world.runner_calls, 0)
+        self.assertFalse(supervisor.status()["lock_held"])
+        lease.close()  # must free a lease whose run never started
+        self.assertFalse(supervisor.status()["lock_held"])
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease(horizon_ticks=4)
+        supervisor.operator_reset("fsync failure investigated; reinspected")
+        self.clean_run(supervisor)
+
+    def test_holder_record_fsync_failure_releases_flock(self):
+        # If writing the lock holder record fails after the flock is
+        # taken, the descriptor is closed and the flock released; a
+        # later claim proceeds instead of finding the lock leaked.
+        supervisor = self.supervisor()
+        real_fsync = os.fsync
+        calls = {"count": 0}
+
+        def fail_first_fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise OSError("holder fsync fault (injected)")
+            return real_fsync(fd)
+
+        with mock.patch("os.fsync", fail_first_fsync):
+            with self.assertRaises(SupervisorError):
+                supervisor.acquire_lease(horizon_ticks=4)
+        self.assertFalse(supervisor.status()["lock_held"])
+        self.clean_run(supervisor)
+
+    def _corrupt_init_with_idle_state(self):
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        with open(self.init_marker_path, "w", encoding="utf-8") as stream:
+            stream.write("{corrupt")
+        self.assertFalse(os.path.exists(self.quarantine_marker_path))
+        restarted = self.supervisor()
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        return restarted
+
+    def test_reset_fsync_failure_after_init_repair_keeps_quarantine(self):
+        # Corrupt init + old idle state + no quarantine marker: the
+        # reset asserts quarantine evidence first, so a directory
+        # fsync failure after the init-marker rename still leaves the
+        # world quarantined — never idle-with-corrupt-init, never
+        # claimable before the reset completes durably.
+        restarted = self._corrupt_init_with_idle_state()
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        calls = {"count": 0}
+
+        def fail_second_fsync(parent):
+            # Reset fsyncs: quarantine marker (1), init repair (2),
+            # state file (3), marker unlink (4).
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise SupervisorError("directory fsync failed (injected)")
+            return real_fsync_dir(parent)
+
+        with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                               staticmethod(fail_second_fsync)):
+            with self.assertRaises(SupervisorError):
+                restarted.operator_reset("init marker corrupt; reinspected")
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        self.assertTrue(os.path.exists(self.quarantine_marker_path))
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease(horizon_ticks=4)
+        restarted.operator_reset("fsync healthy again; reinspected")
+        self.clean_run(restarted)
+
+    def test_reset_fsync_failure_after_marker_unlink_keeps_quarantine(self):
+        # Failure syncing the marker unlink restores the quarantine
+        # marker: the reset reports failure and claims stay denied.
+        restarted = self._corrupt_init_with_idle_state()
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        calls = {"count": 0}
+
+        def fail_fourth_fsync(parent):
+            calls["count"] += 1
+            if calls["count"] == 4:
+                raise SupervisorError("directory fsync failed (injected)")
+            return real_fsync_dir(parent)
+
+        with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                               staticmethod(fail_fourth_fsync)):
+            with self.assertRaises(SupervisorError):
+                restarted.operator_reset("init marker corrupt; reinspected")
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        self.assertTrue(os.path.exists(self.quarantine_marker_path))
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease(horizon_ticks=4)
+        restarted.operator_reset("fsync healthy again; reinspected")
+        self.clean_run(restarted)
 
     def test_startup_recovery_rereads_state_under_lock(self):
         # A rival completes a verified cleanup between this instance's
