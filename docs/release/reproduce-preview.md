@@ -164,32 +164,45 @@ history (full clone, not a history-pruned export) and `tar`.
 
 ### Historical receipt (T01/T06, pinned source)
 
-```sh
-git checkout b74eda912948e7712cccd5c80aad985bbfdd0b02
-git rev-parse HEAD
-# expect b74eda912948e7712cccd5c80aad985bbfdd0b02
-git cat-file -e 729c849361b89388fab8581ec97c3824b7505e4f^{commit}
-grep -Fx 'version = "0.75.0"' pyproject.toml
+The historical base `b74eda9…` predates
+`tests/test_release_inventory.py`, so it cannot run the receipt
+tests itself. Verify the historical receipt two ways: build the
+archive manually from a pin export (below), and run the test suite
+from the current receipt commit, whose historical tests rebuild the
+archive from the pin export and hash the pin blobs.
 
+```sh
+git cat-file -e 729c849361b89388fab8581ec97c3824b7505e4f^{commit}
 WORK=$(mktemp -d)
-mkdir -p "$WORK/first" "$WORK/second" "$WORK/clean"
+mkdir -p "$WORK/pin" "$WORK/first" "$WORK/second" "$WORK/clean"
+git archive 729c849361b89388fab8581ec97c3824b7505e4f | tar -x -C "$WORK/pin"
+cd "$WORK/pin"
+grep -Fx 'version = "0.75.0"' pyproject.toml
 python3 tools/build_portable.py "$WORK/first/openpolicygrid.pyz"
 python3 tools/build_portable.py "$WORK/second/openpolicygrid.pyz"
 cmp "$WORK/first/openpolicygrid.pyz" "$WORK/second/openpolicygrid.pyz"
 sha256sum "$WORK/first/openpolicygrid.pyz" "$WORK/second/openpolicygrid.pyz"
 # expect d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b
 # (411430 bytes, member-inventory 4f4dd08b24c740782ce35e47b6818d8e5215caaeb90e7c44bb5be491a5fdc607)
+cd - >/dev/null
+git checkout 20d1f72
 python3 -m unittest discover -s tests -p test_release_inventory.py -v
-# expect 11 tests OK at this base (historical tie-back only)
+# expect 13 tests OK; the historical tests among them verify the
+# pin-blob inventory (97d9b01b…) and rebuild d0b04530… from the pin
 ```
 
 ### Current receipt (post-T11)
 
+The current receipt's test constants live in the receipt commit
+`20d1f72`; the source commit `9d0e22b` alone still carries the
+previous constants, so check out the receipt commit to run tests.
+The archive bytes are identical at both (the receipt commit changes
+only tests/docs outside the inventory selector and archive).
+
 ```sh
-git checkout 9d0e22b
+git checkout 20d1f72
 git rev-parse HEAD
-# expect 9d0e22b (the receipt commits on top change only
-# tests/docs, never inventoried or packaged bytes)
+# expect 20d1f72 (receipt commit; source commit 9d0e22b)
 git cat-file -e 729c849361b89388fab8581ec97c3824b7505e4f^{commit}
 
 WORK=$(mktemp -d)

@@ -135,8 +135,9 @@ merge, or authorization to push, publish, or deploy.
 
 - Source commit: `9d0e22b` (integration candidate: T11 human UI
   `e41c707` + T11 fix `695f084` + T11 fix2 replay anchors
-  `9d0e22b` on `2f1ffed`; receipt renewed after fix2 per the
-  renewal rule below). The receipt commit
+  `4814908` + T11 fix3 clean playback/ended states `9d0e22b`;
+  receipt renewed after fix3 per the renewal rule below; receipt
+  commit `20d1f72`). The receipt commit
   itself changes only `tests/test_release_inventory.py` and release
   docs, none of which are in the inventory selector or the archive,
   so these digests are stable across it.
