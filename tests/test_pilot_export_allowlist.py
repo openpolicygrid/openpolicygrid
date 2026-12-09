@@ -5592,6 +5592,31 @@ class ConsentFixture:
         never raises; on any unexpected failure
         it falls back to a message built from
         parts, without regex.
+
+        Round 38 (Sol r37 defects 1-4): the
+        correction is hardened against hostile
+        error shapes. A subclass constructor
+        raising KeyboardInterrupt for the
+        corrected message falls back to a plain
+        OSError instead of replacing the
+        cleanup error with an interrupt. The
+        args traversal is iterative with a
+        visited set, so cyclic or deeply
+        nested args cannot trigger a
+        correction naming no quarantine
+        reference, and the restored-tree
+        fallback runs only when correction
+        actually triggered. The "tree remains
+        at" phrase rewrite observes the same
+        path boundary as the path rewrite, so
+        a staging sibling named in that phrase
+        is not reported under the restored
+        tree. Bytes filenames are decoded
+        structurally and their rendered form
+        rewritten, and placeholder-signal
+        locations naming the trash tree are
+        rewritten to their restored
+        counterparts.
         """
         trash_path = Path(trash)
         backup_path = Path(backup)
@@ -5599,7 +5624,15 @@ class ConsentFixture:
         backup_text = str(backup_path)
 
         def restored_for(value):
+            # Round 38 (Sol r37 defect 4): a bytes
+            # filename (os.fsencode of the trash
+            # path) is decoded before the component
+            # check; Path(bytes) rejects it and
+            # the stale quarantine path would
+            # otherwise pass both checks.
             try:
+                if isinstance(value, (bytes, bytearray)):
+                    value = os.fsdecode(value)
                 relative = Path(value).relative_to(trash_path)
             except Exception:
                 return None
@@ -5618,6 +5651,16 @@ class ConsentFixture:
         if escaped_trash != trash_text:
             forms.append(
                 (escaped_trash, repr_interior(backup_text)))
+        # Round 38 (Sol r37 defect 4): a bytes
+        # filename renders as the repr of its
+        # fsencoded form (caf\xc3\xa9), which
+        # matches neither the raw nor the
+        # str-repr-escaped form.
+        bytes_trash = repr(os.fsencode(trash_text))[2:-1]
+        if bytes_trash not in (trash_text, escaped_trash):
+            forms.append(
+                (bytes_trash,
+                 repr(os.fsencode(backup_text))[2:-1]))
 
         def text_names_trash(text):
             if not isinstance(text, str):
@@ -5634,31 +5677,97 @@ class ConsentFixture:
             return False
 
         def value_names_trash(value):
-            if isinstance(value, (str, os.PathLike)):
-                if restored_for(value) is not None:
-                    return True
-                return text_names_trash(str(value))
-            if isinstance(value, (tuple, list)):
-                return any(
-                    value_names_trash(item) for item in value)
-            if isinstance(value, dict):
-                return any(
-                    value_names_trash(item)
-                    for item in value.values())
+            # Round 38 (Sol r37 defect 2): the
+            # traversal is iterative with a
+            # visited set, so cyclic or deeply
+            # nested args cannot exhaust the
+            # recursion limit and trigger a
+            # correction that names no quarantine
+            # reference. Exhausting the visit
+            # budget is inconclusive and reports
+            # no reference: the original error
+            # then propagates unless the textual
+            # rewrite independently triggers.
+            stack = [value]
+            seen = set()
+            budget = 10000
+            while stack:
+                item = stack.pop()
+                if isinstance(
+                        item, (str, os.PathLike,
+                               bytes, bytearray)):
+                    if restored_for(item) is not None:
+                        return True
+                    if text_names_trash(
+                            os.fsdecode(item)
+                            if isinstance(
+                                item, (bytes, bytearray))
+                            else str(item)):
+                        return True
+                    continue
+                if isinstance(item, (tuple, list)):
+                    marker = id(item)
+                    if marker in seen:
+                        continue
+                    seen.add(marker)
+                    budget -= len(item)
+                    if budget < 0:
+                        return False
+                    stack.extend(item)
+                elif isinstance(item, dict):
+                    marker = id(item)
+                    if marker in seen:
+                        continue
+                    seen.add(marker)
+                    budget -= len(item)
+                    if budget < 0:
+                        return False
+                    stack.extend(item.values())
             return False
+
+        def rewrite_location(value):
+            # Round 38 (Sol r37 audit): placeholder
+            # signal locations are rewritten to
+            # their restored counterparts when
+            # they name the trash tree, so the
+            # corrected exception's attributes do
+            # not expose the stale quarantine
+            # spelling to a direct inspector.
+            # Staging locations outside the tree
+            # keep their spelling: the restore
+            # does not rename them.
+            restored = restored_for(value)
+            if restored is None:
+                return value
+            if isinstance(value, (bytes, bytearray)):
+                return os.fsencode(restored)
+            if isinstance(value, os.PathLike):
+                return restored
+            return str(restored)
 
         def build_corrected(detail):
             message = (
                 f"raw backup discard failed; tree restored "
                 f"at {backup_path}: {detail}")
+            # Round 38 (Sol r37 defect 1): the
+            # construction guard catches
+            # BaseException. A subclass
+            # constructor raising KeyboardInterrupt
+            # for the corrected message is not a
+            # user interrupt signal — it is
+            # raised by the correction's own
+            # construction attempt — and must not
+            # replace the cleanup error being
+            # reported; the plain-OSError
+            # fallback runs instead.
             try:
                 corrected = type(error)(message)
-            except Exception:
+            except BaseException:
                 corrected = OSError(message)
             try:
                 renders_restored = (
                     backup_text in str(corrected))
-            except Exception:
+            except BaseException:
                 renders_restored = False
             if not renders_restored:
                 # A subclass whose rendering hides its
@@ -5670,12 +5779,21 @@ class ConsentFixture:
                          "placeholder_location"):
                 if hasattr(error, attr):
                     try:
-                        setattr(corrected, attr,
-                                getattr(error, attr))
-                    except Exception:
+                        locations = getattr(error, attr)
+                        if isinstance(
+                                locations, (tuple, list)):
+                            locations = type(locations)(
+                                rewrite_location(location)
+                                for location in locations)
+                        else:
+                            locations = rewrite_location(
+                                locations)
+                        setattr(corrected, attr, locations)
+                    except BaseException:
                         pass
             return corrected
 
+        triggered = False
         try:
             structured = False
             restored_filename = None
@@ -5691,16 +5809,24 @@ class ConsentFixture:
                 structured = True
             try:
                 detail = str(error)
-            except Exception:
+            except BaseException:
                 detail = ""
             rewritten = False
             for old, new in forms:
-                phrase_old = f"tree remains at {old}"
-                if phrase_old in detail:
-                    detail = detail.replace(
-                        phrase_old,
-                        f"tree restored at {new}")
-                    rewritten = True
+                # Round 38 (Sol r37 defect 3): the
+                # phrase rewrite is boundary-aware
+                # like the path rewrite. "tree
+                # remains at <trash>.stage" names
+                # the staging sibling, which the
+                # restore never moved, and must not
+                # be reported as <backup>.stage.
+                detail, count = re.subn(
+                    r"tree remains at " + re.escape(old)
+                    + r"(?![\w.\-])",
+                    lambda _match, new=new:
+                        f"tree restored at {new}",
+                    detail)
+                rewritten = rewritten or count > 0
                 detail, count = re.subn(
                     r"(?<![\w.\-])" + re.escape(old) + r"/",
                     lambda _match, new=new: new + "/",
@@ -5712,7 +5838,8 @@ class ConsentFixture:
                     lambda _match, new=new: new,
                     detail)
                 rewritten = rewritten or count > 0
-            if not rewritten and not structured:
+            triggered = rewritten or structured
+            if not triggered:
                 return error
             if not rewritten:
                 # The path is exposed only through
@@ -5733,11 +5860,22 @@ class ConsentFixture:
                         "the original failure named the "
                         "quarantine path")
             return build_corrected(detail)
-        except Exception:
+        except BaseException:
             # Correction must never raise while the
-            # original failure is being reported:
-            # fall back to a message built from
-            # parts, without regex.
+            # original failure is being reported.
+            # Round 38 (Sol r37 defect 2): the
+            # restored-tree fallback runs only
+            # when correction actually triggered
+            # (a structured reference or a textual
+            # rewrite was established). A failure
+            # before that determination — however
+            # exotic the error's args — returns
+            # the original exception with its
+            # identity, traceback, and cause
+            # intact instead of claiming a
+            # restore the error never implicated.
+            if not triggered:
+                return error
             try:
                 if isinstance(error, OSError) \
                         and error.errno is not None:
@@ -5749,7 +5887,7 @@ class ConsentFixture:
                         f"original failure of type "
                         f"{type(error).__name__}")
                 return build_corrected(detail)
-            except Exception:
+            except BaseException:
                 return OSError(
                     f"raw backup discard failed; tree "
                     f"restored at {backup_path}")
@@ -17777,6 +17915,153 @@ class ConsentDryRunTest(unittest.TestCase):
             "corrected diagnostic carries stale "
             "quarantine path")
 
+    def test_interrupt_raising_constructor_falls_back(self):
+        # Round 38 (Sol r37 defect 1): an
+        # OSError subclass whose constructor
+        # raises KeyboardInterrupt for the
+        # corrected message must not replace
+        # the cleanup error with an interrupt;
+        # the plain-OSError fallback reports
+        # the restored tree.
+        trash = self.root / ".opg-discard-ki-token"
+        backup = self.root / "ki-backup"
+
+        class InterruptOnCorrected(OSError):
+            def __init__(self, *args):
+                if args and "tree restored at" in str(
+                        args[0]):
+                    raise KeyboardInterrupt
+                super().__init__(*args)
+
+        error = InterruptOnCorrected(
+            errno.EIO, "Input/output error", str(trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            type(corrected), OSError,
+            "interrupt-raising constructor did not "
+            "fall back to a plain OSError")
+        self.assertIn(
+            f"tree restored at {backup}", str(corrected),
+            "fallback diagnostic does not name the "
+            "restored tree")
+        self.assertNotIn(
+            ".opg-discard-", str(corrected),
+            "fallback diagnostic carries stale "
+            "quarantine path")
+
+    def test_cyclic_args_without_path_propagate_original(self):
+        # Round 38 (Sol r37 defect 2): cyclic
+        # or deeply nested args containing no
+        # quarantine reference must not trigger
+        # a correction claiming the tree was
+        # restored; the original exception
+        # propagates with its identity intact.
+        trash = self.root / ".opg-discard-cyclic-token"
+        backup = self.root / "cyclic-backup"
+        cyclic = []
+        cyclic.append(cyclic)
+        error = OSError("discard failed")
+        error.args = (cyclic,)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "cyclic args triggered a correction "
+            "naming no quarantine reference")
+        nested = "leaf"
+        for _ in range(1500):
+            nested = [nested]
+        deep_error = OSError("discard failed")
+        deep_error.args = (nested,)
+        corrected = ConsentFixture._restored_discard_error(
+            deep_error, trash, backup)
+        self.assertIs(
+            corrected, deep_error,
+            "deeply nested args triggered a "
+            "correction naming no quarantine "
+            "reference")
+
+    def test_tree_remains_phrase_respects_staging_boundary(self):
+        # Round 38 (Sol r37 defect 3): "tree
+        # remains at <trash>.stage" names the
+        # staging sibling, which the restore
+        # never moved; the phrase rewrite must
+        # not report it as <backup>.stage.
+        trash = self.root / ".opg-discard-phrase-token"
+        backup = self.root / "phrase-backup"
+        staging_path = trash.with_name(trash.name + ".stage")
+        error = OSError(
+            f"tree remains at {staging_path}")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "staging sibling in the tree-remains "
+            "phrase was rebuilt under the "
+            "restored tree")
+        self.assertIn(
+            str(staging_path), str(corrected),
+            "staging location dropped from "
+            "diagnostic")
+        self.assertNotIn(
+            f"{backup}.stage", str(corrected),
+            "staging sibling reported under the "
+            "restored tree")
+
+    def test_bytes_filename_is_corrected(self):
+        # Round 38 (Sol r37 defect 4): a bytes
+        # filename (os.fsencode of a non-ASCII
+        # trash path) renders escaped and
+        # Path(bytes) rejects it, so both
+        # checks missed it and the stale
+        # quarantine path survived. The
+        # corrected diagnostic names the
+        # restored tree.
+        parent = self.root / "café"
+        trash = parent / ".opg-discard-bytes-token"
+        backup = parent / "raw-backup"
+        error = OSError(
+            errno.EIO, "error", os.fsencode(trash))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "bytes filename bypassed correction")
+        self.assertIn(
+            f"tree restored at {backup}", str(corrected),
+            "corrected diagnostic does not name "
+            "the restored tree")
+        self.assertNotIn(
+            ".opg-discard-", str(corrected),
+            "corrected diagnostic carries stale "
+            "quarantine path")
+        # Placeholder-signal locations naming
+        # the trash tree are rewritten to
+        # their restored counterparts; staging
+        # locations outside the tree keep
+        # their spelling.
+        signal_error = OSError(
+            errno.EIO, "error", str(trash))
+        signal_error.stranded_locations = (
+            str(trash / "claim"),
+            str(trash.with_name(trash.name + ".stage")))
+        signal_error.placeholder_location = str(
+            trash / "claim")
+        corrected = ConsentFixture._restored_discard_error(
+            signal_error, trash, backup)
+        self.assertEqual(
+            corrected.stranded_locations,
+            (str(backup / "claim"),
+             str(trash.with_name(trash.name + ".stage"))),
+            "stranded locations not rewritten to "
+            "restored counterparts")
+        self.assertEqual(
+            corrected.placeholder_location,
+            str(backup / "claim"),
+            "placeholder location not rewritten "
+            "to its restored counterpart")
+
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
         # substituted for the verified file after
@@ -18200,6 +18485,9 @@ class DocumentTieInTest(unittest.TestCase):
                        "recognized structurally",
                        "canonical path containing a backslash",
                        "propagates as the original exception with\nits traceback and cause intact",
+                       "hardened against hostile error shapes",
+                       "cyclic or\ndeeply nested exception arguments",
+                       "a bytes\nfilename is recognized the same way as a text one",
                        "identity is sampled from\nits held descriptor",
                        "unlinked only on an identity match",
                        "substituted for the placeholder\nis renamed back and preserved",

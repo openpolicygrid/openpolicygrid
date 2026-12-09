@@ -468,7 +468,16 @@ the same way and the correction itself never fails
 on the path's spelling; a failure that names only a
 sibling staging location, which the restore does not
 rename, propagates as the original exception with
-its traceback and cause intact. A
+its traceback and cause intact. The correction is
+hardened against hostile error shapes: an exception
+subclass whose constructor raises an interrupt for
+the corrected message falls back to a plain error
+instead of replacing the cleanup failure, cyclic or
+deeply nested exception arguments cannot trigger a
+correction naming no quarantine reference, a bytes
+filename is recognized the same way as a text one,
+and placeholder locations naming the quarantine
+tree are reported at their restored counterparts. A
 backup substituted during abort cleanup itself is
 therefore preserved, never deleted by pathname on an
 earlier token read. A crash during quarantine removal
