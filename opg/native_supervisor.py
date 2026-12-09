@@ -1532,6 +1532,34 @@ class NativeSupervisor:
                 # thread (same-thread reentrancy) must never
                 # clear the state directory's ambiguity.
                 dir_identity = cls._dir_identity(dir_fd, parent)
+                # Completion is per directory identity:
+                # the box remembers every identity a sync
+                # completed for, and ``durable`` /
+                # ``unknown`` always describe the
+                # identity stamped for this call. Stamping
+                # a new identity therefore invalidates the
+                # previous identity's bits instead of
+                # letting a failed sync inherit an
+                # unrelated directory's completion under
+                # the new stamp.
+                durable_ids = box.get("durable_identities")
+                if durable_ids is None:
+                    durable_ids = set()
+                    if box.get("durable") and box.get(
+                            "fsync_dir_identity") is not None:
+                        durable_ids.add(
+                            box["fsync_dir_identity"])
+                    box["durable_identities"] = durable_ids
+                unknown_ids = box.get("unknown_identities")
+                if unknown_ids is None:
+                    unknown_ids = set()
+                    if box.get("unknown") and box.get(
+                            "fsync_dir_identity") is not None:
+                        unknown_ids.add(
+                            box["fsync_dir_identity"])
+                    box["unknown_identities"] = unknown_ids
+                durable_ids_before = set(durable_ids)
+                completed_this_call = False
                 # Stamp the box with the directory this
                 # fsync actually syncs, sampled from the
                 # open descriptor before the sync runs:
@@ -1543,11 +1571,13 @@ class NativeSupervisor:
                 box["fsync_dir_identity"] = dir_identity
                 box["fsync_dir_path"] = os.path.realpath(
                     str(parent))
+                box["durable"] = dir_identity in durable_ids
+                box["unknown"] = dir_identity in unknown_ids
                 interrupt = None
                 saw_interrupt = False
                 for _ in range(3):
                     try:
-                        os.fsync(dir_fd); box["durable"] = True
+                        os.fsync(dir_fd); completed_this_call = True; durable_ids.add(dir_identity); box["fsync_dir_identity"] = dir_identity; box["durable"] = True
                         # A completed denial fsync records
                         # its proof in shared state here, at
                         # the fsync itself — never in a
@@ -1593,6 +1623,7 @@ class NativeSupervisor:
                         # earlier syncs of this directory in
                         # the same decision as well — and no
                         # other directory's.
+                        unknown_ids.discard(dir_identity)
                         box["unknown"] = False
                         if sink is not None:
                             unknown_dirs = sink.setdefault(
@@ -1650,7 +1681,8 @@ class NativeSupervisor:
                             saw_interrupt = True
                         continue
                 if interrupt is not None:
-                    if not box.get("durable") and saw_interrupt:
+                    if not completed_this_call \
+                            and saw_interrupt:
                         # Ambiguity is sticky across the whole
                         # retry sequence, classified by every
                         # attempt, never by the first exception
@@ -1671,19 +1703,31 @@ class NativeSupervisor:
                         # cannot lose it: every retry of the
                         # same reset decision carries it forward
                         # until a confirming fsync completes.
+                        unknown_ids.add(dir_identity)
                         box["unknown"] = True
                         if sink is not None:
                             sink.setdefault(
                                 "denial_unknown_dirs",
                                 set()).add(dir_identity)
                             sink["denial_unknown"] = True
-                    if box.get("durable"):
-                        # A fsync completed but its shared
-                        # recording was preempted and every
-                        # confirming retry then failed: the
-                        # box still proves completion, so
-                        # record the denial proof now,
+                    if completed_this_call or (
+                            dir_identity in durable_ids
+                            and dir_identity
+                            not in durable_ids_before):
+                        # A fsync completed in this call
+                        # but its shared recording was
+                        # preempted and every confirming
+                        # retry then failed: this call's
+                        # completion still proves itself,
+                        # so record the denial proof now,
                         # before the interrupt propagates.
+                        # A completion recorded for some
+                        # other directory — or for this
+                        # directory by an earlier call —
+                        # never records here: only this
+                        # call's sync can cover the
+                        # mutations this call's fsync
+                        # persisted.
                         cls._record_denial_fsync_completion(
                             sink, box)
                     raise interrupt
@@ -2162,6 +2206,34 @@ class NativeSupervisor:
             return False
         return box.get("fsync_dir_identity") == expected
 
+    @classmethod
+    def _identity_proven(cls, identity):
+        """Whether a directory identity is proven.
+
+        Identities are (st_dev, st_ino) pairs; the
+        ("unknown", path) form records that sampling
+        failed and proves nothing — it matches no
+        directory, including itself.
+        """
+        return identity is not None \
+            and identity[0] != "unknown"
+
+    def _current_record_dir_identity(self):
+        """Identity of the directory now at the record path.
+
+        Sampled fresh from the path, so a directory
+        replaced since the decision pinned its
+        identity samples as the replacement, never as
+        the pinned directory.
+        """
+        parent = self._state_path.parent
+        try:
+            stat = os.stat(parent)
+            return (stat.st_dev, stat.st_ino)
+        except BaseException:
+            return ("unknown",
+                    os.path.realpath(str(parent)))
+
     def _stamp_record_dir_identity(self, outcome_box):
         """Record the record directory's identity in shared state.
 
@@ -2182,13 +2254,8 @@ class NativeSupervisor:
         if existing is not None and existing[0] != "unknown":
             return
         parent = self._state_path.parent
-        try:
-            stat = os.stat(parent)
-            identity = (stat.st_dev, stat.st_ino)
-        except BaseException:
-            identity = ("unknown",
-                        os.path.realpath(str(parent)))
-        outcome_box["record_dir_identity"] = identity
+        outcome_box["record_dir_identity"] = \
+            self._current_record_dir_identity()
         outcome_box["record_dir_path"] = os.path.realpath(
             str(parent))
 
@@ -3849,6 +3916,61 @@ class NativeSupervisor:
                     "grant_overwrite_verified")
                 and not cls._grant_overwrite_landed(
                     outcome_box))
+            # The durability decision requires three
+            # identities to agree: the identity the
+            # decision pinned, the identity the fsync
+            # box synced, and the identity of the
+            # directory actually inspected above. The
+            # fsync syncs the descriptor it opened,
+            # while every stat and read here goes
+            # through the path: a directory replaced
+            # between the fsync's open and this
+            # inspection makes the stats describe a
+            # directory the fsync never persisted, and
+            # a fsync that opened the replacement
+            # persisted a directory the decision never
+            # pinned. Either way the landing evidence
+            # and the sync evidence describe different
+            # directories, so no durability conclusion
+            # may join them: the classification stays
+            # pending — never denial_durable — until a
+            # retry re-derives the mutations in one
+            # directory whose identities agree. An
+            # unproven identity on any side disagrees
+            # the same way, failing closed.
+            inspected_identity = \
+                self._current_record_dir_identity()
+            pinned_identity = outcome_box.get(
+                "record_dir_identity") \
+                if outcome_box is not None else None
+            box_identity = denial_box.get(
+                "fsync_dir_identity")
+            identity_disagrees = bool(
+                not cls._identity_proven(inspected_identity)
+                or (outcome_box is not None
+                    and not cls._identity_proven(
+                        pinned_identity))
+                or (cls._identity_proven(pinned_identity)
+                    and inspected_identity != pinned_identity)
+                or (cls._identity_proven(box_identity)
+                    and inspected_identity != box_identity)
+                or (cls._identity_proven(pinned_identity)
+                    and cls._identity_proven(box_identity)
+                    and pinned_identity != box_identity)
+                or (denial_box.get("durable")
+                    and not cls._identity_proven(
+                        box_identity)))
+            if outcome_box is not None:
+                sync_proven = bool(
+                    denial_box.get("durable")) \
+                    and cls._box_dir_matches(
+                        outcome_box, denial_box) \
+                    and inspected_identity == pinned_identity
+            else:
+                sync_proven = bool(
+                    denial_box.get("durable")) \
+                    and cls._identity_proven(box_identity) \
+                    and box_identity == inspected_identity
             # Record the sync facts in shared state on
             # every exit, before any classification line
             # below runs: an interrupt delivered at those
@@ -3881,14 +4003,14 @@ class NativeSupervisor:
                 # over a verified trio supersedes it
                 # (see _denial_fsync_proven).
                 outcome_box["denial_fsync_completed"] = bool(
-                    denial_box["durable"]
+                    sync_proven
                     or outcome_box.get(
                         "denial_fsync_completed")
                     or type(self)._denial_fsync_proven(
                         outcome_box))
-                if denial_box["durable"] and landed:
+                if sync_proven and landed:
                     outcome_box["denial_durable"] = True
-                elif denial_box["durable"] \
+                elif sync_proven \
                         and (denial_outstanding or unresolved):
                     # The fsync persisted a state whose
                     # denial content is unproven (an
@@ -3903,7 +4025,30 @@ class NativeSupervisor:
                         "denial_classification_pending"] = True
                 if denial_box.get("unknown"):
                     outcome_box["denial_unknown"] = True
-                if type(self)._denial_fsync_proven(
+                if identity_disagrees and (
+                        landed or unresolved
+                        or denial_outstanding
+                        or denial_box.get("durable")
+                        or classification_pending_entry):
+                    # The sync evidence and the landing
+                    # evidence describe different
+                    # directories (or an unproven one):
+                    # record the classification as
+                    # pending with ambiguity, here at the
+                    # sync boundary, so no later line —
+                    # or an interrupt before it — can
+                    # resolve it as durable denial. A
+                    # denial recorded resolved at the
+                    # fsync itself described the pinned
+                    # directory; replay follows the
+                    # inspected one, so the resolution
+                    # reopens here.
+                    outcome_box[
+                        "denial_classification_pending"] = True
+                    outcome_box["denial_unknown"] = True
+                    outcome_box["denial_durable"] = False
+                if not identity_disagrees and type(
+                        self)._denial_fsync_proven(
                         outcome_box):
                     # A completed denial fsync (this
                     # fallback's own, or an earlier
@@ -3914,7 +4059,12 @@ class NativeSupervisor:
                     # denial the classification below
                     # must respect. A later grant fsync
                     # completing over a verified trio
-                    # clears it again.
+                    # clears it again. Under an identity
+                    # disagreement the proof describes
+                    # the pinned directory while replay
+                    # follows the inspected one, so the
+                    # pending recording above governs
+                    # instead of a resolved denial.
                     outcome_box["denial_durable"] = True
         denial_ambiguous = bool(denial_box.get("unknown")) \
             or denial_unknown or unresolved
@@ -3936,6 +4086,65 @@ class NativeSupervisor:
                 and self._generation == generation \
                 and self._attempt == attempt
             break
+        # Re-sample the inspected identity after the
+        # verification reads: a replacement landing
+        # between the finally's inspection and these
+        # reads makes the reads describe a directory
+        # the confirming fsync never persisted, exactly
+        # like a replacement before the inspection.
+        inspected_identity = \
+            self._current_record_dir_identity()
+        cls = type(self)
+        identity_disagrees = bool(
+            identity_disagrees
+            or not cls._identity_proven(inspected_identity)
+            or (outcome_box is not None
+                and not cls._identity_proven(
+                    pinned_identity))
+            or (cls._identity_proven(pinned_identity)
+                and inspected_identity != pinned_identity)
+            or (cls._identity_proven(box_identity)
+                and inspected_identity != box_identity))
+        if outcome_box is not None:
+            sync_proven = bool(
+                denial_box.get("durable")) \
+                and cls._box_dir_matches(
+                    outcome_box, denial_box) \
+                and inspected_identity == pinned_identity
+        else:
+            sync_proven = bool(
+                denial_box.get("durable")) \
+                and cls._identity_proven(box_identity) \
+                and box_identity == inspected_identity
+        if identity_disagrees:
+            # No durability conclusion may join sync
+            # evidence and landing evidence from
+            # different directories: record the
+            # classification pending with ambiguity,
+            # revoke any grant proof recorded for the
+            # directory replay no longer follows, and
+            # fail closed. A retry re-stamps an
+            # unknown pin, re-derives the mutations,
+            # and settles the classification in one
+            # directory whose identities agree.
+            if outcome_box is not None:
+                outcome_box.update({
+                    "denial_classification_pending": True,
+                    "denial_unknown": True,
+                    "denial_durable": False,
+                    "grant_overwrite_verified": False,
+                    "grant_avenues": set(),
+                    "grant_overwrite_landed": False,
+                    "grant_fsync_completed": False,
+                    "grant_fsync_box": {},
+                    "grant_avenues_complete_seq": 0,
+                    "grant_verified_box": {},
+                })
+            self._state = "quarantined"
+            self._detail = ("operator reset could not durably clear "
+                            "quarantine evidence; world remains "
+                            "quarantined")
+            return False
         if grant_verified and outcome_box is not None:
             # Fresh evidence: this re-read verifies the
             # sealed trio visible now, after any uncertain
@@ -3959,7 +4168,7 @@ class NativeSupervisor:
                 # (see _grant_fsync_proven).
                 "grant_verified_box": denial_box,
             })
-        if denial_box["durable"] and (
+        if sync_proven and (
                 landed or unresolved or denial_outstanding
                 or classification_pending_entry
                 or (outcome_box is not None
@@ -4149,6 +4358,39 @@ class NativeSupervisor:
             # the caller raises.
             trio = self._reassert_trio_durably(
                 generation, attempt, target_state, target_detail)
+            # The trio's mutations and fsyncs are
+            # path-based: a replacement during them
+            # makes their outcome describe a directory
+            # the decision never pinned, so none of
+            # the trio outcomes below may resolve the
+            # classification. Pending, as above.
+            inspected_identity = \
+                self._current_record_dir_identity()
+            if not cls._identity_proven(
+                    inspected_identity) or (
+                    cls._identity_proven(pinned_identity)
+                    and inspected_identity
+                    != pinned_identity):
+                if outcome_box is not None:
+                    outcome_box.update({
+                        "denial_classification_pending":
+                            True,
+                        "denial_unknown": True,
+                        "denial_durable": False,
+                        "grant_overwrite_verified": False,
+                        "grant_avenues": set(),
+                        "grant_overwrite_landed": False,
+                        "grant_fsync_completed": False,
+                        "grant_fsync_box": {},
+                        "grant_avenues_complete_seq": 0,
+                        "grant_verified_box": {},
+                    })
+                self._state = "quarantined"
+                self._detail = (
+                    "operator reset could not durably clear "
+                    "quarantine evidence; world remains "
+                    "quarantined")
+                return False
             if trio == "denial_durable":
                 # The trio could not land, but readable
                 # denial was fsynced durable in its place:

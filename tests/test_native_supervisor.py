@@ -3670,7 +3670,7 @@ class NativeSupervisorTest(unittest.TestCase):
             NativeSupervisor._fail_closed_after_unproven_commit)
         classify_line = None
         for offset, text in enumerate(source_lines):
-            if 'if denial_box["durable"] and (' in text:
+            if 'if sync_proven and (' in text:
                 classify_line = first_line + offset
                 break
         self.assertIsNotNone(classify_line)
@@ -7118,6 +7118,239 @@ class NativeSupervisorTest(unittest.TestCase):
         # The world itself was never quarantined on
         # disk: a clean run proceeds over the trio.
         self.clean_run(supervisor)
+
+    def test_failed_record_fsync_inherits_no_unrelated_completion(
+            self):
+        # Sol r30 defect 1: _fsync_dir overwrote the
+        # shared box's directory identity before
+        # syncing while retaining durable=True from an
+        # unrelated directory's completed fsync, so a
+        # record-directory fsync failing EIO on every
+        # attempt recorded denial completion under the
+        # new identity from the stale bit. Completion
+        # is per directory identity now: the failed
+        # record sync proves nothing, on either side,
+        # while a completing record sync still does
+        # (controls).
+        import errno
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt = "a" * 32
+        state_dir = os.path.dirname(self.state_path)
+        other_dir = os.path.join(self.tmp.name, "other")
+        os.mkdir(other_dir)
+        dir_stat = os.stat(state_dir)
+        record_dir_identity = (dir_stat.st_dev, dir_stat.st_ino)
+        sink = {
+            "generation": 1, "attempt": attempt,
+            "record_dir_identity": record_dir_identity,
+            "denial_durable": False,
+            "denial_fsync_completed": False,
+            "grant_fsync_completed": False,
+            "grant_fsync_box": {},
+            "grant_mutation_uncertain": False,
+            "committed": False}
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        side_local = NativeSupervisor._mutation_side_local
+        box_local = NativeSupervisor._durability_box_local
+        sink_local.box = sink
+        try:
+            box = {"landed": False, "durable": False}
+            box_local.box = box
+            side_local.side = "denial"
+            NativeSupervisor._record_mutation_classification(
+                box, ("write", "quarantine", attempt),
+                "landed")
+            NativeSupervisor._fsync_dir(other_dir)
+            self.assertTrue(box["durable"])
+            self.assertFalse(
+                NativeSupervisor._denial_fsync_proven(sink))
+            with mock.patch.object(
+                    os, "fsync",
+                    side_effect=OSError(
+                        errno.EIO, "fsync EIO (injected)")):
+                with self.assertRaises(SupervisorError):
+                    NativeSupervisor._fsync_dir(state_dir)
+            self.assertFalse(box["durable"])
+            self.assertFalse(
+                NativeSupervisor._denial_fsync_proven(sink))
+            self.assertFalse(sink["denial_durable"])
+            self.assertFalse(sink["denial_fsync_completed"])
+            # Control: the record directory's own
+            # completing fsync proves the denial.
+            NativeSupervisor._fsync_dir(state_dir)
+            self.assertTrue(box["durable"])
+            self.assertTrue(
+                NativeSupervisor._denial_fsync_proven(sink))
+            # Grant side symmetric: a grant box whose
+            # unrelated fsync completed proves no grant
+            # when the record sync then fails.
+            grant_box = {"landed": False, "durable": False}
+            grant_sink = {
+                "generation": 1, "attempt": attempt,
+                "record_dir_identity": record_dir_identity,
+                "denial_durable": False,
+                "denial_fsync_completed": False,
+                "grant_fsync_completed": False,
+                "grant_fsync_box": grant_box,
+                "grant_mutation_uncertain": False,
+                "committed": False}
+            sink_local.box = grant_sink
+            box_local.box = grant_box
+            side_local.side = "grant"
+            NativeSupervisor._fsync_dir(other_dir)
+            self.assertTrue(grant_box["durable"])
+            with mock.patch.object(
+                    os, "fsync",
+                    side_effect=OSError(
+                        errno.EIO, "fsync EIO (injected)")):
+                with self.assertRaises(SupervisorError):
+                    NativeSupervisor._fsync_dir(state_dir)
+            self.assertFalse(grant_box["durable"])
+            self.assertIsNone(
+                NativeSupervisor._grant_fsync_proven(
+                    grant_sink))
+            NativeSupervisor._fsync_dir(state_dir)
+            self.assertIsNotNone(
+                NativeSupervisor._grant_fsync_proven(
+                    grant_sink))
+        finally:
+            side_local.side = None
+            box_local.box = None
+            sink_local.box = None
+        self.clean_run(supervisor)
+
+    def _replace_state_dir(self):
+        # Move the record directory aside and put a
+        # fresh directory at its path, returning the
+        # moved-aside path for restoration.
+        orig = self.tmp.name + "-orig"
+        os.rename(self.tmp.name, orig)
+        os.mkdir(self.tmp.name)
+        return orig
+
+    def _restore_state_dir(self, orig):
+        import shutil
+        shutil.rmtree(self.tmp.name, ignore_errors=True)
+        if os.path.isdir(orig):
+            os.rename(orig, self.tmp.name)
+
+    def test_fallback_replacement_after_fsync_open_stays_pending(
+            self):
+        # Sol r30 defect 2, first direction: the
+        # confirming fsync opens directory A, the
+        # record path is replaced with B before the
+        # fallback stats it, and B's missing commit
+        # read as a landing while A's raw durable bit
+        # recorded denial_durable. The durability
+        # decision now requires the pinned identity,
+        # the fsync box identity, and the inspected
+        # directory identity to agree: a replacement
+        # leaves the classification pending, never
+        # resolved as durable denial.
+        import stat as stat_module
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._grant_proven_by_landings_outcome(
+            supervisor)
+        real_fsync = os.fsync
+        replaced = []
+        orig_holder = []
+
+        def replacing_fsync(fd):
+            if not replaced and stat_module.S_ISDIR(
+                    os.fstat(fd).st_mode):
+                replaced.append(True)
+                orig_holder.append(self._replace_state_dir())
+            return real_fsync(fd)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    os, "fsync", replacing_fsync):
+                result = supervisor \
+                    ._fail_closed_after_unproven_commit(
+                        1, attempt, "idle", "", outcome)
+        finally:
+            sink_local.box = None
+            if orig_holder:
+                self._restore_state_dir(orig_holder[0])
+        self.assertTrue(replaced)
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
+        self.assertFalse(outcome["denial_durable"])
+        self.assertTrue(
+            outcome["denial_classification_pending"])
+        self.assertTrue(outcome["denial_unknown"])
+
+    def test_fallback_replacement_before_fsync_open_stays_pending(
+            self):
+        # Sol r30 defect 2, reverse direction: the
+        # decision pins directory A, the path is
+        # replaced before the fallback's fsync opens
+        # it, so the fsync syncs B and the fallback
+        # stats B. The denial-box scan rejected B's
+        # box, but the fallback's direct durable
+        # write bypassed that check. The direct write
+        # now goes through the same identity
+        # agreement: pending, never denial_durable.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._grant_proven_by_landings_outcome(
+            supervisor)
+        real_write_marker = supervisor._write_quarantine_marker
+        orig_holder = []
+
+        def replacing_write_marker(*args, **kwargs):
+            if not orig_holder:
+                orig_holder.append(self._replace_state_dir())
+            return real_write_marker(*args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    supervisor, "_write_quarantine_marker",
+                    side_effect=replacing_write_marker):
+                result = supervisor \
+                    ._fail_closed_after_unproven_commit(
+                        1, attempt, "idle", "", outcome)
+        finally:
+            sink_local.box = None
+            if orig_holder:
+                self._restore_state_dir(orig_holder[0])
+        self.assertTrue(orig_holder)
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
+        self.assertFalse(outcome["denial_durable"])
+        self.assertTrue(
+            outcome["denial_classification_pending"])
+        self.assertTrue(outcome["denial_unknown"])
+
+    def test_fallback_same_directory_control_resolves_durable(
+            self):
+        # Control for the replacement regressions:
+        # with no replacement, the pinned, fsync-box,
+        # and inspected identities agree, and the
+        # fallback still resolves durable denial.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._grant_proven_by_landings_outcome(
+            supervisor)
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            result = supervisor \
+                ._fail_closed_after_unproven_commit(
+                    1, attempt, "idle", "", outcome)
+        finally:
+            sink_local.box = None
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
+        self.assertTrue(outcome["denial_durable"])
+        self.assertFalse(
+            outcome["denial_classification_pending"])
 
     def _grant_proven_by_landings_outcome(self, supervisor):
         # Records for Sol r19's probes, on a real

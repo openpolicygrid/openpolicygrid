@@ -769,7 +769,25 @@ Transitions to quarantine:
   matches the record directory's, so a same-thread
   fsync of an unrelated directory mints no proof
   and supersedes none — it persisted some other
-  directory's state. An interrupt preempting
+  directory's state. Completion is per directory
+  identity within a box as well: stamping a new
+  identity invalidates the previous identity's
+  durable bit, and the fsync's error path records
+  a completion only when that call's own sync
+  succeeded, so a record-directory fsync failing
+  on every attempt inherits nothing from an
+  unrelated directory's earlier completion. The
+  fallback's durability decision additionally
+  requires the directory it inspected through the
+  path to be the pinned, synced directory: a
+  record path replaced between the fsync's open
+  and the fallback's stats — or before the fsync
+  opens it — leaves sync evidence and landing
+  evidence describing different directories, so
+  the classification stays pending with ambiguity
+  recorded, never resolved as durable denial,
+  until a retry re-derives the mutations in one
+  directory whose identities agree. An interrupt preempting
   the grant recording therefore cannot lose the
   completed grant fsync: recovery proves it from
   the witness, records the completion, and the
@@ -780,7 +798,8 @@ Transitions to quarantine:
   denial, and no commit is recorded on a guess. The sync
   facts are recorded in shared state on every exit from
   the denial syncs — a fallback-landed denial plus a
-  completed fsync records denial durable immediately,
+  completed fsync whose pinned, box, and inspected
+  identities agree records denial durable immediately,
   since the landed mutation was the visible state the
   fsync persisted, while an outstanding earlier denial
   records a pending classification — so an interrupt at
