@@ -1,6 +1,10 @@
 """Encounter-level cohort analysis: uncertainty across encounters, not frames (T19).
 
-Local offline pre-registered pilot machinery over synthetic/offline data only.
+Local offline frozen-manifest pilot machinery over synthetic/offline data
+only. The freeze procedure is designed to run before results are viewed,
+but this code cannot establish that timing: pre-results timing is
+established by the operator's independent recording of the manifest digest,
+not by anything emitted here.
 The independent unit is the recording (clustered by participant when declared),
 never the tick or frame: encounters are averaged within a recording first, and
 recordings then carry equal weight, so long traces cannot dominate.
@@ -13,8 +17,9 @@ human session, and no CARLA execution. It consumes T17 matched-pair identities
 (``opg.encounter_outcomes.v1``), preserving abstained / interrupted /
 unknown-contact denominators alongside every rate.
 
-No unpaired leaderboard is computed, post-hoc subgroups are never presented as
-pre-registered, and native and kinematic effects are never combined. Every
+No unpaired leaderboard is computed, subgroups are labelled only as declared
+in the frozen manifest (never as timing-verified pre-registrations), and
+native and kinematic effects are never combined. Every
 rate-bearing summary (primary strata, subgroups, descriptive controls) stays
 inside one full frozen stratum -- partition x changed role x counterpart x
 baseline x candidate x backend class -- so no summary silently pools across
@@ -65,9 +70,20 @@ _PAIR_INPUT_KEYS = frozenset({
     "recording_id", "changed_role", "counterpart_id", "baseline_id",
     "candidate_id", "backend_class"})
 _MANIFEST_KEYS = frozenset({
-    "schema", "frozen_before_results", "independent_unit", "recordings",
-    "pairs", "controls", "predeclared_subgroups", "bootstrap_seed",
+    "schema", "frozen_manifest_declared", "freeze_timing",
+    "independent_unit", "recordings",
+    "pairs", "controls", "declared_subgroups", "bootstrap_seed",
     "bootstrap_resamples", "partitions", "manifest_sha256"})
+# Timing language the code can support: the manifest declares a frozen
+# design; whether the freeze preceded results is established only by the
+# operator's independent digest recording, never by this code.
+_FREEZE_TIMING_NOTE = (
+    "operator obligation: record manifest_sha256 independently before "
+    "viewing results; this code checks digest equality only and cannot "
+    "establish pre-results timing")
+_REGISTRATION_NOTE = (
+    "declared in the frozen manifest; pre-results timing is established "
+    "by the operator's independent digest recording, not by this code")
 _FROZEN_RECORDING_KEYS = frozenset({
     "recording_id", "trace_sha256", "partition", "frame_count",
     "participant_id", "cluster_id", "tuning_eligible"})
@@ -99,6 +115,32 @@ def _canonical(value):
 
 def _digest(value):
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+def _snapshot(value, name):
+    """Canonical plain-JSON snapshot of an API input.
+
+    The value is serialized to canonical JSON and parsed back into plain
+    dicts/lists/scalars; hashing and analysis operate only on that
+    snapshot. A dict subclass whose indexed reads diverge from its JSON
+    serialization therefore cannot smuggle a different analyzed value
+    under the same digest: the snapshot is exactly what the digest binds.
+    Non-JSON types (sets, arbitrary objects) and non-finite numbers are
+    rejected, as is any value whose canonical form does not round-trip
+    unchanged (e.g. duplicate keys after string conversion)."""
+    try:
+        text = _canonical(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{name} is not plain JSON data (non-JSON type or non-finite "
+            f"number): {exc}") from exc
+    snapshot = json.loads(text)
+    if _canonical(snapshot) != text:
+        raise ValueError(
+            f"{name} does not round-trip through canonical JSON unchanged: "
+            "refusing input whose hashed form differs from its analyzed "
+            "form")
+    return snapshot
 
 
 def _is_count(value):
@@ -171,10 +213,10 @@ def freeze_manifest(recordings, pairs, *, controls=(), subgroups=(),
     ``frame_count``, and optional ``participant_id`` (bootstrap cluster).
     ``pairs``: one entry per recording x changed role x counterpart with
     ``baseline_id``, ``candidate_id``, and ``backend_class``. The bootstrap
-    seed/resample count and the predeclared subgroup list are frozen here too,
-    so none of them can be chosen after seeing results. Unrecognized fields
-    anywhere in the inputs are refused (allowlist): the freeze precedes
-    results.
+    seed/resample count and the declared subgroup list are frozen here too,
+    so analysis derives all of them from the manifest rather than accepting
+    analysis-time choices. Unrecognized fields anywhere in the inputs are
+    refused (allowlist).
 
     The returned ``manifest_sha256`` should be recorded independently
     (outside this manifest) before results exist; analysis refuses to run
@@ -182,12 +224,23 @@ def freeze_manifest(recordings, pairs, *, controls=(), subgroups=(),
     re-hashed post-results edit cannot pass against the originally recorded
     digest. The code checks digest equality only: whether the supplied
     digest was in fact recorded independently before results is an operator
-    obligation the code cannot establish.
+    obligation the code cannot establish. Calling this function after
+    outcomes exist still succeeds -- the emitted manifest therefore claims
+    only ``frozen_manifest_declared``, never pre-results timing. All inputs
+    are snapshotted through a canonical plain-JSON round-trip first, and
+    only the snapshot is hashed and analyzed.
     """
     if not isinstance(recordings, list) or not recordings:
         raise ValueError("recordings must be a nonempty list")
     if not isinstance(pairs, list) or not pairs:
         raise ValueError("pairs must be a nonempty list")
+    recordings = _snapshot(recordings, "recordings")
+    pairs = _snapshot(pairs, "pairs")
+    controls = _snapshot(controls, "controls")
+    subgroups = _snapshot(subgroups, "subgroups")
+    bootstrap_seed = _snapshot(bootstrap_seed, "bootstrap_seed")
+    bootstrap_resamples = _snapshot(bootstrap_resamples,
+                                    "bootstrap_resamples")
     if type(bootstrap_seed) is not int:
         raise ValueError("bootstrap_seed must be an integer (disclosed, fixed)")
     if not _is_count(bootstrap_resamples) or bootstrap_resamples < 100:
@@ -270,14 +323,15 @@ def freeze_manifest(recordings, pairs, *, controls=(), subgroups=(),
 
     manifest = {
         "schema": MANIFEST_SCHEMA,
-        "frozen_before_results": True,
+        "frozen_manifest_declared": True,
+        "freeze_timing": _FREEZE_TIMING_NOTE,
         "independent_unit": "recording (participant cluster when declared)",
         "recordings": sorted(frozen_recordings,
                              key=lambda r: r["recording_id"]),
         "pairs": sorted(frozen_pairs, key=lambda p: (
             p["recording_id"], p["changed_role"], p["counterpart_id"])),
         "controls": declared_controls,
-        "predeclared_subgroups": declared_subgroups,
+        "declared_subgroups": declared_subgroups,
         "bootstrap_seed": bootstrap_seed,
         "bootstrap_resamples": bootstrap_resamples,
         "partitions": {
@@ -297,7 +351,14 @@ def _validate_manifest(manifest, expected_manifest_sha256):
     supplied digest is the one recorded at freeze time. The check is digest
     equality only: it cannot establish that the supplied digest was in fact
     recorded independently before results existed -- that recording is an
-    operator obligation outside what this code can verify."""
+    operator obligation outside what this code can verify. The manifest is
+    snapshotted through a canonical plain-JSON round-trip first; only the
+    snapshot is hashed, rebuilt, and returned, so a mapping subclass whose
+    reads diverge from its serialization cannot pass a different design
+    under the same digest."""
+    manifest = _snapshot(manifest, "manifest")
+    expected_manifest_sha256 = _snapshot(expected_manifest_sha256,
+                                         "expected_manifest_sha256")
     if not isinstance(manifest, dict) \
             or manifest.get("schema") != MANIFEST_SCHEMA:
         raise ValueError("manifest schema mismatch")
@@ -339,7 +400,7 @@ def _validate_manifest(manifest, expected_manifest_sha256):
                             "baseline_id", "candidate_id", "backend_class")}
          for p in pairs],
         controls=manifest.get("controls", ()),
-        subgroups=manifest.get("predeclared_subgroups", ()),
+        subgroups=manifest.get("declared_subgroups", ()),
         bootstrap_seed=manifest.get("bootstrap_seed"),
         bootstrap_resamples=manifest.get("bootstrap_resamples"))
     if _canonical(rebuilt) != _canonical(manifest):
@@ -350,7 +411,10 @@ def _validate_manifest(manifest, expected_manifest_sha256):
 def check_tuning_allowed(manifest, recording_ids, *,
                          expected_manifest_sha256):
     """Refuse tuning/selection on held-out recordings."""
-    _validate_manifest(manifest, expected_manifest_sha256)
+    manifest = _validate_manifest(manifest, expected_manifest_sha256)
+    recording_ids = _snapshot(recording_ids, "recording_ids")
+    if not isinstance(recording_ids, list):
+        raise ValueError("recording_ids must be a list of recording ids")
     by_id = {r["recording_id"]: r for r in manifest["recordings"]}
     for recording_id in recording_ids:
         if recording_id not in by_id:
@@ -424,8 +488,9 @@ def _validate_outcome(outcome, arm):
     if the input claims ``available=true`` with an episode count, so unknown
     contact can never produce a numeric contact difference or vanish from
     the unknown-contact counts. The input dict is never mutated; analysis
-    works on the normalized copy while ``encounters_sha256`` still hashes
-    the exact supplied inputs."""
+    works on the normalized copy of the canonical plain-JSON snapshot of
+    the supplied inputs, and ``encounters_sha256`` hashes that same
+    snapshot, so the hashed form and the analyzed form cannot diverge."""
     if outcome is None:
         return None
     if not isinstance(outcome, dict) or outcome.get("schema") != OUTCOME_SCHEMA:
@@ -617,10 +682,13 @@ def _population_denominators(pair_list, rows):
             "paired-evaluable encounters (both arms present and measurable) "
             "and are null when their population has zero evaluable "
             "encounters; baseline-measurable counts are diagnostics, never "
-            "a control-rate denominator; pairs with no encounters, "
-            "missing-arm, abstained, interrupted, and unknown-contact "
-            "counts above travel with every rate and are never silently "
-            "dropped"),
+            "a control-rate denominator; abstained/interrupted/"
+            "unknown-contact counts in this block are paired counts over "
+            "both arms (control summaries expose baseline-arm-only counts "
+            "separately under baseline_-prefixed names); pairs with no "
+            "encounters, missing-arm, abstained, interrupted, and "
+            "unknown-contact counts above travel with every rate and are "
+            "never silently dropped"),
     }
 
 
@@ -823,7 +891,7 @@ def _subgroup_summaries(manifest, pairs, rows_by_pair, recordings):
     walker/native one. Groups are built from frozen pairs, so a pair with
     no encounter rows keeps its place in the denominators."""
     summaries = []
-    for field in manifest["predeclared_subgroups"]:
+    for field in manifest["declared_subgroups"]:
         grouped = {}
         for key in sorted(pairs):
             pair = pairs[key]
@@ -853,7 +921,8 @@ def _subgroup_summaries(manifest, pairs, rows_by_pair, recordings):
             })
         summaries.append({
             "field": field,
-            "registration": "pre_registered_in_frozen_manifest",
+            "registration": "declared_in_frozen_manifest",
+            "registration_note": _REGISTRATION_NOTE,
             "pooling": ("each group is confined to one full frozen stratum "
                         "(partition x changed role x counterpart x baseline "
                         "x candidate x backend class); groups never average "
@@ -919,13 +988,17 @@ def _control_summaries(manifest, pairs, rows_by_pair):
                     "missing_arm_baseline": len(members) - len(present),
                     "missing_arm_candidate": sum(
                         1 for r in members if r["_candidate"] is None),
-                    "abstained_trials": sum(
+                    # Baseline-arm-only loss counts carry baseline_-prefixed
+                    # names: the unprefixed paired counts over both arms
+                    # live in the denominators block, so a flat control
+                    # field can never be misread as the paired count.
+                    "baseline_abstained_trials": sum(
                         r["_baseline"]["status"] == "abstained"
                         for r in present),
-                    "interrupted_trials": sum(
+                    "baseline_interrupted_trials": sum(
                         r["_baseline"]["status"] == "interrupted"
                         for r in present),
-                    "unknown_contact_trials": sum(
+                    "baseline_unknown_contact_trials": sum(
                         _contact_unknown(r["_baseline"]) for r in present),
                     "joint_completion_rate": _mean(
                         [int(r["_baseline"]["joint_completion"])
@@ -947,12 +1020,16 @@ def _control_summaries(manifest, pairs, rows_by_pair):
                 "baseline_trials_present": len(present),
                 "baseline_trials_measurable": len(measurable),
                 "missing_arm_baseline": len(rows) - len(present),
-                "abstained_trials": sum(
+                "baseline_abstained_trials": sum(
                     r["_baseline"]["status"] == "abstained" for r in present),
-                "interrupted_trials": sum(
+                "baseline_interrupted_trials": sum(
                     r["_baseline"]["status"] == "interrupted" for r in present),
-                "unknown_contact_trials": sum(
+                "baseline_unknown_contact_trials": sum(
                     _contact_unknown(r["_baseline"]) for r in present),
+                "loss_count_scope": (
+                    "baseline_-prefixed loss counts cover the baseline arm "
+                    "only; the paired both-arm counts are in denominators "
+                    "under the unprefixed names"),
                 "joint_completion_rate_recording_weighted": _mean(
                     [r["joint_completion_rate"] for r in recording_rates
                      if r["joint_completion_rate"] is not None]),
@@ -984,9 +1061,13 @@ def analyze_cohort(manifest, encounters, *, expected_manifest_sha256):
     The code establishes digest equality only -- independent pre-results
     recording of that digest is an operator obligation it cannot establish.
     Bootstrap settings and the subgroup list are derived from the frozen
-    manifest, never chosen at analysis time.
+    manifest, never chosen at analysis time. Manifest and encounters are
+    snapshotted through a canonical plain-JSON round-trip at entry;
+    ``encounters_sha256`` hashes the snapshot and only the snapshot is
+    analyzed, so hashed and analyzed inputs cannot diverge.
     """
-    _validate_manifest(manifest, expected_manifest_sha256)
+    manifest = _validate_manifest(manifest, expected_manifest_sha256)
+    encounters = _snapshot(encounters, "encounters")
     bootstrap_seed = manifest["bootstrap_seed"]
     bootstrap_resamples = manifest["bootstrap_resamples"]
     if not isinstance(encounters, list):
@@ -1090,7 +1171,15 @@ def verify_report(manifest, encounters, report, *,
     type-sensitive, so a report ``true`` replaced by ``1`` fails. Digest
     equality is all this establishes about provenance: whether the expected
     digest was recorded independently before results is an operator
-    obligation the code cannot establish."""
+    obligation the code cannot establish. Manifest, encounters, and report
+    are snapshotted through a canonical plain-JSON round-trip at entry, so
+    verification binds the report to exactly the plain-JSON inputs its
+    digests name."""
+    manifest = _snapshot(manifest, "manifest")
+    encounters = _snapshot(encounters, "encounters")
+    report = _snapshot(report, "report")
+    expected_manifest_sha256 = _snapshot(expected_manifest_sha256,
+                                         "expected_manifest_sha256")
     if not isinstance(report, dict) or report.get("schema") != SCHEMA:
         raise ValueError("report schema mismatch")
     expected = _sha256(expected_manifest_sha256,

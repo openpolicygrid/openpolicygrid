@@ -339,7 +339,11 @@ class StrataAndScope(unittest.TestCase):
         self.assertEqual([s["field"] for s in report["subgroups"]],
                          ["partition"])
         self.assertEqual(report["subgroups"][0]["registration"],
-                         "pre_registered_in_frozen_manifest")
+                         "declared_in_frozen_manifest")
+        self.assertIn("operator's independent digest recording",
+                      report["subgroups"][0]["registration_note"])
+        self.assertIn("not by this code",
+                      report["subgroups"][0]["registration_note"])
         self.assertEqual(
             report["subgroups"][0]["groups"][0]["value"], "held_out")
         undeclared = manifest_for([recording("r1")], [pair("r1")])
@@ -847,6 +851,144 @@ class NestedAllowlistRound2(unittest.TestCase):
         self.assertIn("cannot establish", anchor)
         self.assertNotIn("independently recorded pre-results digest "
                          "supplied", anchor)
+
+
+class Round3Regressions(unittest.TestCase):
+    """Sol round 3: hash integrity, provenance timing, control loss scope."""
+
+    def setUp(self):
+        self.manifest = manifest_for(
+            [recording("r1")], [pair("r1")], controls=["stopped"],
+            subgroups=["partition"])
+
+    def _unknown_claiming_rows(self):
+        row = encounter("r1", "e0", outcome(True), outcome(True))
+        for arm, count in (("baseline", 0), ("candidate", 2)):
+            row[arm]["contact"] = {"available": True,
+                                   "evidence_class": "unknown",
+                                   "episodes": count}
+        return [row]
+
+    def test_dict_subclass_cannot_diverge_from_hashed_json(self):
+        # Sol's counterexample: a dict subclass returning
+        # "kinematic_overlap" only on indexed reads of evidence_class,
+        # while serializing as unknown/available=true. The snapshot must
+        # make the subclass input produce the identical report and hash
+        # as its plain JSON decoding, with cross-verification agreeing
+        # both ways.
+        class SplitContact(dict):
+            def __getitem__(self, key):
+                if key == "evidence_class":
+                    return "kinematic_overlap"
+                return super().__getitem__(key)
+
+        plain = self._unknown_claiming_rows()
+        split = copy.deepcopy(plain)
+        for arm in ("baseline", "candidate"):
+            split[0][arm]["contact"] = SplitContact(
+                split[0][arm]["contact"])
+        self.assertEqual(json.dumps(split, sort_keys=True),
+                         json.dumps(plain, sort_keys=True))
+        plain_report = analyze(self.manifest, plain)
+        split_report = analyze(self.manifest, split)
+        self.assertEqual(cohort._canonical(split_report),
+                         cohort._canonical(plain_report))
+        self.assertEqual(split_report["encounters_sha256"],
+                         plain_report["encounters_sha256"])
+        raw = split_report["strata"][0]["raw_pairs"][0]
+        self.assertIsNone(raw["contact_episodes_difference"])
+        self.assertEqual(
+            split_report["denominators"]["unknown_contact_trials"], 2)
+        # Cross-verification agrees both ways: each input form verifies
+        # the other form's report.
+        self.assertTrue(verify(self.manifest, split, plain_report))
+        self.assertTrue(verify(self.manifest, plain, split_report))
+        self.assertTrue(verify(self.manifest, split, split_report))
+
+    def test_non_json_inputs_rejected_at_entry(self):
+        rows = self._unknown_claiming_rows()
+        rows[0]["frame_count"] = float("nan")
+        with self.assertRaises(ValueError):
+            analyze(self.manifest, rows)
+        rows = self._unknown_claiming_rows()
+        rows[0]["baseline"]["contact"]["episodes"] = {0, 2}
+        with self.assertRaises(ValueError):
+            analyze(self.manifest, rows)
+        with self.assertRaises(ValueError):
+            manifest_for([recording("r1", frames=float("inf"))],
+                         [pair("r1")])
+        report = analyze(self.manifest, self._unknown_claiming_rows())
+        bad_report = copy.deepcopy(report)
+        bad_report["bootstrap_seed"] = object()
+        with self.assertRaises(ValueError):
+            verify(self.manifest, self._unknown_claiming_rows(), bad_report)
+
+    def test_manifest_subclass_cannot_diverge_from_hashed_json(self):
+        class SplitManifest(dict):
+            def __getitem__(self, key):
+                if key == "bootstrap_seed":
+                    return 999
+                return super().__getitem__(key)
+
+        rows = [encounter("r1", "e0", outcome(False), outcome(True))]
+        plain_report = analyze(self.manifest, rows)
+        split_report = analyze(SplitManifest(self.manifest), rows)
+        self.assertEqual(cohort._canonical(split_report),
+                         cohort._canonical(plain_report))
+        self.assertEqual(split_report["bootstrap_seed"],
+                         cohort.DEFAULT_BOOTSTRAP_SEED)
+
+    def test_provenance_claims_only_what_code_can_support(self):
+        # A freeze after outcomes exist must not claim pre-results timing.
+        outcomes_already_exist = [encounter(
+            "r1", "e0", outcome(True), outcome(True))]
+        manifest = manifest_for([recording("r1")], [pair("r1")],
+                                subgroups=["partition"])
+        self.assertTrue(manifest["frozen_manifest_declared"])
+        self.assertNotIn("frozen_before_results", manifest)
+        self.assertIn("operator obligation", manifest["freeze_timing"])
+        self.assertIn("cannot establish pre-results timing",
+                      manifest["freeze_timing"])
+        self.assertEqual(manifest["declared_subgroups"], ["partition"])
+        self.assertNotIn("predeclared_subgroups", manifest)
+        report = analyze(manifest, outcomes_already_exist)
+        subgroup = report["subgroups"][0]
+        self.assertEqual(subgroup["registration"],
+                         "declared_in_frozen_manifest")
+        self.assertIn("operator's independent digest recording",
+                      subgroup["registration_note"])
+        self.assertIn("not by this code", subgroup["registration_note"])
+        self.assertNotIn("pre_registered", json.dumps(report))
+
+    def test_control_loss_counts_scoped_to_baseline_arm(self):
+        # Sol's case: measurable baseline + interrupted unknown-contact
+        # candidate. Flat control fields count the baseline arm only and
+        # must say so; the paired counts live in denominators.
+        rows = [encounter(
+            "r1", "e0", outcome(True),
+            outcome(True, status="interrupted", contact_class="unknown"))]
+        report = analyze(self.manifest, rows)
+        control = report["controls"][0]["strata"][0]
+        rate = control["recording_rates"][0]
+        for holder in (rate, control):
+            self.assertNotIn("interrupted_trials", holder)
+            self.assertNotIn("unknown_contact_trials", holder)
+            self.assertNotIn("abstained_trials", holder)
+            self.assertEqual(holder["baseline_interrupted_trials"], 0)
+            self.assertEqual(holder["baseline_unknown_contact_trials"], 0)
+            self.assertEqual(holder["baseline_abstained_trials"], 0)
+            self.assertEqual(holder["denominators"]["interrupted_trials"], 1)
+            self.assertEqual(
+                holder["denominators"]["unknown_contact_trials"], 1)
+        self.assertIn("baseline arm only", control["loss_count_scope"])
+        self.assertIsNone(control["joint_completion_rate_recording_weighted"])
+        # The paired recording row keeps the unprefixed paired counts and
+        # they agree with its denominators block.
+        paired = report["strata"][0]["recording_means"][0]
+        self.assertEqual(paired["interrupted_trials"],
+                         paired["denominators"]["interrupted_trials"])
+        self.assertEqual(paired["unknown_contact_trials"],
+                         paired["denominators"]["unknown_contact_trials"])
 
 
 class BootstrapRegressions(unittest.TestCase):

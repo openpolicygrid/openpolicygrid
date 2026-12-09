@@ -1,6 +1,10 @@
 # Cohort analysis: uncertainty across encounters, not frames (T19)
 
-Pre-registered analysis machinery for multi-recording paired contrasts. The
+Frozen-manifest analysis machinery for multi-recording paired contrasts.
+The freeze procedure is designed to run before results are viewed, but
+this code cannot establish that timing: pre-results timing is established
+by the operator's independent recording of the manifest digest, not by
+anything the code emits. The
 independent unit is the **recording** (clustered by participant when a
 participant is declared), never the tick or frame. This document and
 `tools/study/crosswalk_cohort.py` implement the analysis layer that consumes
@@ -21,10 +25,15 @@ the T19 tests is synthetic/offline fixture data (hand-written position series
 on invented recordings); no cohort manifest is scored and no separation claim
 is made. No human sessions and no CARLA execution are involved.
 
-## Freeze before results
+## Frozen manifest: declared design, operator-established timing
 
-Before any outcome is viewed, two things are frozen and hashed
-(`freeze_manifest`, schema `opg.crosswalk_cohort_manifest.v1`):
+By operator procedure, before any outcome is viewed, two things are frozen
+and hashed (`freeze_manifest`, schema `opg.crosswalk_cohort_manifest.v1`).
+The code itself cannot establish that ordering — calling `freeze_manifest`
+after outcomes exist still succeeds — so the manifest claims only
+`frozen_manifest_declared: true` with a `freeze_timing` note stating that
+pre-results timing is established by the operator's independent digest
+recording, not by this code:
 
 - **Recording-level partitions.** Each independent recording is assigned to
   exactly one of `train`, `tune`, or `held_out` before results exist. A
@@ -41,13 +50,18 @@ Before any outcome is viewed, two things are frozen and hashed
   arm identity (`baseline_id` / `candidate_id`); a declared identity that
   disagrees with the pairing is refused even when the arm itself is missing.
 - **Analysis settings.** The bootstrap seed and resample count and the
-  predeclared subgroup list are frozen in the manifest alongside the
-  partitions and pairing, so none of them can be chosen after seeing results;
-  analysis derives all three from the manifest and offers no override.
+  declared subgroup list are frozen in the manifest alongside the
+  partitions and pairing, so analysis derives all three from the manifest
+  and offers no analysis-time override. Whether the freeze preceded
+  results is established by the operator's independent digest recording,
+  not by the code.
 
 Freeze inputs are **allowlisted**: any unrecognized field — including a
-nested outcome payload under an innocent key — refuses the freeze, so the
-freeze precedes results by construction, not by promise. The allowlist
+nested outcome payload under an innocent key — refuses the freeze, so no
+outcome payload can ride inside the freeze inputs themselves. (That is a
+statement about the inputs' contents, not about timing: when the freeze
+ran relative to results is established only by the operator's independent
+digest recording.) The allowlist
 recurses into nested structures on both sides of the freeze: declared
 controls and subgroups must be lists of allowlisted names (a mapping such
 as `{"stopped": {"joint_completion": true}}` is refused, never silently
@@ -64,6 +78,17 @@ fails against the originally recorded digest. What the code establishes is
 digest equality only: independent pre-results recording of the supplied
 digest is an operator obligation the code cannot establish, and reports
 state exactly that rather than claiming the provenance.
+
+Every API entry (`freeze_manifest`, `analyze_cohort`, `verify_report`,
+`check_tuning_allowed`) first **snapshots its inputs through a canonical
+plain-JSON round-trip** — serialize, then parse into plain
+dicts/lists/scalars — and hashes and analyzes only that snapshot.
+Non-JSON types and non-finite numbers are rejected. A mapping subclass
+whose indexed reads diverge from its JSON serialization (for example
+returning a known contact class while serializing as `unknown`) therefore
+cannot smuggle a different analyzed value under the same digest: the
+snapshot is exactly what the digest binds, and a subclass input produces
+the identical report and hash as its plain JSON decoding.
 
 ## One row per recording × changed role × counterpart
 
@@ -114,7 +139,16 @@ baseline beside a missing candidate yields no control rate, and
 baseline-measurable counts are diagnostics, never a rate denominator.
 Losses and unknown contact stay visible next to every rate (T18 rule), and
 a missing pair never drags an estimate toward zero because it contributes
-no difference at all. Contact evidence follows T18 semantics: an
+no difference at all. Loss-count naming makes scope unambiguous everywhere:
+the denominator block's `abstained_trials` / `interrupted_trials` /
+`unknown_contact_trials` are paired counts over both arms, and paired
+per-recording rows mirror those paired counts; control rows and control
+strata expose their baseline-arm-only loss counts under
+`baseline_abstained_trials` / `baseline_interrupted_trials` /
+`baseline_unknown_contact_trials` (with a `loss_count_scope` note), never
+under the unprefixed paired names — a measurable baseline beside an
+interrupted unknown-contact candidate shows baseline counts of 0 beside
+paired denominator counts of 1, with no field that can be misread. Contact evidence follows T18 semantics: an
 `unknown` evidence class forces unavailable with null episodes even if the
 input claims `available: true` with an episode count, counts as an
 unknown-contact trial, and yields a null contact-episode difference; a
@@ -169,21 +203,25 @@ regime.
   encounters stays counted. Controls are context, not a ranking.
 - **No unpaired leaderboard.** No ranking across controllers, counterparts,
   or studies is computed; the report states this explicitly.
-- **No post-hoc subgroups as pre-registered.** Subgroup summaries are
-  derived from the fields predeclared in the frozen manifest
+- **No post-hoc subgroups presented as declared.** Subgroup summaries are
+  derived from the fields declared in the frozen manifest
   (`changed_role`, `counterpart_id`, `backend_class`, `partition`) and are
-  labelled `pre_registered_in_frozen_manifest`; analysis offers no
+  labelled `declared_in_frozen_manifest`, with a `registration_note`
+  stating that pre-results timing is established by the operator's
+  independent digest recording, not by this code; analysis offers no
   subgroup selection of its own. Each subgroup group is confined to one
   full frozen stratum (partition included), so the same field value in two
   strata yields two groups and a `partition` subgroup can never average a
   car/kinematic contrast with a walker/native one into a pooled number
   while `pooled_estimate` stays `null`. A pattern noticed outside the
-  frozen design is exploratory and needs a new pre-registration.
+  frozen design is exploratory and needs a newly frozen manifest whose
+  digest the operator records independently before viewing its results.
 
 ## Second-operator recomputation
 
-Every report embeds `manifest_sha256` and `encounters_sha256` over its exact
-inputs. `verify_report(manifest, encounters, report,
+Every report embeds `manifest_sha256` and `encounters_sha256` over the
+canonical plain-JSON snapshot of its inputs (the same snapshot that was
+analyzed). `verify_report(manifest, encounters, report,
 expected_manifest_sha256=...)` re-derives every denominator and contrast
 from those hashed inputs under the supplied expected manifest digest
 — bootstrap settings and subgroups come from the frozen manifest, never
@@ -225,7 +263,15 @@ population has zero paired-evaluable encounters (measurable baseline,
 missing candidate) and computed only from evaluable recordings otherwise;
 `unknown` contact class claiming availability forced to unavailable with a
 null contact difference and two unknown-contact trials, while same-known-
-class contact differences stay numeric; unfrozen pairing and
+class contact differences stay numeric; a dict subclass whose indexed
+reads diverge from its JSON serialization producing the identical report
+and hash as its plain decoding (cross-verification agreeing both ways),
+with non-JSON and non-finite inputs rejected at entry; provenance fields
+claiming only `frozen_manifest_declared` / `declared_in_frozen_manifest`
+with operator-obligation timing language, even when freeze runs after
+outcomes exist; control loss counts scoped as `baseline_*` beside paired
+denominator counts (measurable baseline, interrupted unknown-contact
+candidate: baseline 0, paired 1); unfrozen pairing and
 duplicate encounter refusal; reversed changed role and mixed partitions
 producing separate unpooled strata (five train plus five held-out
 recordings never jointly produce an interval); native/kinematic separation
