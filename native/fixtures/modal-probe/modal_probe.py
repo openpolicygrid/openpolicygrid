@@ -631,7 +631,26 @@ def _launcher_ok(path, tree_root):
     on $0 (directly or the UE4 echo|xargs form); and
     variable values are logical spellings, so dirname and
     logical cd/pwd see the spelling the shell would, with
-    existence proven by the kernel walk."""
+    existence proven by the kernel walk.
+
+    Fix round 13 (Sol r13 defects 1-5 + residual b): a
+    trailing separator (in the candidate or in a spliced
+    symlink target) requires the resolved final component
+    to be a directory, as Linux rejects a file there with
+    ENOTDIR; operator context carries across line
+    continuations, so an assignment after `||` or `|` on
+    the next line keeps its conditional/pipeline scope,
+    and `export` lists expand against prior values while
+    plain assignment lists expand left to right; variable
+    expansions are tracked as ${NAME} pieces, so
+    `"$RO"OT/...` expands RO and appends literal OT
+    instead of naming ROOT; the xargs readlink form parses
+    xargs options structurally (an option that consumes
+    its argument, like -n, cannot swallow the command
+    name); `pwd -P` physicalizes the logical directory
+    the cd reached; and backtick substitutions are
+    expansions under the same allowlist as $(), never
+    literal path components."""
     import os
     import re
     import shutil
@@ -709,6 +728,14 @@ def _launcher_ok(path, tree_root):
         comps = candidate.split("/")
         if not any(part not in ("", ".") for part in comps):
             return None
+        # A trailing separator (or trailing `/.`) forces the
+        # final component to be a directory: Linux rejects a
+        # regular file there with ENOTDIR (fix round 13, Sol
+        # r13 defect 1). The requirement also arises when a
+        # spliced symlink target ends in a separator and its
+        # last component is the final one.
+        need_dir_final = candidate.endswith("/") \
+            or candidate.endswith("/.")
         current = "/"
         budget = 40
         index = 0
@@ -737,11 +764,17 @@ def _launcher_ok(path, tree_root):
                     return None
                 if target.startswith("/"):
                     current = "/"
+                if (target.endswith("/") or target.endswith("/.")) \
+                        and not any(rest not in ("", ".")
+                                    for rest in comps[index:]):
+                    need_dir_final = True
                 comps[index:index] = target.split("/")
                 continue
             if not final and not stat.S_ISDIR(info.st_mode):
                 return None
             current = nxt
+        if need_dir_final and not os.path.isdir(current):
+            return None
         if final_is_file and not os.path.isfile(current):
             return None
         if not final_is_file and not os.path.lexists(current):
@@ -764,7 +797,7 @@ def _launcher_ok(path, tree_root):
             return None
         name = match.group(1) or match.group(2)
         suffix = match.group(3) or ""
-        if "$" in suffix:
+        if "$" in suffix or "`" in suffix:
             return None
         base = launcher_path if name == "0" else resolved.get(name)
         if base is None:
@@ -796,6 +829,27 @@ def _launcher_ok(path, tree_root):
                 parts.append(part)
         return "/" + "/".join(parts)
 
+    def _backtick_span(text, start):
+        # A backtick substitution at text[start] == '`':
+        # (inner text, index just past the closing backtick),
+        # or (None, None). Backslash escapes only $, `, and
+        # backslash inside backticks; other backslashes stay
+        # literal (fix round 13, Sol r13 residual b).
+        inner = []
+        index = start + 1
+        while index < len(text):
+            char = text[index]
+            if char == "\\" and index + 1 < len(text) \
+                    and text[index + 1] in "$`\\":
+                inner.append(text[index + 1])
+                index += 2
+                continue
+            if char == "`":
+                return "".join(inner), index + 1
+            inner.append(char)
+            index += 1
+        return None, None
+
     def _scan_balanced(text, start, open_char, close_char,
                        depth=0):
         # Index just past the close_char matching the
@@ -821,6 +875,12 @@ def _launcher_ok(path, tree_root):
                     quote = None
                     index += 1
                     continue
+                if char == "`":
+                    _inner, end = _backtick_span(text, index)
+                    if end is None:
+                        return None
+                    index = end
+                    continue
                 if char == "$" and index + 1 < len(text) \
                         and text[index + 1] in "({":
                     end = _scan_balanced(
@@ -837,6 +897,12 @@ def _launcher_ok(path, tree_root):
                 quote = "'"
             elif char == '"':
                 quote = '"'
+            elif char == "`":
+                _inner, end = _backtick_span(text, index)
+                if end is None:
+                    return None
+                index = end
+                continue
             elif char == "$" and index + 1 < len(text) \
                     and text[index + 1] in "({":
                 end = _scan_balanced(
@@ -875,7 +941,11 @@ def _launcher_ok(path, tree_root):
             while index < len(text) and (
                     text[index].isalnum() or text[index] == "_"):
                 index += 1
-            return text[start:index], index, True
+            # Normalize to ${NAME} so a following literal piece
+            # can never merge into the variable name: the shell
+            # expands "$RO"OT as RO plus literal OT, not as
+            # ROOT (fix round 13, Sol r13 defect 3).
+            return "${" + text[start + 1:index] + "}", index, True
         if char in "0123456789@*#?$!-":
             return text[start:start + 2], start + 2, True
         return "$", start + 1, False
@@ -941,6 +1011,15 @@ def _launcher_ok(path, tree_root):
                                 dollar_active = active
                             chars.append(piece)
                             continue
+                        if char == "`":
+                            inner, index = _backtick_span(
+                                segment, index)
+                            if inner is None:
+                                return None
+                            if dollar_active is None:
+                                dollar_active = True
+                            chars.append("$(" + inner + ")")
+                            continue
                         chars.append(char)
                         index += 1
                     if not closed:
@@ -963,6 +1042,17 @@ def _launcher_ok(path, tree_root):
                     if dollar_active is None:
                         dollar_active = active
                     chars.append(piece)
+                elif char == "`":
+                    # A backtick substitution is an expansion
+                    # under the same allowlist as $(), never a
+                    # literal path component (fix round 13,
+                    # Sol r13 residual b).
+                    inner, index = _backtick_span(segment, index)
+                    if inner is None:
+                        return None
+                    if dollar_active is None:
+                        dollar_active = True
+                    chars.append("$(" + inner + ")")
                 else:
                     chars.append(char)
                     index += 1
@@ -1000,6 +1090,13 @@ def _launcher_ok(path, tree_root):
                     quote = None
                     index += 1
                     continue
+                if char == "`":
+                    _inner, end = _backtick_span(code, index)
+                    if end is None:
+                        index = len(code)
+                    else:
+                        index = end
+                    continue
                 if char == "$" and index + 1 < len(code) \
                         and code[index + 1] == "(":
                     stack.append([1, '"'])
@@ -1022,6 +1119,13 @@ def _launcher_ok(path, tree_root):
             if char == '"':
                 quote = '"'
                 index += 1
+                continue
+            if char == "`":
+                _inner, end = _backtick_span(code, index)
+                if end is None:
+                    index = len(code)
+                else:
+                    index = end
                 continue
             if char == "$" and index + 1 < len(code) \
                     and code[index + 1] == "(":
@@ -1110,12 +1214,25 @@ def _launcher_ok(path, tree_root):
             operand = _resolve_value(cd_match.group(1), resolved)
             if operand is None:
                 return None
+            # The cd must succeed both ways the shell can
+            # reach it: the operand spelling walks to a
+            # directory, and so does the logical spelling
+            # the shell records as $PWD (fix round 13, Sol
+            # r13 defect 5). `pwd -P` then physicalizes the
+            # logical directory — cd "$ROOT/link/.." && pwd
+            # -P reports $ROOT, not the physical walk of the
+            # operand through the symlink.
             walked = _walk(operand, final_is_file=False)
             if walked is None or not os.path.isdir(walked):
                 return None
+            logical = _logical_normalize(operand)
+            logical_walked = _walk(logical, final_is_file=False)
+            if logical_walked is None \
+                    or not os.path.isdir(logical_walked):
+                return None
             if cd_match.group(2) == "-P":
-                return walked
-            return _logical_normalize(operand)
+                return logical_walked
+            return logical
         words = _words(inner)
         if not words or words[0][0] != "dirname":
             return None
@@ -1188,10 +1305,26 @@ def _launcher_ok(path, tree_root):
                     or operands[0][0] not in ("$0", "${0}"):
                 return False
             rest = xargs_words[1:]
+            # Parse xargs options structurally (fix round 13,
+            # Sol r13 defect 4): only argument-free flags may
+            # precede the command. An option that consumes an
+            # argument (-n, -P, -L, -I, -d, -E, -s, -a, ...)
+            # would swallow the command name itself —
+            # `xargs -n readlink -f` fails in the shell — so
+            # anything outside the argument-free set leaves
+            # the substitution unresolved.
             index = 0
-            while index < len(rest) and re.match(
-                    r"^-[a-zA-Z]+$", rest[index][0]):
-                index += 1
+            while index < len(rest):
+                option = rest[index][0]
+                if option == "--":
+                    index += 1
+                    break
+                if re.match(r"^-[0rtx]+$", option) or option in (
+                        "--null", "--no-run-if-empty", "--verbose",
+                        "--exit"):
+                    index += 1
+                    continue
+                break
             if index >= len(rest) or rest[index][0] != "readlink":
                 return False
             index += 1
@@ -1223,13 +1356,20 @@ def _launcher_ok(path, tree_root):
             rhs = rhs[1:-1]
         if not rhs:
             return None
-        if rhs.startswith("$("):
-            end = _scan_balanced(rhs, 1, "(", ")")
-            if end is None:
-                return None
-            inner = rhs[2:end - 1]
+        if rhs.startswith("$(") or rhs.startswith("`"):
+            # $() and backtick substitutions share the
+            # allowlist (fix round 13, Sol r13 residual b).
+            if rhs.startswith("$("):
+                end = _scan_balanced(rhs, 1, "(", ")")
+                if end is None:
+                    return None
+                inner = rhs[2:end - 1]
+            else:
+                inner, end = _backtick_span(rhs, 0)
+                if inner is None:
+                    return None
             suffix = rhs[end:]
-            if "$" in suffix or (suffix
+            if "$" in suffix or "`" in suffix or (suffix
                                  and not suffix.startswith("/")):
                 return None
             base = _dir_substitution(inner, resolved)
@@ -1328,8 +1468,20 @@ def _launcher_ok(path, tree_root):
             if quote is not None:
                 if char == "\\" and quote == '"':
                     index += 1
+                elif char == "`" and quote == '"':
+                    _inner, end = _backtick_span(text, index)
+                    if end is None:
+                        return text
+                    index = end
+                    continue
                 elif char == quote:
                     quote = None
+            elif char == "`":
+                _inner, end = _backtick_span(text, index)
+                if end is None:
+                    return text
+                index = end
+                continue
             elif char in "\"'":
                 quote = char
             elif char == "#" and (
@@ -1339,13 +1491,47 @@ def _launcher_ok(path, tree_root):
         return text
 
     resolved = {}
-    for line in lines[1:]:
-        try:
-            text = line.decode("ascii")
-        except UnicodeDecodeError:
-            continue
-        for segment, op_before, op_after in _split_ops(
-                _strip_comment(text)):
+
+    def _logical_lines():
+        # Physical lines joined where the shell continues a
+        # command: a trailing backslash, or a line ending in
+        # `||`, `&&`, or `|` (fix round 13, Sol r13 defect
+        # 2). Without the join, an assignment on the next
+        # line loses its conditional/pipeline scope and
+        # records a value the shell never keeps.
+        pending = None
+        joiner = " "
+        for line in lines[1:]:
+            try:
+                text = line.decode("ascii")
+            except UnicodeDecodeError:
+                if pending is not None:
+                    yield pending
+                    pending = None
+                continue
+            code = _strip_comment(text)
+            if pending is not None:
+                code = pending + joiner + code
+                pending = None
+            stripped = code.rstrip(" \t")
+            trailing = len(stripped) - len(stripped.rstrip("\\"))
+            if trailing % 2 == 1:
+                pending = stripped[:-1]
+                joiner = ""
+                continue
+            segments = _split_ops(code)
+            if len(segments) > 1 \
+                    and not segments[-1][0].strip() \
+                    and segments[-2][2] in ("||", "&&", "|"):
+                pending = code
+                joiner = " "
+                continue
+            yield code
+        if pending is not None:
+            yield pending
+
+    for code in _logical_lines():
+        for segment, op_before, op_after in _split_ops(code):
             segment = segment.strip()
             if not segment:
                 continue
@@ -1376,6 +1562,20 @@ def _launcher_ok(path, tree_root):
                 elif op_before in ("&&", "||"):
                     for token in assign_tokens:
                         resolved[token[0].split("=", 1)[0]] = None
+                elif assign_start == 1:
+                    # `export` expands every RHS against the
+                    # values from before the statement (fix
+                    # round 13, Sol r13 defect 2): export
+                    # A=$(dirname "$0") ROOT=$A leaves ROOT
+                    # at A's prior value. Plain assignment
+                    # lists expand left to right.
+                    snapshot = dict(resolved)
+                    updates = {}
+                    for token in assign_tokens:
+                        name, _, raw_rhs = token[2].partition("=")
+                        updates[name] = _resolve_value(
+                            raw_rhs, snapshot)
+                    resolved.update(updates)
                 else:
                     for token in assign_tokens:
                         name, _, raw_rhs = token[2].partition("=")
@@ -6126,6 +6326,181 @@ def _offline_checks():
                                       b"\"$@\"\n")),
                               _chmod(os.path.join(
                                   r, "CarlaUE4.sh"), 0o755))))
+
+        # Fix round 13 (Sol r13 defects 1-5 + residual b):
+        # trailing-separator ENOTDIR, operator scope across
+        # line continuations, export prior-value expansion,
+        # quote-boundary variable pieces, structural xargs
+        # options, pwd -P of the logical directory, and
+        # backtick substitutions under the $() allowlist.
+        def _trailing_slash_link(root, target):
+            os.makedirs(os.path.join(root, "alt"))
+            os.symlink(target, os.path.join(
+                root, "alt", "CarlaUE4-Linux-Shipping"))
+            _replace(os.path.join(root, "CarlaUE4.sh"),
+                     _write_bytes(
+                         b"#!/bin/sh\nexec ./alt/"
+                         b"CarlaUE4-Linux-Shipping \"$@\"\n"
+                         + b"#" * 64))
+            _chmod(os.path.join(root, "CarlaUE4.sh"), 0o755)
+
+        check("inventory: trailing-slash symlink target fails",
+              not mutate_tree(
+                  "trailing-slash-link-tree",
+                  lambda r: _trailing_slash_link(
+                      r, "../CarlaUE4/Binaries/Linux/"
+                      "CarlaUE4-Linux-Shipping/")))
+        check("inventory: plain symlink to binary passes",
+              mutate_tree(
+                  "plain-link-tree",
+                  lambda r: _trailing_slash_link(
+                      r, "../CarlaUE4/Binaries/Linux/"
+                      "CarlaUE4-Linux-Shipping")))
+        check("inventory: || newline assignment launcher fails",
+              _launcher_tree("or-newline-launcher-tree",
+                             b"#!/bin/sh\nROOT=/missing\ntrue ||\n"
+                             b"ROOT=$(dirname \"$0\")\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: pipeline newline assignment fails",
+              _launcher_tree("pipe-newline-launcher-tree",
+                             b"#!/bin/sh\ntrue |\n"
+                             b"ROOT=$(dirname \"$0\")\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: backslash-continued invocation passes",
+              mutate_tree("backslash-cont-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\nROOT=$(dirname "
+                                      b"\"$0\")\nexec \"$ROOT/"
+                                      b"CarlaUE4/Binaries/Linux/\\\n"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n")),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: export prior-value expansion fails",
+              _launcher_tree("export-prior-launcher-tree",
+                             b"#!/bin/sh\nexport A=$(dirname "
+                             b"\"$0\") ROOT=$A\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: export of prior assignment passes",
+              mutate_tree("export-prior-ok-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\nA=$(dirname "
+                                      b"\"$0\")\nexport ROOT=$A\n"
+                                      b"exec \"$ROOT/CarlaUE4/"
+                                      b"Binaries/Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n")),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: split variable name launcher fails",
+              _launcher_tree("split-var-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\")\n"
+                             b"exec \"$RO\"OT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: quoted variable piece launcher passes",
+              mutate_tree("quoted-piece-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\nROOT=$(dirname "
+                                      b"\"$0\")\nexec \"$ROOT\"/"
+                                      b"CarlaUE4/Binaries/Linux/"
+                                      b"CarlaUE4-Linux-Shipping "
+                                      b"\"$@\"\n")),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: xargs -n readlink launcher fails",
+              _launcher_tree("xargs-n-launcher-tree",
+                             b"#!/bin/sh\nNAME=$(echo \"$0\" | "
+                             b"xargs -n readlink -f)\n"
+                             b"ROOT=$(dirname \"$NAME\")\nexec "
+                             b"\"$ROOT/CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: xargs -r readlink launcher passes",
+              mutate_tree("xargs-r-launcher-tree", lambda r: (
+                  _replace(os.path.join(r, "CarlaUE4.sh"),
+                           _write_bytes(
+                               b"#!/bin/sh\nNAME=$(echo \"$0\" | "
+                               b"xargs -r readlink -f)\n"
+                               b"ROOT=$(dirname \"$NAME\")\n"
+                               b"exec \"$ROOT/CarlaUE4/Binaries/"
+                               b"Linux/CarlaUE4-Linux-Shipping\" "
+                               b"\"$@\"\n")),
+                  _chmod(os.path.join(r, "CarlaUE4.sh"), 0o755))))
+
+        def _pwdp_tree(root, data):
+            os.makedirs(os.path.join(root, "nested", "deeper"))
+            os.symlink("nested/deeper", os.path.join(root, "link"))
+            _replace(os.path.join(root, "CarlaUE4.sh"),
+                     _write_bytes(data))
+            _chmod(os.path.join(root, "CarlaUE4.sh"), 0o755)
+
+        check("inventory: pwd -P after logical cd passes",
+              mutate_tree("pwdp-logical-launcher-tree",
+                          lambda r: _pwdp_tree(
+                              r, b"#!/bin/sh\nROOT=$(cd "
+                              b"\"$(dirname \"$0\")/link/..\" "
+                              b"&& pwd -P)\nexec \"$ROOT/"
+                              b"CarlaUE4/Binaries/Linux/"
+                              b"CarlaUE4-Linux-Shipping\" "
+                              b"\"$@\"\n")))
+        check("inventory: pwd -P nested binary launcher fails",
+              not mutate_tree("pwdp-nested-launcher-tree",
+                              lambda r: _pwdp_tree(
+                                  r, b"#!/bin/sh\nROOT=$(cd "
+                                  b"\"$(dirname \"$0\")/link/..\" "
+                                  b"&& pwd -P)\nexec \"$ROOT/"
+                                  b"nested/CarlaUE4/Binaries/"
+                                  b"Linux/"
+                                  b"CarlaUE4-Linux-Shipping\"\n"
+                                  + b"#" * 64)))
+        check("inventory: backtick dirname launcher passes",
+              mutate_tree("backtick-dirname-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\nROOT=`dirname "
+                                      b"\"$0\"`\nexec \"$ROOT/"
+                                      b"CarlaUE4/Binaries/Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n")),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+
+        def _backtick_literal(root):
+            os.makedirs(os.path.join(root, "`printf missing`"))
+            _replace(os.path.join(root, "CarlaUE4.sh"),
+                     _write_bytes(
+                         b"#!/bin/sh\nexec \"./`printf missing`/"
+                         b"../CarlaUE4/Binaries/Linux/"
+                         b"CarlaUE4-Linux-Shipping\" \"$@\"\n"))
+            _chmod(os.path.join(root, "CarlaUE4.sh"), 0o755)
+
+        check("inventory: backtick component launcher fails",
+              not mutate_tree("backtick-literal-launcher-tree",
+                              _backtick_literal))
+        check("inventory: backtick printf assignment fails",
+              _launcher_tree("backtick-printf-launcher-tree",
+                             b"#!/bin/sh\nROOT=`printf missing`\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
 
         def _fifo_engine(root):
             os.remove(os.path.join(
