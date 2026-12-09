@@ -26,7 +26,10 @@ for T25–T28 native claims.
   as the proof that the Volume-cached tree passed inventory in the
   invocation that wrote it (any pre-existing marker is invalidated
   before inventory on every run, so a failed inventory leaves no
-  marker; fix round 5); no size-trust cache, no PyPI fallback) or
+  marker, fix round 5; the inventory rejects symlinked or
+  zero-byte launcher/binary/map artifacts, and the marker is
+  invalidated before any re-extraction deletion, fix round 6);
+  no size-trust cache, no PyPI fallback) or
   fatal-returning (see the
   probe integrity note in §6). If the principal
   declines the exception, the probe moves out of the card diff and this
@@ -315,7 +318,7 @@ Against the road-3 mid-block config (`be8b87ac…`):
 | --- | --- | --- | --- |
 | Q1 | Operator authorization + exclusive ownership | **PARTIAL** | Owner designated Modal as test host 2026-12-09; single client per ephemeral container. Not a dedicated host; shared tenancy. |
 | Q2 | OS/arch + GPU/driver | **PASS (container)** | Ubuntu 22.04 userland x86_64 (gVisor kernel); Tesla T4 15 GB ≥ 8 GB floor; driver 620.70.06. RTX 2070-class equivalence still unverified. |
-| Q3 | Server package pinned | **PASS** | Tarball SHA-256 `09e3ebb2…`, 8,346,095,504 B, official URL HEAD-verified; replay verifies the hash before extraction and fails on mismatch; extraction failure is fatal before install/launch (fix round 3); the Volume-cached tree is trusted only when its completion marker records this hash after a successful extraction and inventory — a markerless tree (e.g. a partial extraction persisted by Modal background commits) is deleted and re-extracted (fix round 4); the marker is invalidated before inventory on every run and rewritten only after the strengthened inventory (launcher, non-empty server binary, pinned wheel hash, non-empty Maps with Town01/Town02 `.umap`) passes, so a failed inventory leaves no marker (fix round 5). |
+| Q3 | Server package pinned | **PASS** | Tarball SHA-256 `09e3ebb2…`, 8,346,095,504 B, official URL HEAD-verified; replay verifies the hash before extraction and fails on mismatch; extraction failure is fatal before install/launch (fix round 3); the Volume-cached tree is trusted only when its completion marker records this hash after a successful extraction and inventory — a markerless tree (e.g. a partial extraction persisted by Modal background commits) is deleted and re-extracted (fix round 4); the marker is invalidated before inventory on every run and rewritten only after the strengthened inventory (launcher, non-empty server binary, pinned wheel hash, non-empty Maps with Town01/Town02 `.umap`) passes, so a failed inventory leaves no marker (fix round 5); the inventory requires each artifact to be a regular in-tree file by `lstat` with a minimum plausible size (ELF magic on the binary), rejecting symlinked or zero-byte launcher/binary/maps, and re-extraction invalidates the marker before deleting the tree (fix round 6). |
 | Q4 | Client pinned | **PASS** | cp311 wheel SHA-256 `ace47247…` verified before install (missing/mismatched wheel is fatal, no fallback; install failure is fatal before launch); Python 3.11.17. |
 | Q5 | Server starts loopback-only | **PARTIAL** | Starts headless, ports 2000/2001 LISTEN; off-container connection attempts from a separate container refused/no-route (§2). Server binds 0.0.0.0 in-container; loopback enforcement remains a dedicated-host duty. |
 | Q6 | Crossing surveyed + config | **PASS** | §4: unsignalized mid-block crossing (road 3; nearest light 34.22 m), config SHA-256 `be8b87ac…`, exact-transform clearance + 120-tick sustained support + both traversals. Derived-stripe substitution flagged for owner approval (no crosswalk polygons exist on Town01). |
@@ -331,7 +334,7 @@ every `@app.function` in `native/fixtures/modal-probe/modal_probe.py`
 as directly invocable (`modal run modal_probe.py::<name>`, `.remote()`,
 `.spawn()`) whether or not a `@app.local_entrypoint` wrapper exists, so
 removing wrappers in fix round 2 did not by itself retire anything
-(Sol r3). The exact registered surface after fix round 5 (code-only;
+(Sol r3). The exact registered surface after fix round 6 (code-only;
 no Modal run, spend unchanged at $1.07 metered / $0.00 billed).
 Fix round 4 (Sol r4) closed two holes in the round-3 gates: the
 non-root setup shell joined its steps with semicolons and returned
@@ -364,16 +367,41 @@ the inventory passed within the `stage0` invocation that wrote it;
 Volumes resolve concurrent writes per-file last-write-wins, so
 `stage0` must be run by a single writer at a time. The Modal SDK
 import is also guarded so the offline checks run in a bare sandbox
-without the SDK. These fixes carry offline mock checks in the
-probe (`python3 modal_probe.py --offline-check`, 27/27 pass, no
-Modal calls, no SDK required), including marker+launcher with a
-failing inventory leaving no marker, empty `Maps` failing, and a
-missing server binary failing.
+without the SDK.
+Fix round 6 (Sol r6) closed two remaining holes in that flow.
+First, the round-5 inventory still renewed the marker for an
+incomplete cached tree under a single writer: it followed
+symlinks, so `CarlaUE4-Linux-Shipping` symlinked to `/bin/true`
+outside the tree passed as a non-empty binary, and zero-byte
+`CarlaUE4.sh`, `Town01.umap`, and `Town02.umap` files passed
+their presence checks. The inventory now requires every checked
+artifact (launcher, server binary, wheel, each expected map) to
+be a regular file inside the tree — `lstat` rejects symlinks at
+the final component and a realpath containment check rejects
+escapes through symlinked parent directories — with minimum
+plausible sizes (launcher ≥ 64 B, binary ≥ 1 MiB, each map
+≥ 64 KiB; real CARLA artifacts are orders of magnitude larger)
+and ELF magic on the server binary. Second, the re-extraction
+path started `rm -rf` while the old marker was still present
+and invalidated it only after the extraction call returned, so
+an interruption mid-extraction left the marker certifying a
+partially deleted tree; `stage0` now invalidates the marker and
+its tmp file before the destructive step and aborts without
+deleting anything if invalidation fails. These fixes carry
+offline mock checks in the probe (`python3 modal_probe.py
+--offline-check`, 38/38 pass, no Modal calls, no SDK required),
+including marker+launcher with a failing inventory leaving no
+marker, empty `Maps` failing, a missing server binary failing,
+symlinked launcher/binary/maps failing, zero-byte
+launcher/binary/maps failing, a non-ELF or undersized binary
+failing, the exact round-6 repro tree losing its marker, and
+source order keeping marker invalidation before the
+re-extraction `rm -rf`.
 
 | Registered name | Kind | Callable behavior |
 | --- | --- | --- |
 | `stage0_main` | local entrypoint | Live; calls `stage0.remote()`. |
-| `stage0` | function (CPU) | Live fetch: tarball SHA-256 verified before extraction (cached and post-download paths); extraction onto the Volume is trusted only via the completion marker written after extraction and inventory succeed — Modal background commits can persist partial writes, so a markerless/mismatched tree is deleted and re-extracted rather than inventoried, and extraction or inventory failure is fatal with no marker written (fix round 4). Any pre-existing marker is invalidated before inventory on every run (cached tree included), the inventory checks the launcher, a non-empty server binary, the pinned wheel hash, and a non-empty `Maps` containing `Town01.umap`/`Town02.umap`, and the marker is rewritten only after that inventory passes, so a failed inventory leaves no marker (fix round 5); no install, no launch. |
+| `stage0` | function (CPU) | Live fetch: tarball SHA-256 verified before extraction (cached and post-download paths); extraction onto the Volume is trusted only via the completion marker written after extraction and inventory succeed — Modal background commits can persist partial writes, so a markerless/mismatched tree is deleted and re-extracted rather than inventoried, and extraction or inventory failure is fatal with no marker written (fix round 4). Any pre-existing marker is invalidated before inventory on every run (cached tree included), the inventory checks the launcher, a non-empty server binary, the pinned wheel hash, and a non-empty `Maps` containing `Town01.umap`/`Town02.umap`, and the marker is rewritten only after that inventory passes, so a failed inventory leaves no marker (fix round 5); each inventoried artifact must be a regular in-tree file by `lstat` at or above a minimum plausible size (ELF magic on the binary), rejecting symlinked or zero-byte launcher/binary/maps, and re-extraction invalidates the marker before `rm -rf`, aborting if invalidation fails (fix round 6); no install, no launch. |
 | `survey5_main` | local entrypoint | Live; calls `survey5.remote()`. |
 | `survey5` | function (T4 GPU) | Live final runner: tarball hash, then successful extraction, then wheel hash, then successful install, then successful non-root setup — each fatal on failure — before any server launch. The non-root setup is a single `&&` chain (fix round 4), so any useradd/mkdir/chown/chmod failure exits nonzero and blocks launch; the earlier semicolon form could return the final `id` status and pass despite a failed permission step. |
 | `fix_round`, `survey2`, `survey3`, `survey4` | functions (T4 GPU) | Superseded intermediate runners with no local wrappers, but still directly callable and executable; each carries the same fail-closed gate chain as `survey5` (extraction/install/non-root exit gates added in fix round 3; non-root setup made a fail-closed `&&` chain in fix round 4). |
@@ -428,4 +456,4 @@ Nothing here unlocks native outcome runs.
 
 ## 8. Handoff
 
-`T21 | base eef1df4 | branch work/T21-card | changed docs/native/map-survey.md, native/fixtures/anchor-schema.json, native/fixtures/modal-probe/modal_probe.py (scope exception recorded in header, principal approval requested) | test_carla_plan.py: 3 pass / 0 fail / 0 skip; live chain: preflight offline_valid, live needs_review (2 dispositions recorded), carla-plan exit 0, carla-prepare --inspect-local needs_review | artifact: Town01 road-3 unsignalized mid-block crossing survey (exact-transform clearance, 120-tick sustained support, stripe-contained traversals) + Modal test-host evidence, fix-round spend $0.41 metered / $0.00 billed (round total $1.07 / $0.00); fix rounds 3–5 code-only (extraction/install/non-root gates, retired legacy functions, fail-closed non-root `&&` chain, extraction completion marker invalidated before a strengthened inventory — launcher, server binary, pinned wheel hash, non-empty Maps with Town01/Town02 `.umap` — and rewritten only after it passes; offline mock checks 27/27, runnable without the Modal SDK) | not tested: Q10 acceptance trials, Q11 guarded execute path, carla.command batch execution, contact completeness, dedicated-host properties | decision requested: derived-stripe substitution acceptance (§4) and probe scope exception (header); dedicated-host designation still required for T24 qualification.`
+`T21 | base eef1df4 | branch work/T21-card | changed docs/native/map-survey.md, native/fixtures/anchor-schema.json, native/fixtures/modal-probe/modal_probe.py (scope exception recorded in header, principal approval requested) | test_carla_plan.py: 3 pass / 0 fail / 0 skip; live chain: preflight offline_valid, live needs_review (2 dispositions recorded), carla-plan exit 0, carla-prepare --inspect-local needs_review | artifact: Town01 road-3 unsignalized mid-block crossing survey (exact-transform clearance, 120-tick sustained support, stripe-contained traversals) + Modal test-host evidence, fix-round spend $0.41 metered / $0.00 billed (round total $1.07 / $0.00); fix rounds 3–6 code-only (extraction/install/non-root gates, retired legacy functions, fail-closed non-root `&&` chain, extraction completion marker invalidated before a strengthened inventory — launcher, server binary, pinned wheel hash, non-empty Maps with Town01/Town02 `.umap`, each a regular in-tree file by `lstat` with minimum plausible sizes and ELF magic on the binary — rewritten only after it passes, and invalidated before any re-extraction deletion; offline mock checks 38/38, runnable without the Modal SDK) | not tested: Q10 acceptance trials, Q11 guarded execute path, carla.command batch execution, contact completeness, dedicated-host properties | decision requested: derived-stripe substitution acceptance (§4) and probe scope exception (header); dedicated-host designation still required for T24 qualification.`
