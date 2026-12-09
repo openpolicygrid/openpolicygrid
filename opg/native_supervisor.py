@@ -431,6 +431,7 @@ class _HostLock:
         self._path = Path(path)
         self._fd = None
         self._token_ref = None
+        self._pending_token = None
         # True when the most recent acquire found the lock file
         # already present (created by an earlier holder, however
         # briefly). Fresh initialization consults this: only an
@@ -515,6 +516,7 @@ class _HostLock:
         # still has the token its cleanup handler needs.
         fd = None
         flocked = False
+        token = None
         try:
             try:
                 fd = os.open(self._path,
@@ -557,12 +559,23 @@ class _HostLock:
                 # past its owner's receipt. The return value
                 # carries the strong reference to the caller;
                 # if an interrupt at the return boundary drops
-                # it, the token dies and the hold is abandoned
-                # (see _token_died), and the caller's handler
-                # finds the box reference dead rather than a
-                # token the thread-local box retained.
+                # it, the handler below abandons the hold and
+                # clears this frame's strong reference, so a
+                # traceback retained by the caller cannot pin
+                # the token (or the flock) alive.
                 token_box["token"] = weakref.ref(token)
-            return token
+            # Deliver through a pending slot, not a frame
+            # local: an interrupt at this function's return
+            # event bypasses its own handler, and a retained
+            # traceback would pin any strong token reference
+            # left in this frame. With the local cleared and
+            # the pending slot taken, the token's only
+            # reference is the return value itself; if the
+            # return is interrupted it dies and _token_died
+            # abandons the hold.
+            self._pending_token = token
+            token = None
+            return self._take_pending_token()
         except BlockingIOError:
             if fd is not None:
                 self._abandon_hold(fd)
@@ -582,7 +595,17 @@ class _HostLock:
         except BaseException:
             if fd is not None:
                 self._abandon_hold(fd)
+            # Drop this frame's strong token reference before
+            # propagating: a retained traceback must not keep
+            # an undelivered token (and its flock) alive.
+            token = None
+            self._pending_token = None
             raise
+
+    def _take_pending_token(self):
+        token = self._pending_token
+        self._pending_token = None
+        return token
 
     @staticmethod
     def _unlock_close(fd, box=None):
@@ -602,6 +625,18 @@ class _HostLock:
         """
         if box is None:
             box = {}
+        # Record the descriptor's identity before closing:
+        # an interrupt after a successful close but before
+        # its recording must not let a retry close an
+        # unrelated descriptor that reused the number. A
+        # retry whose fstat identity differs (or whose
+        # descriptor is gone) counts the close done.
+        try:
+            stat = os.fstat(fd)
+            identity = (stat.st_dev, stat.st_ino)
+        except OSError:
+            box["closed"] = True
+            return
         for _ in range(3):
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -609,6 +644,16 @@ class _HostLock:
             except BaseException:
                 pass
         for _ in range(3):
+            try:
+                stat = os.fstat(fd)
+                if (stat.st_dev, stat.st_ino) != identity:
+                    box["closed"] = True
+                    break
+            except OSError:
+                box["closed"] = True
+                break
+            except BaseException:
+                pass
             try:
                 os.close(fd); box["closed"] = True
                 break
@@ -782,6 +827,7 @@ class NativeSupervisor:
         self._clock = clock
         self._mutex = threading.RLock()
         self._binding = None
+        self._pending_lease = None
         # Committed reset generation and attempt nonce: the values
         # the commit record, the init marker, and the state record
         # must agree on for claims. _max_generation is the highest
@@ -1212,7 +1258,25 @@ class NativeSupervisor:
         try:
             dir_fd = os.open(parent, os.O_RDONLY)
             try:
-                os.fsync(dir_fd); box["durable"] = True
+                interrupt = None
+                for _ in range(3):
+                    try:
+                        os.fsync(dir_fd); box["durable"] = True
+                        break
+                    except BaseException as exc:
+                        # An interrupt may land after the fsync
+                        # completed but before its recording on
+                        # the same line. A confirming fsync
+                        # settles the classification exactly:
+                        # the directory state is durable iff
+                        # some fsync completed, and the retry
+                        # both proves and records it before the
+                        # interrupt propagates.
+                        if interrupt is None:
+                            interrupt = exc
+                        continue
+                if interrupt is not None:
+                    raise interrupt
             finally:
                 os.close(dir_fd)
         except OSError as exc:
@@ -2464,7 +2528,11 @@ class NativeSupervisor:
             return {"state": self._state,
                     "detail": self._detail,
                     "lock_held": self._lock.held}
-        propagating = sys.exception()
+        # sys.exception() exists only on Python 3.11+; the
+        # package supports 3.10, where exc_info is the
+        # equivalent source for the propagating exception.
+        propagating = sys.exception() if hasattr(sys, "exception") \
+            else sys.exc_info()[1]
         if propagating is not None:
             raise propagating
         return {"state": self._state,
@@ -2651,15 +2719,35 @@ class NativeSupervisor:
                     raise LeaseRefused(
                         f"world inspection failed before mutation: {exc}") from exc
                 lease = Lease(self, inspection, binding, token)
+                # Pending-slot delivery (see _HostLock.acquire):
+                # an interrupt at this return event bypasses
+                # the handler below, so no strong lease/token
+                # reference may remain in this frame's locals
+                # for a retained traceback to pin.
+                self._pending_lease = lease
+                lease = None
+                token = None
+                return self._take_pending_lease()
             except BaseException:
                 _HostLock._token_box_local.box = None
                 held_token = token if token is not None \
                     else _box_token(token_box)
                 if held_token is not None:
                     self._release_lock(held_token)
+                # Drop strong lease/token references from this
+                # frame before propagating, so a traceback the
+                # caller retains cannot pin an undelivered
+                # lease's flock alive.
+                lease = None
+                token = None
+                self._pending_lease = None
                 raise
             _HostLock._token_box_local.box = None
-            return lease
+
+    def _take_pending_lease(self):
+        lease = self._pending_lease
+        self._pending_lease = None
+        return lease
 
     def operator_reset(self, note):
         """Clear quarantine after operator reinspection of the world.
@@ -2762,8 +2850,24 @@ class NativeSupervisor:
                     return result
                 raise
             finally:
-                return self._reset_finally_guard(
-                    outcome_box, token, token_box, result)
+                try:
+                    return self._reset_finally_guard(
+                        outcome_box, token, token_box, result)
+                except BaseException:
+                    # An interrupt at the guard's entry must
+                    # not convert a verified commit into a
+                    # raise over grantable records: release
+                    # the flock and report the recorded
+                    # committed outcome.
+                    if outcome_box["committed"] \
+                            or outcome_box.get("decision") == "commit":
+                        held_token = _box_token(token_box)
+                        if held_token is not None:
+                            self._release_lock_retry(held_token)
+                        return {"state": self._state,
+                                "detail": self._detail,
+                                "lock_held": self._lock.held}
+                    raise
 
     # -- run execution (called by Lease) --------------------------------------
 
