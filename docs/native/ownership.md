@@ -588,7 +588,22 @@ Transitions to quarantine:
   cannot be proven landed (a rejected write, an
   interrupted unlink whose absence cannot be proven)
   leaves the set incomplete, and incomplete avenues
-  are unproven, never an overwrite. An unreadable
+  are unproven, never an overwrite. A denial-side
+  mutation whose landing is uncertain — attempted
+  under interrupt or storage error, with neither
+  positive landing proof nor proof it did not land
+  (a surviving temp link after a rename, a record
+  still present after an unlink) — counts as a denial
+  landing for classification and invalidates every
+  earlier grant proof, because it may have replaced
+  the visible state those proofs described; only a
+  mutation proven not landed leaves grant proof
+  intact. A grant fsync's completion is recorded in
+  the shared outcome at the fsync itself, superseding
+  any stale denial flag in the same step, so an
+  interrupt between the completed fsync and the
+  commit recording cannot report failure over the
+  durable grant trio. An unreadable
   verification with attempt-wide denial outstanding fails
   closed the same way — the fsync may have persisted that
   denial, and no commit is recorded on a guess. The sync

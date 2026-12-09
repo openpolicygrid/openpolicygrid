@@ -4246,6 +4246,136 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(supervisor.status()["state"], "idle")
         self.clean_run(supervisor)
 
+    def test_uncertain_denial_rename_invalidates_grant_proof(self):
+        # Sol r20 defect 1: pending classification with a
+        # verified grant overwrite; the fallback's marker
+        # rename takes effect and then raises
+        # KeyboardInterrupt, the destination read returns
+        # EIO so the landing is unproven, the commit
+        # unlink returns EIO, the confirming fsync
+        # persists the marker, and verification reads
+        # fail. The uncertain denial mutation may have
+        # replaced the visible state the grant proof
+        # described, so it must invalidate that proof:
+        # the fallback fails closed with denial durable
+        # instead of recording a commit over a durable
+        # marker.
+        import builtins
+        import errno
+        from pathlib import Path
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._grant_proven_by_landings_outcome(
+            supervisor)
+        outcome["grant_overwrite_verified"] = True
+        real_replace = os.replace
+        real_open = builtins.open
+        real_unlink = os.unlink
+        real_read_text = Path.read_text
+        record_paths = {self.state_path, self.commit_record_path,
+                        self.init_marker_path,
+                        self.quarantine_marker_path}
+
+        def marker_rename_then_interrupt(src, dst, *args, **kwargs):
+            result = real_replace(src, dst, *args, **kwargs)
+            if str(dst) == self.quarantine_marker_path:
+                raise KeyboardInterrupt(
+                    "interrupt after marker rename (injected)")
+            return result
+
+        def marker_read_eio(path, mode="r", *args, **kwargs):
+            if str(path) == self.quarantine_marker_path \
+                    and "b" in mode:
+                raise OSError(errno.EIO, "marker read EIO (injected)")
+            return real_open(path, mode, *args, **kwargs)
+
+        def commit_unlink_eio(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        def record_read_eio(path, *args, **kwargs):
+            if str(path) in record_paths:
+                raise OSError(errno.EIO, "record read EIO (injected)")
+            return real_read_text(path, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    os, "replace", marker_rename_then_interrupt), \
+                    mock.patch.object(builtins, "open", marker_read_eio), \
+                    mock.patch.object(os, "unlink", commit_unlink_eio), \
+                    mock.patch.object(Path, "read_text", record_read_eio):
+                result = supervisor._fail_closed_after_unproven_commit(
+                    1, attempt, "idle", "", outcome,
+                    denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
+        self.assertTrue(outcome["denial_durable"])
+        self.assertFalse(outcome["grant_overwrite_verified"])
+        self.assertTrue(os.path.exists(self.quarantine_marker_path))
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease(horizon_ticks=4)
+
+    def test_interrupt_after_grant_fsync_keeps_commit(self):
+        # Sol r20 defect 2: denial already proven durable;
+        # re-assertion verifies the replacement trio and
+        # its directory fsync completes, and a
+        # KeyboardInterrupt lands immediately before the
+        # stale denial flag is cleared. The fsync's
+        # completion is recorded in shared state at the
+        # fsync itself, so the interrupt cannot turn the
+        # durable grant into a reported failure: the
+        # commit stands and claims grant.
+        import inspect
+        import sys
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._grant_proven_by_landings_outcome(
+            supervisor)
+        outcome["denial_classification_pending"] = False
+        outcome["denial_durable"] = True
+        source_lines, start = inspect.getsourcelines(
+            NativeSupervisor._reassert_sealed_commit)
+        flag_lines = [
+            start + index for index, line in enumerate(source_lines)
+            if 'outcome_box["denial_durable"] = False' in line]
+        self.assertTrue(flag_lines)
+        target_line = flag_lines[-1]
+        fired = []
+
+        def tracer(frame, event, arg):
+            if event == "line" and frame.f_lineno == target_line \
+                    and frame.f_code.co_name == "_reassert_sealed_commit" \
+                    and not fired:
+                fired.append(True)
+                raise KeyboardInterrupt(
+                    "interrupt before stale flag cleared (injected)")
+            return tracer
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            sys.settrace(tracer)
+            try:
+                result = supervisor._reassert_recorded(
+                    1, attempt, "idle", "", outcome,
+                    denial_unknown=False)
+            finally:
+                sys.settrace(None)
+        finally:
+            sink_local.box = None
+        self.assertTrue(fired)
+        self.assertTrue(result)
+        self.assertTrue(outcome["committed"])
+        self.assertFalse(outcome["denial_durable"])
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.clean_run(supervisor)
+
     def _grant_proven_by_landings_outcome(self, supervisor):
         # Records for Sol r19's probes, on a real
         # supervisor: the attempt trio (init, idle state,
