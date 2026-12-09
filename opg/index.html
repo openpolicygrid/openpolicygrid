@@ -265,43 +265,74 @@ function upsertStop(seq,tick,msg,extra={}){
 // same room, and distinct rooms' stop sets stay disjoint.
 const stopToken=s=>s.loss?'loss:'+s.seq:s.is503?'503:'+s.seq:'term:'+s.seq;
 const snapToken=seq=>'snap:'+seq;
-// Whether some room's uncontradicted connection failure confirms
-// the stop of the room identified by predStopSet: typed stop
-// sets are disjoint across rooms, so a record whose stop set
-// intersects predStopSet is that room's own record, judged on
-// its own body counter and contradiction sequence.
-function lossConfirmsRoom(ep,predStopSet,latestSeq){
- for(const rec of ep.lossByRoom.values()){
-  if(bodyCounter>rec.bodyCounter
-   &&latestSeq>=(rec.contradictedSeq??Infinity)
-   &&[...rec.stopSet].some(seq=>predStopSet.has(seq)))return true;
+// Whether an uncontradicted connection failure confirms the
+// stop of the room identified by key (its stable room identity:
+// 'c:<startSeq>' candidate rooms, 'i:<boundary>' implied rooms,
+// null the base room) whose current stop set is predStopSet.
+// Confirmation resolves by room identity, never by raw stop-set
+// intersection alone: replay can re-partition one room's stop
+// reports across two rooms (a snapshot delivered late splits
+// what looked like one room into predecessor and chain end), so
+// a record captured against the unsplit room would intersect
+// both rooms and confirm both with one failure; and replay can
+// re-attribute a room's reports (a corrected final tick
+// replaces its synthetic token), so the room's own record would
+// stop intersecting its room and strand the confirmation.
+// Identity resolution handles both: the record stored under the
+// room's own key confirms that room however its stop set is
+// re-attributed. A record under another key confirms only by
+// unambiguous intersection — it intersects this room's set, no
+// other visible room's set (others), and its key is no other
+// visible room's identity — which is the boundary-migration
+// case: an implied room's boundary (hence key) moves when an
+// earlier same-tick report joins it, and its record, stored
+// under the old boundary, still belongs to that one room. One
+// failure therefore confirms at most one room in every replay.
+function lossConfirmsRoom(ep,key,predStopSet,latestSeq,others){
+ const ok=rec=>bodyCounter>rec.bodyCounter
+  &&latestSeq>=(rec.contradictedSeq??Infinity);
+ const own=ep.lossByRoom.get(key);
+ if(own)return ok(own);
+ for(const [k,rec] of ep.lossByRoom){
+  if(!ok(rec))continue;
+  if(others.some(o=>o.key===k))continue;
+  if(![...rec.stopSet].some(tok=>predStopSet.has(tok)))continue;
+  if(others.some(o=>[...rec.stopSet].some(tok=>o.set.has(tok))))continue;
+  return true;
  }
  return false;
 }
-// Room identity for loss records is the room's stop set, never a
-// replay-derived boundary: enrichment can move an implied room's
-// boundary (an earlier same-tick report joins the room and the
-// boundary becomes its sequence), so a record keyed by the old
-// boundary would split from the room it confirms. Storing a loss
-// therefore resolves by stop-set intersection — every existing
-// record whose stop set intersects the room's current stop set
-// (plus any record already under the resolved key) merges into
-// one record under the resolved key: stop sets union, the fresh
-// loss re-arms the body counter and clears contradiction. One
-// room keeps exactly one record however replay enriches it.
-// Keys are namespaced by room kind ('c:<seq>' candidate rooms,
-// 'i:<seq>' implied rooms, null the base room) because one HTTP
-// 200 body can carry both a snapshot and stop evidence under the
-// same request sequence, so candidate and implied key spaces are
-// not provably disjoint as bare numbers. The stop-set elements
+// A loss record is bound to its room's stable identity key,
+// never to a replay-derived stop set alone: enrichment can move
+// an implied room's boundary (an earlier same-tick report joins
+// the room and the boundary becomes its sequence), so a record
+// keyed by the old boundary would split from the room it
+// confirms. Storing a loss therefore also migrates by stop-set
+// intersection — an existing record whose stop set intersects
+// the room's current stop set merges into the record under the
+// resolved key (stop sets union, the fresh loss re-arms the
+// body counter and clears contradiction), so one room keeps
+// exactly one record however replay enriches it. Migration
+// never absorbs a record belonging to another currently visible
+// room (visibleKeys): when replay splits one room into
+// predecessor and chain end, the predecessor's record keeps its
+// own identity and the chain end's fresh loss starts its own
+// record, so the split can never re-merge two rooms' loss
+// state into one record confirming both. Keys are namespaced by
+// room kind ('c:<seq>' candidate rooms, 'i:<seq>' implied
+// rooms, null the base room) because one HTTP 200 body can
+// carry both a snapshot and stop evidence under the same
+// request sequence, so candidate and implied key spaces are not
+// provably disjoint as bare numbers. The stop-set elements
 // themselves are typed by evidence kind for the same reason
 // (see stopToken): key namespacing alone would leave a
 // synthetic snapshot token equal to an actual stop token from
 // the same response, and one record would match two rooms.
-function storeLossRecord(ep,key,stopSet){
+function storeLossRecord(ep,key,stopSet,visibleKeys){
  const merged=new Set(stopSet);
  for(const [k,rec] of [...ep.lossByRoom]){
-  if(k===key||[...rec.stopSet].some(seq=>merged.has(seq))){
+  if(k===key||(!visibleKeys.includes(k)
+   &&[...rec.stopSet].some(seq=>merged.has(seq)))){
    for(const seq of rec.stopSet)merged.add(seq);
    ep.lossByRoom.delete(k);
   }
@@ -365,8 +396,14 @@ function adjudicate(ep){
  // RStopSet currently identifies (empty for the base room):
  // it is saved whenever a later room replaces RStopSet, so
  // the chain-end room and its predecessor can be checked for
- // disjoint typed stop sets.
+ // disjoint typed stop sets. RPredKey is that predecessor
+ // room's identity key, saved alongside its set: loss
+ // confirmation resolves by room identity (see
+ // lossConfirmsRoom), so both visible rooms' identities are
+ // tracked, and a record belonging to one can never confirm
+ // the other through stop-set intersection.
  let RPredStopSet=new Set();
+ let RPredKey=undefined;
  // RRoomStart is the first snapshot sequence of the candidate
  // room the current reference belongs to (null for the base
  // room and for implied rooms, which have no snapshot). A loss
@@ -378,6 +415,16 @@ function adjudicate(ep){
  // and is never consumed as another room's stop, implied room,
  // or corrected final tick.
  let RRoomStart=null;
+ // The chain-end room's stable identity key: a candidate room
+ // by its first snapshot sequence, the base room by null, an
+ // implied room by the boundary stop sequence that set the
+ // reference. Candidate and base identities never move under
+ // replay re-attribution; an implied room's boundary can move
+ // when an earlier same-tick report joins it, which the
+ // unambiguous-intersection fallback in lossConfirmsRoom
+ // covers until the next loss migrates the record.
+ const roomKey=()=>RRoomStart!==null?'c:'+RRoomStart
+  :(RStopSet.has(null)?null:'i:'+RBoundary);
  let live=null, liveStartR=R, endMsg='';
  const stops=[...ep.stops].sort((a,b)=>(a.tick??Infinity)-(b.tick??Infinity)||a.seq-b.seq);
  const used=new Set();
@@ -398,7 +445,13 @@ function adjudicate(ep){
  // carries its own body counter and contradiction sequence, so
  // a delayed failure for one room neither erases nor re-arms
  // another room's confirmation.
- const lossConfirmsFor=(predStopSet,latestSeq)=>lossConfirmsRoom(ep,predStopSet,latestSeq);
+ const lossConfirmsFor=(key,predStopSet,latestSeq)=>{
+  const endKey=roomKey();
+  const others=key===endKey?[{key:RPredKey,set:RPredStopSet}]
+   :key===RPredKey?[{key:endKey,set:RStopSet}]
+   :[{key:endKey,set:RStopSet},{key:RPredKey,set:RPredStopSet}];
+  return lossConfirmsRoom(ep,key,predStopSet,latestSeq,others);
+ };
  // A tickless 503 binds to the earliest room in the chain whose
  // stop is still unconfirmed and whose start boundary precedes
  // the receipt's request sequence: it confirms that room at its
@@ -408,13 +461,13 @@ function adjudicate(ep){
  // loss — may a tickless stop end the candidate room it was
  // issued after. Attribution follows this issue-order binding,
  // never receipt-tick arithmetic that could lower the reference.
- const bindsPredecessor=(s,confirmSeq,boundary,predStopSet,latestSeq)=>s.tick===null&&s.is503
-  &&confirmSeq===Infinity&&!lossConfirmsFor(predStopSet,latestSeq)&&s.seq>boundary;
+ const bindsPredecessor=(s,confirmSeq,boundary,key,predStopSet,latestSeq)=>s.tick===null&&s.is503
+  &&confirmSeq===Infinity&&!lossConfirmsFor(key,predStopSet,latestSeq)&&s.seq>boundary;
  // The 503 receipt confirming a room's stop: the ending stop's own
  // receipt when it is a 503, else a 503 issued for that room (at or
  // after its first snapshot) reporting the same final tick, else a
  // tickless 503 issued for that room whose body has not arrived yet.
- const confirmFor=(s,roomStartSeq,predConfirmSeq,predBoundary,predStopSet,latestSeq)=>{
+ const confirmFor=(s,roomStartSeq,predConfirmSeq,predBoundary,predKey,predStopSet,latestSeq)=>{
   // Confirmation is monotonic per room: the earliest qualifying 503
   // receipt governs, so a repeat 503 for the same room never revokes
   // a confirmation an earlier receipt already granted. A tickless
@@ -430,7 +483,7 @@ function adjudicate(ep){
   // only once every earlier room is confirmed. A spent tickless
   // receipt (already bound to an earlier room) confirms nothing.
   const predUnconfirmed=predConfirmSeq===Infinity
-   &&!lossConfirmsFor(predStopSet,latestSeq);
+   &&!lossConfirmsFor(predKey,predStopSet,latestSeq);
   if(s.tick===null&&predUnconfirmed&&s.seq>predBoundary)return Infinity;
   let best=Infinity;
   for(const t of stops){
@@ -448,8 +501,8 @@ function adjudicate(ep){
   if(s.is503)best=Math.min(best,s.receiptSeq??Infinity);
   return best;
  };
- const endRoom=(s,reference,roomStartSeq,predConfirmSeq,predBoundary,predStopSet,latestSeq)=>{used.add(s.seq);R=reference;RPredStopSet=new Set(predStopSet);RStopSet=new Set([stopToken(s)]);
-  RConfirmSeq=confirmFor(s,roomStartSeq,predConfirmSeq,predBoundary,predStopSet,latestSeq);
+ const endRoom=(s,reference,roomStartSeq,predConfirmSeq,predBoundary,predKey,predStopSet,latestSeq)=>{used.add(s.seq);R=reference;RPredStopSet=new Set(predStopSet);RPredKey=predKey;RStopSet=new Set([stopToken(s)]);
+  RConfirmSeq=confirmFor(s,roomStartSeq,predConfirmSeq,predBoundary,predKey,predStopSet,latestSeq);
   if(roomStartSeq>=0){RBoundary=roomStartSeq;RFromRoomEnd=true;RRoomStart=roomStartSeq;}
   // The ending room's own loss stop joins its stop set as a
   // repeat report when another report ended the room first at
@@ -487,11 +540,11 @@ function adjudicate(ep){
   for(const s of [...stops].sort((a,b)=>a.seq-b.seq)){
    if(used.has(s.seq)||s.seq>=c.seq)continue;
    if(live){
-    if(bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.predStopSet,live.latestSeq))
+    if(bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq))
      live.confirmSeq=s.receiptSeq??Infinity;
     else if(qualifies(s,live.startTick,liveStartR,live.startSeq)
      &&!(s.loss&&s.roomStart!==live.startSeq))
-     endRoom(s,s.tick??ticklessReference(live.startSeq,live.startTick,s.seq),live.startSeq,live.confirmSeq,live.predBoundary,live.predStopSet,live.latestSeq);
+     endRoom(s,s.tick??ticklessReference(live.startSeq,live.startTick,s.seq),live.startSeq,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq);
     else{
      // A 503 that does not end the live room (the first tickless
      // 503, or a stop below its start tick) confirms the predecessor
@@ -548,7 +601,7 @@ function adjudicate(ep){
      // confirms an implied room's termination-only stop.
      const threshold=s.is503?s.seq:Infinity;
      if(s.tick===R){RConfirmSeq=Math.min(RConfirmSeq,threshold);RStopSet.add(stopToken(s));}
-     else{RConfirmSeq=threshold;RBoundary=s.seq;RPredStopSet=new Set(RStopSet);RStopSet=new Set([stopToken(s)]);RFromRoomEnd=false;RRoomStart=null;}
+     else{RConfirmSeq=threshold;RPredKey=roomKey();RBoundary=s.seq;RPredStopSet=new Set(RStopSet);RStopSet=new Set([stopToken(s)]);RFromRoomEnd=false;RRoomStart=null;}
      R=s.tick;if(s.msg)endMsg=s.msg;}
     else if(RFromRoomEnd&&s.seq>RBoundary){
      // Above a reference set by ending a candidate room, a stop
@@ -584,7 +637,7 @@ function adjudicate(ep){
      // reference starts a new implied room needing its own
      // confirmation, so a same-tick repeat never erases a
      // confirmation an earlier receipt already granted.
-     if(s.tick!==R){R=s.tick;RBoundary=s.seq;RPredStopSet=new Set(RStopSet);RStopSet=new Set([stopToken(s)]);RFromRoomEnd=false;RRoomStart=null;RConfirmSeq=s.is503?s.seq:Infinity;}
+     if(s.tick!==R){R=s.tick;RPredKey=roomKey();RBoundary=s.seq;RPredStopSet=new Set(RStopSet);RStopSet=new Set([stopToken(s)]);RFromRoomEnd=false;RRoomStart=null;RConfirmSeq=s.is503?s.seq:Infinity;}
      else{RConfirmSeq=Math.min(RConfirmSeq,s.is503?s.seq:Infinity);RStopSet.add(stopToken(s));}}
    }
   }
@@ -598,7 +651,7 @@ function adjudicate(ep){
    // it above), so its confirmation is unestablished — the
    // predecessor confirmation that admitted this room never carries
    // over as its own.
-   R=live.latestTick;RConfirmSeq=Infinity;RBoundary=live.startSeq;RPredStopSet=new Set(live.predStopSet);RStopSet=new Set([snapToken(live.startSeq)]);RFromRoomEnd=true;RRoomStart=live.startSeq;
+   R=live.latestTick;RConfirmSeq=Infinity;RBoundary=live.startSeq;RPredStopSet=new Set(live.predStopSet);RPredKey=live.predKey;RStopSet=new Set([snapToken(live.startSeq)]);RFromRoomEnd=true;RRoomStart=live.startSeq;
    // The regressed room's own loss stop joins its set as its
    // stop evidence, so its loss confirmation is judged for
    // this room and the stop cannot be spent on a later room.
@@ -624,7 +677,7 @@ function adjudicate(ep){
      // A tickless 503 that binds to the still-unconfirmed
      // predecessor room confirms that room at its implied tick
      // instead of ending this candidate's room.
-     if(bindsPredecessor(s,RConfirmSeq,RBoundary,RStopSet,c.seq)){
+     if(bindsPredecessor(s,RConfirmSeq,RBoundary,roomKey(),RStopSet,c.seq)){
       RConfirmSeq=s.receiptSeq??Infinity;used.add(s.seq);continue;}
      end=s;break;
     }
@@ -638,9 +691,9 @@ function adjudicate(ep){
       if(c2.seq>=end.seq||c2.tick<reference)break;
       reference=c2.tick;
      }
-     endRoom(end,reference,c.seq,RConfirmSeq,RBoundary,RStopSet,c.seq);break;
+     endRoom(end,reference,c.seq,RConfirmSeq,RBoundary,roomKey(),RStopSet,c.seq);break;
     }
-    live={startSeq:c.seq,startTick:c.tick,latestSeq:c.seq,latestTick:c.tick,confirmSeq:RConfirmSeq,predBoundary:RBoundary,predStopSet:new Set(RStopSet)};
+    live={startSeq:c.seq,startTick:c.tick,latestSeq:c.seq,latestTick:c.tick,confirmSeq:RConfirmSeq,predBoundary:RBoundary,predKey:roomKey(),predStopSet:new Set(RStopSet)};
     liveStartR=R;
     break;
    }
@@ -652,18 +705,18 @@ function adjudicate(ep){
     &&s.tick<ep.baseRef&&s.seq<c.seq);
    if(!implied)break;
    used.add(implied.seq);
-   if(implied.tick!==R){R=implied.tick;RBoundary=implied.seq;RPredStopSet=new Set(RStopSet);RStopSet=new Set([stopToken(implied)]);RFromRoomEnd=false;RRoomStart=null;RConfirmSeq=implied.is503?implied.seq:Infinity;}
+   if(implied.tick!==R){R=implied.tick;RPredKey=roomKey();RBoundary=implied.seq;RPredStopSet=new Set(RStopSet);RStopSet=new Set([stopToken(implied)]);RFromRoomEnd=false;RRoomStart=null;RConfirmSeq=implied.is503?implied.seq:Infinity;}
    else{RConfirmSeq=Math.min(RConfirmSeq,implied.is503?implied.seq:Infinity);RStopSet.add(stopToken(implied));}
    if(implied.msg)endMsg=implied.msg;
   }
  }
  for(const s of stops){
   if(used.has(s.seq))continue;
-  if(live&&bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.predStopSet,live.latestSeq))
+  if(live&&bindsPredecessor(s,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq))
    live.confirmSeq=s.receiptSeq??Infinity;
   else if(live&&qualifies(s,live.startTick,liveStartR,live.startSeq)
    &&!(s.loss&&s.roomStart!==live.startSeq))
-   endRoom(s,s.tick??live.latestTick,live.startSeq,live.confirmSeq,live.predBoundary,live.predStopSet,live.latestSeq);
+   endRoom(s,s.tick??live.latestTick,live.startSeq,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq);
   else if(live){
    // Same predecessor scoping as in advanceBefore: only a receipt
    // issued for the live room's predecessor confirms its stop.
@@ -681,7 +734,7 @@ function adjudicate(ep){
    }
   }
   else if(s.tick!==null&&s.tick<ep.baseRef){
-   if(s.tick!==R){R=s.tick;RBoundary=s.seq;RPredStopSet=new Set(RStopSet);RStopSet=new Set([stopToken(s)]);RFromRoomEnd=false;RRoomStart=null;RConfirmSeq=s.is503?s.seq:Infinity;}
+   if(s.tick!==R){R=s.tick;RPredKey=roomKey();RBoundary=s.seq;RPredStopSet=new Set(RStopSet);RStopSet=new Set([stopToken(s)]);RFromRoomEnd=false;RRoomStart=null;RConfirmSeq=s.is503?s.seq:Infinity;}
    else{RConfirmSeq=Math.min(RConfirmSeq,s.is503?s.seq:Infinity);RStopSet.add(stopToken(s));}
    if(s.msg)endMsg=s.msg;}
   used.add(s.seq);
@@ -691,7 +744,7 @@ function adjudicate(ep){
  // stop sequence that set the chain-end reference), so omitting
  // it would key every implied room's record under `undefined`
  // and merge distinct rooms' loss state.
- return {R,live,liveStartR,endMsg,RStopSet,RPredStopSet,RRoomStart,RBoundary};
+ return {R,live,liveStartR,endMsg,RStopSet,RPredStopSet,RPredKey,RKey:roomKey(),RRoomStart,RBoundary};
 }
 function latchedPollOutstanding(exceptSeq){
  // Any in-flight request issued in the latched room's generation
@@ -861,7 +914,8 @@ function applyChain(fromSnapshot,arrivingSeq=-1){
  }
  const confirmed=out.live&&!stopEvidencePending&&(out.live.confirmSeq!==Infinity
   ?out.live.latestSeq>out.live.confirmSeq&&(!roomEnded||!activePollOutstanding)
-  :lossConfirmsRoom(ep,out.live.predStopSet,out.live.latestSeq)
+  :lossConfirmsRoom(ep,out.live.predKey,out.live.predStopSet,out.live.latestSeq,
+    [{key:out.RPredKey,set:out.RPredStopSet}])
    &&!pollOutstanding);
  if(out.live&&confirmed){
   if(roomEnded){
@@ -1282,7 +1336,14 @@ async function request(path,method='GET',body,token,invite){
       :(out.RStopSet.has(null)?null:'i:'+out.RBoundary);
      lossStopSet=new Set(out.RStopSet);
     }
-    storeLossRecord(episode,lossKey,lossStopSet);
+    // Migration at store time never absorbs another visible
+    // room's record: the chain-end and predecessor identities
+    // from a fresh adjudication bound the merge, so a split
+    // room's predecessor record survives the chain end's loss.
+    const vis=adjudicate(episode);
+    const visEndKey=vis.RRoomStart!==null?'c:'+vis.RRoomStart
+     :(vis.RStopSet.has(null)?null:'i:'+vis.RBoundary);
+    storeLossRecord(episode,lossKey,lossStopSet,[visEndKey,vis.RPredKey,lossKey]);
     episode.lossConfirmed=true;
     if(episode.continuationSeq!==null&&lossKey===episode.continuationRoomKey)
      episode.continuationBodyCounter=bodyCounter;

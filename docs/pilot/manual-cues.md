@@ -159,6 +159,14 @@ said or did before receiving help.
   its own evidence arrives — the second room's loss never
   confirms the first, and recovery past each room is gated
   on that room's own confirmation.
+  A loss confirmation follows its room's identity, not the
+  stop reports that happened to be visible when the poll
+  failed: when a late snapshot splits what looked like one
+  room into two, the loss confirms only the room it belongs
+  to and the later room stays Ended until its own
+  confirmation arrives; when a corrected final tick replaces
+  a room's synthetic stop evidence, the room's loss
+  confirmation still applies and the next snapshot recovers.
   Further stop reports of that same room do not displace its
   loss confirmation: a room that recovers at tick 2, loses
   its connection, and then also reports a corrected final
