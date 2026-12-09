@@ -55,7 +55,13 @@ Ownership model, stated plainly:
   a step additionally reports success only while the record path
   still names the pinned directory, failing closed when a
   permanent replacement has diverged the durable state from the
-  state replay follows. Lock
+  state replay follows. Mutations also bind to the directory
+  the deciding load inspected (sampled before and after the
+  reads), grant avenues and landing re-derivations carry the
+  identity of the directory they landed in, record payloads
+  are written whole or not at all, and record reads and
+  directory opens never block on a FIFO, device, or symlink
+  planted at a record path. Lock
   release is ownership-checked by token, so closing a stale lease
   cannot free a newer lease's flock, and the run-started flag is set
   under the close mutex before invocation, so a racing close cannot
@@ -195,6 +201,52 @@ FIXED_DELTA_SECONDS = 0.05
 PRIMING_TICKS = 1
 STATES = ("idle", "leased", "running", "cleaned", "quarantined")
 _INTERRUPTED_STATES = ("leased", "running", "cleaned")
+# Durable records are small JSON objects (well under a kilobyte in
+# every writer here). A record read is capped far above any
+# legitimate record so a planted oversized file, device, or
+# symlink target can never make a load read without bound.
+_RECORD_MAX_BYTES = 1 << 20
+
+
+class _RecordNotRegular(Exception):
+    """A record path holds something that is not a regular file.
+
+    A FIFO, device, socket, directory, or symlink at a record
+    name is present but is not a record: loads classify it
+    corrupt (failing closed, like unparseable content) instead
+    of opening it — opening a FIFO would block the load
+    forever, and following a symlink would read some other
+    file's bytes as the record.
+    """
+
+
+def _write_all(fd, data):
+    """Write every byte of ``data`` to ``fd`` or raise.
+
+    A single os.write may legally return a short count (a
+    signal boundary, a full-disk edge, a file-size limit): the
+    caller must never fsync and rename — or sentinel-check — a
+    silently truncated buffer as if it were whole. Zero
+    progress without an error is a storage failure, raised
+    like one.
+    """
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write: no progress writing record")
+        view = view[written:]
+
+
+def _pwrite_all(fd, data, offset):
+    """Write every byte of ``data`` at ``offset`` or raise."""
+    view = memoryview(data)
+    while view:
+        written = os.pwrite(fd, view, offset)
+        if written <= 0:
+            raise OSError("short write: no progress writing record")
+        view = view[written:]
+        offset += written
 _AUTO_TICKER_KINDS = ("traffic_manager", "scenario_runner")
 
 
@@ -575,10 +627,12 @@ class _HostLock:
         try:
             try:
                 fd = os.open(self._path,
-                             os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                             os.O_CREAT | os.O_EXCL | os.O_RDWR
+                             | os.O_NONBLOCK, 0o600)
                 preexisted = False
             except FileExistsError:
-                fd = os.open(self._path, os.O_RDWR, 0o600)
+                fd = os.open(self._path, os.O_RDWR | os.O_NONBLOCK,
+                             0o600)
                 preexisted = True
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             flocked = True
@@ -607,7 +661,13 @@ class _HostLock:
             record = json.dumps(
                 {"pid": os.getpid(), "schema": SCHEMA}).encode("ascii")
             os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, record)
+            # Written whole or not at all: a short write
+            # would leave a truncated holder record and a
+            # sentinel token whose tail is zeros, and the
+            # release-side sentinel check would then refuse
+            # to close this very hold — stranding the flock
+            # behind a supervisor reporting itself free.
+            _write_all(fd, record)
             # Write the content sentinel while the flock is
             # held: 16 random bytes immediately after the
             # holder record. A replacement hold overwrites
@@ -619,7 +679,7 @@ class _HostLock:
             # as the holder record.
             sentinel_token = os.urandom(self._SENTINEL_TOKEN_BYTES)
             sentinel_token_offset = len(record)
-            os.pwrite(fd, sentinel_token, sentinel_token_offset)
+            _pwrite_all(fd, sentinel_token, sentinel_token_offset)
             os.ftruncate(fd, sentinel_token_offset
                          + self._SENTINEL_TOKEN_BYTES)
             os.fsync(fd)
@@ -1089,6 +1149,14 @@ class NativeSupervisor:
         # overwriting it at the scanned generation would erase
         # that generation and let a later reset reuse it.
         self._unreadable_records = frozenset()
+        # Identity of the directory the last load's reads
+        # provably came from (sampled before and after the
+        # reads and required to agree). Persistence binds its
+        # mutations to this identity: a directory replaced
+        # between the inspection reads and the mutation pin
+        # must fail closed instead of landing the inspected
+        # decision in a directory that was never inspected.
+        self._inspected_dir_identity = None
         self._state, self._detail = self._initialize_or_load()
         if self._state in _INTERRUPTED_STATES:
             # Distinguish a live rival mid-lease from a holder that died or
@@ -1269,6 +1337,58 @@ class NativeSupervisor:
             return None
         return NativeSupervisor._generation_of(raw)
 
+    @classmethod
+    def _read_record_text(cls, path):
+        """Read one durable record's text without ever blocking.
+
+        The record name is opened nonblocking and without
+        following symlinks, and the descriptor must name a
+        regular file: a FIFO planted at the record name would
+        block a plain open forever (wedging the load instead
+        of failing closed), a symlink would read some other
+        file's bytes as the record, and a device such as
+        /dev/zero would read without bound. Non-regular
+        content raises _RecordNotRegular (classified corrupt
+        by the readers); a regular file larger than any
+        legitimate record is corrupt the same way. Genuine
+        read errors (EIO) propagate as OSError so the readers
+        classify them unreadable, and a missing record
+        propagates FileNotFoundError. The descriptor pins the
+        inode it opened, so the bytes read are one file's
+        content even when the name is replaced mid-read.
+        """
+        import stat as stat_module
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK
+                         | os.O_NOFOLLOW)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise _RecordNotRegular(
+                    f"record path is a symlink: {path}") from exc
+            raise
+        try:
+            if not stat_module.S_ISREG(os.fstat(fd).st_mode):
+                raise _RecordNotRegular(
+                    f"record path is not a regular file: {path}")
+            chunks = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _RECORD_MAX_BYTES:
+                    raise _RecordNotRegular(
+                        f"record exceeds {_RECORD_MAX_BYTES} bytes: "
+                        f"{path}")
+                chunks.append(chunk)
+            return b"".join(chunks).decode("utf-8")
+        finally:
+            try:
+                os.close(fd)
+            except BaseException:
+                pass
+
     def _read_init_marker(self):
         """Return (status, generation, attempt) for the init marker.
 
@@ -1280,9 +1400,12 @@ class NativeSupervisor:
         generation for the scan.
         """
         try:
-            raw = json.loads(self._init_marker_path.read_text(encoding="utf-8"))
+            raw = json.loads(
+                type(self)._read_record_text(self._init_marker_path))
         except FileNotFoundError:
             return "absent", None, None
+        except _RecordNotRegular:
+            return "corrupt", None, None
         except OSError:
             return "unreadable", None, None
         except ValueError:
@@ -1299,10 +1422,12 @@ class NativeSupervisor:
     def _read_quarantine_marker(self):
         """Return (status, detail, generation) for the quarantine marker."""
         try:
-            raw = json.loads(
-                self._quarantine_marker_path.read_text(encoding="utf-8"))
+            raw = json.loads(type(self)._read_record_text(
+                self._quarantine_marker_path))
         except FileNotFoundError:
             return "absent", None, None
+        except _RecordNotRegular:
+            return "corrupt", None, None
         except OSError:
             return "unreadable", None, None
         except ValueError:
@@ -1328,10 +1453,12 @@ class NativeSupervisor:
         returns its parseable generation for the scan.
         """
         try:
-            raw = json.loads(
-                self._commit_record_path.read_text(encoding="utf-8"))
+            raw = json.loads(type(self)._read_record_text(
+                self._commit_record_path))
         except FileNotFoundError:
             return "absent", None, None, False
+        except _RecordNotRegular:
+            return "corrupt", None, None, False
         except OSError:
             return "unreadable", None, None, False
         except ValueError:
@@ -1356,9 +1483,12 @@ class NativeSupervisor:
         contributes its parseable generation to the scan.
         """
         try:
-            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            raw = json.loads(
+                type(self)._read_record_text(self._state_path))
         except FileNotFoundError:
             return "absent", None, None, None
+        except _RecordNotRegular:
+            return "corrupt", None, None, None
         except OSError:
             return "unreadable", None, None, None
         except ValueError:
@@ -1373,6 +1503,15 @@ class NativeSupervisor:
         return "ok", raw, generation, attempt
 
     def _load_state(self):
+        # The record directory's identity is sampled before
+        # and after the reads: the decision this load feeds
+        # may only mutate the directory the reads came from
+        # (see _inspected_dir_identity). A directory replaced
+        # mid-load mixes two directories' records into one
+        # scan, so the load fails closed as quarantined; an
+        # unproven identity leaves the load unbound, and the
+        # grant path refuses to lease on it.
+        identity_before = self._current_record_dir_identity()
         init_status, init_generation, init_attempt = self._read_init_marker()
         quarantine_status, quarantine_detail, marker_generation = \
             self._read_quarantine_marker()
@@ -1392,6 +1531,14 @@ class NativeSupervisor:
                         state_generation)
                        if generation is not None]
         self._max_generation = max(generations) if generations else 0
+        identity_after = self._current_record_dir_identity()
+        replaced_during_load = False
+        if type(self)._identity_proven(identity_before) \
+                and type(self)._identity_proven(identity_after):
+            self._inspected_dir_identity = identity_after
+            replaced_during_load = identity_before != identity_after
+        else:
+            self._inspected_dir_identity = None
         if commit_status == "ok":
             self._generation = commit_generation
             self._attempt = commit_attempt
@@ -1403,6 +1550,16 @@ class NativeSupervisor:
             # past the state record's generation when repairing.
             self._generation = state_generation
             self._attempt = state_attempt
+        if replaced_during_load:
+            # The four reads straddle a directory
+            # replacement, so the scan above mixes two
+            # directories' records: no decision may rest on
+            # it. The inspected identity names the directory
+            # now at the path, so a quarantine persistence
+            # that follows still lands its denial where
+            # replay follows.
+            return "quarantined", \
+                "record directory replaced during load; failing closed"
         # A transient read error fails closed and, for reset,
         # refuses outright: the unreadable record's generation is
         # invisible to the scan, so no new generation may be
@@ -1538,8 +1695,13 @@ class NativeSupervisor:
             # the identity stamped below records which
             # directory the open actually reached.
             pinned_fd = cls._pinned_dir_fd(parent)
+            # The fallback open is nonblocking and
+            # directory-only, like _pin_dir: a FIFO at the
+            # record path must fail the sync closed, never
+            # block it waiting for a writer.
             dir_fd = pinned_fd if pinned_fd is not None \
-                else os.open(parent, os.O_RDONLY)
+                else os.open(parent, os.O_RDONLY | os.O_NONBLOCK
+                             | os.O_DIRECTORY)
             try:
                 # Ambiguity in the shared sink is keyed by
                 # directory identity: a completing fsync
@@ -1868,6 +2030,42 @@ class NativeSupervisor:
     # box above.
     _pinned_dir_local = threading.local()
 
+    # While a persistence step runs, the current thread also
+    # carries the directory identity its decision inspected
+    # (see _load_state): a mutation whose pin names a
+    # different directory fails closed instead of landing an
+    # inspected decision in a directory that was never
+    # inspected. The pin recheck alone (pinned == path-now)
+    # cannot see that case — a replacement that lands
+    # between the inspection reads and the pin makes the
+    # pin itself name the replacement, and every later
+    # check passes against it. Reset failure decisions
+    # clear the expectation: their denial avenues must land
+    # in the directory replay follows now, governed by the
+    # decision's stamped identity folds instead.
+    _expected_dir_identity_local = threading.local()
+
+    @classmethod
+    def _expected_dir_identity(cls):
+        """The inspected directory identity mutations must match."""
+        identity = getattr(
+            cls._expected_dir_identity_local, "identity", None)
+        return identity if cls._identity_proven(identity) else None
+
+    @classmethod
+    def _pin_matches_expected(cls, pin, parent):
+        """Whether a fresh pin names the inspected directory.
+
+        True when no expectation is bound (mutations outside
+        a persistence step keep their pin/path rechecks) or
+        when the pin's proven identity equals the inspected
+        identity. An unproven pin identity matches nothing.
+        """
+        expected = cls._expected_dir_identity()
+        if expected is None:
+            return True
+        return cls._dir_identity(pin["fd"], parent) == expected
+
     @classmethod
     def _pin_dir(cls, parent):
         """Open ``parent`` once and pin it for this thread.
@@ -1876,9 +2074,14 @@ class NativeSupervisor:
         _unpin_dir. An open failure propagates: a mutation
         whose directory cannot even be opened cannot land
         durably, and failing here fails closed exactly like
-        the temp creation or unlink that would follow.
+        the temp creation or unlink that would follow. The
+        open is nonblocking and directory-only: a FIFO (or
+        other non-directory) planted at the record path
+        fails ENOTDIR at once instead of blocking the pin
+        forever waiting for a writer.
         """
-        fd = os.open(parent, os.O_RDONLY)
+        fd = os.open(parent, os.O_RDONLY | os.O_NONBLOCK
+                     | os.O_DIRECTORY)
         try:
             stack = getattr(cls._pinned_dir_local, "stack", None)
             if stack is None:
@@ -1954,7 +2157,7 @@ class NativeSupervisor:
     def _dest_identity_in_dir(cls, dir_fd, name):
         """Identity of ``name`` inside an open directory.
 
-        The _dest_identity contract — ``(st_dev, st_ino)``
+        The destination-identity contract — ``(st_dev, st_ino)``
         when present, None when provably absent, ``"unknown"``
         when observation fails — sampled through the pinned
         descriptor, so it describes the directory the
@@ -2091,7 +2294,7 @@ class NativeSupervisor:
         the mutation produced before its recording ran —
         whenever the record is missing or weaker than
         the destination proves (see _box_landed,
-        _write_landed_by_identity, and the fallback's
+        _write_landed_by_identity_bound, and the fallback's
         destination-state accounting). A proven
         non-landing whose recording was preempted is
         recovered the same way: the destination the
@@ -2188,54 +2391,94 @@ class NativeSupervisor:
             for state in box.get("mutations", {}).values())
 
     @classmethod
-    def _dest_identity(cls, path):
-        """Identity of a record destination, for re-derivation.
+    def _bound_dest_identity(cls, path):
+        """Destination identity bound to its directory identity.
 
-        ``(st_dev, st_ino)`` when the destination is
-        present, None when it is provably absent, and
-        ``"unknown"`` when stat fails: a failed stat
-        proves neither presence nor absence, so
-        re-derivation from it must stay unresolved
-        rather than guess. An interrupt delivered at
-        the stat is a failed observation like any
-        other: it yields ``"unknown"`` instead of
-        escaping into the avenue or fallback that
-        asked, whose remaining work must still run.
+        Returns ``(dir_identity, dest_identity)`` sampled
+        together inside a pinned directory: the destination
+        identity describes the pinned directory's record,
+        and the directory identity names which directory
+        that was. Path-sampled identities cannot support
+        landing re-derivation across a directory
+        replacement — the replacement's destination carries
+        a different identity whether or not any rename
+        landed — so re-derivation compares bound samples
+        and proves nothing when the directory changed
+        between them. A pin failure proves nothing either:
+        both identities come back unproven/unknown.
         """
         try:
-            stat = os.stat(path)
-        except FileNotFoundError:
-            return None
+            pin = cls._pin_dir(path.parent)
         except BaseException:
-            return "unknown"
-        return (stat.st_dev, stat.st_ino)
+            return (("unknown",
+                     os.path.realpath(str(path.parent))),
+                    "unknown")
+        try:
+            return (cls._dir_identity(pin["fd"], path.parent),
+                    cls._dest_identity_in_dir(
+                        pin["fd"], path.name))
+        finally:
+            cls._unpin_dir(pin)
 
     @classmethod
-    def _write_landed_by_identity(cls, before, path):
-        """Re-derive a rename's landing from destination identity.
+    def _write_landed_by_identity_bound(cls, before, path):
+        """Re-derive a rename's landing from bound identities.
 
-        ``before`` is the destination identity observed
-        before the write (see _dest_identity). A rename
-        replaces its destination atomically with the
-        temp file's inode — allocated while the old
-        destination still existed, so never the old
-        destination's inode — hence a changed identity
-        proves the rename landed and an unchanged
-        identity proves it did not. A destination that
-        vanished, or any identity that could not be
-        observed, proves nothing: returns None, and the
-        caller treats the landing as uncertain. This
-        re-derivation reads only the filesystem state
-        the rename itself produced, so it survives an
-        interrupt that preempted the write's own
-        classification recording.
+        ``before`` is a _bound_dest_identity sample taken
+        before the write. The landing is proven only when
+        both samples name the same proven directory — and,
+        when the active decision stamped its record
+        directory, that directory — so a replacement (or a
+        flip away and back) between the samples can never
+        mint a landing from the replacement's destination
+        identity. Directory disagreement proves nothing:
+        returns None, and the caller treats the landing as
+        uncertain. Destination comparison then follows
+        the destination-identity comparison exactly.
         """
-        after = cls._dest_identity(path)
-        if before == "unknown" or after == "unknown":
+        after_dir, after = cls._bound_dest_identity(path)
+        before_dir, before_dest = before
+        if not cls._identity_proven(before_dir) \
+                or not cls._identity_proven(after_dir) \
+                or before_dir != after_dir:
+            return None
+        sink = cls._active_ambiguity_sink()
+        if sink is not None:
+            stamped = sink.get("record_dir_identity")
+            if cls._identity_proven(stamped) \
+                    and after_dir != stamped:
+                return None
+        if before_dest == "unknown" or after == "unknown":
             return None
         if after is None:
-            return False if before is None else None
-        return after != before
+            return False if before_dest is None else None
+        return after != before_dest
+
+    @classmethod
+    def _decision_dest_identity(cls, path, sink):
+        """Destination identity for a decision's re-derivation.
+
+        Sampled bound to its directory: when the decision
+        stamped its record directory, a sample from any
+        other directory (a replacement the path now names)
+        proves nothing about the pinned directory's record
+        and reads "unknown", exactly like a failed stat.
+        An unproven sampled directory proves nothing
+        either. With no proven stamp the bound sample
+        stands on its own — the directory the path names
+        now, sampled inside its pin — and the identity
+        folds still gate every durability claim built on
+        it.
+        """
+        dir_identity, dest = cls._bound_dest_identity(path)
+        if not cls._identity_proven(dir_identity):
+            return "unknown"
+        if sink is not None:
+            stamped = sink.get("record_dir_identity")
+            if cls._identity_proven(stamped) \
+                    and dir_identity != stamped:
+                return "unknown"
+        return dest
 
     @classmethod
     def _snapshot_grant_proofs(cls, sink):
@@ -2256,6 +2499,8 @@ class NativeSupervisor:
             return None
         return {
             "grant_avenues": set(sink.get("grant_avenues", set())),
+            "grant_avenue_identities": dict(
+                sink.get("grant_avenue_identities") or {}),
             "grant_overwrite_verified": bool(
                 sink.get("grant_overwrite_verified")),
             "grant_mutation_uncertain": bool(
@@ -2267,13 +2512,26 @@ class NativeSupervisor:
         }
 
     @classmethod
-    def _restore_grant_proofs(cls, sink, snapshot, avenue=None):
-        """Undo one mutation's revocation from its snapshot."""
+    def _restore_grant_proofs(cls, sink, snapshot, avenue=None,
+                              dir_identity=None):
+        """Undo one mutation's revocation from its snapshot.
+
+        A re-derived avenue landing is restored with the
+        directory identity its bound re-derivation proved:
+        an avenue counts toward the overwrite only for the
+        directory it landed in (see _grant_avenues_proof).
+        """
         if sink is None or snapshot is None:
             return
         avenues = set(snapshot["grant_avenues"])
+        identities = dict(
+            snapshot.get("grant_avenue_identities") or {})
         if avenue is not None:
             avenues.add(avenue)
+            if cls._identity_proven(dir_identity):
+                seq = sink.get("grant_event_seq", 0) + 1
+                sink["grant_event_seq"] = seq
+                identities[avenue] = (dir_identity, seq)
         complete_seq = snapshot.get(
             "grant_avenues_complete_seq", 0)
         if avenue is not None \
@@ -2286,6 +2544,7 @@ class NativeSupervisor:
             sink["grant_event_seq"] = complete_seq
         sink.update({
             "grant_avenues": avenues,
+            "grant_avenue_identities": identities,
             "grant_overwrite_verified":
                 snapshot["grant_overwrite_verified"],
             "grant_mutation_uncertain":
@@ -2296,20 +2555,64 @@ class NativeSupervisor:
         })
 
     @classmethod
+    def _grant_avenues_proof(cls, sink):
+        """``(complete, complete_seq)`` for the avenue overwrite.
+
+        An avenue landing proves an overwrite only for the
+        directory it landed in: every avenue must carry a
+        recorded landing identity equal to the decision's
+        stamped record-directory identity, and the
+        completion sequence is the latest of those
+        landings, so a fsync can be proven to have run
+        over the complete set only when its own completion
+        stamp reaches it. Avenue landings split across a
+        directory replacement — some in the pinned
+        directory, some in its replacement — complete
+        nothing for either directory, however the path
+        later flips back. A sink carrying no landing
+        identities was constructed outside the recording
+        paths (every production avenue recording binds
+        its identity); its recorded avenue set is trusted
+        only while the stamped identity itself is proven,
+        the same posture as the recorded denial flags.
+        """
+        if sink is None:
+            return False, 0
+        stamped = sink.get("record_dir_identity")
+        if not cls._identity_proven(stamped):
+            return False, 0
+        identities = sink.get("grant_avenue_identities")
+        if identities:
+            seqs = []
+            for avenue in cls._GRANT_AVENUES:
+                entry = identities.get(avenue)
+                if entry is None or entry[0] != stamped:
+                    return False, 0
+                seqs.append(entry[1])
+            return True, max(seqs)
+        complete = bool(sink.get("grant_overwrite_landed")) \
+            or cls._GRANT_AVENUES <= sink.get(
+                "grant_avenues", set())
+        if not complete:
+            return False, 0
+        seq = sink.get("grant_avenues_complete_seq", 0) \
+            or sink.get("grant_event_seq", 0)
+        return True, seq
+
+    @classmethod
     def _grant_overwrite_landed(cls, sink):
         """Whether every grant avenue landed since the denial.
 
-        Derived from the avenue set itself, not only
+        Derived from the identity-bound avenue landings
+        themselves (see _grant_avenues_proof), not only
         from the recorded flag: the avenue is added and
         the flag set in separate statements, and an
         interrupt between them must not lose a completed
-        avenue set the set already proves.
+        avenue set the landings already prove — and an
+        avenue set split across a directory replacement
+        must never complete for the pinned directory.
         """
-        if sink is None:
-            return False
-        return bool(sink.get("grant_overwrite_landed")) \
-            or cls._GRANT_AVENUES <= sink.get(
-                "grant_avenues", set())
+        return cls._grant_avenues_proof(sink)[0]
 
     @classmethod
     def _record_denial_fsync_completion(cls, sink, box):
@@ -2385,6 +2688,7 @@ class NativeSupervisor:
             "denial_classification_pending": False,
             "grant_overwrite_verified": False,
             "grant_avenues": set(),
+            "grant_avenue_identities": {},
             "grant_overwrite_landed": False,
             "grant_fsync_completed": False,
             "grant_fsync_box": {},
@@ -2565,10 +2869,9 @@ class NativeSupervisor:
                         and not box.get(
                             "denial_confirmed_visible"):
                     return box
-        complete_seq = sink.get(
-            "grant_avenues_complete_seq", 0)
-        if complete_seq and cls._grant_overwrite_landed(
-                sink):
+        _avenues_complete, complete_seq = \
+            cls._grant_avenues_proof(sink)
+        if complete_seq and _avenues_complete:
             for box in boxes:
                 if box.get("durable") \
                         and cls._box_dir_matches(sink, box) \
@@ -2718,19 +3021,26 @@ class NativeSupervisor:
         ("init", "state", "commit", "marker_absent"))
 
     @classmethod
-    def _record_landed_mutation(cls, avenue=None):
+    def _record_landed_mutation(cls, avenue=None,
+                                dir_identity=None):
         """Record a landed mutation into the reset decision's box.
 
         Denial-side landings set ``denial_landed`` and clear
         both grant-overwrite proofs in the active ambiguity
         sink (the decision's outcome box). Grant-side
-        landings record their avenue; when every avenue has
-        landed since the last denial landing, the grant
-        side has visibly overwritten the denial —
+        landings record their avenue together with the
+        identity of the directory the landing acted in
+        (``dir_identity``, sampled from the mutation's pin
+        by the caller): when every avenue has landed in
+        the decision's stamped directory since the last
+        denial landing, the grant side has visibly
+        overwritten the denial there —
         ``grant_overwrite_landed`` — so a directory fsync
         completing after that point persists the grant
-        trio, not the superseded denial. A re-read
-        verifying the sealed trio visible
+        trio, not the superseded denial. A landing in a
+        replacement directory completes nothing for the
+        pinned directory, however the path later flips
+        back. A re-read verifying the sealed trio visible
         (``grant_overwrite_verified``) remains the stronger
         proof and is recorded separately where re-reads
         run; the landed-avenue proof covers the case where
@@ -2754,6 +3064,7 @@ class NativeSupervisor:
                 "denial_landed": True,
                 "grant_overwrite_verified": False,
                 "grant_avenues": set(),
+                "grant_avenue_identities": {},
                 "grant_overwrite_landed": False,
                 "grant_fsync_completed": False,
                 "grant_fsync_box": {},
@@ -2767,17 +3078,24 @@ class NativeSupervisor:
             # completions: the sequence increments on
             # every avenue landing, and the completion
             # stamp records the sequence at which the
-            # set became complete, so a fsync can be
-            # proven to have run over the complete set
-            # only when its own completion stamp (see
-            # _fsync_dir) reaches it.
+            # identity-bound set became complete, so a
+            # fsync can be proven to have run over the
+            # complete set only when its own completion
+            # stamp (see _fsync_dir) reaches it.
             seq = sink.get("grant_event_seq", 0) + 1
             sink["grant_event_seq"] = seq
-            if cls._GRANT_AVENUES <= avenues:
+            if cls._identity_proven(dir_identity):
+                sink.setdefault(
+                    "grant_avenue_identities", {})[avenue] = (
+                        dir_identity, seq)
+            complete, complete_seq = cls._grant_avenues_proof(
+                sink)
+            if complete:
                 sink["grant_overwrite_landed"] = True
                 if not sink.get(
                         "grant_avenues_complete_seq"):
-                    sink["grant_avenues_complete_seq"] = seq
+                    sink["grant_avenues_complete_seq"] = \
+                        complete_seq
 
     @classmethod
     def _record_uncertain_mutation(cls, key=None):
@@ -2841,6 +3159,7 @@ class NativeSupervisor:
                     "denial_landed": True,
                     "grant_overwrite_verified": False,
                     "grant_avenues": set(),
+                    "grant_avenue_identities": {},
                     "grant_overwrite_landed": False,
                     "grant_fsync_completed": False,
                     "grant_fsync_box": {},
@@ -2864,6 +3183,7 @@ class NativeSupervisor:
                 sink.update({
                     "grant_overwrite_verified": False,
                     "grant_avenues": set(),
+                    "grant_avenue_identities": {},
                     "grant_overwrite_landed": False,
                     "grant_fsync_completed": False,
                     "grant_fsync_box": {},
@@ -2972,6 +3292,21 @@ class NativeSupervisor:
         pin = None
         try:
             pin = cls._pin_dir(path.parent)
+            if not cls._pin_matches_expected(pin, path.parent):
+                # The pin names a directory the decision
+                # never inspected (replaced between the
+                # inspection reads and this pin): landing
+                # the inspected decision there would grant
+                # or deny on state no load ever read. Fail
+                # closed as an uncertain mutation, exactly
+                # like an unproven landing.
+                cls._record_mutation_classification(
+                    durability_box, mutation_key, "uncertain")
+                cls._record_uncertain_mutation(mutation_key)
+                raise SupervisorError(
+                    "record directory replaced since "
+                    f"inspection; write of {path.name} "
+                    "refused")
             # The temp file is created inside the pinned
             # directory by descriptor, and the rename
             # below is descriptor-relative too: a path
@@ -2983,26 +3318,42 @@ class NativeSupervisor:
             # effect — a sealed commit or a removed
             # marker in the replacement could make it
             # claimable while this write fails closed.
+            # The candidate name is recorded before the
+            # open and the creation loop runs inside the
+            # cleanup guard: an interrupt delivered after
+            # the temp open succeeds must still remove
+            # the orphan temp (and close the descriptor
+            # whenever its assignment completed) instead
+            # of stranding both in the record directory.
             fd = None
             tmp = None
-            for _ in range(100):
-                candidate = path.name + ".tmp" \
-                    + os.urandom(6).hex()
-                try:
-                    fd = os.open(
-                        candidate,
-                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                        0o600, dir_fd=pin["fd"])
-                    tmp = candidate
-                    break
-                except FileExistsError:
-                    continue
-            if fd is None:
-                raise SupervisorError(
-                    "could not create a temp record in "
-                    f"the pinned directory for {path.name}")
             try:
-                os.write(fd, payload)
+                for _ in range(100):
+                    candidate = path.name + ".tmp" \
+                        + os.urandom(6).hex()
+                    tmp = candidate
+                    try:
+                        fd = os.open(
+                            candidate,
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                            0o600, dir_fd=pin["fd"])
+                    except FileExistsError:
+                        # The candidate names a pre-existing
+                        # file, never ours to remove.
+                        tmp = None
+                        continue
+                    break
+                if fd is None:
+                    raise SupervisorError(
+                        "could not create a temp record in "
+                        f"the pinned directory for {path.name}")
+                # Written whole or not at all: a short
+                # os.write would fsync and rename a
+                # truncated payload while the landing
+                # proof (identity only, on the success
+                # path) still reported the record landed
+                # and durable.
+                _write_all(fd, payload)
                 os.fsync(fd)
                 # Record the temp file's identity before the
                 # rename, and hold the descriptor open across
@@ -3014,6 +3365,19 @@ class NativeSupervisor:
                 # checked.
                 tmp_stat = os.fstat(fd)
                 tmp_identity = (tmp_stat.st_dev, tmp_stat.st_ino)
+                if tmp_stat.st_size != len(payload):
+                    # The temp file does not hold the whole
+                    # payload (a truncated write the write
+                    # loop could not complete): renaming it
+                    # would land a record that is not the
+                    # payload while reporting success. The
+                    # destination is untouched, so callers
+                    # re-derive a proven non-landing from
+                    # its unchanged identity.
+                    raise SupervisorError(
+                        "temp record for "
+                        f"{path.name} does not hold the "
+                        "whole payload; write refused")
                 try:
                     os.replace(tmp, path.name,
                                src_dir_fd=pin["fd"],
@@ -3080,13 +3444,23 @@ class NativeSupervisor:
                                 if (read_stat.st_dev,
                                         read_stat.st_ino) \
                                         == tmp_identity:
+                                    # Read at most one byte
+                                    # past the payload: the
+                                    # proof needs equality
+                                    # with the payload, never
+                                    # an unbounded read of
+                                    # whatever the inode now
+                                    # holds.
                                     chunks = []
-                                    while True:
+                                    remaining = len(payload) + 1
+                                    while remaining > 0:
                                         chunk = os.read(
-                                            read_fd, 65536)
+                                            read_fd,
+                                            min(65536, remaining))
                                         if not chunk:
                                             break
                                         chunks.append(chunk)
+                                        remaining -= len(chunk)
                                     landed = b"".join(
                                         chunks) == payload
                             finally:
@@ -3097,7 +3471,9 @@ class NativeSupervisor:
                         cls._record_mutation_classification(
                             durability_box, mutation_key, "landed")
                         cls._record_landed_mutation(
-                            cls._grant_avenue_of(payload_dict))
+                            cls._grant_avenue_of(payload_dict),
+                            dir_identity=cls._dir_identity(
+                                pin["fd"], path.parent))
                     else:
                         try:
                             tmp_stat_after = os.stat(
@@ -3155,14 +3531,55 @@ class NativeSupervisor:
                 cls._record_mutation_classification(
                     durability_box, mutation_key, "landed")
                 cls._record_landed_mutation(
-                    cls._grant_avenue_of(payload_dict))
+                    cls._grant_avenue_of(payload_dict),
+                    dir_identity=cls._dir_identity(
+                        pin["fd"], path.parent))
             finally:
                 if fd is not None:
-                    os.close(fd)
-                try:
-                    os.unlink(tmp, dir_fd=pin["fd"])
-                except OSError:
-                    pass
+                    try:
+                        os.close(fd)
+                    except BaseException:
+                        # The landing is already classified;
+                        # a close failure must not replace
+                        # that outcome.
+                        pass
+                elif tmp is not None:
+                    # The temp open succeeded but an
+                    # interrupt preempted recording its
+                    # descriptor: the name is known, the
+                    # descriptor number is not. Reclaim
+                    # it by identity — the temp inode is
+                    # referenced process-wide only by that
+                    # descriptor (its random name is known
+                    # to no other writer) — so the cleanup
+                    # strands neither the file nor the fd.
+                    try:
+                        tmp_identity = cls \
+                            ._dest_identity_in_dir(
+                                pin["fd"], tmp)
+                        if isinstance(tmp_identity, tuple):
+                            for name in os.listdir(
+                                    "/proc/self/fd"):
+                                try:
+                                    candidate_fd = int(name)
+                                    if candidate_fd \
+                                            == pin["fd"]:
+                                        continue
+                                    stat = os.fstat(
+                                        candidate_fd)
+                                    if (stat.st_dev,
+                                            stat.st_ino) \
+                                            == tmp_identity:
+                                        os.close(candidate_fd)
+                                except BaseException:
+                                    continue
+                    except BaseException:
+                        pass
+                if tmp is not None:
+                    try:
+                        os.unlink(tmp, dir_fd=pin["fd"])
+                    except OSError:
+                        pass
             if not getattr(cls._dir_fsync_deferred, "depth", 0):
                 # _fsync_dir records ``durable`` in the active box
                 # at the fsync itself (see there): a sync
@@ -3296,6 +3713,18 @@ class NativeSupervisor:
         # is replaced between them (see _pin_dir).
         pin = type(self)._pin_dir(path.parent)
         try:
+            if not type(self)._pin_matches_expected(
+                    pin, path.parent):
+                # The pin names a directory the decision
+                # never inspected: removing a record there
+                # (a marker above all) could make an
+                # uninspected directory claimable. The
+                # landing is uncertain for the inspected
+                # directory and neither landed nor durable
+                # may be reported (see _write_json_atomic).
+                type(self)._record_uncertain_mutation(
+                    mutation_key)
+                return False, False
             try:
                 # Descriptor-relative, like the write
                 # rename: a path replaced between the
@@ -3333,7 +3762,10 @@ class NativeSupervisor:
                     landed_proof = True
                     type(self)._record_mutation_classification(
                         durability_box, mutation_key, "landed")
-                    type(self)._record_landed_mutation(avenue)
+                    type(self)._record_landed_mutation(
+                        avenue,
+                        dir_identity=type(self)._dir_identity(
+                            pin["fd"], path.parent))
                 elif in_dir == "unknown":
                     type(self)._record_uncertain_mutation(
                         mutation_key)
@@ -3381,9 +3813,10 @@ class NativeSupervisor:
             # directory is that landing.
             type(self)._record_mutation_classification(
                 durability_box, mutation_key, "landed")
-            type(self)._record_landed_mutation(avenue)
             pin_identity = type(self)._dir_identity(
                 pin["fd"], path.parent)
+            type(self)._record_landed_mutation(
+                avenue, dir_identity=pin_identity)
             fsync_failed = False
             try:
                 self._fsync_dir(path.parent)
@@ -3435,12 +3868,35 @@ class NativeSupervisor:
             type(self)._unpin_dir(pin)
 
     def _evidence_record_count(self):
-        """How many durable evidence records are currently present."""
-        return sum(1 for path in (self._init_marker_path,
-                                  self._quarantine_marker_path,
-                                  self._commit_record_path,
-                                  self._state_path)
-                   if path.exists())
+        """How many durable evidence records are currently present.
+
+        Sampled inside a pinned directory by lstat: the
+        count guards deleting the last evidence record, so
+        it must describe one directory's records — a
+        path-based count straddling a replacement could
+        report a replacement's evidence while the unlink
+        it gates removes the pinned directory's last
+        record. An unobservable record counts absent,
+        exactly like a failed exists(): the guard then
+        refuses the deletion and denial rides the marker
+        avenue instead.
+        """
+        cls = type(self)
+        try:
+            pin = cls._pin_dir(self._state_path.parent)
+        except BaseException:
+            return 0
+        try:
+            return sum(
+                1 for path in (self._init_marker_path,
+                               self._quarantine_marker_path,
+                               self._commit_record_path,
+                               self._state_path)
+                if isinstance(
+                    cls._dest_identity_in_dir(
+                        pin["fd"], path.name), tuple))
+        finally:
+            cls._unpin_dir(pin)
 
     def _rollback_write_avenue(self, path, write):
         """Run one rollback write avenue; return its flags.
@@ -3466,7 +3922,7 @@ class NativeSupervisor:
             # interrupt that preempts the write's own
             # classification recording can still be
             # re-derived from the destination state (see
-            # _write_landed_by_identity), and the grant
+            # _write_landed_by_identity_bound), and the grant
             # proofs so a proven non-landing undoes the
             # revocation an uncertain classification
             # caused. The snapshots run inside the
@@ -3475,13 +3931,13 @@ class NativeSupervisor:
             # the proof snapshot absent, so no revocation
             # is undone on its word) and the write still
             # runs.
-            before = "unknown"
+            before = (("unknown", ""), "unknown")
             sink = None
             grant_snapshot = None
             try:
-                before = type(self)._dest_identity(path)
+                before = type(self)._bound_dest_identity(path)
             except BaseException:
-                before = "unknown"
+                before = (("unknown", ""), "unknown")
             try:
                 sink = type(self)._active_ambiguity_sink()
                 grant_snapshot = type(self) \
@@ -3529,7 +3985,7 @@ class NativeSupervisor:
             except BaseException:
                 try:
                     identity_landed = type(self) \
-                        ._write_landed_by_identity(
+                        ._write_landed_by_identity_bound(
                             before, path)
                 except BaseException:
                     identity_landed = None
@@ -3627,8 +4083,13 @@ class NativeSupervisor:
                 # whatever the interrupted classification
                 # recording managed; a record present
                 # proves the unlink did not land and
-                # undoes its revocation.
-                identity = type(self)._dest_identity(path)
+                # undoes its revocation. Presence is
+                # sampled bound to its directory: absence
+                # at a replaced path is the replacement's
+                # record state and proves nothing about
+                # the stamped directory's record.
+                identity = type(self)._decision_dest_identity(
+                    path, sink)
                 if type(self)._box_landed(box) \
                         or identity is None:
                     durable = self._box_sync_proven(box, sink)
@@ -3667,7 +4128,8 @@ class NativeSupervisor:
                         or (bool(box.get("durable"))
                             and not durable), True, durable)
             if isinstance(
-                    type(self)._dest_identity(path), tuple):
+                    type(self)._decision_dest_identity(
+                        path, sink), tuple):
                 # The record is still present: the
                 # unlink provably did not land, so any
                 # revocation its uncertain classification
@@ -4375,8 +4837,13 @@ class NativeSupervisor:
             # only when both destinations prove their
             # mutations did not land.
             cls = type(self)
-            marker_identity = cls._dest_identity(
-                self._quarantine_marker_path)
+            # Destination states are sampled bound to
+            # their directory: a replacement's marker or
+            # commit state excuses no mutation of the
+            # stamped directory (see
+            # _decision_dest_identity).
+            marker_identity = cls._decision_dest_identity(
+                self._quarantine_marker_path, outcome_box)
             # Only an observed identity tuple proves the
             # marker present: ``"unknown"`` (a failed
             # stat) proves neither presence nor absence
@@ -4387,8 +4854,8 @@ class NativeSupervisor:
             # through the uncertainty terms below.
             marker_visible = isinstance(
                 marker_identity, tuple)
-            commit_identity = cls._dest_identity(
-                self._commit_record_path)
+            commit_identity = cls._decision_dest_identity(
+                self._commit_record_path, outcome_box)
             marker_excused = marker_identity is None \
                 or cls._mutation_proven_not_landed(
                     denial_box, "write",
@@ -4468,6 +4935,7 @@ class NativeSupervisor:
                 outcome_box.update({
                     "grant_overwrite_verified": False,
                     "grant_avenues": set(),
+                    "grant_avenue_identities": {},
                     "grant_overwrite_landed": False,
                     "grant_fsync_completed": False,
                     "grant_fsync_box": {},
@@ -4722,6 +5190,7 @@ class NativeSupervisor:
                     "denial_fsync_dir_identity": None,
                     "grant_overwrite_verified": False,
                     "grant_avenues": set(),
+                    "grant_avenue_identities": {},
                     "grant_overwrite_landed": False,
                     "grant_fsync_completed": False,
                     "grant_fsync_box": {},
@@ -5266,7 +5735,7 @@ class NativeSupervisor:
         it can preempt the mutation's own classification
         recording, so the landing is re-derived from
         the destination identity observed before the
-        write (see _write_landed_by_identity): a changed
+        write (see _write_landed_by_identity_bound): a changed
         identity records the avenue the interrupted
         recording lost, an unchanged identity proves
         the write never landed and leaves proof intact,
@@ -5298,14 +5767,15 @@ class NativeSupervisor:
                 # still runs — a snapshot failure must
                 # never skip this or the remaining grant
                 # mutations.
-                before = "unknown"
+                before = (("unknown", ""), "unknown")
                 sink = None
                 snapshot = None
                 try:
                     try:
-                        before = type(self)._dest_identity(path)
+                        before = type(self) \
+                            ._bound_dest_identity(path)
                     except BaseException:
-                        before = "unknown"
+                        before = (("unknown", ""), "unknown")
                     try:
                         sink = type(self) \
                             ._active_ambiguity_sink()
@@ -5332,13 +5802,14 @@ class NativeSupervisor:
                         # could not).
                         try:
                             landed = type(self) \
-                                ._write_landed_by_identity(
+                                ._write_landed_by_identity_bound(
                                     before, path)
                         except BaseException:
                             landed = None
                         if landed is True:
                             type(self)._restore_grant_proofs(
-                                sink, snapshot, avenue)
+                                sink, snapshot, avenue,
+                                dir_identity=before[0])
                         elif landed is False:
                             type(self)._restore_grant_proofs(
                                 sink, snapshot)
@@ -5360,10 +5831,12 @@ class NativeSupervisor:
                 # unlink: the marker-absent avenue is
                 # recorded only when the absence is
                 # proven inside the pinned directory,
-                # so an unlink landing in a replacement
-                # directory never completes the grant
-                # avenue set for the directory replay
-                # follows.
+                # and the avenue carries that directory's
+                # identity, so an unlink landing in a
+                # replacement directory never completes
+                # the grant avenue set for the directory
+                # the decision stamped (see
+                # _grant_avenues_proof).
                 pin = type(self)._pin_dir(
                     self._state_path.parent)
                 try:
@@ -5379,7 +5852,11 @@ class NativeSupervisor:
                             self._quarantine_marker_path.name)
                     if in_dir is None:
                         type(self)._record_landed_mutation(
-                            "marker_absent")
+                            "marker_absent",
+                            dir_identity=type(self)
+                            ._dir_identity(
+                                pin["fd"],
+                                self._state_path.parent))
                         break
                     if in_dir == "unknown":
                         type(self) \
@@ -5411,7 +5888,12 @@ class NativeSupervisor:
                         if in_dir is None:
                             type(self) \
                                 ._record_landed_mutation(
-                                    "marker_absent")
+                                    "marker_absent",
+                                    dir_identity=type(self)
+                                    ._dir_identity(
+                                        pin["fd"],
+                                        self._state_path
+                                        .parent))
                             break
                         if in_dir == "unknown":
                             type(self) \
@@ -5436,7 +5918,11 @@ class NativeSupervisor:
                                 .name)
                         if identity is None:
                             type(self)._record_landed_mutation(
-                                "marker_absent")
+                                "marker_absent",
+                                dir_identity=type(self)
+                                ._dir_identity(
+                                    pin["fd"],
+                                    self._state_path.parent))
                             break
                         if identity == "unknown":
                             type(self) \
@@ -5979,13 +6465,15 @@ class NativeSupervisor:
                 generation, attempt, target_state,
                 target_detail, outcome_box,
                 denial_unknown=denial_unknown)
-        try:
-            os.stat(self._quarantine_marker_path)
-            marker_visible = True
-        except FileNotFoundError:
-            marker_visible = False
-        except OSError:
-            marker_visible = True
+        # Marker visibility is sampled bound to its
+        # directory: absence at a replaced path describes
+        # the replacement's marker state and must never
+        # let the seal stand over a marker standing in
+        # the stamped directory. An unobservable marker
+        # counts visible, exactly like a failed stat.
+        marker_visible = type(self)._decision_dest_identity(
+            self._quarantine_marker_path,
+            outcome_box) is not None
         if marker_visible:
             # Rounds exhausted with denial still visible:
             # an uncertain grant-side marker unlink may
@@ -6375,6 +6863,28 @@ class NativeSupervisor:
     def _persist_state_inner(self, *, clear_quarantine=False,
                              repair_init=False, initialize=False,
                              outcome_box=None):
+        # Bind this step's mutations to the directory the
+        # deciding load inspected: a pin naming any other
+        # directory fails closed (see _pin_matches_expected).
+        # The reset failure decision clears the binding
+        # before it runs — its denial avenues must land in
+        # the directory replay follows now, under the
+        # decision's stamped-identity folds.
+        local = type(self)._expected_dir_identity_local
+        previous = getattr(local, "identity", None)
+        local.identity = self._inspected_dir_identity
+        try:
+            return self._persist_state_inner_body(
+                clear_quarantine=clear_quarantine,
+                repair_init=repair_init, initialize=initialize,
+                outcome_box=outcome_box)
+        finally:
+            local.identity = previous
+
+    def _persist_state_inner_body(self, *, clear_quarantine=False,
+                                  repair_init=False,
+                                  initialize=False,
+                                  outcome_box=None):
         # Markers first: a crash between writes must leave the more
         # restrictive record behind, never a clean slate. Every write is
         # fsynced (file and directory); any failure propagates so the
@@ -6557,6 +7067,13 @@ class NativeSupervisor:
                 # path is replaced between them.
                 pin = type(self)._pin_dir(
                     self._state_path.parent)
+                if not type(self)._pin_matches_expected(
+                        pin, self._state_path.parent):
+                    type(self)._unpin_dir(pin)
+                    raise SupervisorError(
+                        "record directory replaced since "
+                        "inspection; reset marker unlink "
+                        "refused")
                 try:
                     try:
                         # Descriptor-relative (see
@@ -6673,7 +7190,14 @@ class NativeSupervisor:
                 # the outcome box; if this handler is
                 # interrupted before any decision is recorded,
                 # operator_reset runs the same decision from
-                # the recorded attempt state.
+                # the recorded attempt state. The inspected-
+                # identity binding ends here: denial avenues
+                # must land in the directory replay follows
+                # now, governed by the decision's stamped
+                # identity folds, not by the identity the
+                # failed attempt inspected.
+                type(self)._expected_dir_identity_local.identity \
+                    = None
                 if self._run_reset_decision(seal_box):
                     # The commit was already verified (or the
                     # decision found it stands) and recorded in
@@ -7052,6 +7576,21 @@ class NativeSupervisor:
                         f"interrupted lease state {state!r} found under lock")
                     raise QuarantinedError(
                         "interrupted lease state found; world restoration unproven")
+                if not type(self)._identity_proven(
+                        self._inspected_dir_identity):
+                    # The load read a grantable trio but
+                    # could not prove which directory it
+                    # read: a grant mutation could land in
+                    # a directory no inspection ever saw.
+                    # Deny, durably, like any other
+                    # unproven state.
+                    self._transition(
+                        "quarantined",
+                        "record directory identity unproven "
+                        "at lease grant; failing closed")
+                    raise QuarantinedError(
+                        "record directory identity unproven; "
+                        "failing closed")
                 self._binding = binding
                 self._transition(
                     "leased",

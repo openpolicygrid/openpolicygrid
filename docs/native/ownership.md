@@ -359,9 +359,31 @@ Transitions to quarantine:
   A step also reports success only while the record path still
   names the pinned directory: a permanent replacement fails the
   step closed instead of claiming a durability replay does not
-  follow. Durability proofs likewise count only when the
+  follow. Mutations additionally bind to the directory the
+  deciding load inspected — the load samples the directory
+  identity before and after its reads and fails closed when
+  they disagree, and a pin naming any other directory refuses
+  the mutation — so a replacement landing between the
+  inspection reads and the mutation can never receive a lease
+  (or any inspected decision) on state no load ever read.
+  Grant avenues and landing re-derivations carry the identity
+  of the directory they landed in for the same reason:
+  avenues split across a replacement complete nothing for
+  either directory, and a destination identity sampled in a
+  replacement proves no landing in the pinned directory.
+  Durability proofs likewise count only when the
   fsync's directory identity, the decision's pinned identity, and
-  the inspected directory's identity all agree. A failed fsync is
+  the inspected directory's identity all agree. Record payloads
+  are written whole or not at all (a short write is completed
+  or raised, never fsynced and renamed as a truncated record,
+  and the lock sentinel is written the same way so a short
+  write cannot strand the flock), record reads are
+  nonblocking regular-file reads (a FIFO, device, or symlink
+  at a record name classifies corrupt instead of blocking
+  the load or reading another file's bytes), and directory
+  opens are nonblocking and directory-only, so a non-directory
+  at the record path fails closed instead of wedging a pin
+  or an fsync. A failed fsync is
   never treated as durable: the
   transition raises, the lock is released, and the persisted record
   still shows an interrupted lease or quarantine, so the next claim

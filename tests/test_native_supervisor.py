@@ -1628,14 +1628,14 @@ class NativeSupervisorTest(unittest.TestCase):
         # new commit write fails.
         restarted = self._gen1_with_corrupt_init()
         from pathlib import Path
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         fired = {"count": 0}
 
         def flaky_read_text(path, *args, **kwargs):
             if self._arg_is(path, self.commit_record_path) and not fired["count"]:
                 fired["count"] += 1
                 raise OSError("injected EIO")
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         real_write = NativeSupervisor._write_json_atomic
 
@@ -1644,7 +1644,7 @@ class NativeSupervisorTest(unittest.TestCase):
                 raise OSError("commit record write failed (injected)")
             return real_write(path, payload)
 
-        with mock.patch.object(Path, "read_text", flaky_read_text), \
+        with mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(flaky_read_text)), \
                 mock.patch.object(NativeSupervisor, "_write_json_atomic",
                                   staticmethod(fail_commit_write)):
             with self.assertRaises(SupervisorError):
@@ -1671,16 +1671,16 @@ class NativeSupervisorTest(unittest.TestCase):
         # generation from the scan, so reset refuses.
         restarted = self._gen1_with_corrupt_init()
         from pathlib import Path
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         fired = {"count": 0}
 
         def flaky_read_text(path, *args, **kwargs):
             if self._arg_is(path, self.state_path) and not fired["count"]:
                 fired["count"] += 1
                 raise OSError("injected EIO")
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
-        with mock.patch.object(Path, "read_text", flaky_read_text):
+        with mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(flaky_read_text)):
             with self.assertRaises(SupervisorError):
                 restarted.operator_reset("init marker corrupt; reinspected")
         self.assertEqual(fired["count"], 1)
@@ -1850,7 +1850,7 @@ class NativeSupervisorTest(unittest.TestCase):
         restarted = self._corrupt_init_with_idle_state()
         from pathlib import Path
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         fsyncs = {"count": 0}
         fired = {"count": 0}
 
@@ -1865,12 +1865,11 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(arm_after_unlink_fsync)), \
-                mock.patch.object(Path, "read_text",
-                                  interrupt_verification_read):
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(interrupt_verification_read)):
             with self.assertRaises(KeyboardInterrupt):
                 restarted.operator_reset("init marker corrupt; reinspected")
         self.assertEqual(fired["count"], 1)
@@ -1981,7 +1980,7 @@ class NativeSupervisorTest(unittest.TestCase):
         # raises over a grantable record.
         from pathlib import Path
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         real_write = NativeSupervisor._write_json_atomic
         real_unlink = os.unlink
         record_paths = {self.commit_record_path, self.state_path,
@@ -2003,7 +2002,7 @@ class NativeSupervisorTest(unittest.TestCase):
                             and not fired["count"]:
                         fired["count"] += 1
                         raise KeyboardInterrupt
-                    return real_read_text(path, *args, **kwargs)
+                    return real_read_text(path)
 
                 def maybe_frozen_write(path, payload):
                     if frozen and fsyncs["count"] >= 7:
@@ -2018,8 +2017,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                        staticmethod(arm_after_seal_fsync)), \
-                        mock.patch.object(Path, "read_text",
-                                          interrupt_post_seal_read), \
+                        mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(interrupt_post_seal_read)), \
                         mock.patch.object(NativeSupervisor,
                                           "_write_json_atomic",
                                           staticmethod(maybe_frozen_write)), \
@@ -2094,7 +2092,7 @@ class NativeSupervisorTest(unittest.TestCase):
         from pathlib import Path
         restarted = self._corrupt_init_with_idle_state()
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         real_write = NativeSupervisor._write_json_atomic
         real_unlink = os.unlink
         record_paths = {self.commit_record_path, self.state_path,
@@ -2109,7 +2107,7 @@ class NativeSupervisorTest(unittest.TestCase):
             if fsyncs["count"] >= 7 \
                     and self._arg_is(path, self.commit_record_path):
                 raise OSError("transient EIO (injected)")
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         def frozen_write(path, payload):
             if fsyncs["count"] >= 7:
@@ -2123,7 +2121,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(count_fsync)), \
-                mock.patch.object(Path, "read_text", eio_commit_reads), \
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(eio_commit_reads)), \
                 mock.patch.object(NativeSupervisor, "_write_json_atomic",
                                   staticmethod(frozen_write)), \
                 mock.patch("os.unlink", frozen_unlink):
@@ -2155,7 +2153,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.quarantine_marker_path,
                         self.commit_record_path, self.state_path]
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         real_write = NativeSupervisor._write_json_atomic
         real_unlink = os.unlink
         real_seal = NativeSupervisor._seal_commit_record
@@ -2177,7 +2175,7 @@ class NativeSupervisorTest(unittest.TestCase):
             if fired["count"] and str(path) in (
                     self.state_path, self.commit_record_path):
                 raise OSError("transient EIO (injected)")
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         def frozen_write(path, payload):
             if fired["count"]:
@@ -2194,7 +2192,7 @@ class NativeSupervisorTest(unittest.TestCase):
                 mock.patch.object(NativeSupervisor,
                                   "_seal_commit_record",
                                   seal_then_interrupt), \
-                mock.patch.object(Path, "read_text", eio_after_seal), \
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(eio_after_seal)), \
                 mock.patch.object(NativeSupervisor, "_write_json_atomic",
                                   staticmethod(frozen_write)), \
                 mock.patch("os.unlink", frozen_unlink):
@@ -2216,7 +2214,7 @@ class NativeSupervisorTest(unittest.TestCase):
         from opg.native_supervisor import _HostLock
         restarted = self._corrupt_init_with_idle_state()
         real_release = _HostLock.release
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         armed = {"on": False}
         fired = {"count": 0}
 
@@ -2229,11 +2227,10 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         with mock.patch.object(_HostLock, "release", release_then_arm), \
-                mock.patch.object(Path, "read_text",
-                                  interrupt_status_read):
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(interrupt_status_read)):
             status = restarted.operator_reset(
                 "init marker corrupt; reinspected")
         self.assertEqual(fired["count"], 1)
@@ -2257,7 +2254,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.quarantine_marker_path,
                         self.commit_record_path, self.state_path]
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
 
         for rollback_fsync_fails in (True, False):
             with self.subTest(rollback_fsync_fails=rollback_fsync_fails):
@@ -2282,12 +2279,11 @@ class NativeSupervisorTest(unittest.TestCase):
                             and not fired["count"]:
                         fired["count"] += 1
                         raise KeyboardInterrupt
-                    return real_read_text(path, *args, **kwargs)
+                    return real_read_text(path)
 
                 with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                        staticmethod(tracking_fsync)), \
-                        mock.patch.object(Path, "read_text",
-                                          interrupt_post_seal_read):
+                        mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(interrupt_post_seal_read)):
                     if rollback_fsync_fails:
                         status = restarted.operator_reset(
                             "init marker corrupt; reinspected")
@@ -2408,7 +2404,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.commit_record_path, self.state_path]
         durable = {"snapshot": self._durable_snapshot(record_paths)}
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         syncs = {"count": 0}
         fired = {"count": 0}
 
@@ -2430,12 +2426,11 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(fault_sync)), \
-                mock.patch.object(Path, "read_text",
-                                  interrupt_verify_read):
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(interrupt_verify_read)):
             with self.assertRaises(KeyboardInterrupt):
                 restarted.operator_reset(
                     "init marker corrupt; reinspected")
@@ -2624,7 +2619,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.commit_record_path, self.state_path]
         durable = {"snapshot": self._durable_snapshot(record_paths)}
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         syncs = {"count": 0}
         fired = {"count": 0}
 
@@ -2646,12 +2641,11 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(fault_sync)), \
-                mock.patch.object(Path, "read_text",
-                                  interrupt_verify_read):
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(interrupt_verify_read)):
             status = restarted.operator_reset(
                 "init marker corrupt; reinspected")
         self.assertEqual(fired["count"], 1)
@@ -2680,7 +2674,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.commit_record_path, self.state_path]
         durable = {"snapshot": self._durable_snapshot(record_paths)}
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         syncs = {"count": 0}
         fired = {"count": 0}
         restore_returns = []
@@ -2699,7 +2693,7 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not fired["count"]:
                 fired["count"] += 1
                 raise KeyboardInterrupt
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         def interrupt_at_restore_return(frame, event, arg):
             if frame.f_code is NativeSupervisor \
@@ -2713,8 +2707,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(fault_sync)), \
-                mock.patch.object(Path, "read_text",
-                                  interrupt_verify_read):
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(interrupt_verify_read)):
             sys.settrace(interrupt_at_restore_return)
             try:
                 status = restarted.operator_reset(
@@ -2955,7 +2948,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.quarantine_marker_path,
                         self.commit_record_path, self.state_path]
         real_fsync = os.fsync
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         durable = {"snapshot": self._durable_snapshot(record_paths)}
         syncs = {"count": 0}
 
@@ -2985,12 +2978,11 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not interrupt_verification_read.fired:
                 interrupt_verification_read.fired = True
                 raise KeyboardInterrupt
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
         interrupt_verification_read.fired = False
 
         with mock.patch("os.fsync", injected_fsync), \
-                mock.patch.object(Path, "read_text",
-                                  interrupt_verification_read):
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(interrupt_verification_read)):
             with self.assertRaises(KeyboardInterrupt):
                 restarted.operator_reset(
                     "init marker corrupt; reinspected")
@@ -3020,7 +3012,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.quarantine_marker_path,
                         self.commit_record_path, self.state_path]
         real_fsync = os.fsync
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         durable = {"snapshot": self._durable_snapshot(record_paths)}
         syncs = {"count": 0}
 
@@ -3050,12 +3042,11 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not interrupt_verification_read.fired:
                 interrupt_verification_read.fired = True
                 raise KeyboardInterrupt
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
         interrupt_verification_read.fired = False
 
         with mock.patch("os.fsync", injected_fsync), \
-                mock.patch.object(Path, "read_text",
-                                  interrupt_verification_read):
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(interrupt_verification_read)):
             with self.assertRaises(KeyboardInterrupt):
                 restarted.operator_reset(
                     "init marker corrupt; reinspected")
@@ -3086,7 +3077,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.quarantine_marker_path,
                         self.commit_record_path, self.state_path]
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         durable = {"snapshot": self._durable_snapshot(record_paths)}
         calls = {"count": 0}
 
@@ -3113,13 +3104,12 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not interrupt_verification_read.fired:
                 interrupt_verification_read.fired = True
                 raise KeyboardInterrupt
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
         interrupt_verification_read.fired = False
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(injected_fsync_dir)), \
-                mock.patch.object(Path, "read_text",
-                                  interrupt_verification_read):
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(interrupt_verification_read)):
             status = restarted.operator_reset(
                 "init marker corrupt; reinspected")
         self.assertTrue(interrupt_verification_read.fired)
@@ -3147,7 +3137,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.quarantine_marker_path,
                         self.commit_record_path, self.state_path]
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         durable = {"snapshot": self._durable_snapshot(record_paths)}
         calls = {"count": 0}
 
@@ -3174,13 +3164,12 @@ class NativeSupervisorTest(unittest.TestCase):
                     and not eio_verification_read.fired:
                 eio_verification_read.fired = True
                 raise KeyboardInterrupt
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
         eio_verification_read.fired = False
 
         with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                staticmethod(injected_fsync_dir)), \
-                mock.patch.object(Path, "read_text",
-                                  eio_verification_read):
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(eio_verification_read)):
             with self.assertRaises(KeyboardInterrupt):
                 restarted.operator_reset(
                     "init marker corrupt; reinspected")
@@ -3461,7 +3450,7 @@ class NativeSupervisorTest(unittest.TestCase):
         real_fallback = \
             NativeSupervisor._fail_closed_after_unproven_commit
         real_trio = NativeSupervisor._reassert_trio_durably
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
 
         def scripted_fsync(fd):
             if not stat_module.S_ISDIR(os.fstat(fd).st_mode):
@@ -3497,7 +3486,7 @@ class NativeSupervisorTest(unittest.TestCase):
                 if ctl["reject_mutations_on_restore"]:
                     ctl["mutations_rejected"] = True
                 raise KeyboardInterrupt
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         def scripted_write_json_atomic(cls, path, payload):
             if ctl["mutations_rejected"]:
@@ -3544,7 +3533,7 @@ class NativeSupervisorTest(unittest.TestCase):
             NativeSupervisor, "_fsync_dir",
             staticmethod(counting_fsync_dir)))
         stack.enter_context(mock.patch.object(
-            Path, "read_text", scripted_read_text))
+            NativeSupervisor, "_read_record_text", staticmethod(scripted_read_text)))
         stack.enter_context(mock.patch.object(
             NativeSupervisor, "_write_json_atomic",
             classmethod(scripted_write_json_atomic)))
@@ -4205,13 +4194,13 @@ class NativeSupervisorTest(unittest.TestCase):
         self.clean_run(supervisor)
         attempt, outcome = self._pending_classification_outcome(
             supervisor)
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         real_unlink = os.unlink
 
         def commit_eio(path, *args, **kwargs):
             if self._arg_is(path, self.commit_record_path):
                 raise OSError(errno.EIO, "commit read EIO (injected)")
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         def marker_unlink_eio(path, *args, **kwargs):
             if self._arg_is(path, self.quarantine_marker_path):
@@ -4221,7 +4210,7 @@ class NativeSupervisorTest(unittest.TestCase):
         sink_local = NativeSupervisor._ambiguity_sink_local
         sink_local.box = outcome
         try:
-            with mock.patch.object(Path, "read_text", commit_eio), \
+            with mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(commit_eio)), \
                     mock.patch.object(os, "unlink", marker_unlink_eio):
                 result = supervisor._reassert_recorded(
                     1, attempt, "idle", "", outcome,
@@ -4289,7 +4278,7 @@ class NativeSupervisorTest(unittest.TestCase):
         real_replace = os.replace
         real_open = builtins.open
         real_unlink = os.unlink
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         record_paths = {self.state_path, self.commit_record_path,
                         self.init_marker_path,
                         self.quarantine_marker_path}
@@ -4328,7 +4317,7 @@ class NativeSupervisorTest(unittest.TestCase):
         def record_read_eio(path, *args, **kwargs):
             if self._arg_in(path, record_paths):
                 raise OSError(errno.EIO, "record read EIO (injected)")
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         sink_local = NativeSupervisor._ambiguity_sink_local
         sink_local.box = outcome
@@ -4337,7 +4326,7 @@ class NativeSupervisorTest(unittest.TestCase):
                     os, "replace", marker_rename_then_interrupt), \
                     mock.patch.object(builtins, "open", marker_read_eio), \
                     mock.patch.object(os, "unlink", commit_unlink_eio), \
-                    mock.patch.object(Path, "read_text", record_read_eio):
+                    mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(record_read_eio)):
                 result = supervisor._fail_closed_after_unproven_commit(
                     1, attempt, "idle", "", outcome,
                     denial_unknown=False)
@@ -4464,7 +4453,7 @@ class NativeSupervisorTest(unittest.TestCase):
         real_replace = os.replace
         real_open = builtins.open
         real_unlink = os.unlink
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
 
         def marker_rename_then_interrupt(src, dst, *args, **kwargs):
             result = real_replace(src, dst, *args, **kwargs)
@@ -4503,7 +4492,7 @@ class NativeSupervisorTest(unittest.TestCase):
                              self.init_marker_path,
                              self.quarantine_marker_path}:
                 raise OSError(errno.EIO, "record read EIO (injected)")
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         for target_line in target_lines:
             with self.subTest(line=target_line):
@@ -4557,7 +4546,7 @@ class NativeSupervisorTest(unittest.TestCase):
                             mock.patch.object(
                                 os, "unlink", commit_unlink_eio), \
                             mock.patch.object(
-                                Path, "read_text", record_read_eio):
+                                NativeSupervisor, "_read_record_text", staticmethod(record_read_eio)):
                         sys.settrace(tracer)
                         try:
                             result = supervisor \
@@ -4596,7 +4585,7 @@ class NativeSupervisorTest(unittest.TestCase):
         real_replace = os.replace
         real_open = builtins.open
         real_unlink = os.unlink
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         record_paths = {self.state_path, self.commit_record_path,
                         self.init_marker_path,
                         self.quarantine_marker_path}
@@ -4635,7 +4624,7 @@ class NativeSupervisorTest(unittest.TestCase):
         def record_read_eio(path, *args, **kwargs):
             if self._arg_in(path, record_paths):
                 raise OSError(errno.EIO, "record read EIO (injected)")
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         sink_local = NativeSupervisor._ambiguity_sink_local
         sink_local.box = None
@@ -4643,7 +4632,7 @@ class NativeSupervisorTest(unittest.TestCase):
                 os, "replace", marker_rename_then_interrupt), \
                 mock.patch.object(builtins, "open", marker_read_eio), \
                 mock.patch.object(os, "unlink", commit_unlink_eio), \
-                mock.patch.object(Path, "read_text", record_read_eio):
+                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(record_read_eio)):
             result = supervisor._fail_closed_after_unproven_commit(
                 1, attempt, "idle", "", outcome,
                 denial_unknown=False)
@@ -4690,7 +4679,7 @@ class NativeSupervisorTest(unittest.TestCase):
         real_replace = os.replace
         real_open = builtins.open
         real_unlink = os.unlink
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
 
         def scripted_replace(src, dst, *args, **kwargs):
             if self._arg_is(dst, self.state_path):
@@ -4732,7 +4721,7 @@ class NativeSupervisorTest(unittest.TestCase):
                              self.init_marker_path,
                              self.quarantine_marker_path}:
                 raise OSError(errno.EIO, "record read EIO (injected)")
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         sink_local = NativeSupervisor._ambiguity_sink_local
         side_local = NativeSupervisor._mutation_side_local
@@ -4808,7 +4797,7 @@ class NativeSupervisorTest(unittest.TestCase):
                             mock.patch.object(
                                 os, "unlink", commit_unlink_eio), \
                             mock.patch.object(
-                                Path, "read_text", record_read_eio):
+                                NativeSupervisor, "_read_record_text", staticmethod(record_read_eio)):
                         sys.settrace(tracer)
                         try:
                             trio = supervisor._reassert_trio_durably(
@@ -5557,7 +5546,7 @@ class NativeSupervisorTest(unittest.TestCase):
         real_replace = os.replace
         real_open = builtins.open
         real_unlink = os.unlink
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
 
         def scripted_replace(src, dst, *args, **kwargs):
             if self._arg_is(dst, self.state_path):
@@ -5585,7 +5574,7 @@ class NativeSupervisorTest(unittest.TestCase):
                              self.init_marker_path,
                              self.quarantine_marker_path}:
                 raise OSError(errno.EIO, "record read EIO (injected)")
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
         sink_local = NativeSupervisor._ambiguity_sink_local
         sink_local.box = outcome
@@ -5597,7 +5586,7 @@ class NativeSupervisorTest(unittest.TestCase):
                     mock.patch.object(
                         os, "unlink", commit_unlink_eio), \
                     mock.patch.object(
-                        Path, "read_text", record_read_eio):
+                        NativeSupervisor, "_read_record_text", staticmethod(record_read_eio)):
                 trio = supervisor._reassert_trio_durably(
                     1, attempt, "idle", "")
                 self.assertEqual(trio, "clean_failure")
@@ -6117,13 +6106,15 @@ class NativeSupervisorTest(unittest.TestCase):
             ._record_landed_mutation.__func__
         fired = []
 
-        def record_interrupt_once(cls, avenue=None):
+        def record_interrupt_once(cls, avenue=None,
+                                  dir_identity=None):
             if avenue == "marker_absent" and not fired:
                 fired.append(True)
                 raise KeyboardInterrupt(
                     "interrupt at marker_absent recording "
                     "(injected)")
-            return real_record(cls, avenue)
+            return real_record(cls, avenue,
+                               dir_identity=dir_identity)
 
         sink_local = NativeSupervisor._ambiguity_sink_local
         sink_local.box = outcome
@@ -6170,7 +6161,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         self.quarantine_marker_path,
                         self.commit_record_path, self.state_path]
         real_fsync = os.fsync
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         real_write = NativeSupervisor._write_json_atomic
         real_box_landed = NativeSupervisor._box_landed.__func__
 
@@ -6208,7 +6199,7 @@ class NativeSupervisorTest(unittest.TestCase):
                             and not fired["verification"]:
                         fired["verification"] = True
                         raise KeyboardInterrupt
-                    return real_read_text(path, *args, **kwargs)
+                    return real_read_text(path)
 
                 def denial_write_rejected(path, payload):
                     side = getattr(
@@ -6344,8 +6335,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         decide_spy),
                     mock.patch("os.fsync", injected_fsync),
                     mock.patch.object(
-                        Path, "read_text",
-                        interrupt_verification_read),
+                        NativeSupervisor, "_read_record_text", staticmethod(interrupt_verification_read)),
                     mock.patch.object(
                         NativeSupervisor, "_write_json_atomic",
                         staticmethod(denial_write_rejected)),
@@ -8302,14 +8292,14 @@ class NativeSupervisorTest(unittest.TestCase):
                        "attempt": "malformed", "detail": "bad"}, stream)
         fresh = self.supervisor()
         self.assertEqual(fresh.status()["state"], "quarantined")
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
 
         def eio_state_reads(path, *args, **kwargs):
             if self._arg_is(path, self.state_path):
                 raise OSError("transient EIO (injected)")
-            return real_read_text(path, *args, **kwargs)
+            return real_read_text(path)
 
-        with mock.patch.object(Path, "read_text", eio_state_reads):
+        with mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(eio_state_reads)):
             with self.assertRaises(QuarantinedError):
                 fresh.acquire_lease(horizon_ticks=4)
         with open(self.state_path, encoding="utf-8") as stream:
@@ -8328,7 +8318,7 @@ class NativeSupervisorTest(unittest.TestCase):
         # grant, reset failure exactly when claims deny.
         from pathlib import Path
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         real_write = NativeSupervisor._write_json_atomic
         real_unlink = os.unlink
         real_replace = os.replace
@@ -8421,7 +8411,7 @@ class NativeSupervisorTest(unittest.TestCase):
                                     and fsyncs["count"] >= 7 \
                                     and self._arg_is(path, commit_path):
                                 raise OSError("transient EIO (injected)")
-                            return real_read_text(path, *args, **kwargs)
+                            return real_read_text(path)
 
                         def fault_replace(src, dst, *args, **kwargs):
                             if self._arg_is(dst, commit_path):
@@ -8456,8 +8446,7 @@ class NativeSupervisorTest(unittest.TestCase):
                         with mock.patch.object(
                                 NativeSupervisor, "_fsync_dir",
                                 staticmethod(tracking_fsync)), \
-                                mock.patch.object(Path, "read_text",
-                                                  fault_read), \
+                                mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(fault_read)), \
                                 mock.patch("os.replace", fault_replace), \
                                 mock.patch.object(
                                     NativeSupervisor, "_write_json_atomic",
@@ -8499,7 +8488,7 @@ class NativeSupervisorTest(unittest.TestCase):
         # claims deny.
         from pathlib import Path
         real_fsync_dir = NativeSupervisor._fsync_dir
-        real_read_text = Path.read_text
+        real_read_text = NativeSupervisor._read_record_text
         real_write = NativeSupervisor._write_json_atomic
         real_unlink = os.unlink
         real_replace = os.replace
@@ -8520,7 +8509,7 @@ class NativeSupervisorTest(unittest.TestCase):
                     if commit_replaces["count"] >= 2 \
                             and self._arg_is(path, self.commit_record_path):
                         raise OSError("transient EIO (injected)")
-                    return real_read_text(path, *args, **kwargs)
+                    return real_read_text(path)
 
                 def interrupt_seal_replace(src, dst, *args, **kwargs):
                     if self._arg_is(dst, self.commit_record_path):
@@ -8543,8 +8532,7 @@ class NativeSupervisorTest(unittest.TestCase):
 
                 with mock.patch.object(NativeSupervisor, "_fsync_dir",
                                        staticmethod(count_fsync)), \
-                        mock.patch.object(Path, "read_text",
-                                          eio_commit_reads), \
+                        mock.patch.object(NativeSupervisor, "_read_record_text", staticmethod(eio_commit_reads)), \
                         mock.patch("os.replace",
                                    interrupt_seal_replace), \
                         mock.patch.object(NativeSupervisor,
@@ -9463,6 +9451,334 @@ class NativeSupervisorTest(unittest.TestCase):
         # and closed its descriptor: no stale pin
         # governs later fsyncs of this path.
         self.assertEqual(stack, [])
+
+    # --- Red-team round 3 regressions ---
+    #
+    # Fix33 made mutations descriptor-relative and steps
+    # fail closed when the record path leaves the pinned
+    # directory, but the round-3 probes confirmed the
+    # identity agreement still had unbound legs: a short
+    # os.write landed a truncated record as durable
+    # success (and a short sentinel pwrite stranded the
+    # flock behind a supervisor reporting itself free);
+    # record reads and directory opens blocked forever on
+    # FIFOs; a directory replaced between the inspection
+    # reads and the mutation pin granted a lease on a
+    # quarantined replacement; an interrupt at the temp
+    # open stranded the temp file and its descriptor; and
+    # grant avenues plus landing re-derivations carried
+    # no directory identity, so landings split across a
+    # replacement minted grant proof for the pinned
+    # directory. Writes are now whole-or-failed, reads
+    # are nonblocking regular-file reads, pins bind to
+    # the inspected directory, and avenues/re-derivations
+    # are identity-bound.
+
+    def test_short_write_never_lands_truncated_record(self):
+        supervisor = self.supervisor()
+        real_write = os.write
+
+        def short_write(fd, data):
+            if len(data) > 20:
+                return real_write(fd, data[:len(data) // 2])
+            return real_write(fd, data)
+
+        with mock.patch.object(os, "write", short_write):
+            supervisor._write_state_record(
+                "quarantined", "short write probe")
+        with open(self.state_path, "rb") as stream:
+            record = json.loads(stream.read())
+        self.assertEqual(record["state"], "quarantined")
+        self.assertEqual(record["detail"], "short write probe")
+
+    def test_short_sentinel_write_never_strands_flock(self):
+        supervisor = self.supervisor()
+        real_pwrite = os.pwrite
+
+        def short_pwrite(fd, data, offset):
+            if len(data) == 16:
+                return real_pwrite(fd, data[:8], offset)
+            return real_pwrite(fd, data, offset)
+
+        with mock.patch.object(os, "pwrite", short_pwrite):
+            lease = supervisor.acquire_lease(horizon_ticks=4)
+        lease.release()
+        self.assertFalse(supervisor.status()["lock_held"])
+        # The flock was really released: a rival acquires.
+        rival = self.supervisor()
+        rival_lease = rival.acquire_lease(horizon_ticks=4)
+        rival_lease.release()
+
+    def _run_with_timeout(self, fn, seconds=5):
+        outcome = {}
+
+        def run():
+            try:
+                outcome["value"] = fn()
+            except BaseException as exc:
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(seconds)
+        self.assertFalse(
+            thread.is_alive(),
+            "operation blocked instead of failing closed")
+        return outcome
+
+    def test_fifo_record_fails_closed_without_blocking(self):
+        self.supervisor()
+        os.unlink(self.state_path)
+        os.mkfifo(self.state_path)
+        outcome = self._run_with_timeout(
+            lambda: self.supervisor().status()["state"])
+        self.assertEqual(outcome.get("value"), "quarantined")
+
+    def test_fifo_marker_fails_closed_without_blocking(self):
+        self.supervisor()
+        os.mkfifo(self.quarantine_marker_path)
+        outcome = self._run_with_timeout(
+            lambda: self.supervisor().status()["state"])
+        self.assertEqual(outcome.get("value"), "quarantined")
+
+    def test_symlink_record_to_dev_zero_fails_closed(self):
+        self.supervisor()
+        os.unlink(self.state_path)
+        os.symlink("/dev/zero", self.state_path)
+        outcome = self._run_with_timeout(
+            lambda: self.supervisor().status()["state"])
+        self.assertEqual(outcome.get("value"), "quarantined")
+
+    def test_symlink_record_is_not_followed(self):
+        self.supervisor()
+        elsewhere = os.path.join(self.tmp.name, "elsewhere.json")
+        with open(self.state_path, "rb") as stream:
+            payload = stream.read()
+        with open(elsewhere, "wb") as stream:
+            stream.write(payload)
+        os.unlink(self.state_path)
+        os.symlink(elsewhere, self.state_path)
+        # The symlink target holds a valid idle record,
+        # but a record name that is a link is not a
+        # record: claims deny instead of following it.
+        supervisor = self.supervisor()
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease(horizon_ticks=4)
+
+    def test_fifo_record_directory_fails_closed(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        fifo = os.path.join(self.tmp.name, "fifo-dir")
+        os.mkfifo(fifo)
+        self._flip_to(link, fifo)
+        outcome = self._run_with_timeout(
+            lambda: supervisor._write_state_record(
+                "quarantined", "fifo parent probe"))
+        self.assertIn("error", outcome)
+
+    def test_lease_grant_refused_when_dir_replaced_after_load(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        supervisor_b = self._flip_supervisor(dir_b)
+        supervisor_b._write_quarantine_marker("B quarantined")
+        marker_b = os.path.join(
+            dir_b, "state.json.quarantine.json")
+        real_load = NativeSupervisor._load_state
+        flipped = []
+
+        def flipping_load(instance):
+            result = real_load(instance)
+            if not flipped:
+                flipped.append(True)
+                self._flip_to(link, dir_b)
+            return result
+
+        with mock.patch.object(
+                NativeSupervisor, "_load_state", flipping_load):
+            with self.assertRaises(
+                    (SupervisorError, QuarantinedError)):
+                supervisor.acquire_lease(horizon_ticks=4)
+        self.assertTrue(os.path.exists(marker_b))
+        fresh = self._flip_supervisor(link)
+        self.assertEqual(fresh.status()["state"], "quarantined")
+
+    def test_load_replaced_mid_reads_fails_closed(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        self._copy_records(dir_a, dir_b)
+        real_read_state = NativeSupervisor._read_state_record
+        flipped = []
+
+        def flipping_read_state(instance):
+            if not flipped:
+                flipped.append(True)
+                self._flip_to(link, dir_b)
+            return real_read_state(instance)
+
+        with mock.patch.object(
+                NativeSupervisor, "_read_state_record",
+                flipping_read_state):
+            state, _detail = supervisor._load_state()
+        # B holds byte-identical copies, so the mixed
+        # reads still form a grantable trio — but they
+        # straddle a replacement and prove nothing.
+        self.assertEqual(state, "quarantined")
+
+    def test_temp_open_interrupt_leaves_no_orphan_or_fd(self):
+        supervisor = self.supervisor()
+        real_open = os.open
+
+        def interrupting_open(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if ".tmp" in str(path) and "dir_fd" in kwargs:
+                raise KeyboardInterrupt(
+                    "injected at temp open")
+            return fd
+
+        def fd_count():
+            return len(os.listdir("/proc/self/fd"))
+
+        before = fd_count()
+        with mock.patch.object(os, "open", interrupting_open):
+            with self.assertRaises(KeyboardInterrupt):
+                supervisor._write_state_record(
+                    "quarantined", "temp leak probe")
+        self.assertEqual(fd_count(), before)
+        orphans = [name for name in os.listdir(self.tmp.name)
+                   if ".tmp" in name]
+        self.assertEqual(orphans, [])
+        stack = getattr(
+            NativeSupervisor._pinned_dir_local, "stack", [])
+        self.assertEqual(stack, [])
+
+    def test_grant_avenues_split_across_replacement_mint_no_proof(
+            self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        self._flip_supervisor(dir_b)
+        identity_a = self._identity_of(dir_a)
+        sink = {"generation": 99, "attempt": "attempt-r3",
+                "record_dir_identity": identity_a,
+                "grant_event_seq": 0, "grant_avenues": set(),
+                "grant_avenues_complete_seq": 0,
+                "grant_mutation_uncertain": False}
+        NativeSupervisor._ambiguity_sink_local.box = sink
+        real_write_init = NativeSupervisor._write_init_marker
+        real_write_commit = NativeSupervisor._write_commit_record
+
+        def write_init(instance, generation, attempt=None):
+            self._flip_to(link, dir_b)
+            return real_write_init(
+                instance, generation, attempt=attempt)
+
+        def write_commit(instance, generation, attempt=None,
+                         sealed=False):
+            self._flip_to(link, dir_a)
+            return real_write_commit(
+                instance, generation, attempt=attempt,
+                sealed=sealed)
+
+        try:
+            with mock.patch.object(
+                    NativeSupervisor, "_write_init_marker",
+                    write_init), \
+                    mock.patch.object(
+                        NativeSupervisor, "_write_commit_record",
+                        write_commit):
+                supervisor._run_grant_mutations(
+                    99, "attempt-r3", "idle", "r3 probe")
+        finally:
+            NativeSupervisor._ambiguity_sink_local.box = None
+        # Init/state avenues landed in B, commit/marker in
+        # A: no directory received the whole trio, so no
+        # grant proof may mint for A.
+        self.assertFalse(
+            NativeSupervisor._grant_overwrite_landed(sink))
+        box = {"durable": True,
+               "fsync_dir_identity": identity_a,
+               "mutations": {},
+               "grant_event_seq_at_completion": 10 ** 6}
+        self.assertIsNone(
+            NativeSupervisor._grant_fsync_proven(
+                {**sink, "denial_fsync_boxes": [box],
+                 "denial_fsync_box": box}))
+        replay_a = self._flip_supervisor(dir_a)
+        self.assertEqual(replay_a.status()["state"], "quarantined")
+
+    def test_rollback_unlink_rederivation_bound_to_stamped_dir(
+            self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        self._flip_supervisor(dir_b)
+        os.unlink(os.path.join(dir_b, "state.json.commit.json"))
+        sink = {"record_dir_identity": self._identity_of(dir_a)}
+        NativeSupervisor._ambiguity_sink_local.box = sink
+
+        def interrupting_unlink(instance, path):
+            self._flip_to(link, dir_b)
+            raise KeyboardInterrupt("injected in unlink avenue")
+
+        try:
+            with mock.patch.object(
+                    NativeSupervisor, "_unlink_record",
+                    interrupting_unlink):
+                flags = supervisor._rollback_unlink_avenue(
+                    supervisor._commit_record_path)
+        finally:
+            NativeSupervisor._ambiguity_sink_local.box = None
+        restored, _durable, landed_visible, denial_unknown, \
+            _attempted, _stop = flags
+        # Absence sampled in B proves nothing about A's
+        # commit record, which still stands: the avenue
+        # reports uncertainty, never restored denial.
+        self.assertTrue(os.path.exists(
+            os.path.join(dir_a, "state.json.commit.json")))
+        self.assertFalse(restored)
+        self.assertFalse(landed_visible)
+        self.assertTrue(denial_unknown)
+
+    def test_rollback_write_rederivation_bound_across_flip(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        self._flip_supervisor(dir_b)
+        sink = {"record_dir_identity": self._identity_of(dir_a)}
+        NativeSupervisor._ambiguity_sink_local.box = sink
+
+        def flipping_write():
+            self._flip_to(link, dir_b)
+            raise KeyboardInterrupt("injected before rename")
+
+        try:
+            flags = supervisor._rollback_write_avenue(
+                supervisor._quarantine_marker_path,
+                flipping_write)
+        finally:
+            NativeSupervisor._ambiguity_sink_local.box = None
+        restored, _durable, landed_visible, denial_unknown, \
+            _attempted = flags
+        # The destination identity changed only because
+        # the directory flipped; no rename landed. The
+        # avenue must not record a landing from the
+        # replacement's destination identity.
+        self.assertFalse(restored)
+        self.assertFalse(landed_visible)
+        self.assertTrue(denial_unknown)
+
+    def test_hardlinked_record_write_replaces_only_named_link(
+            self):
+        supervisor = self.supervisor()
+        alias = os.path.join(self.tmp.name, "state-alias.json")
+        os.link(self.state_path, alias)
+        with open(alias, "rb") as stream:
+            before = stream.read()
+        supervisor._write_state_record(
+            "quarantined", "hardlink probe")
+        with open(alias, "rb") as stream:
+            self.assertEqual(stream.read(), before)
+        with open(self.state_path, "rb") as stream:
+            record = json.loads(stream.read())
+        self.assertEqual(record["state"], "quarantined")
 
     def test_dest_identity_in_dir_fifo_does_not_block(self):
         dir_a, dir_b, link = self._flip_dirs()
