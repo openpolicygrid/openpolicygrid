@@ -154,7 +154,18 @@ made when it created one — because that capture was never
 consented into retention and discarding it honors the withdrawal
 signal. Abort cleanup never removes backups of completed
 sessions, completed recordings, or any other session's data;
-those are retained data governed by §5.
+those are retained data governed by §5. The completion gate
+also runs before the raw backup copy is attempted, and a
+backup-copy failure routes through the same scoped abort: the
+current capture is discarded, the attempt's bindings are
+cleared, and a pre-existing backup destination is never
+overwritten or removed. When no revocation evidence is
+present, a failed backup copy fails closed — the session is
+not marked completed and the failure is reported. The
+attempt's bindings are cleared even when abort cleanup
+itself fails, and the failed removal is reported, so
+persisted state never retains pointers to removed trees or
+half-cleared bindings.
 
 ## 4. Opaque session IDs and artifact naming
 
@@ -365,7 +376,22 @@ a sync failure leaves copies intact. Confirmation follows
 a fixed order: verify presence, identity, and content of
 the evidence; fsync the evidence files; fsync the state
 directory; then re-verify presence, identity, and
-content. Each synced descriptor is held open across the
+content. The first verification is the presence snapshot
+itself: the reader opens and holds every evidence file
+present at that moment — the marker included — and
+records the presence set before any content validation
+runs, so a marker removed immediately after a content
+validation is still held and its disappearance fails
+confirmation; any presence change, appearance or
+disappearance, by the final verification fails. Evidence
+paths must be regular files by lstat: a symlink at an
+evidence path fails confirmation as pending, and the
+comparison binds the directory entry itself through its
+lstat signature — the entry's own device, inode, mode,
+link count, size, and times, plus its link target where
+applicable — so replacing an entry, even with a symlink
+to the same inode, changes the signature and fails.
+Each synced descriptor is held open across the
 whole confirmation, and the reader compares each path's
 stat against the held descriptor's fstat signature —
 device, inode, link count, size, and modification and
