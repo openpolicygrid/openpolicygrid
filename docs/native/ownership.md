@@ -134,16 +134,23 @@ must be quoted narrowly:
   acquisition created the file (`O_EXCL`) may treat the directory as
   fresh, so a competitor that created the file, died mid-record, and
   released the flock between a newcomer's evidence check and its lock
-  acquisition still counts as prior use. The hold is
-  registered before the holder record is written and the
-  record write is guarded by a `BaseException` cleanup, so an
-  interrupt at the holder-record fsync releases the flock and
-  closes the descriptor instead of stranding a lock the
-  supervisor reports as not held; `held` always reflects the
-  true flock state. The holder-record serialization itself
+  acquisition still counts as prior use. One `BaseException`
+  cleanup guard covers the whole acquisition, from before the
+  `flock` call through the token return: the hold is
+  registered before the holder record is written, and an
+  interrupt after `flock()` succeeds — at holder
+  registration, at the holder-record fsync, or on the
+  token-return line itself — releases the flock and closes
+  the descriptor instead of stranding a lock the supervisor
+  reports as not held; `held` always reflects the true flock
+  state. The holder-record serialization itself
   (`os.getpid`, JSON encoding) runs inside the same guard, so
   an interrupt delivered before any record byte is written
-  releases the flock exactly like one at the fsync.
+  releases the flock exactly like one at the fsync. The token
+  is also recorded in shared state inside `acquire()` before
+  it returns, so a caller interrupted between the flock
+  succeeding and its own assignment still has the token its
+  cleanup handler needs to release the flock.
 - **Release is ownership-checked.** Each acquisition returns an opaque
   token and only the lease holding the current token can release the
   flock. Closing a refused or superseded lease after a newer lease was
@@ -356,6 +363,21 @@ Transitions to quarantine:
   completed with its directory fsync (or a confirming fsync
   after a re-read shows landed, readable denial), so
   replaying the last durable directory state still denies.
+  Each avenue records its landing and durability in shared
+  state at the rename and fsync boundaries themselves, so an
+  interrupt delivered after a rollback fsync completed but
+  before its caller could record completion still counts the
+  denial durable — the completed fsync governs the outcome,
+  never the lost return — and only a reported fsync failure
+  leaves durability unproven. The same recording covers the
+  reset transition's own outcome: a verified commit is
+  recorded in shared state before the persistence call
+  returns, so an interrupt at that return boundary (or the
+  transition's) reports the committed reset instead of
+  raising over the grantable record, and an interrupt at the
+  re-assertion fsync that would prove denial durable counts
+  as that proof rather than retrying into a reported
+  success.
   When rollback durability cannot be proven — storage
   rejecting every restore mutation, or restore renames and
   unlinks landing visibly while every restore directory fsync
@@ -531,16 +553,25 @@ asserting reset outcome matches grant outcome live and after
 reboot replay (never a raise over a grantable record) —
 including an interrupt delivered at the seal call's return
 with restore frozen and verification reads returning EIO,
-and the sequence where rollback directory fsyncs all fail
+the sequence where rollback directory fsyncs all fail
 but a re-assertion directory fsync succeeds, which must
 persist the verified sealed trio rather than the partial
-rollback — restore
+rollback, an interrupt delivered after the first rollback
+directory fsync completes but before its completion is
+recorded (the durable denial governs: reset raises and
+reboot replay denies), and an interrupt at the reset
+transition's return boundary after persistence completes
+(the committed reset is reported, live and after replay)
+— restore
 never unlinks the last evidence record, a size-zero or
 partial lock file (including one raced into existence between
 the evidence check and lock acquisition) refuses fresh
 initialization, a `KeyboardInterrupt` at the holder-record
-fsync or during holder-record serialization releases the
-flock for a rival kernel flock, a lying or
+fsync, during holder-record serialization, at holder
+registration just after `flock()` succeeds, on the
+token-return line, or after `acquire()` returns but before
+the caller records the token releases the flock for a rival
+kernel flock with `held` truthful throughout, a lying or
 raising `Fraction` subclass timeout is refused outright and
 cannot strand the lease while an exact `Fraction` mutated
 inside the runner cannot move its validated deadline, and a

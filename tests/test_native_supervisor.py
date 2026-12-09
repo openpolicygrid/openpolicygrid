@@ -2391,6 +2391,222 @@ class NativeSupervisorTest(unittest.TestCase):
                     os.close(probe_fd)
                 self.clean_run(rival)
 
+    def test_rollback_fsync_interrupt_records_durable_denial(self):
+        # The first rollback directory fsync completes, then
+        # KeyboardInterrupt arrives before its caller records
+        # completion; later directory syncs fail while
+        # reassertion writes would land. The completed fsync
+        # made the denial durable, so it must govern: reset
+        # raises, live claims deny, and reboot replay of the
+        # last durable directory state denies — never a
+        # reported success whose replay denies.
+        from pathlib import Path
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        durable = {"snapshot": self._durable_snapshot(record_paths)}
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_read_text = Path.read_text
+        syncs = {"count": 0}
+        fired = {"count": 0}
+
+        def fault_sync(parent):
+            syncs["count"] += 1
+            if syncs["count"] >= 9:
+                raise SupervisorError(
+                    "directory fsync failed (injected)")
+            result = real_fsync_dir(parent)
+            durable["snapshot"] = self._durable_snapshot(record_paths)
+            if syncs["count"] == 8:
+                # First rollback fsync is durable; the interrupt
+                # arrives before completion is recorded.
+                raise KeyboardInterrupt
+            return result
+
+        def interrupt_verify_read(path, *args, **kwargs):
+            if syncs["count"] == 7 and str(path) == self.state_path \
+                    and not fired["count"]:
+                fired["count"] += 1
+                raise KeyboardInterrupt
+            return real_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                               staticmethod(fault_sync)), \
+                mock.patch.object(Path, "read_text",
+                                  interrupt_verify_read):
+            with self.assertRaises(KeyboardInterrupt):
+                restarted.operator_reset(
+                    "init marker corrupt; reinspected")
+        self.assertEqual(fired["count"], 1)
+        self.assertGreaterEqual(syncs["count"], 9)
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        self.assertFalse(self._replay_grants(
+            durable["snapshot"], record_paths))
+        fresh.operator_reset("interrupt investigated; reinspected")
+        self.clean_run(fresh)
+
+    def test_transition_return_interrupt_reports_committed_reset(self):
+        # KeyboardInterrupt delivered at _transition()'s return
+        # boundary, after reset persistence completes: the
+        # committed outcome was recorded in shared state before
+        # the return, so operator_reset reports the committed
+        # reset instead of raising over the grantable record.
+        import sys
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        durable = {"snapshot": self._durable_snapshot(record_paths)}
+        real_fsync_dir = NativeSupervisor._fsync_dir
+
+        def tracking_fsync(parent):
+            result = real_fsync_dir(parent)
+            durable["snapshot"] = self._durable_snapshot(record_paths)
+            return result
+
+        def interrupt_at_transition_return(frame, event, arg):
+            if frame.f_code is NativeSupervisor._transition.__code__:
+                if event == "return" \
+                        and frame.f_locals.get("clear_quarantine"):
+                    sys.settrace(None)
+                    raise KeyboardInterrupt
+                return interrupt_at_transition_return
+            return None
+
+        with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                               staticmethod(tracking_fsync)):
+            sys.settrace(interrupt_at_transition_return)
+            try:
+                status = restarted.operator_reset(
+                    "init marker corrupt; reinspected")
+            finally:
+                sys.settrace(None)
+        self.assertEqual(status["state"], "idle")
+        self.assertFalse(status["lock_held"])
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "idle")
+        self.assertTrue(self._replay_grants(
+            durable["snapshot"], record_paths))
+        self.clean_run(fresh)
+
+    def test_flock_interrupt_boundaries_release_flock(self):
+        # KeyboardInterrupt at the first line after flock()
+        # succeeds (holder registration boundary) and on the
+        # token-return line: the cleanup guard covers from
+        # flock success through token return, so the flock is
+        # released, held reports False, and a rival kernel
+        # flock acquires immediately.
+        import fcntl
+        import inspect
+        import sys
+        from opg.native_supervisor import _HostLock
+        source_lines, first_line = inspect.getsourcelines(
+            _HostLock.acquire)
+        flock_line = first_line + next(
+            index for index, line in enumerate(source_lines)
+            if "fcntl.flock(fd, fcntl.LOCK_EX" in line)
+        return_line = first_line + next(
+            index for index, line in enumerate(source_lines)
+            if line.strip().startswith("return")
+            and "token" in line)
+
+        for boundary in ("after_flock", "token_return"):
+            with self.subTest(boundary=boundary):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "native.lock")
+                    lock = _HostLock(path)
+                    victim = {"fd": None, "fired": False}
+
+                    def trace_lock(frame, event, arg):
+                        if frame.f_code is _HostLock.acquire.__code__:
+                            if event == "line" and not victim["fired"]:
+                                if boundary == "after_flock" \
+                                        and frame.f_lineno > flock_line:
+                                    victim["fd"] = frame.f_locals.get(
+                                        "fd")
+                                    victim["fired"] = True
+                                    sys.settrace(None)
+                                    raise KeyboardInterrupt
+                                if boundary == "token_return" \
+                                        and frame.f_lineno == return_line:
+                                    victim["fd"] = frame.f_locals.get(
+                                        "fd")
+                                    victim["fired"] = True
+                                    sys.settrace(None)
+                                    raise KeyboardInterrupt
+                            return trace_lock
+                        return None
+
+                    sys.settrace(trace_lock)
+                    try:
+                        with self.assertRaises(KeyboardInterrupt):
+                            lock.acquire()
+                    finally:
+                        sys.settrace(None)
+                    self.assertTrue(victim["fired"])
+                    rival_fd = os.open(path, os.O_RDWR)
+                    rival_blocked = False
+                    try:
+                        try:
+                            fcntl.flock(rival_fd,
+                                        fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            rival_blocked = True
+                        else:
+                            fcntl.flock(rival_fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(rival_fd)
+                    try:
+                        self.assertFalse(lock.held)
+                        self.assertFalse(rival_blocked)
+                    finally:
+                        if rival_blocked and victim["fd"] is not None:
+                            try:
+                                os.close(victim["fd"])
+                            except OSError:
+                                pass
+
+    def test_acquire_return_interrupt_does_not_strand_flock(self):
+        # KeyboardInterrupt delivered after acquire() succeeds
+        # but before operator_reset records the token: the
+        # token was recorded in shared state inside acquire(),
+        # so the cleanup handler releases the flock and the
+        # reset raises over a still-quarantined world.
+        import fcntl
+        from opg.native_supervisor import _HostLock
+        restarted = self._corrupt_init_with_idle_state()
+        real_acquire = _HostLock.acquire
+
+        def acquire_then_interrupt(lock):
+            real_acquire(lock)
+            raise KeyboardInterrupt
+
+        try:
+            with mock.patch.object(_HostLock, "acquire",
+                                   acquire_then_interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    restarted.operator_reset(
+                        "init marker corrupt; reinspected")
+            self.assertFalse(restarted.status()["lock_held"])
+            probe_fd = os.open(self.lock_path, os.O_RDWR)
+            try:
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(probe_fd)
+            fresh = self.supervisor()
+            self.assertEqual(fresh.status()["state"], "quarantined")
+            fresh.operator_reset("interrupt investigated; reinspected")
+            self.clean_run(fresh)
+        finally:
+            held_token = getattr(restarted._lock, "_token", None)
+            if held_token is not None:
+                restarted._lock.release(held_token)
+
     def test_denied_claim_preserves_malformed_generation(self):
         # A denied claim's quarantine persistence must not erase
         # a malformed record's generation: malformed state at
