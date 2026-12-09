@@ -261,6 +261,32 @@ function lossConfirmsRoom(ep,predStopSet,latestSeq){
  }
  return false;
 }
+// Room identity for loss records is the room's stop set, never a
+// replay-derived boundary: enrichment can move an implied room's
+// boundary (an earlier same-tick report joins the room and the
+// boundary becomes its sequence), so a record keyed by the old
+// boundary would split from the room it confirms. Storing a loss
+// therefore resolves by stop-set intersection — every existing
+// record whose stop set intersects the room's current stop set
+// (plus any record already under the resolved key) merges into
+// one record under the resolved key: stop sets union, the fresh
+// loss re-arms the body counter and clears contradiction. One
+// room keeps exactly one record however replay enriches it.
+// Keys are namespaced by room kind ('c:<seq>' candidate rooms,
+// 'i:<seq>' implied rooms, null the base room) because one HTTP
+// 200 body can carry both a snapshot and stop evidence under the
+// same request sequence, so candidate and implied key spaces are
+// not provably disjoint as bare numbers.
+function storeLossRecord(ep,key,stopSet){
+ const merged=new Set(stopSet);
+ for(const [k,rec] of [...ep.lossByRoom]){
+  if(k===key||[...rec.stopSet].some(seq=>merged.has(seq))){
+   for(const seq of rec.stopSet)merged.add(seq);
+   ep.lossByRoom.delete(k);
+  }
+ }
+ ep.lossByRoom.set(key,{stopSet:merged,bodyCounter,contradictedSeq:undefined});
+}
 function adjudicate(ep){
  // Simulate the room chain in tick order. Candidates are taken in
  // request order (successive rooms' snapshots are issued later); stops
@@ -1205,23 +1231,20 @@ async function request(path,method='GET',body,token,invite){
      upsertStop(seq,lastLiveTick,'',{loss:true,gen,roomStart:recovery.seq,receiptSeq:requestSeq,bodySettled:true});
      episode.continuationTick=lastLiveTick;
      episode.continuationSeq=recovery.seq;
-     episode.continuationRoomKey=recovery.seq;
-     lossKey=recovery.seq;lossStopSet=new Set([seq]);
+     episode.continuationRoomKey='c:'+recovery.seq;
+     lossKey='c:'+recovery.seq;lossStopSet=new Set([seq]);
     }else if(issueRoomStart!==null){
      upsertStop(seq,issue.tick,'',{loss:true,gen,roomStart:issueRoomStart,receiptSeq:requestSeq,bodySettled:true});
      const out=adjudicate(episode);
-     lossKey=issueRoomStart;
+     lossKey='c:'+issueRoomStart;
      lossStopSet=out.RRoomStart===issueRoomStart?new Set(out.RStopSet):new Set([seq]);
     }else{
      const out=adjudicate(episode);
-     lossKey=out.RRoomStart!==null?out.RRoomStart
-      :(out.RStopSet.has(null)?null:out.RBoundary);
+     lossKey=out.RRoomStart!==null?'c:'+out.RRoomStart
+      :(out.RStopSet.has(null)?null:'i:'+out.RBoundary);
      lossStopSet=new Set(out.RStopSet);
     }
-    const priorLoss=episode.lossByRoom.get(lossKey);
-    if(priorLoss)for(const s of priorLoss.stopSet)lossStopSet.add(s);
-    episode.lossByRoom.set(lossKey,
-     {stopSet:lossStopSet,bodyCounter,contradictedSeq:undefined});
+    storeLossRecord(episode,lossKey,lossStopSet);
     episode.lossConfirmed=true;
     if(episode.continuationSeq!==null&&lossKey===episode.continuationRoomKey)
      episode.continuationBodyCounter=bodyCounter;
