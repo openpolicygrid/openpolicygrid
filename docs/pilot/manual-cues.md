@@ -65,20 +65,44 @@ said or did before receiving help.
   room ends, start a fresh room at the same address and check that the
   page returns to Waiting or Live and the role buttons work again
   without reloading. Recovery without a reload happens only when all
-  of these hold: a snapshot requested after the Ended status appeared
-  shows tick 0 or a tick below the ended room's last tick (so a fresh
-  staging room at tick 0 recovers even after a staging end at tick 0),
-  and the stop was confirmed by a 503 response or by a connection loss
-  on a request made after the Ended status appeared. Snapshots carry
-  no room identity, so a fresh room already above tick 0 and at or
-  beyond the ended tick cannot be told apart from the ended room; the
-  page stays Ended and needs a reload in that case. Record which case
-  occurred. A snapshot that was already in flight when the Ended
-  status appeared must never revive the page, and a delayed stop
-  response from before a recovery must never end the recovered room:
-  if the status returns to Live or the role buttons re-enable after
-  an Ended status without the recovery conditions above, or the page
-  returns to Ended after recovering without the new room stopping,
+  of these hold: the stop was confirmed, and a snapshot requested
+  after that confirmation was received (not merely after the Ended
+  status appeared) shows tick 0 or a tick below the ended room's
+  final tick, so a fresh staging room at tick 0 recovers even after a
+  staging end at tick 0. The final tick is the termination record's
+  last tick or the `snapshot_tick` supplied by `/status` when a stop
+  response carries one, and otherwise the last tick the page
+  displayed; for example, a room last displayed at tick 5 whose stop
+  reports tick 8 recovers into a fresh room at tick 7. Stop
+  confirmation is a 503 response, or a connection failure (the
+  listener refused or closed the connection) on a request made after
+  the Ended status appeared; a request timeout alone is not
+  confirmation, because a slow server is not a stopped room.
+  Snapshots carry no room identity, so a fresh room already above
+  tick 0 and at or beyond the final tick cannot be told apart from
+  the ended room; the page stays Ended and needs a reload in that
+  case. Record which case occurred. A snapshot that was already in
+  flight when the Ended status appeared, or that was requested
+  before stop confirmation was received, must never revive the page.
+  A delayed stop response from a request made before the Ended
+  status appeared must never end the recovered room. A genuine stop
+  of the recovered room does end it: a stop response to a request
+  made after the recovery snapshot was requested, or stop evidence
+  whose tick is at or after the recovered tick and below the
+  previous final tick, returns the page to Ended. Two residuals are
+  expected behaviour, not failures: stop evidence requested before
+  the recovery snapshot and carrying no tick that distinguishes it
+  from the ended room (no tick, or a tick at or beyond the previous
+  final tick) does not end the recovered room at the moment of
+  recovery, but the next poll cycle ends it if the new room has
+  stopped; and a connection failure after the page has recovered
+  and seen the new room live returns the page to Ended with the
+  outcome unconfirmed and the role buttons disabled, so a merely
+  transient connection failure in that state needs a reload even if
+  the room is still running. If the status returns to Live or the
+  role buttons re-enable after an Ended status without the recovery
+  conditions above, or the page stays Live with the role buttons
+  enabled after the recovered room stops and its listener closes,
   record it as a failure.
 
 The default paired browser test uses a non-strict room. For the scripted strict
