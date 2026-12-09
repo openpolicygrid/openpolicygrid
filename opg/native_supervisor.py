@@ -1702,6 +1702,89 @@ class NativeSupervisor:
         return getattr(cls._durability_box_local, "box", None)
 
     @classmethod
+    def _mutation_key(cls, op, path, attempt=None):
+        """Identity of one record mutation for landing tracking.
+
+        A mutation is one operation (``"write"`` rename or
+        ``"unlink"``) against one target record, bound to
+        the attempt that issued it — the payload's attempt
+        for writes, the active decision's attempt for
+        unlinks (which carry no payload). Landing
+        classification is recorded per mutation under this
+        key, never as a single box-wide flag: a proven
+        non-landing is a fact about one mutation only, and
+        a box-wide ``not_landed`` would let one mutation's
+        non-landing dismiss another mutation's
+        interruption (the fallback's marker write proving
+        not landed while its commit unlink landed under
+        interrupt). Aggregates that only ever widen
+        (``landed``, ``uncertain``) stay box-wide; the
+        narrowing fact — proven not landed — is
+        per-mutation.
+        """
+        if attempt is None:
+            sink = cls._active_ambiguity_sink()
+            if sink is not None:
+                attempt = sink.get("attempt")
+        return (op, path.name, attempt)
+
+    @classmethod
+    def _record_mutation_classification(cls, box, key, state):
+        """Record one mutation's landing classification in a box.
+
+        ``state`` is ``"landed"``, ``"not_landed"``, or
+        ``"uncertain"`` for the mutation ``key`` names.
+        Records never downgrade: landed outranks uncertain
+        outranks not_landed, so a later attempt against
+        the same target cannot erase an earlier attempt's
+        stronger fact. The widening aggregates are kept
+        alongside — any landed mutation sets
+        ``box["landed"]``, any uncertain one sets
+        ``box["uncertain"]`` — because every consumer of
+        those reads them as "some mutation", the safe
+        direction. ``not_landed`` has no aggregate: it is
+        consulted only through the specific mutation's
+        record (see _mutation_proven_not_landed).
+        """
+        if box is None or key is None:
+            return
+        mutations = box.setdefault("mutations", {})
+        current = mutations.get(key)
+        rank = {"not_landed": 0, "uncertain": 1, "landed": 2}
+        if current is None or rank[state] > rank[current]:
+            mutations[key] = state
+        if state == "landed":
+            box["landed"] = True
+        elif state == "uncertain":
+            box["uncertain"] = True
+
+    @classmethod
+    def _mutation_proven_not_landed(cls, box, op, path):
+        """Whether the box proves this mutation did not land.
+
+        True only when the box carries a classification
+        record for this operation against this target and
+        every such record is ``"not_landed"``: a missing
+        record (an interrupt preempted the classification)
+        or a landed/uncertain record for the same target
+        proves nothing dismissible. Records are matched
+        on operation and target, not on the attempt
+        component of the key, so the lookup cannot miss
+        the record over an attempt-binding difference
+        between the mutation layer and its caller; the
+        all-records condition keeps that widening safe —
+        any stronger fact for the target blocks
+        dismissal.
+        """
+        if box is None:
+            return False
+        records = [state for (rec_op, rec_name, _attempt), state
+                   in box.get("mutations", {}).items()
+                   if rec_op == op and rec_name == path.name]
+        return bool(records) \
+            and all(state == "not_landed" for state in records)
+
+    @classmethod
     def _active_ambiguity_sink(cls):
         return getattr(cls._ambiguity_sink_local, "box", None)
 
@@ -1764,7 +1847,7 @@ class NativeSupervisor:
                 sink["grant_overwrite_landed"] = True
 
     @classmethod
-    def _record_uncertain_mutation(cls):
+    def _record_uncertain_mutation(cls, key=None):
         """Record a mutation whose landing is unproven either way.
 
         A denial-side mutation attempted under interrupt or
@@ -1809,7 +1892,12 @@ class NativeSupervisor:
         durability box is marked on every call, sink or
         no sink: box-folding callers (rollback, the
         fallback) must see the uncertainty even when no
-        decision outcome is installed as the sink.
+        decision outcome is installed as the sink. When
+        the caller names the mutation (``key``, see
+        _mutation_key), the uncertainty is also recorded
+        against that mutation alone, so a later proven
+        non-landing of a different mutation in the same
+        box can never dismiss this one.
         """
         side = getattr(cls._mutation_side_local, "side", None)
         sink = cls._active_ambiguity_sink()
@@ -1827,6 +1915,8 @@ class NativeSupervisor:
             if durability_box is not None:
                 durability_box.update(
                     {"landed": True, "uncertain": True})
+                cls._record_mutation_classification(
+                    durability_box, key, "uncertain")
         elif side == "grant":
             if sink is not None:
                 sink.update({
@@ -1839,8 +1929,12 @@ class NativeSupervisor:
                 })
             if durability_box is not None:
                 durability_box.update({"uncertain": True})
+                cls._record_mutation_classification(
+                    durability_box, key, "uncertain")
         elif durability_box is not None:
             durability_box.update({"uncertain": True})
+            cls._record_mutation_classification(
+                durability_box, key, "uncertain")
 
     @classmethod
     def _grant_avenue_of(cls, payload_dict):
@@ -1909,6 +2003,8 @@ class NativeSupervisor:
     @classmethod
     def _write_json_atomic(cls, path, payload_dict):
         durability_box = cls._active_durability_box()
+        mutation_key = cls._mutation_key(
+            "write", path, payload_dict.get("attempt"))
         payload = json.dumps(payload_dict, sort_keys=True).encode("ascii")
         fd, tmp = tempfile.mkstemp(prefix=path.name + ".tmp", dir=path.parent)
         try:
@@ -1971,8 +2067,8 @@ class NativeSupervisor:
                     except OSError:
                         landed = False
                 if landed:
-                    if durability_box is not None:
-                        durability_box["landed"] = True
+                    cls._record_mutation_classification(
+                        durability_box, mutation_key, "landed")
                     cls._record_landed_mutation(
                         cls._grant_avenue_of(payload_dict))
                 else:
@@ -1984,19 +2080,23 @@ class NativeSupervisor:
                     except OSError:
                         not_landed = False
                     if not_landed:
-                        # Proven not landed, recorded in
-                        # the box so callers re-deriving
-                        # uncertainty from a raised mutation
-                        # can tell a proven non-landing from
-                        # an interrupt that preempted this
-                        # classification entirely.
-                        if durability_box is not None:
-                            durability_box["not_landed"] = True
+                        # Proven not landed, recorded
+                        # against this mutation alone so
+                        # callers re-deriving uncertainty
+                        # from a raised mutation can tell
+                        # this mutation's proven
+                        # non-landing from an interrupt
+                        # that preempted another
+                        # mutation's classification.
+                        cls._record_mutation_classification(
+                            durability_box, mutation_key,
+                            "not_landed")
                     else:
-                        cls._record_uncertain_mutation()
+                        cls._record_uncertain_mutation(
+                            mutation_key)
                 raise
-            if durability_box is not None:
-                durability_box["landed"] = True
+            cls._record_mutation_classification(
+                durability_box, mutation_key, "landed")
             cls._record_landed_mutation(
                 cls._grant_avenue_of(payload_dict))
         finally:
@@ -2095,6 +2195,7 @@ class NativeSupervisor:
         interrupted before it runs is never durable.
         """
         durability_box = type(self)._active_durability_box()
+        mutation_key = type(self)._mutation_key("unlink", path)
         # Unlinking the quarantine marker lands the
         # marker-absent grant avenue; unlinking any other
         # record is a denial avenue. The side decides how
@@ -2126,25 +2227,28 @@ class NativeSupervisor:
                 os.stat(path)
             except FileNotFoundError:
                 landed_proof = True
-                if durability_box is not None:
-                    durability_box["landed"] = True
+                type(self)._record_mutation_classification(
+                    durability_box, mutation_key, "landed")
                 type(self)._record_landed_mutation(avenue)
             except OSError:
-                type(self)._record_uncertain_mutation()
+                type(self)._record_uncertain_mutation(
+                    mutation_key)
             else:
                 # The record is still present: the unlink
-                # provably did not land. Recorded in the
-                # box so callers re-deriving uncertainty
-                # from a raised mutation can tell a
-                # proven non-landing from an interrupt
-                # that preempted this classification.
-                if durability_box is not None:
-                    durability_box["not_landed"] = True
+                # provably did not land. Recorded
+                # against this mutation alone so callers
+                # re-deriving uncertainty from a raised
+                # mutation can tell this unlink's proven
+                # non-landing from an interrupt that
+                # preempted another mutation's
+                # classification.
+                type(self)._record_mutation_classification(
+                    durability_box, mutation_key, "not_landed")
             if isinstance(exc, OSError):
                 return landed_proof, False
             raise
-        if durability_box is not None:
-            durability_box["landed"] = True
+        type(self)._record_mutation_classification(
+            durability_box, mutation_key, "landed")
         type(self)._record_landed_mutation(avenue)
         try:
             self._fsync_dir(path.parent)
@@ -2785,10 +2889,29 @@ class NativeSupervisor:
             # counts the denial landed and invalidates
             # the outcome's grant proofs in one update,
             # before the accounting below reads them.
+            # Dismissal is per mutation: an interrupted
+            # mutation is excused only by its OWN proven
+            # non-landing. The marker write and the commit
+            # unlink share this box, so a box-wide
+            # non-landing fact would let the marker's
+            # proven non-landing mask a commit unlink that
+            # landed under interrupt before its landing
+            # was recorded — the confirming fsync would
+            # then persist the missing commit record while
+            # stale grant proofs record a commit replay
+            # denies. The aggregate ``uncertain`` remains
+            # as a backstop for classifications recorded
+            # without a mutation key.
             mutation_uncertain = bool(
                 denial_box.get("uncertain")
-                or ((marker_interrupted or unlink_interrupted)
-                    and not denial_box.get("not_landed")))
+                or (marker_interrupted
+                    and not type(self)._mutation_proven_not_landed(
+                        denial_box, "write",
+                        self._quarantine_marker_path))
+                or (unlink_interrupted
+                    and not type(self)._mutation_proven_not_landed(
+                        denial_box, "unlink",
+                        self._commit_record_path)))
             try:
                 os.stat(self._quarantine_marker_path)
                 marker_visible = True

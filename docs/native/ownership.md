@@ -610,7 +610,21 @@ Transitions to quarantine:
   after its confirming fsyncs, so classification
   never depends solely on a mutation's own recording
   having run — an interrupt inside that recording
-  still fails closed over the synced marker.
+  still fails closed over the synced marker. Landing
+  classification is recorded per mutation — operation,
+  target record, and attempt — and an interrupted
+  mutation is excused only by its own proven
+  non-landing: the fallback's marker write and commit
+  unlink share one durability box, and a box-wide
+  non-landing fact would let the marker's proven
+  non-landing mask a commit unlink that landed under
+  interrupt before its landing was recorded, letting
+  the confirming fsync persist the missing commit
+  record while stale grant proofs record a commit
+  replay denies. Facts that only widen (some mutation
+  landed, some fsync ambiguous) remain box-wide; the
+  narrowing fact — proven not landed — never crosses
+  mutations.
   Grant-side uncertainty is symmetric: an unproven
   grant mutation revokes the grant proofs built
   before it (avenues, verified overwrite, completed
