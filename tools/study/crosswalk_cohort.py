@@ -17,9 +17,13 @@ human session, and no CARLA execution. It consumes T17 matched-pair identities
 (``opg.encounter_outcomes.v1``), preserving abstained / interrupted /
 unknown-contact denominators alongside every rate.
 
-No unpaired leaderboard is computed, subgroups are labelled only as declared
-in the frozen manifest (never as timing-verified pre-registrations), and
-native and kinematic effects are never combined. Every
+No unpaired leaderboard is computed, subgroups are labelled only as
+declared in the manifest -- a timing-neutral label: whether a declaration
+preceded viewing any results is an operator obligation the tool does not
+verify, so declaration timing is operator-asserted only and is never
+presented as tool-verified. "Frozen" in this module means digest-bound
+manifest contents (fixed once hashed); it does not mean the freeze timing
+was verified. Native and kinematic effects are never combined. Every
 rate-bearing summary (primary strata, subgroups, descriptive controls) stays
 inside one full frozen stratum -- partition x changed role x counterpart x
 baseline x candidate x backend class -- so no summary silently pools across
@@ -73,19 +77,29 @@ _PAIR_INPUT_KEYS = frozenset({
     "candidate_id", "backend_class"})
 _MANIFEST_KEYS = frozenset({
     "schema", "frozen_manifest_declared", "freeze_timing",
+    "timing_verified_by_tool",
     "independent_unit", "recordings",
     "pairs", "controls", "declared_subgroups", "bootstrap_seed",
     "bootstrap_resamples", "partitions", "manifest_sha256"})
-# Timing language the code can support: the manifest declares a frozen
-# design; whether the freeze preceded results is established only by the
-# operator's independent digest recording, never by this code.
+# Timing language the code can support: the manifest declares a
+# digest-bound design ("frozen" = contents fixed once hashed); whether
+# the declaration preceded viewing results is operator-asserted only and
+# is established, if at all, by the operator's independent digest
+# recording -- this tool does not verify timing and never claims it.
 _FREEZE_TIMING_NOTE = (
     "operator obligation: record manifest_sha256 independently before "
-    "viewing results; this code checks digest equality only and cannot "
-    "establish pre-results timing")
-_REGISTRATION_NOTE = (
-    "declared in the frozen manifest; pre-results timing is established "
-    "by the operator's independent digest recording, not by this code")
+    "viewing results; declaration timing is operator-asserted only -- "
+    "this code checks digest equality only, does not verify timing, and "
+    "cannot establish pre-results timing")
+# Timing-neutral subgroup declaration label: it states only that the
+# subgroup field is declared in the manifest. It asserts nothing about
+# when the declaration happened relative to viewing results.
+_SUBGROUP_DECLARATION = "declared_in_manifest"
+_DECLARATION_TIMING_NOTE = (
+    "declared in the manifest; whether the declaration preceded viewing "
+    "results is an operator obligation the tool does not verify -- "
+    "declaration timing is operator-asserted only, not established by "
+    "this code")
 _FROZEN_RECORDING_KEYS = frozenset({
     "recording_id", "trace_sha256", "partition", "frame_count",
     "participant_id", "cluster_id", "tuning_eligible"})
@@ -117,6 +131,37 @@ def _canonical(value):
 
 def _digest(value):
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+def _encounter_digests(encounters):
+    """Per-encounter content digests binding the exact encounter snapshot.
+
+    One entry per encounter row, digested over the row's canonical
+    plain-JSON snapshot and sorted by pair identity + encounter id, so a
+    changed, added, or removed encounter changes this list even when a
+    recomputed report would otherwise look structurally identical."""
+    digests = [{
+        "recording_id": raw.get("recording_id"),
+        "changed_role": raw.get("changed_role"),
+        "counterpart_id": raw.get("counterpart_id"),
+        "encounter_id": raw.get("encounter_id"),
+        "encounter_sha256": _digest(raw),
+    } for raw in encounters]
+    return sorted(digests, key=lambda d: (
+        str(d["recording_id"]), str(d["changed_role"]),
+        str(d["counterpart_id"]), str(d["encounter_id"])))
+
+
+def _report_digest(report):
+    """Digest over a report body (everything except ``report_sha256``).
+
+    Binds the whole displayed report -- denominators, contrasts, bound
+    encounter digests -- so verification against the original report (or
+    its independently recorded digest) refuses a report recomputed over
+    changed encounters, which the manifest digest alone cannot detect:
+    the manifest digest binds the design, never the encounters."""
+    return _digest({k: v for k, v in report.items()
+                    if k != "report_sha256"})
 
 
 def _no_duplicate_keys(pairs):
@@ -253,8 +298,12 @@ def freeze_manifest(recordings, pairs, *, controls=(), subgroups=(),
     digest. The code checks digest equality only: whether the supplied
     digest was in fact recorded independently before results is an operator
     obligation the code cannot establish. Calling this function after
-    outcomes exist still succeeds -- the emitted manifest therefore claims
-    only ``frozen_manifest_declared``, never pre-results timing. All inputs
+    outcomes exist (or after an initial report was viewed) still succeeds
+    -- the emitted manifest therefore claims only
+    ``frozen_manifest_declared`` (digest-bound contents) with
+    ``timing_verified_by_tool: false``, never pre-results timing; any
+    statement about when the freeze occurred relative to results is
+    operator-asserted metadata only. All inputs
     are snapshotted through a canonical plain-JSON round-trip first, and
     only the snapshot is validated, hashed, and analyzed: structural checks
     such as nonemptiness run on the snapshot, never on the raw input, so a
@@ -357,6 +406,7 @@ def freeze_manifest(recordings, pairs, *, controls=(), subgroups=(),
         "schema": MANIFEST_SCHEMA,
         "frozen_manifest_declared": True,
         "freeze_timing": _FREEZE_TIMING_NOTE,
+        "timing_verified_by_tool": False,
         "independent_unit": "recording (participant cluster when declared)",
         "recordings": sorted(frozen_recordings,
                              key=lambda r: r["recording_id"]),
@@ -916,10 +966,13 @@ def _stratum_summary(key, pair_list, rows, recordings, seed, resamples):
 
 
 def _subgroup_summaries(manifest, pairs, rows_by_pair, recordings):
-    """Declared subgroup summaries (declared in the frozen manifest;
-    pre-results timing is an operator obligation this code cannot
-    establish), each rate confined to one full frozen
-    stratum (partition included). A subgroup field never averages across
+    """Declared subgroup summaries, labelled timing-neutrally as
+    declared in the manifest: whether the declaration preceded viewing
+    results is an operator obligation this tool does not verify, so a
+    subgroup declared in a manifest frozen after an initial report was
+    viewed carries the same label and no timing claim. Each rate is
+    confined to one full manifest stratum (partition included). A
+    subgroup field never averages across
     strata: the same field value in two strata yields two groups, so a
     partition subgroup cannot blend a car/kinematic contrast with a
     walker/native one. Groups are built from frozen pairs, so a pair with
@@ -955,9 +1008,10 @@ def _subgroup_summaries(manifest, pairs, rows_by_pair, recordings):
             })
         summaries.append({
             "field": field,
-            "registration": "declared_in_frozen_manifest",
-            "registration_note": _REGISTRATION_NOTE,
-            "pooling": ("each group is confined to one full frozen stratum "
+            "declaration": _SUBGROUP_DECLARATION,
+            "declaration_timing": _DECLARATION_TIMING_NOTE,
+            "timing_verified_by_tool": False,
+            "pooling": ("each group is confined to one full manifest stratum "
                         "(partition x changed role x counterpart x baseline "
                         "x candidate x backend class); groups never average "
                         "across strata"),
@@ -1095,11 +1149,18 @@ def analyze_cohort(manifest, encounters, *, expected_manifest_sha256):
     the supplied manifest.
     The code establishes digest equality only -- independent pre-results
     recording of that digest is an operator obligation it cannot establish.
-    Bootstrap settings and the subgroup list are derived from the frozen
-    manifest, never chosen at analysis time. Manifest and encounters are
+    Bootstrap settings and the subgroup list are derived from the
+    manifest, never chosen at analysis time (that constrains
+    analysis-time choice only; it does not verify when the manifest was
+    declared relative to viewing results). Manifest and encounters are
     snapshotted through a canonical plain-JSON round-trip at entry;
-    ``encounters_sha256`` hashes the snapshot and only the snapshot is
-    analyzed, so hashed and analyzed inputs cannot diverge.
+    ``encounters_sha256`` and the per-encounter ``encounter_digests``
+    hash the snapshot and only the snapshot is analyzed, so hashed and
+    analyzed inputs cannot diverge. The report also binds its own body
+    in ``report_sha256``: encounter-change detection is tied to
+    verification against this original report (or its independently
+    recorded ``report_sha256``), because the manifest digest binds the
+    design only and cannot by itself detect changed encounters.
     """
     manifest = _validate_manifest(manifest, expected_manifest_sha256)
     encounters = _snapshot(encounters, "encounters")
@@ -1163,9 +1224,17 @@ def analyze_cohort(manifest, encounters, *, expected_manifest_sha256):
             "independent pre-results recording of that digest is an "
             "operator obligation this code cannot establish"),
         "encounters_sha256": _digest(encounters),
+        "encounter_digests": _encounter_digests(encounters),
+        "encounter_binding": (
+            "encounters_sha256 and per-encounter encounter_digests bind "
+            "the exact encounter snapshot analyzed, and report_sha256 "
+            "binds this report body; verification against the original "
+            "report (or its independently recorded report_sha256) "
+            "refuses changed encounters -- the manifest digest alone "
+            "binds the design and does not bind encounters"),
         "bootstrap_seed": bootstrap_seed,
         "bootstrap_resamples": bootstrap_resamples,
-        "bootstrap_source": "frozen manifest (not chosen at analysis time)",
+        "bootstrap_source": "manifest (not chosen at analysis time)",
         "n_recordings": len(recordings),
         "recordings_by_partition": {
             name: len(manifest["partitions"][name]) for name in PARTITIONS},
@@ -1182,7 +1251,7 @@ def analyze_cohort(manifest, encounters, *, expected_manifest_sha256):
             "partitions, changed-role strata, and native/kinematic backend "
             "classes are reported separately and never pooled into one "
             "number; subgroup and control rates are likewise confined to "
-            "one full frozen stratum each"),
+            "one full manifest stratum each"),
         "ranking": "not_computed: unpaired leaderboard out of scope",
         "held_out_tuning": "refused: held_out recordings are not tuning-eligible",
     }
@@ -1194,20 +1263,36 @@ def analyze_cohort(manifest, encounters, *, expected_manifest_sha256):
         "reason": _pair_missing_reason(rows_by_pair[key]),
     } for key in sorted(pairs)
         if not any(r["evaluable"] for r in rows_by_pair[key])]
+    report["report_sha256"] = _report_digest(report)
     json.dumps(report, allow_nan=False)
     return report
 
 
 def verify_report(manifest, encounters, report, *,
-                  expected_manifest_sha256):
-    """Second-operator recomputation: every denominator and contrast, re-derived
-    from the hashed inputs under the supplied expected manifest digest, must
-    reproduce the displayed report. Comparison is canonical-JSON and
-    type-sensitive, so a report ``true`` replaced by ``1`` fails. Digest
-    equality is all this establishes about provenance: whether the expected
-    digest was recorded independently before results is an operator
-    obligation the code cannot establish. Manifest, encounters, and report
-    are snapshotted through a canonical plain-JSON round-trip at entry, so
+                  expected_manifest_sha256, expected_report_sha256):
+    """Second-operator recomputation against the ORIGINAL report.
+
+    Every denominator and contrast, re-derived from the hashed inputs
+    under the supplied expected manifest digest, must reproduce the
+    original report. ``expected_report_sha256`` is the original
+    report's ``report_sha256`` as recorded when that report was issued;
+    it is required, because encounter-change detection is tied to the
+    original report's bound digests, not to the manifest digest: the
+    manifest digest binds the design only, so a report recomputed over
+    changed encounters would otherwise verify against itself under the
+    original manifest digest. Verification therefore checks, in order:
+    the report body against its bound ``report_sha256``; that digest
+    against ``expected_report_sha256``; the supplied encounters against
+    the original report's bound ``encounters_sha256`` and per-encounter
+    ``encounter_digests``; and the recomputed report's digests against
+    the original report's. Changed encounters refuse at the bound-digest
+    checks; unchanged encounters reproduce the original report exactly.
+    Comparison is canonical-JSON and type-sensitive, so a report
+    ``true`` replaced by ``1`` fails. Digest equality is all this
+    establishes about provenance: whether either expected digest was
+    recorded independently before results is an operator obligation the
+    code cannot establish. Manifest, encounters, and report are
+    snapshotted through a canonical plain-JSON round-trip at entry, so
     verification binds the report to exactly the plain-JSON inputs its
     digests name."""
     manifest = _snapshot(manifest, "manifest")
@@ -1215,18 +1300,49 @@ def verify_report(manifest, encounters, report, *,
     report = _snapshot(report, "report")
     expected_manifest_sha256 = _snapshot(expected_manifest_sha256,
                                          "expected_manifest_sha256")
+    expected_report_sha256 = _snapshot(expected_report_sha256,
+                                       "expected_report_sha256")
     if not isinstance(report, dict) or report.get("schema") != SCHEMA:
         raise ValueError("report schema mismatch")
     expected = _sha256(expected_manifest_sha256,
                        "expected_manifest_sha256")
+    expected_report = _sha256(expected_report_sha256,
+                              "expected_report_sha256")
     if report.get("manifest_sha256") != expected:
         raise ValueError(
             "report manifest digest does not match the supplied expected "
             "digest")
+    recorded_report = _sha256(report.get("report_sha256"),
+                              "report_sha256")
+    if recorded_report != _report_digest(report):
+        raise ValueError(
+            "report body does not match its bound report_sha256: the "
+            "displayed report was altered after its digest was computed")
+    if recorded_report != expected_report:
+        raise ValueError(
+            "report digest does not match the supplied original report "
+            "digest: this is not the original report (a report "
+            "recomputed over changed encounters carries a different "
+            "report_sha256, which the manifest digest alone cannot "
+            "detect)")
     if report.get("encounters_sha256") != _digest(encounters):
-        raise ValueError("report was not computed from these encounter inputs")
+        raise ValueError(
+            "supplied encounters do not match the original report's "
+            "bound encounters_sha256: encounter content changed since "
+            "the original report")
     recomputed = analyze_cohort(
         manifest, encounters, expected_manifest_sha256=expected)
+    if _canonical(recomputed["encounter_digests"]) \
+            != _canonical(report.get("encounter_digests")):
+        raise ValueError(
+            "recomputed per-encounter digests do not match the original "
+            "report's bound encounter_digests: encounter content "
+            "changed since the original report")
+    if recomputed["encounters_sha256"] != report.get("encounters_sha256") \
+            or recomputed["report_sha256"] != expected_report:
+        raise ValueError(
+            "recomputation from the supplied encounters does not "
+            "reproduce the original report's bound digests")
     if _canonical(recomputed) != _canonical(report):
         raise ValueError(
             "recomputed denominators/contrasts do not match the report")

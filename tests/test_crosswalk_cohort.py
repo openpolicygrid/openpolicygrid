@@ -84,10 +84,17 @@ def analyze(manifest, rows):
         expected_manifest_sha256=manifest["manifest_sha256"])
 
 
-def verify(manifest, rows, report):
+def verify(manifest, rows, report, expected_report_sha256=None):
+    # Verification is anchored to the original report: by default the
+    # digest bound in the report under check (a tampered body then fails
+    # its own bound digest); the round-5 regression passes the ORIGINAL
+    # report's digest explicitly while checking a recomputed report.
+    if expected_report_sha256 is None:
+        expected_report_sha256 = report["report_sha256"]
     return cohort.verify_report(
         manifest, rows, report,
-        expected_manifest_sha256=manifest["manifest_sha256"])
+        expected_manifest_sha256=manifest["manifest_sha256"],
+        expected_report_sha256=expected_report_sha256)
 
 
 def tuning(manifest, recording_ids):
@@ -329,21 +336,29 @@ class StrataAndScope(unittest.TestCase):
             scripted["joint_completion_rate_recording_weighted"], 1.0)
         self.assertIn("not_computed", report["ranking"])
 
-    def test_subgroups_derived_from_frozen_manifest(self):
-        # The subgroup list is frozen at freeze time and derived at analysis:
-        # there is no analysis-time subgroup selection to abuse post-hoc.
+    def test_subgroups_derived_from_manifest_declaration(self):
+        # The subgroup list is declared in the manifest and derived at
+        # analysis: analysis offers no subgroup selection of its own.
+        # The emitted label is timing-neutral -- it states declaration in
+        # the manifest only, and timing_verified_by_tool is false, so
+        # nothing presents declaration timing as tool-verified.
         rows = [encounter("r1", "e0", outcome(False), outcome(True))]
         declared = manifest_for([recording("r1")], [pair("r1")],
                                 subgroups=["partition"])
         report = analyze(declared, rows)
         self.assertEqual([s["field"] for s in report["subgroups"]],
                          ["partition"])
-        self.assertEqual(report["subgroups"][0]["registration"],
-                         "declared_in_frozen_manifest")
-        self.assertIn("operator's independent digest recording",
-                      report["subgroups"][0]["registration_note"])
-        self.assertIn("not by this code",
-                      report["subgroups"][0]["registration_note"])
+        subgroup = report["subgroups"][0]
+        self.assertEqual(subgroup["declaration"], "declared_in_manifest")
+        self.assertIs(subgroup["timing_verified_by_tool"], False)
+        self.assertNotIn("registration", subgroup)
+        self.assertIn("operator obligation",
+                      subgroup["declaration_timing"])
+        self.assertIn("does not verify", subgroup["declaration_timing"])
+        self.assertIn("operator-asserted only",
+                      subgroup["declaration_timing"])
+        self.assertNotIn("declared_in_frozen_manifest",
+                         json.dumps(report))
         self.assertEqual(
             report["subgroups"][0]["groups"][0]["value"], "held_out")
         undeclared = manifest_for([recording("r1")], [pair("r1")])
@@ -945,19 +960,26 @@ class Round3Regressions(unittest.TestCase):
         manifest = manifest_for([recording("r1")], [pair("r1")],
                                 subgroups=["partition"])
         self.assertTrue(manifest["frozen_manifest_declared"])
+        self.assertIs(manifest["timing_verified_by_tool"], False)
         self.assertNotIn("frozen_before_results", manifest)
         self.assertIn("operator obligation", manifest["freeze_timing"])
+        self.assertIn("operator-asserted only", manifest["freeze_timing"])
+        self.assertIn("does not verify timing", manifest["freeze_timing"])
         self.assertIn("cannot establish pre-results timing",
                       manifest["freeze_timing"])
         self.assertEqual(manifest["declared_subgroups"], ["partition"])
         self.assertNotIn("predeclared_subgroups", manifest)
         report = analyze(manifest, outcomes_already_exist)
         subgroup = report["subgroups"][0]
-        self.assertEqual(subgroup["registration"],
-                         "declared_in_frozen_manifest")
-        self.assertIn("operator's independent digest recording",
-                      subgroup["registration_note"])
-        self.assertIn("not by this code", subgroup["registration_note"])
+        self.assertEqual(subgroup["declaration"], "declared_in_manifest")
+        self.assertIs(subgroup["timing_verified_by_tool"], False)
+        self.assertIn("operator obligation",
+                      subgroup["declaration_timing"])
+        self.assertIn("does not verify", subgroup["declaration_timing"])
+        self.assertIn("operator-asserted only",
+                      subgroup["declaration_timing"])
+        self.assertNotIn("declared_in_frozen_manifest",
+                         json.dumps(report))
         self.assertNotIn("pre_registered", json.dumps(report))
 
     def test_control_loss_counts_scoped_to_baseline_arm(self):
@@ -1115,8 +1137,10 @@ class Round4Regressions(unittest.TestCase):
         self.assertEqual(analyze(manifest, [])["pairs_attempted"], 1)
 
     def test_no_timing_overclaim_wording_in_source(self):
-        # Emitted fields already pass; the source and doc must not carry
-        # timing/provenance claims the code cannot support.
+        # The source, the doc, AND the emitted fields must not carry
+        # timing/provenance claims the code cannot support (Sol r5: a
+        # source+doc-only sweep missed the emitted subgroup label and
+        # the doc heading claim, so this regression checks all three).
         source = Path(cohort.__file__).read_text()
         doc = (_REPO / "research" / "crosswalk"
                / "cohort-analysis.md").read_text()
@@ -1126,8 +1150,138 @@ class Round4Regressions(unittest.TestCase):
             self.assertNotIn("predeclared", text)
             self.assertNotIn("pre_registered", text)
             self.assertNotIn("frozen_before_results", text)
+            self.assertNotIn("declared_in_frozen_manifest", text)
+            self.assertNotIn("No post-hoc subgroups presented as declared",
+                             text)
+            self.assertNotIn("post-hoc subgroups are excluded", text)
+            self.assertNotIn("registration", text)
         self.assertIn("Declared subgroup summaries", source)
         self.assertIn("operator obligation", source)
+        self.assertIn("declared_in_manifest", source)
+        self.assertIn("declared_in_manifest", doc)
+        self.assertIn("timing_verified_by_tool", doc)
+        self.assertIn("operator-asserted only", doc)
+        self.assertIn("does not verify", doc)
+        self.assertIn("manifest digest alone does not bind encounters",
+                      doc)
+        # Emitted fields: the subgroup label is the timing-neutral one
+        # and no emitted field presents declaration timing as verified.
+        report = analyze(self.manifest, [encounter(
+            "r1", "e0", outcome(True), outcome(True))])
+        subgroup = report["subgroups"][0]
+        self.assertEqual(subgroup["declaration"], "declared_in_manifest")
+        self.assertIs(subgroup["timing_verified_by_tool"], False)
+        self.assertIs(self.manifest["timing_verified_by_tool"], False)
+        emitted = json.dumps(report)
+        self.assertNotIn("declared_in_frozen_manifest", emitted)
+        self.assertNotIn("pre_registered", emitted)
+        self.assertNotIn('"timing_verified_by_tool": true', emitted)
+        self.assertIn("operator-asserted only", emitted)
+
+
+class Round5Regressions(unittest.TestCase):
+    """Sol round 5 item 3: timing-neutral declaration label and
+    encounter-change detection tied to the original report."""
+
+    def setUp(self):
+        self.rows = [encounter("r1", "e0", outcome(True), outcome(True))]
+
+    def test_posthoc_freeze_subgroup_label_is_timing_neutral(self):
+        # Sol's probe: view an initial report first, then freeze a new
+        # manifest declaring a subgroup. The new report must carry the
+        # timing-neutral label with timing explicitly unverified -- it
+        # must not present the post-hoc subgroup as timing-established.
+        initial_manifest = manifest_for([recording("r1")], [pair("r1")])
+        initial_report = analyze(initial_manifest, self.rows)
+        self.assertEqual(initial_report["subgroups"], [])
+        # The initial report has now been "viewed"; only then freeze.
+        later_manifest = manifest_for(
+            [recording("r1")], [pair("r1")], subgroups=["partition"])
+        self.assertIs(later_manifest["timing_verified_by_tool"], False)
+        report = analyze(later_manifest, self.rows)
+        subgroup = report["subgroups"][0]
+        self.assertEqual(subgroup["declaration"], "declared_in_manifest")
+        self.assertIs(subgroup["timing_verified_by_tool"], False)
+        self.assertIn("operator-asserted only",
+                      subgroup["declaration_timing"])
+        self.assertIn("does not verify", subgroup["declaration_timing"])
+        emitted = json.dumps(report)
+        self.assertNotIn("declared_in_frozen_manifest", emitted)
+        self.assertNotIn('"timing_verified_by_tool": true', emitted)
+
+    def test_encounter_change_detected_against_original_report(self):
+        # Sol's probe: change one encounter, recompute its report, and
+        # verification passed with the original manifest digest. The
+        # manifest digest binds the design only; detection is tied to
+        # the original report's bound digests.
+        manifest = manifest_for([recording("r1")], [pair("r1")])
+        original = analyze(manifest, self.rows)
+        # The original report binds encounter content digests and its
+        # own body digest.
+        self.assertEqual(original["report_sha256"],
+                         cohort._report_digest(original))
+        self.assertEqual(len(original["encounter_digests"]), 1)
+        self.assertEqual(original["encounter_digests"][0]["encounter_id"],
+                         "e0")
+        self.assertEqual(
+            original["encounter_digests"][0]["encounter_sha256"],
+            cohort._digest(self.rows[0]))
+        # Unchanged encounters verify against the original report.
+        self.assertTrue(verify(manifest, self.rows, original))
+        # Change one encounter and recompute: the recomputed report is
+        # internally consistent but carries different bound digests.
+        changed = [encounter("r1", "e0", outcome(True), outcome(False))]
+        recomputed = analyze(manifest, changed)
+        self.assertNotEqual(recomputed["encounters_sha256"],
+                            original["encounters_sha256"])
+        self.assertNotEqual(recomputed["encounter_digests"],
+                            original["encounter_digests"])
+        self.assertNotEqual(recomputed["report_sha256"],
+                            original["report_sha256"])
+        # Verify against the original report must refuse, both when the
+        # original report is checked over changed encounters and when
+        # the recomputed report is checked against the original
+        # report's recorded digest.
+        with self.assertRaisesRegex(ValueError, "original report"):
+            verify(manifest, changed, original)
+        with self.assertRaisesRegex(ValueError, "original report"):
+            verify(manifest, changed, recomputed,
+                   expected_report_sha256=original["report_sha256"])
+        # Even a frame-count-only change (estimates unchanged) is
+        # detected, because the bound digests cover encounter content.
+        reframed = copy.deepcopy(self.rows)
+        reframed[0]["frame_count"] = 999
+        with self.assertRaisesRegex(ValueError, "original report"):
+            verify(manifest, reframed, original)
+
+    def test_tampered_report_body_fails_bound_digest(self):
+        manifest = manifest_for([recording("r1")], [pair("r1")])
+        original = analyze(manifest, self.rows)
+        # Alter the body without updating report_sha256.
+        tampered = copy.deepcopy(original)
+        tampered["pairs_evaluable"] = 99
+        with self.assertRaisesRegex(ValueError, "bound report_sha256"):
+            verify(manifest, self.rows, tampered)
+        # Recompute report_sha256 over the tampered body: still refuses
+        # against the original report's recorded digest, and against
+        # recomputation.
+        tampered["report_sha256"] = cohort._report_digest(tampered)
+        with self.assertRaisesRegex(ValueError, "original report"):
+            verify(manifest, self.rows, tampered,
+                   expected_report_sha256=original["report_sha256"])
+        with self.assertRaises(ValueError):
+            verify(manifest, self.rows, tampered)
+
+    def test_verify_requires_original_report_anchor(self):
+        # Without the original report anchor, verification of a
+        # recomputed report against itself is a tautology the manifest
+        # digest cannot rescue; the anchor is a required argument.
+        manifest = manifest_for([recording("r1")], [pair("r1")])
+        report = analyze(manifest, self.rows)
+        with self.assertRaises(TypeError):
+            cohort.verify_report(
+                manifest, self.rows, report,
+                expected_manifest_sha256=manifest["manifest_sha256"])
 
 
 class BootstrapRegressions(unittest.TestCase):

@@ -29,11 +29,15 @@ is made. No human sessions and no CARLA execution are involved.
 
 By operator procedure, before any outcome is viewed, two things are frozen
 and hashed (`freeze_manifest`, schema `opg.crosswalk_cohort_manifest.v1`).
-The code itself cannot establish that ordering — calling `freeze_manifest`
-after outcomes exist still succeeds — so the manifest claims only
-`frozen_manifest_declared: true` with a `freeze_timing` note stating that
-pre-results timing is established by the operator's independent digest
-recording, not by this code:
+Here "frozen" means digest-bound: the manifest contents are fixed once
+hashed. The code itself cannot establish the ordering relative to
+results — calling `freeze_manifest` after outcomes exist, or after an
+initial report was viewed, still succeeds — so the manifest claims only
+`frozen_manifest_declared: true` with `timing_verified_by_tool: false`
+and a `freeze_timing` note stating that declaration timing is
+operator-asserted only: pre-results timing is established, if at all, by
+the operator's independent digest recording, not by this code, and the
+tool does not verify when the freeze occurred:
 
 - **Recording-level partitions.** Each independent recording is assigned to
   exactly one of `train`, `tune`, or `held_out` in the declared frozen
@@ -217,39 +221,73 @@ regime.
   encounters stays counted. Controls are context, not a ranking.
 - **No unpaired leaderboard.** No ranking across controllers, counterparts,
   or studies is computed; the report states this explicitly.
-- **No post-hoc subgroups presented as declared.** Subgroup summaries are
-  derived from the fields declared in the frozen manifest
-  (`changed_role`, `counterpart_id`, `backend_class`, `partition`) and are
-  labelled `declared_in_frozen_manifest`, with a `registration_note`
-  stating that pre-results timing is established by the operator's
-  independent digest recording, not by this code; analysis offers no
-  subgroup selection of its own. Each subgroup group is confined to one
-  full frozen stratum (partition included), so the same field value in two
-  strata yields two groups and a `partition` subgroup can never average a
-  car/kinematic contrast with a walker/native one into a pooled number
-  while `pooled_estimate` stays `null`. A pattern noticed outside the
-  frozen design is exploratory and needs a newly frozen manifest whose
-  digest the operator records independently before viewing its results.
+- **Subgroups are labelled by declaration, not by timing.** Subgroup
+  summaries are derived from the fields declared in the manifest
+  (`changed_role`, `counterpart_id`, `backend_class`, `partition`) and
+  are labelled with the timing-neutral `declared_in_manifest`, with
+  `timing_verified_by_tool: false` and a `declaration_timing` note
+  stating that whether the declaration preceded viewing results is an
+  operator obligation the tool does not verify — declaration timing is
+  operator-asserted only. The label asserts only that the field is
+  declared in the manifest; it asserts nothing about when. A subgroup
+  declared in a manifest frozen after an initial report was viewed
+  therefore carries the same label, and nothing here claims post-hoc
+  subgroups are excluded by construction: the tool cannot establish
+  declaration timing, so whether a subgroup was genuinely declared
+  before results rests on the operator's independent digest recording,
+  not on the label. Analysis offers no subgroup selection of its own
+  (it derives subgroups only from the manifest's declared list), but
+  that constrains analysis-time choice, not freeze-time timing. Each
+  subgroup group is confined to one full manifest stratum (partition
+  included), so the same field value in two strata yields two groups
+  and a `partition` subgroup can never average a car/kinematic contrast
+  with a walker/native one into a pooled number while
+  `pooled_estimate` stays `null`. A pattern noticed outside the
+  manifest design is exploratory and needs a newly frozen manifest
+  whose digest the operator records independently before viewing its
+  results (an operator obligation the code does not verify).
 
 ## Second-operator recomputation
 
-Every report embeds `manifest_sha256` and `encounters_sha256` over the
-canonical plain-JSON snapshot of its inputs (the same snapshot that was
-analyzed). `verify_report(manifest, encounters, report,
-expected_manifest_sha256=...)` re-derives every denominator and contrast
-from those hashed inputs under the supplied expected manifest digest
-— bootstrap settings and subgroups come from the frozen manifest, never
-from the report under check — and requires a canonical-JSON,
-type-sensitive match with the displayed report (a report `true` replaced
-by `1` fails), so a second operator can recompute every number from the
-hashed inputs and the supplied expected digest alone. A tampered report, a
-changed or re-hashed partition or pairing, altered encounter rows, or a
-substituted seed all fail verification against the original digest. The
-report's `manifest_digest_anchor` states the provenance honestly: the
-supplied expected digest matched the manifest digest, and independent
-pre-results recording of that digest is an operator obligation the code
-cannot establish — digest equality is checked, recording provenance is
-procedural.
+Every report embeds `manifest_sha256`, `encounters_sha256`, and
+per-encounter `encounter_digests` over the canonical plain-JSON snapshot
+of its inputs (the same snapshot that was analyzed), plus
+`report_sha256`, a digest over the report body itself.
+`verify_report(manifest, encounters, report,
+expected_manifest_sha256=..., expected_report_sha256=...)` verifies
+against the **original report**: `expected_report_sha256` is the
+original report's `report_sha256` as recorded when that report was
+issued, and it is required. The verifier re-derives every denominator
+and contrast from those hashed inputs under the supplied expected
+manifest digest — bootstrap settings and subgroups come from the
+manifest, never from the report under check — and requires the
+recomputation to reproduce the original report's bound digests
+(`encounters_sha256`, `encounter_digests`, `report_sha256`) and a
+canonical-JSON, type-sensitive match with the displayed report (a
+report `true` replaced by `1` fails), so a second operator can
+recompute every number from the hashed inputs and the supplied
+expected digests alone.
+
+Encounter-change detection is tied to the original report, not to the
+manifest digest: the manifest digest binds the design only, and the
+manifest digest alone does not bind encounters. A report recomputed
+over changed encounters is a different report — different
+`encounters_sha256`, different `encounter_digests`, different
+`report_sha256` — and fails verification against the original report
+or its recorded `report_sha256`, even though it is internally
+consistent under the original manifest digest. Likewise, verifying
+the original report against changed encounter rows refuses at the
+bound-digest checks, while unchanged encounters reproduce the original
+report exactly. A tampered report body (including one whose
+`report_sha256` was recomputed over the tampered body), a changed or
+re-hashed partition or pairing, altered encounter rows, or a
+substituted seed all fail verification against the original report's
+bound digests and the originally recorded manifest digest. The
+report's `manifest_digest_anchor` and `encounter_binding` state the
+provenance honestly: the supplied expected digests matched, and
+independent pre-results recording of those digests is an operator
+obligation the code cannot establish — digest equality is checked,
+recording provenance is procedural.
 
 ## Verification
 
@@ -281,9 +319,17 @@ class contact differences stay numeric; a dict subclass whose indexed
 reads diverge from its JSON serialization producing the identical report
 and hash as its plain decoding (cross-verification agreeing both ways),
 with non-JSON and non-finite inputs rejected at entry; provenance fields
-claiming only `frozen_manifest_declared` / `declared_in_frozen_manifest`
-with operator-obligation timing language, even when freeze runs after
-outcomes exist; control loss counts scoped as `baseline_*` beside paired
+claiming only `frozen_manifest_declared` (digest-bound contents) /
+timing-neutral `declared_in_manifest` with
+`timing_verified_by_tool: false` and operator-asserted timing language,
+even when freeze runs after outcomes exist or after an initial report
+was viewed (the post-hoc freeze carries the same timing-neutral label,
+and no emitted field or document text presents declaration timing as
+tool-verified); encounter-change detection tied to the original report
+(changing one encounter and recomputing refuses verification against
+the original report and against its recorded `report_sha256`, while
+unchanged encounters verify, and verification without the original
+report anchor is refused); control loss counts scoped as `baseline_*` beside paired
 denominator counts (measurable baseline, interrupted unknown-contact
 candidate: baseline 0, paired 1); unfrozen pairing and
 duplicate encounter refusal; reversed changed role and mixed partitions
