@@ -53,39 +53,94 @@ def _sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _t01_inventory():
-    """Recompute the T01 selector inventory over the working tree.
+def _is_t01_selected(relative):
+    """T01 selector predicate (docs/release/source-receipt.md).
 
-    Selector (docs/release/source-receipt.md): direct opg/*.py,
-    opg/index.html, all files under tests/, tools/, examples/, and
-    root-level *.md plus LICENSE. This T06 test file is excluded: it is
-    release evidence added after the pin, not pinned source. Caches and
-    bytecode are excluded as generated output.
+    Direct opg/*.py, opg/index.html, all files under tests/, tools/,
+    examples/, and root-level *.md plus LICENSE. Caches and bytecode
+    are generated output, never selected.
     """
-    selected = set()
-    for path in ROOT.glob("opg/*.py"):
-        selected.add(path.relative_to(ROOT).as_posix())
-    selected.add("opg/index.html")
-    for dirname in ("tests", "tools", "examples"):
-        for path in (ROOT / dirname).rglob("*"):
-            if not path.is_file():
-                continue
-            if "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo"):
-                continue
-            selected.add(path.relative_to(ROOT).as_posix())
-    for path in ROOT.glob("*.md"):
-        selected.add(path.relative_to(ROOT).as_posix())
-    selected.add("LICENSE")
-    selected.discard(SELF_PATH)
-    ordered = sorted(selected)
+    parts = Path(relative).parts
+    if "__pycache__" in parts or Path(relative).suffix in (".pyc", ".pyo"):
+        return False
+    if relative in ("opg/index.html", "LICENSE"):
+        return True
+    if len(parts) == 2 and parts[0] == "opg" and relative.endswith(".py"):
+        return True
+    if parts and parts[0] in ("tests", "tools", "examples"):
+        return True
+    return len(parts) == 1 and relative.endswith(".md")
+
+
+def _pinned_t01_paths():
+    """T01-selected tracked paths at the pinned source commit.
+
+    The path set comes from `git ls-tree` at PINNED_SOURCE, never from
+    the current filesystem, so files added after the pin (this T06
+    test, T05's room-contract test, any later evidence) cannot enter
+    the inventory. Requires the pinned commit to be present in this
+    checkout's Git history.
+    """
+    result = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-tree", "-r", "-z", "--name-only",
+         PINNED_SOURCE],
+        capture_output=True, timeout=30,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"pinned commit {PINNED_SOURCE} is not available in this "
+            f"checkout's Git history: {result.stderr.decode('utf-8', 'replace')}"
+        )
+    tracked = [
+        entry.decode("utf-8")
+        for entry in result.stdout.split(b"\0") if entry
+    ]
+    return sorted(path for path in tracked if _is_t01_selected(path))
+
+
+def _t01_inventory(candidate_paths=None, byte_overrides=None):
+    """Hash current checkout bytes for the pinned T01 path set.
+
+    candidate_paths defaults to the pinned set; any candidate outside
+    the pinned set (a post-pin addition) is ignored. byte_overrides
+    maps a pinned path to replacement bytes, or to None to simulate a
+    missing file; tests use it to prove tampering is detected without
+    modifying the real tree. A missing or nonregular pinned path is a
+    failure.
+    """
+    pinned = _pinned_t01_paths()
+    pinned_set = set(pinned)
+    if candidate_paths is None:
+        ordered = pinned
+    else:
+        ordered = sorted(p for p in candidate_paths if p in pinned_set)
+    overrides = byte_overrides or {}
     lines = []
     for relative in ordered:
-        path = ROOT / relative
-        if path.is_symlink() or not path.is_file():
-            raise AssertionError(f"T01 inventory entry is not a regular file: {relative}")
-        lines.append(f"{_sha256(path.read_bytes())}  {relative}\n")
+        if relative in overrides:
+            data = overrides[relative]
+            if data is None:
+                raise AssertionError(f"T01 inventory entry is missing: {relative}")
+        else:
+            path = ROOT / relative
+            if path.is_symlink() or not path.is_file():
+                raise AssertionError(
+                    f"T01 inventory entry is missing or not a regular file: {relative}"
+                )
+            data = path.read_bytes()
+        lines.append(f"{_sha256(data)}  {relative}\n")
     inventory = "".join(lines)
     return ordered, inventory, _sha256(inventory.encode("utf-8"))
+
+
+def _assert_packaged_within_pinned(packaged):
+    """Fail if any packaged source lies outside the pinned T01 set."""
+    pinned_set = set(_pinned_t01_paths())
+    outside = sorted(name for name in packaged if name not in pinned_set)
+    if outside:
+        raise AssertionError(
+            f"packaged source outside the pinned T01 set: {outside}"
+        )
 
 
 def _member_inventory(archive_path):
@@ -235,15 +290,45 @@ class TestReleaseInventory(unittest.TestCase):
         self.assertIn(PINNED_SOURCE, receipt)
         self.assertIn(T01_INVENTORY_SHA256, receipt)
         self.assertIn(f"Inventory files | {T01_INVENTORY_FILES}", receipt)
+        pinned = _pinned_t01_paths()
+        self.assertEqual(len(pinned), T01_INVENTORY_FILES)
+        self.assertNotIn(SELF_PATH, pinned)
         ordered, _inventory, digest = _t01_inventory()
+        self.assertEqual(ordered, pinned)
         self.assertEqual(len(ordered), T01_INVENTORY_FILES)
         self.assertEqual(digest, T01_INVENTORY_SHA256)
-        inventoried = set(ordered)
+        _assert_packaged_within_pinned(SOURCE_FILES)
         for name in SOURCE_FILES:
-            self.assertIn(name, inventoried)
             path = ROOT / name
             self.assertTrue(path.is_file() and not path.is_symlink(), name)
             self.assertEqual(path.resolve(), path, name)
+
+    def test_post_pin_addition_leaves_tie_back_unchanged(self):
+        pinned = _pinned_t01_paths()
+        # Post-pin evidence files (this test, T05's room-contract test,
+        # a hypothetical later addition) are not tracked at the pin, so
+        # adding them to the candidate set cannot move the digest.
+        candidates = pinned + [
+            SELF_PATH,
+            "tests/test_room_contract_snapshot.py",
+            "tests/test_post_pin_addition_simulation.py",
+        ]
+        ordered, _inventory, digest = _t01_inventory(candidate_paths=candidates)
+        self.assertEqual(ordered, pinned)
+        self.assertEqual(len(ordered), T01_INVENTORY_FILES)
+        self.assertEqual(digest, T01_INVENTORY_SHA256)
+
+    def test_pinned_byte_change_or_missing_file_fails_tie_back(self):
+        _ordered, _inventory, digest = _t01_inventory(
+            byte_overrides={"opg/engine.py": b"tampered pinned bytes\n"},
+        )
+        self.assertNotEqual(digest, T01_INVENTORY_SHA256)
+        with self.assertRaises(AssertionError):
+            _t01_inventory(byte_overrides={"opg/engine.py": None})
+        with self.assertRaises(AssertionError):
+            _assert_packaged_within_pinned(
+                [*SOURCE_FILES, "opg/not_in_pinned_source.py"],
+            )
 
     def test_help_and_version_in_clean_unrelated_cwd_without_pythonpath(self):
         version = self.invoke_clean("--version")

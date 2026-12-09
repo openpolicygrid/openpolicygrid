@@ -37,10 +37,18 @@ The built artifact is identified by the following tuple. The archive
 embeds its version (bootstrap `--version` output and dist-info
 METADATA), but it does **not** embed the source digest; the binding
 between archive bytes and source is external, through this document
-and `tests/test_release_inventory.py`, which recomputes the T01 source
-inventory and compares every packaged member against the source tree.
-If any packaged source changes, rebuild and record a new tuple; the
-digests below then no longer apply.
+and `tests/test_release_inventory.py` in the checkout that carries
+this receipt (the T06 worktree, and later the integration checkout
+that contains that test). The test enumerates the T01 selector's
+tracked paths at the pinned commit with `git ls-tree`, hashes those
+paths' current checkout bytes, and compares every packaged member
+against the source tree; files added after the pin cannot enter the
+inventory, while a changed, missing, or nonregular pinned file, or a
+packaged source outside the pinned set, fails the tie-back. This
+requires the pinned commit `729c849361b89388fab8581ec97c3824b7505e4f`
+to be present in the checkout's Git history (a full clone, not a
+history-pruned export). If any packaged source changes, rebuild and
+record a new tuple; the digests below then no longer apply.
 
 | Field | Value |
 |---|---|
@@ -65,9 +73,13 @@ uncompressed, and stamped with fixed ZIP metadata (1980-01-01,
 `0o100644`), so rebuilding unchanged sources produces the same bytes.
 Every `SOURCE_FILES` member is byte-identical to its source file, and
 every packaged source file is part of the T01 inventoried pinned
-source (verified by `test_t01_source_inventory_tie_back`; that test
-excludes its own file, which is release evidence added after the pin,
-and excludes caches/bytecode as generated output).
+source (verified by `test_t01_source_inventory_tie_back`, which
+enumerates tracked paths at the pin rather than scanning the current
+tree, so post-pin evidence files such as this test and T05's
+room-contract test are outside the inventory by construction;
+`test_post_pin_addition_leaves_tie_back_unchanged` and
+`test_pinned_byte_change_or_missing_file_fails_tie_back` pin both
+directions of that behavior).
 
 ```text
 __main__.py
@@ -149,6 +161,11 @@ or any generated output.
 ```sh
 git rev-parse HEAD
 # expect b74eda912948e7712cccd5c80aad985bbfdd0b02 for this receipt
+# (the T06 fix commits on top of it change only this document and
+# tests/test_release_inventory.py, never packaged sources)
+git cat-file -e 729c849361b89388fab8581ec97c3824b7505e4f^{commit}
+# the pinned commit must be present: the tie-back test enumerates
+# tracked paths at the pin with git ls-tree
 grep -Fx 'version = "0.75.0"' pyproject.toml
 
 WORK=$(mktemp -d)
@@ -259,7 +276,7 @@ directories; no `.pyz` is committed or published by T06.
 | Clean-cwd help | `python3 -I <archive> --help` | usage + command list, exit 0 |
 | Clean-cwd doctor | `python3 -I <archive> preview-doctor ./preview-session` | `ready_for_local_preview`, all 6 checks `pass`, exit 0; session path not created; clean cwd still empty afterwards |
 | Portable suites (card verification) | `python3 -m unittest discover -s tests -p 'test_portable*.py' -v` | Ran 11 tests — OK, exit 0, 0 skipped (7 portable-build + 1 capture-policy + 1 manual-policy + 2 portable-runtime) |
-| Release inventory (new, T06) | `python3 -m unittest discover -s tests -p test_release_inventory.py -v` | Ran 9 tests — OK, exit 0, 0 skipped |
+| Release inventory (new, T06) | `python3 -m unittest discover -s tests -p test_release_inventory.py -v` | Ran 11 tests — OK, exit 0, 0 skipped (9 original + 2 tie-back fix tests) |
 | Portable-build regression rerun | `python3 -m unittest discover -s tests -p test_portable_build.py -v` | Ran 7 tests — OK, exit 0, 0 skipped |
 
 Skips: none in any recorded run. The POSIX-only doctor test in
@@ -268,16 +285,25 @@ non-POSIX platform it would skip with reason "preview-doctor checks
 POSIX process/pipe support", and such a run must not be read as
 doctor evidence.
 
-The 9 new release-inventory tests:
+The 11 release-inventory tests:
 `test_archive_member_inventory_matches_allowlist_exactly`,
 `test_archive_members_match_source_bytes_and_embedded_html`,
 `test_documented_cli_build_twice_matches_function_build`,
 `test_help_and_version_in_clean_unrelated_cwd_without_pythonpath`,
 `test_no_sensitive_generated_or_source_only_files_packaged`,
+`test_pinned_byte_change_or_missing_file_fails_tie_back`,
+`test_post_pin_addition_leaves_tie_back_unchanged`,
 `test_preview_doctor_in_clean_cwd_reports_ready_without_invites`,
 `test_t01_source_inventory_tie_back`,
 `test_two_builds_byte_identical_and_builder_refuses_overwrite`,
 `test_version_and_python_requirement_agree_everywhere`.
+
+Tie-back fix verification (recorded run): with T05's
+`tests/test_room_contract_snapshot.py` physically copied into this
+checkout (the combined tree that previously yielded 348 files), the
+three tie-back tests still pass — the inventory stays at the pinned
+347 files with digest `97d9b01b…`. The copied file was removed after
+the check; it is not part of T06.
 
 ## Known gaps / not tested
 
@@ -317,7 +343,7 @@ source 729c849361b89388fab8581ec97c3824b7505e4f + T01 receipt), files
 changed: docs/release/reproduce-preview.md,
 tests/test_release_inventory.py, test invocations:
 test_portable*.py (11 passed, 0 skipped), test_release_inventory.py
-(9 passed, 0 skipped), test_portable_build.py (7 passed, 0 skipped),
+(11 passed, 0 skipped), test_portable_build.py (7 passed, 0 skipped),
 artifact scope: portable zipapp rebuilt in private temp dirs only,
 SHA-256 d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b,
 54 members, no .pyz committed, known gaps: as above}
