@@ -1276,6 +1276,17 @@ class NativeSupervisor:
                             interrupt = exc
                         continue
                 if interrupt is not None:
+                    if not box.get("durable") \
+                            and not isinstance(interrupt, OSError):
+                        # An interrupt (not a reported storage
+                        # failure) whose confirming fsyncs also
+                        # failed leaves completion ambiguous:
+                        # the fsync may have completed before
+                        # the interrupt landed. Record the
+                        # ambiguity so outcome decisions fail
+                        # closed instead of treating the sync
+                        # as proven non-completion.
+                        box["unknown"] = True
                     raise interrupt
             finally:
                 os.close(dir_fd)
@@ -1542,6 +1553,7 @@ class NativeSupervisor:
         self._detail = detail
         restored = False
         durable_denial = False
+        denial_unknown = False
         # Whether a denial avenue visibly landed (its rename or
         # unlink took effect), durable or not. A confirming
         # fsync may only promote landed denial to durable
@@ -1598,6 +1610,8 @@ class NativeSupervisor:
                         landed_visible = True
                         if box["durable"]:
                             durable_denial = True
+                    if box.get("unknown"):
+                        denial_unknown = True
                 finally:
                     type(self)._durability_box_local.box = None
             candidates = [self._commit_record_path, self._state_path]
@@ -1721,6 +1735,8 @@ class NativeSupervisor:
                     # a reported fsync failure.
                     if box["durable"]:
                         durable_denial = True
+                    if box.get("unknown"):
+                        denial_unknown = True
                 finally:
                     type(self)._durability_box_local.box = None
             return restored, durable_denial
@@ -1737,6 +1753,7 @@ class NativeSupervisor:
             if restore_box is not None:
                 restore_box["restored"] = restored
                 restore_box["durable_denial"] = durable_denial
+                restore_box["denial_unknown"] = denial_unknown
                 restore_box["completed"] = True
 
     def _confirm_seal(self, generation, attempt, seal_box=None):
@@ -1845,9 +1862,81 @@ class NativeSupervisor:
                 seal_box["durable"] = False
             return confirmed, False, exc
 
+    def _fail_closed_after_unproven_commit(self, generation, attempt,
+                                           target_state, target_detail,
+                                           outcome_box=None):
+        """Fail a reset closed when commit durability is unproven.
+
+        The sealed trio is visible but its confirming
+        directory fsync never completed, so the committed
+        state is not proven replay-durable: an earlier
+        rollback fsync may in fact have completed (an
+        interrupt after fsync completion whose confirming
+        retries then fail storage-side leaves completion
+        unrecorded), making denial the durable state.
+        Reporting success would diverge from reboot replay.
+
+        Denial is therefore re-asserted visibly — quarantine
+        marker, then a commit-record unlink while evidence
+        remains — and a directory fsync is attempted so the
+        denial becomes durable whenever storage allows.
+        Returns False (the caller raises) once live denial
+        is visible. If denial cannot land visibly at all
+        (storage rejecting every mutation), the visible
+        sealed trio still grants live and the earlier
+        durable seal grants on replay, so the commit stands
+        instead of raising over a grantable record.
+        """
+        denial_box = {"landed": False, "durable": False}
+        type(self)._durability_box_local.box = denial_box
+        try:
+            try:
+                self._write_quarantine_marker(
+                    "operator reset could not durably clear "
+                    "quarantine evidence; world remains "
+                    "quarantined",
+                    generation=generation, attempt=attempt)
+            except BaseException:
+                pass
+            try:
+                if self._evidence_record_count() > 1:
+                    self._unlink_record(self._commit_record_path)
+            except BaseException:
+                pass
+            try:
+                self._fsync_dir(self._state_path.parent)
+            except BaseException:
+                pass
+        finally:
+            type(self)._durability_box_local.box = None
+        try:
+            visible_state, _ = self._load_state()
+        except BaseException:
+            visible_state = None
+        if visible_state == "quarantined" \
+                and not self._records_unreadable:
+            if denial_box["durable"] and outcome_box is not None:
+                outcome_box["denial_durable"] = True
+            self._state = "quarantined"
+            self._detail = ("operator reset could not durably clear "
+                            "quarantine evidence; world remains "
+                            "quarantined")
+            return False
+        # Denial could not land visibly: the sealed trio
+        # grants live and its durable seal grants on replay,
+        # so the commit stands.
+        self._generation = generation
+        self._attempt = attempt
+        self._max_generation = max(self._max_generation, generation)
+        self._state = target_state
+        self._detail = target_detail
+        if outcome_box is not None:
+            outcome_box["committed"] = True
+        return True
+
     def _reassert_sealed_commit(self, generation, attempt,
                                 target_state, target_detail,
-                                outcome_box=None):
+                                outcome_box=None, denial_unknown=False):
         """Best-effort: make the committed sealed trio visible again.
 
         Used when a post-seal rollback could not be made
@@ -1923,14 +2012,36 @@ class NativeSupervisor:
                     and not self._records_unreadable:
                 # The sealed trio is verified visible; only now
                 # may a directory fsync run, so its success
-                # persists the grant and its failure leaves the
-                # earlier durable seal in place.
-                for _ in range(2):
-                    try:
-                        self._fsync_dir(self._state_path.parent)
-                        break
-                    except BaseException:
-                        pass
+                # persists the grant. Success requires that
+                # fsync to actually complete (recorded in the
+                # box at the fsync itself): a visible trio whose
+                # confirming fsync fails is not replay-durable
+                # — an earlier rollback fsync may have completed
+                # and made denial the durable state — so
+                # reporting success would diverge from reboot
+                # replay. On an unproven fsync the commit fails
+                # closed instead: denial is re-asserted visibly
+                # and the caller raises, so live claims deny
+                # and replay follows the denial whenever its
+                # fsync (or the earlier rollback fsync) in fact
+                # completed.
+                box = {"landed": False, "durable": False}
+                type(self)._durability_box_local.box = box
+                try:
+                    for _ in range(3):
+                        try:
+                            self._fsync_dir(self._state_path.parent)
+                            break
+                        except BaseException:
+                            if box["durable"]:
+                                break
+                finally:
+                    type(self)._durability_box_local.box = None
+                if not box["durable"] and (denial_unknown
+                                            or box.get("unknown")):
+                    return self._fail_closed_after_unproven_commit(
+                        generation, attempt, target_state,
+                        target_detail, outcome_box)
                 self._generation = generation
                 self._attempt = attempt
                 self._max_generation = max(
@@ -1992,7 +2103,7 @@ class NativeSupervisor:
 
     def _reassert_recorded(self, generation, attempt,
                            target_state, target_detail,
-                           outcome_box=None):
+                           outcome_box=None, denial_unknown=False):
         """Re-assert the sealed commit, deciding by recorded outcome.
 
         _reassert_sealed_commit records its outcome in
@@ -2012,7 +2123,7 @@ class NativeSupervisor:
             try:
                 return self._reassert_sealed_commit(
                     generation, attempt, target_state, target_detail,
-                    outcome_box)
+                    outcome_box, denial_unknown=denial_unknown)
             except BaseException as exc:
                 if outcome_box is not None:
                     if outcome_box.get("committed"):
@@ -2056,6 +2167,7 @@ class NativeSupervisor:
         # consulting it after an interrupt is exact.
         restore_box = {"restored": False,
                        "durable_denial": False,
+                       "denial_unknown": False,
                        "completed": False}
         try:
             _restored, durable_denial = \
@@ -2086,7 +2198,8 @@ class NativeSupervisor:
             # propagates consistently below.
             if self._reassert_recorded(
                     new_generation, attempt,
-                    target_state, target_detail, outcome_box):
+                    target_state, target_detail, outcome_box,
+                    denial_unknown=restore_box["denial_unknown"]):
                 outcome_box["decision"] = "commit"
                 return True
         if seal_state in ("pre_seal", "not_landed") \
@@ -2110,7 +2223,8 @@ class NativeSupervisor:
                     and not self._records_unreadable:
                 if self._reassert_recorded(
                         new_generation, attempt,
-                        target_state, target_detail, outcome_box):
+                        target_state, target_detail, outcome_box,
+                        denial_unknown=restore_box["denial_unknown"]):
                     outcome_box["decision"] = "commit"
                     return True
         self._state = "quarantined"
@@ -2760,6 +2874,33 @@ class NativeSupervisor:
         """
         if type(note) is not str or not note.strip():
             raise ValueError("operator reset requires a nonempty reinspection note")
+        outcome_box = {"committed": False}
+        token_box = {}
+        try:
+            return self._operator_reset_body(
+                note, outcome_box, token_box)
+        except BaseException:
+            # Cross-frame outermost guard: an interrupt
+            # delivered at the body's finally lines (its
+            # try line included, which its own handler
+            # does not cover) escapes every handler in
+            # that frame. This wrapper frame's handler
+            # still catches it: a verified commit
+            # recorded in shared state reports success
+            # instead of raising over grantable records;
+            # anything else re-raises unchanged.
+            if outcome_box["committed"] \
+                    or outcome_box.get("decision") == "commit":
+                _HostLock._token_box_local.box = None
+                held_token = _box_token(token_box)
+                if held_token is not None:
+                    self._release_lock_retry(held_token)
+                return {"state": self._state,
+                        "detail": self._detail,
+                        "lock_held": self._lock.held}
+            raise
+
+    def _operator_reset_body(self, note, outcome_box, token_box):
         with self._mutex:
             if self._lock.held:
                 raise SupervisorError("cannot reset while this supervisor holds a lease")
@@ -2768,107 +2909,104 @@ class NativeSupervisor:
             # reset persistence before it returns: an interrupt
             # at either return boundary must neither strand the
             # flock nor convert a committed reset into a raise.
-            token_box = {}
-            outcome_box = {"committed": False}
             _HostLock._token_box_local.box = token_box
             token = None
             result = None
             try:
-                token = self._lock.acquire()
-                state, detail = self._load_state()
-                self._state, self._detail = state, detail
-                if self._records_unreadable:
-                    # A transient read error hides some record's
-                    # generation from the scan. Reset must refuse
-                    # rather than reuse a generation a stale commit
-                    # record could then validate.
-                    raise SupervisorError(
-                        "operator reset refused: supervisor records "
-                        "are unreadable; failing closed without "
-                        "reusing a generation")
-                if state != "quarantined":
-                    raise SupervisorError(
-                        f"operator reset applies only to a quarantined world, not {state}")
-                inspection = self._inspect_world()
-                self._require_dedicated(inspection)
-                # Repair, not just clear: a corrupt init marker left in
-                # place would report quarantined forever. The reset
-                # rewrites the init marker, writes idle state, and
-                # clears the quarantine marker, so a completed reset
-                # actually re-enables claims.
-                self._transition(
-                    "idle", f"operator reset after reinspection: {note.strip()}",
-                    clear_quarantine=True, repair_init=True,
-                    outcome_box=outcome_box)
-                # The reset committed under the flock.
-                # Post-commit reporting is best-effort and runs
-                # inside this guard: an interrupt or read
-                # failure in the release or the status re-read
-                # after unlock must not convert a committed
-                # reset into a raise over a grantable record.
-                # The release retries past single interrupts
-                # (entry, unlock, close) so the flock is freed
-                # before the outcome is reported — a committed
-                # reset never returns with the flock still
-                # held — and the handler below reports the
-                # committed outcome from in-memory state.
-                _HostLock._token_box_local.box = None
-                self._release_lock_retry(token)
-                result = self.status()
-                return result
+              token = self._lock.acquire()
+              state, detail = self._load_state()
+              self._state, self._detail = state, detail
+              if self._records_unreadable:
+                  # A transient read error hides some record's
+                  # generation from the scan. Reset must refuse
+                  # rather than reuse a generation a stale commit
+                  # record could then validate.
+                  raise SupervisorError(
+                      "operator reset refused: supervisor records "
+                      "are unreadable; failing closed without "
+                      "reusing a generation")
+              if state != "quarantined":
+                  raise SupervisorError(
+                      f"operator reset applies only to a quarantined world, not {state}")
+              inspection = self._inspect_world()
+              self._require_dedicated(inspection)
+              # Repair, not just clear: a corrupt init marker left in
+              # place would report quarantined forever. The reset
+              # rewrites the init marker, writes idle state, and
+              # clears the quarantine marker, so a completed reset
+              # actually re-enables claims.
+              self._transition(
+                  "idle", f"operator reset after reinspection: {note.strip()}",
+                  clear_quarantine=True, repair_init=True,
+                  outcome_box=outcome_box)
+              # The reset committed under the flock.
+              # Post-commit reporting is best-effort and runs
+              # inside this guard: an interrupt or read
+              # failure in the release or the status re-read
+              # after unlock must not convert a committed
+              # reset into a raise over a grantable record.
+              # The release retries past single interrupts
+              # (entry, unlock, close) so the flock is freed
+              # before the outcome is reported — a committed
+              # reset never returns with the flock still
+              # held — and the handler below reports the
+              # committed outcome from in-memory state.
+              _HostLock._token_box_local.box = None
+              self._release_lock_retry(token)
+              result = self.status()
+              return result
             except BaseException:
-                _HostLock._token_box_local.box = None
-                held_token = token if token is not None \
-                    else _box_token(token_box)
-                if not outcome_box["committed"] \
-                        and outcome_box.get("decision") != "raise" \
-                        and "generation" in outcome_box \
-                        and held_token is not None:
-                    # The reset persistence was interrupted
-                    # before its failure decision was recorded
-                    # (for example inside its handler): run the
-                    # same durable-state decision here, under
-                    # the flock, from the recorded attempt
-                    # state, instead of raising over a record
-                    # whose durable state may grant.
-                    self._run_reset_decision(outcome_box)
-                if held_token is not None:
-                    # The flock must be free before any outcome
-                    # is reported from this handler.
-                    self._release_lock_retry(held_token)
-                if outcome_box["committed"] \
-                        or outcome_box.get("decision") == "commit":
-                    # The reset committed durably and the outcome
-                    # was recorded in shared state before the
-                    # interrupted call returned: report the
-                    # committed reset from in-memory state
-                    # instead of raising over the grantable
-                    # record.
-                    result = {"state": self._state,
+              _HostLock._token_box_local.box = None
+              held_token = token if token is not None \
+                  else _box_token(token_box)
+              if not outcome_box["committed"] \
+                      and outcome_box.get("decision") != "raise" \
+                      and "generation" in outcome_box \
+                      and held_token is not None:
+                  # The reset persistence was interrupted
+                  # before its failure decision was recorded
+                  # (for example inside its handler): run the
+                  # same durable-state decision here, under
+                  # the flock, from the recorded attempt
+                  # state, instead of raising over a record
+                  # whose durable state may grant.
+                  self._run_reset_decision(outcome_box)
+              if held_token is not None:
+                  # The flock must be free before any outcome
+                  # is reported from this handler.
+                  self._release_lock_retry(held_token)
+              if outcome_box["committed"] \
+                      or outcome_box.get("decision") == "commit":
+                  # The reset committed durably and the outcome
+                  # was recorded in shared state before the
+                  # interrupted call returned: report the
+                  # committed reset from in-memory state
+                  # instead of raising over the grantable
+                  # record.
+                  result = {"state": self._state,
+                            "detail": self._detail,
+                            "lock_held": self._lock.held}
+                  return result
+              raise
+            finally:
+              try:
+                  return self._reset_finally_guard(
+                      outcome_box, token, token_box, result)
+              except BaseException:
+                  # An interrupt at the guard's entry must
+                  # not convert a verified commit into a
+                  # raise over grantable records: release
+                  # the flock and report the recorded
+                  # committed outcome.
+                  if outcome_box["committed"] \
+                          or outcome_box.get("decision") == "commit":
+                      held_token = _box_token(token_box)
+                      if held_token is not None:
+                          self._release_lock_retry(held_token)
+                      return {"state": self._state,
                               "detail": self._detail,
                               "lock_held": self._lock.held}
-                    return result
-                raise
-            finally:
-                try:
-                    return self._reset_finally_guard(
-                        outcome_box, token, token_box, result)
-                except BaseException:
-                    # An interrupt at the guard's entry must
-                    # not convert a verified commit into a
-                    # raise over grantable records: release
-                    # the flock and report the recorded
-                    # committed outcome.
-                    if outcome_box["committed"] \
-                            or outcome_box.get("decision") == "commit":
-                        held_token = _box_token(token_box)
-                        if held_token is not None:
-                            self._release_lock_retry(held_token)
-                        return {"state": self._state,
-                                "detail": self._detail,
-                                "lock_held": self._lock.held}
-                    raise
-
+                  raise
     # -- run execution (called by Lease) --------------------------------------
 
     @staticmethod
