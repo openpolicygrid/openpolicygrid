@@ -55,17 +55,33 @@ def _canonical_yaw(value, field):
     0.10000000000002274 (a different digest from 0.1) and
     -1e-20 to 360.0, which revalidated to 0.0. Decimal
     arithmetic on the shortest-repr decimal string makes
-    decimal-equivalent headings identical, snaps values within
-    1e-12 of the wrap to 0.0, and is idempotent: applying it
-    to its own output returns the same value."""
+    decimal-equivalent headings identical and snaps values
+    within 1e-12 of the wrap to 0.0.
+
+    Fix round 9 (Sol r9 defect 2): the snap must be a fixed
+    point of the float conversion. -1.01e-12 wraps to the
+    Decimal 359.99999999999899, just below the snap threshold,
+    but float() rounds it to 359.999999999999, which a second
+    pass snaps to 0.0 — so hashing a supplied plan and hashing
+    its normalized form could differ. Iterate the
+    Decimal-modulo/snap/float step until the float stops
+    changing (at most a few passes; the snap only moves values
+    to 0.0), which makes normalize(normalize(x)) ==
+    normalize(x) by construction."""
     from decimal import Decimal
 
-    yaw = Decimal(str(_number(value, field))) % Decimal(360)
-    if yaw < 0:
-        yaw += Decimal(360)
-    if yaw == 0 or yaw >= Decimal(360) - Decimal("1e-12"):
-        return 0.0
-    return float(yaw)
+    current = _number(value, field)
+    for _ in range(4):
+        yaw = Decimal(str(current)) % Decimal(360)
+        if yaw < 0:
+            yaw += Decimal(360)
+        if yaw == 0 or yaw >= Decimal(360) - Decimal("1e-12"):
+            return 0.0
+        result = float(yaw)
+        if result == current:
+            return result
+        current = result
+    return current
 
 
 MAX_BLUEPRINT_CHARS = 160

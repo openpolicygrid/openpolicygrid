@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from opg.carla_plan import (accepted_plan_digests, compile_plan, legacy_plan_digest,
-                            load_plan, plan_digest, validate_plan)
+                            load_plan, load_plan_document, plan_digest, validate_plan)
 
 
 def config_fixture():
@@ -96,6 +96,58 @@ class CarlaPlanTest(unittest.TestCase):
             self.assertEqual(plan_digest(plan), plan_digest(make_plan()))
             # Idempotent: revalidating the canonical plan is stable.
             self.assertEqual(validate_plan(plan), plan)
+
+    def test_yaw_wrap_normalization_is_idempotent_at_threshold(self):
+        # Fix round 9 (Sol r9 defect 2): -1.01e-12 wrapped to a
+        # Decimal just below the 1e-12 snap threshold, but
+        # float() rounded it onto the threshold, so a second
+        # validation snapped it to 0.0 and the digest of the
+        # supplied plan differed from its normalized form.
+        boundary = (-1.01e-12, -1e-12, -2e-12, -5e-13, -9.99e-13,
+                    -1.5e-12, -1e-20, -1e-9, 359.999999999999,
+                    359.999999999998, 359.99999999999,
+                    359.9999999999, 359.999999999, 720 - 1.01e-12,
+                    -360 - 1.01e-12)
+        for yaw in boundary:
+            with self.subTest(yaw=yaw):
+                config = config_fixture()
+                config["car"]["yaw"] = yaw
+                plan = make_plan(config)
+                # Fixed point: revalidating changes nothing, and
+                # the digest is stable across normalization.
+                self.assertEqual(validate_plan(plan), plan)
+                self.assertEqual(plan_digest(plan),
+                                 plan_digest(validate_plan(plan)))
+                stored = json.loads(json.dumps(plan))
+                stored["adapter_config"]["car"]["yaw"] = yaw
+                self.assertEqual(validate_plan(stored), plan)
+                self.assertEqual(plan_digest(stored), plan_digest(plan))
+        # The threshold semantics are unchanged away from the
+        # float boundary: 2e-12 below the wrap stays put, while
+        # the Sol case now snaps consistently on the first pass.
+        config = config_fixture()
+        config["car"]["yaw"] = -1.01e-12
+        self.assertEqual(make_plan(config)["adapter_config"]["car"]["yaw"], 0.0)
+        config["car"]["yaw"] = 359.999999999998
+        self.assertEqual(make_plan(config)["adapter_config"]["car"]["yaw"],
+                         359.999999999998)
+
+    def test_load_plan_document_preserves_stored_yaw_for_legacy_digest(self):
+        # Fix round 9 (Sol r9 defect 1): the file-based checker
+        # must compute the legacy digest from the stored yaw,
+        # so the document loader returns the stored form
+        # verbatim (validated) instead of the normalized plan.
+        stored = make_plan()
+        stored["adapter_config"]["car"]["yaw"] = -10.0
+        raw = json.dumps(stored).encode()
+        document = load_plan_document(io.BytesIO(raw))
+        self.assertEqual(document["adapter_config"]["car"]["yaw"], -10.0)
+        self.assertEqual(load_plan(io.BytesIO(raw))
+                         ["adapter_config"]["car"]["yaw"], 350.0)
+        self.assertIn(legacy_plan_digest(stored),
+                      accepted_plan_digests(document))
+        with self.assertRaises(ValueError):
+            load_plan_document(io.BytesIO(b'{"schema":1,"schema":2}'))
 
     def test_legacy_v1_digest_preserved_for_stored_yaw(self):
         # Fix round 8 (Sol r8 defect 8): a stored v1 plan with

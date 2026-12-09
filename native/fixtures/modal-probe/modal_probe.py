@@ -37,6 +37,7 @@ or not a local wrapper exists; T21 fix round 3, Sol r3):
 """
 
 import json
+import sys
 import time
 
 # The Modal SDK is required for live stages only. Guard the import
@@ -52,10 +53,18 @@ import time
 # construction is deferred behind a try, so a broken SDK (e.g.
 # modal.App raising) can never crash the offline check with a
 # traceback; it degrades to the same inert stubs.
-try:
-    import modal
-except ImportError:
+# Fix round 9 (Sol r9 defect 7): --offline-check never needs
+# the Modal SDK, so do not import it at all on that path; a
+# present-but-broken SDK (including App.function raising at
+# registration time) then cannot abort module execution
+# before the offline dispatch at the bottom of this file.
+if "--offline-check" in sys.argv:
     modal = None
+else:
+    try:
+        import modal
+    except ImportError:
+        modal = None
 
 CARLA_URL = "https://carla-releases.s3.us-east-005.backblazeb2.com/Linux/CARLA_0.9.16.tar.gz"
 VOL = "/vol"
@@ -104,6 +113,43 @@ if modal is None:
     app = _OfflineApp()
     volume = None
     image = None
+
+
+# Fix round 9 (Sol r9 defect 7): registration itself is
+# guarded, not just SDK construction. If App.function() (or
+# the decorator it returns, or local_entrypoint) raises, the
+# module still imports and --offline-check still runs; the
+# affected function degrades to the plain callable, so a live
+# `modal run` fails loudly on the missing registration
+# instead of the import dying with a traceback.
+def _modal_function(*args, **kwargs):
+    try:
+        decorator = app.function(*args, **kwargs)
+    except Exception:
+        return lambda f: f
+
+    def _wrap(f):
+        try:
+            return decorator(f)
+        except Exception:
+            return f
+
+    return _wrap
+
+
+def _modal_local_entrypoint(*args, **kwargs):
+    try:
+        decorator = app.local_entrypoint(*args, **kwargs)
+    except Exception:
+        return lambda f: f
+
+    def _wrap(f):
+        try:
+            return decorator(f)
+        except Exception:
+            return f
+
+    return _wrap
 
 
 def _run(cmd, timeout=600, cwd=None):
@@ -473,7 +519,12 @@ def _elf_x86_64_ok(path):
                     # (a zero-based PIE load satisfies this).
                     if memsz < pfilesz:
                         return False
-                    if vaddr > (1 << 64) - memsz:
+                    # Fix round 9 (Sol r9 defect 3): the segment
+                    # end itself must be representable. The old
+                    # strict-> form admitted vaddr + memsz ==
+                    # 2^64, an end address no 64-bit pointer
+                    # can name.
+                    if vaddr + memsz >= (1 << 64):
                         return False
                     if align > 1:
                         if align & (align - 1):
@@ -525,7 +576,23 @@ def _launcher_ok(path, tree_root):
     for a nonexistent interpreter), and a non-comment command
     line that actually invokes the server binary — a filename
     mention in an echo/chmod/comment, or an `exit 0` stub,
-    does not certify."""
+    does not certify.
+
+    Fix round 9 (Sol r9 defect 4): the invoked path must
+    resolve to the inventoried binary
+    (tree_root/SERVER_BINARY_REL), not merely end with its
+    basename — `./missing/CarlaUE4-Linux-Shipping` and a bare
+    PATH-lookup name do not certify. Literal relative paths
+    resolve against the launcher's directory; absolute paths
+    must name the inventoried binary exactly; a leading shell
+    variable must be $0-derived in the script (the UE4
+    UE4_TRUE_SCRIPT_NAME/UE4_PROJECT_ROOT pattern) and its
+    suffix must resolve to the inventoried binary from the
+    launcher directory or its CarlaUE4 project directory. A
+    carriage return on any non-comment command line fails the
+    launcher: the shell would treat it as part of a command
+    name or argument (the CRLF-command case the shebang check
+    alone missed)."""
     import os
     import re
     import shutil
@@ -568,17 +635,104 @@ def _launcher_ok(path, tree_root):
         if not (os.path.isfile(interpreter)
                 and os.access(interpreter, os.X_OK)):
             return False
-    invoke = re.compile(
-        r"^(?:exec\s+)?[\"']?[^\s\"']*" + re.escape(SERVER_BINARY_NAME)
-        + r"[\"']?(?:\s|$)")
+    import shlex
+
+    launcher_dir = os.path.dirname(os.path.abspath(path))
+    expected = os.path.normpath(os.path.join(
+        os.path.abspath(tree_root), SERVER_BINARY_REL))
+
+    def _resolves(token, derived):
+        # True only if the command token names the inventoried
+        # binary (fix round 9, defect 4).
+        if not token.endswith("/" + SERVER_BINARY_NAME):
+            return False
+        if token.startswith("$"):
+            rest = None
+            anchors = [launcher_dir]
+            if token.startswith("$("):
+                depth = 0
+                close = None
+                for index, char in enumerate(token):
+                    if char == "(":
+                        depth += 1
+                    elif char == ")":
+                        depth -= 1
+                        if depth == 0:
+                            close = index
+                            break
+                if close is None:
+                    return False
+                inner = token[2:close]
+                if "dirname" not in inner or (
+                        "$0" not in inner and "${0}" not in inner
+                        and not any("$" + name in inner
+                                    or "${" + name + "}" in inner
+                                    for name in derived)):
+                    return False
+                rest = token[close + 1:]
+            else:
+                match = re.match(
+                    r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}"
+                    r"|([A-Za-z_][A-Za-z0-9_]*))(/.*)$", token)
+                if match is None:
+                    return False
+                name = match.group(1) or match.group(2)
+                if name not in derived:
+                    return False
+                rest = match.group(3)
+                anchors.append(os.path.join(launcher_dir, "CarlaUE4"))
+            if rest is None or "$" in rest:
+                return False
+            return any(os.path.normpath(anchor + rest) == expected
+                       for anchor in anchors)
+        if any(char in token for char in "$~*?[\\"):
+            return False
+        if os.path.isabs(token):
+            return os.path.normpath(token) == expected
+        return os.path.normpath(
+            os.path.join(launcher_dir, token)) == expected
+
+    derived = set()
     for line in lines[1:]:
+        if b"\r" in line:
+            # A carriage return on a command line becomes part
+            # of a command name or argument; only blank and
+            # comment lines may carry one harmlessly.
+            try:
+                stripped = line.decode("ascii").strip()
+            except UnicodeDecodeError:
+                return False
+            if stripped and not stripped.startswith("#"):
+                return False
+            continue
         try:
             text = line.decode("ascii").strip()
         except UnicodeDecodeError:
             continue
         if not text or text.startswith("#"):
             continue
-        if invoke.match(text):
+        assignment = re.match(
+            r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$", text)
+        if assignment is not None:
+            name, rhs = assignment.group(1), assignment.group(2)
+            if ("$0" in rhs or "${0}" in rhs or any(
+                    "$" + var in rhs or "${" + var + "}" in rhs
+                    for var in derived)):
+                derived.add(name)
+            # Fall through: an env-assignment prefix
+            # (FOO=bar ./CarlaUE4/...) is an invocation, while a
+            # plain assignment's tokens never resolve below.
+        try:
+            tokens = shlex.split(text)
+        except ValueError:
+            continue
+        index = 0
+        if index < len(tokens) and tokens[index] == "exec":
+            index += 1
+        while index < len(tokens) and re.match(
+                r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[index]):
+            index += 1
+        if index < len(tokens) and _resolves(tokens[index], derived):
             return True
     return False
 
@@ -591,7 +745,18 @@ def _umap_ok(path):
     in plausible ranges, a bounded custom-version table, a
     total header size within the file, a bounded folder-name
     string, and a positive name count with its offset inside
-    the file. Any short read or out-of-range field fails."""
+    the file. Any short read or out-of-range field fails.
+
+    Fix round 9 (Sol r9 defect 6): the prefix must be
+    internally consistent, not just individually in range. A
+    one-byte total header size with a name-table offset of
+    zero passed the independent file-size checks although the
+    summary cannot fit in its own header and the name table
+    would start at the package magic. Now: the total header
+    size must cover the whole parsed summary prefix and stay
+    within the file; the name table must start after the
+    summary prefix and inside the header, with room for at
+    least a minimal entry per declared name."""
     import os
     import struct
 
@@ -626,12 +791,28 @@ def _umap_ok(path):
         offset += 4
         if not 0 <= folder_len <= 1024 or offset + folder_len > len(head):
             return False
+        if folder_len > 0:
+            folder = head[offset:offset + folder_len]
+            if not folder.endswith(b"\x00") or b"\x00" in folder[:-1]:
+                return False
         offset += folder_len
         if offset + 12 > len(head):
             return False
         _flags, name_count, name_offset = struct.unpack_from(
             "<Iii", head, offset)
-        if name_count <= 0 or not 0 <= name_offset < size:
+        summary_end = offset + 12
+        # Internal consistency (fix round 9, defect 6): the
+        # declared header must contain the summary prefix just
+        # parsed, and the name table must lie after that prefix
+        # and inside the header, with room for a minimal entry
+        # (4-byte length + terminator) per declared name.
+        if total_header_size < summary_end:
+            return False
+        if name_count <= 0 or name_offset < summary_end:
+            return False
+        if name_offset + 5 > total_header_size:
+            return False
+        if name_count > (total_header_size - name_offset) // 5:
             return False
         return True
     except struct.error:
@@ -642,8 +823,14 @@ def _engine_payload_ok(carla_dir):
     """True only if Engine/ carries runtime payload (fix round
     8, Sol r8 defect 4): an empty Engine/ directory certified
     before. Requires a Binaries or Content subdirectory with
-    at least one regular file beneath it (bounded walk)."""
+    at least one regular file beneath it (bounded walk).
+
+    Fix round 9 (Sol r9 defect 5): payload presence requires
+    a regular file by lstat. The walk previously counted
+    filenames, so a FIFO (or symlink, socket, device) under
+    Engine/Binaries certified as runtime payload."""
     import os
+    import stat
 
     engine = os.path.join(carla_dir, "Engine")
     if not _directory_ok(engine, carla_dir):
@@ -652,12 +839,21 @@ def _engine_payload_ok(carla_dir):
         base = os.path.join(engine, sub)
         if not _directory_ok(base, carla_dir):
             continue
-        seen = 0
-        for _root, _dirs, files in os.walk(base):
-            seen += len(files)
-            if seen > 0:
-                return True
-            if seen > 10000:
+        examined = 0
+        for root, _dirs, files in os.walk(base):
+            for name in files:
+                examined += 1
+                if examined > 10000:
+                    break
+                candidate = os.path.join(root, name)
+                try:
+                    mode = os.lstat(candidate).st_mode
+                except OSError:
+                    continue
+                if stat.S_ISREG(mode) and _contained(candidate,
+                                                      carla_dir):
+                    return True
+            if examined > 10000:
                 break
     return False
 
@@ -848,7 +1044,7 @@ def _validate_and_mark_tree(carla_dir=CARLA_DIR,
     details["marker"] = "written after inventory passed"
     return True, details
 
-@app.function(image=image, volumes={VOL: volume}, timeout=300, cpu=1.0, memory=2048)
+@_modal_function(image=image, volumes={VOL: volume}, timeout=300, cpu=1.0, memory=2048)
 def vol_ls():
     # RETIRED (T21 fix round 3, Sol r3): read-only volume inventory
     # with no artifact use; retired so every registered function is
@@ -863,7 +1059,7 @@ def vol_ls():
     return R
 
 
-@app.function(image=image, volumes={VOL: volume}, timeout=1200, cpu=2.0, memory=4096)
+@_modal_function(image=image, volumes={VOL: volume}, timeout=1200, cpu=2.0, memory=4096)
 def stage0():
     import os
 
@@ -979,7 +1175,7 @@ def stage0():
     return R
 
 
-@app.function(image=image, volumes={VOL: volume}, timeout=1200, gpu="T4",
+@_modal_function(image=image, volumes={VOL: volume}, timeout=1200, gpu="T4",
               cpu=4.0, memory=16384)
 def stage1():
     # RETIRED (T21 fix round 2, Sol r2): this runner recorded a failed
@@ -1466,7 +1662,7 @@ def _survey(world, cmap, bps, map_short):
     return S
 
 
-@app.function(image=image, volumes={VOL: volume}, timeout=1200, cpu=2.0, memory=4096)
+@_modal_function(image=image, volumes={VOL: volume}, timeout=1200, cpu=2.0, memory=4096)
 def prep_permissions():
     """One-time: hand the CARLA tree to uid 1000 so the non-root server
     user (UE4 refuses root) can execute it from the Volume."""
@@ -1502,7 +1698,7 @@ def prep_permissions():
 # tops. Both bodies remain as unreachable record.
 
 
-@app.local_entrypoint()
+@_modal_local_entrypoint()
 def stage0_main():
     print(json.dumps(stage0.remote(), indent=2, default=str))
 
@@ -1692,7 +1888,7 @@ WALKER_GOAL_Y = 8.9545
 STRIPE_HALF = 1.5
 
 
-@app.function(image=image, timeout=300, cpu=1.0, memory=2048)
+@_modal_function(image=image, timeout=300, cpu=1.0, memory=2048)
 def off_container_probe():
     """Q5: from a separate container, try to reach the server container."""
     # RETIRED (T21 fix round 3, Sol r3): the Q5 off-container
@@ -1726,7 +1922,7 @@ def off_container_probe():
     return out
 
 
-@app.function(image=image, volumes={VOL: volume}, timeout=1200, gpu="T4",
+@_modal_function(image=image, volumes={VOL: volume}, timeout=1200, gpu="T4",
               cpu=4.0, memory=16384)
 def fix_round():
     import os
@@ -2123,7 +2319,7 @@ def _fix_probe_client(R):
 WALKER_ORIGIN_OFFSET = 0.9515  # measured run 1: origin z minus ground z
 
 
-@app.function(image=image, volumes={VOL: volume}, timeout=1200, gpu="T4",
+@_modal_function(image=image, volumes={VOL: volume}, timeout=1200, gpu="T4",
               cpu=4.0, memory=16384)
 def survey2():
     import os
@@ -2654,7 +2850,7 @@ def _survey2_client(R):
 # ---------------------------------------------------------------------------
 
 
-@app.function(image=image, volumes={VOL: volume}, timeout=1500, gpu="T4",
+@_modal_function(image=image, volumes={VOL: volume}, timeout=1500, gpu="T4",
               cpu=4.0, memory=16384)
 def survey3():
     import os
@@ -3220,7 +3416,7 @@ def _survey3_map(map_name, full_if_unsignalized, force_junction=None):
 # ---------------------------------------------------------------------------
 
 
-@app.function(image=image, volumes={VOL: volume}, timeout=1500, gpu="T4",
+@_modal_function(image=image, volumes={VOL: volume}, timeout=1500, gpu="T4",
               cpu=4.0, memory=16384)
 def survey4():
     import os
@@ -3824,7 +4020,7 @@ def _survey4_client(R):
 # ---------------------------------------------------------------------------
 
 
-@app.function(image=image, volumes={VOL: volume}, timeout=1500, gpu="T4",
+@_modal_function(image=image, volumes={VOL: volume}, timeout=1500, gpu="T4",
               cpu=4.0, memory=16384)
 def survey5():
     import os
@@ -4442,7 +4638,7 @@ def _survey5_client(R):
 
 
 
-@app.local_entrypoint()
+@_modal_local_entrypoint()
 def survey5_main():
     print(json.dumps(survey5.remote(), indent=2, default=str))
 
@@ -4598,19 +4794,30 @@ def _offline_checks():
                 body[phoff + 56:phoff + 112] = phdr2
             return bytes(body)
 
-        def fake_umap():
+        def fake_umap(total_header_size=None, name_offset=None,
+                      name_count=1):
             # Sane UE4 package summary prefix (fix round 8):
             # legacy -7, UE3 864, UE4 522, no custom versions,
-            # folder "/Game", one name at the header end.
+            # folder "/Game", one name in a name table inside
+            # the header (fix round 9: the table sits after the
+            # summary prefix and within TotalHeaderSize, as in
+            # real packages; parametrized so the contradictory
+            # 1-byte-header/zero-offset case is one mutation).
             folder = b"/Game\x00"
-            header_len = 4 + 16 + 4 + 4 + 4 + len(folder) + 4 + 4 + 4
+            summary_len = 4 + 16 + 4 + 4 + 4 + len(folder) + 4 + 4 + 4
+            name_entry = struct.pack("<i", 5) + b"None\x00" + b"\x00" * 4
+            if name_offset is None:
+                name_offset = summary_len
+            if total_header_size is None:
+                total_header_size = summary_len + len(name_entry)
             head = UMAP_MAGIC + struct.pack(
                 "<iiii", -7, 864, 522, 0)
             head += struct.pack("<i", 0)  # custom version count
-            head += struct.pack("<i", header_len)
+            head += struct.pack("<i", total_header_size)
             head += struct.pack("<i", len(folder)) + folder
-            head += struct.pack("<Iii", 0, 1, header_len)
-            assert len(head) == header_len
+            head += struct.pack("<Iii", 0, name_count, name_offset)
+            assert len(head) == summary_len
+            head += name_entry
             return head + b"\x00" * (MIN_MAP_BYTES - len(head))
 
         def make_tree(root, wheel_bytes=b"fake wheel bytes",
@@ -4852,6 +5059,85 @@ def _offline_checks():
                   _write_bytes(UMAP_MAGIC
                                + b"\x00" * (MIN_MAP_BYTES - 4)))))
 
+        # Fix round 9 (Sol r9 defects 3-6): ELF segment end at
+        # exactly 2^64, launcher target resolution + CRLF
+        # command lines, FIFO Engine payload, contradictory
+        # .umap summary prefix.
+        check("inventory: ELF segment end at 2^64 fails",
+              _elf_tree("end64-elf-tree", fake_elf(
+                  vaddr=(1 << 64) - 0x1000, filesz=0x1000,
+                  memsz=0x1000, entry=(1 << 64) - 0x1000, align=1)))
+        check("inventory: launcher invoking missing target fails",
+              _launcher_tree("missing-target-launcher-tree",
+                             b"#!/bin/sh\nexec ./missing/"
+                             b"CarlaUE4-Linux-Shipping \"$@\"\n"
+                             + b"#" * 64))
+        check("inventory: bare-name launcher command fails",
+              _launcher_tree("bare-name-launcher-tree",
+                             b"#!/bin/sh\nCarlaUE4-Linux-Shipping\n"
+                             + b"#" * 64))
+        check("inventory: CRLF command launcher fails",
+              _launcher_tree("crlf-command-launcher-tree",
+                             b"#!/bin/sh\n./CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\r\n"
+                             + b"#" * 64))
+        check("inventory: non-derived variable launcher fails",
+              _launcher_tree("home-var-launcher-tree",
+                             b"#!/bin/sh\n\"$HOME/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: UE4 variable launcher passes",
+              mutate_tree("ue4-var-launcher-tree", lambda r: (
+                  _replace(os.path.join(r, "CarlaUE4.sh"),
+                           _write_bytes(
+                               b"#!/bin/sh\n"
+                               b"UE4_TRUE_SCRIPT_NAME=$(echo \"$0\" "
+                               b"| xargs readlink -f)\n"
+                               b"UE4_PROJECT_ROOT=$(dirname "
+                               b"\"$UE4_TRUE_SCRIPT_NAME\")\n"
+                               b"chmod +x \"$UE4_PROJECT_ROOT/"
+                               b"CarlaUE4/Binaries/Linux/"
+                               b"CarlaUE4-Linux-Shipping\"\n"
+                               b"\"$UE4_PROJECT_ROOT/CarlaUE4/"
+                               b"Binaries/Linux/"
+                               b"CarlaUE4-Linux-Shipping\" "
+                               b"CarlaUE4 \"$@\"\n")),
+                  _chmod(os.path.join(r, "CarlaUE4.sh"), 0o755))))
+
+        def _fifo_engine(root):
+            os.remove(os.path.join(
+                root, "Engine", "Binaries", "Linux",
+                "libfake-runtime.so"))
+            os.mkfifo(os.path.join(
+                root, "Engine", "Binaries", "Linux", "payload-pipe"))
+
+        check("inventory: FIFO-only Engine payload fails",
+              not mutate_tree("fifo-engine-tree", _fifo_engine))
+
+        def _symlink_engine(root):
+            os.remove(os.path.join(
+                root, "Engine", "Binaries", "Linux",
+                "libfake-runtime.so"))
+            os.symlink("/bin/true", os.path.join(
+                root, "Engine", "Binaries", "Linux", "payload-link"))
+
+        check("inventory: symlink-only Engine payload fails",
+              not mutate_tree("symlink-engine-tree", _symlink_engine))
+        check("inventory: 1-byte-header .umap fails",
+              not mutate_tree("tiny-header-umap-tree", lambda r: _replace(
+                  os.path.join(r, MAPS_REL, "Town01.umap"),
+                  _write_bytes(fake_umap(total_header_size=1,
+                                         name_offset=0)))))
+        check("inventory: name table inside summary .umap fails",
+              not mutate_tree("name-in-summary-umap-tree",
+                              lambda r: _replace(
+                                  os.path.join(r, MAPS_REL, "Town01.umap"),
+                                  _write_bytes(fake_umap(name_offset=10)))))
+        check("inventory: absurd name count .umap fails",
+              not mutate_tree("name-count-umap-tree", lambda r: _replace(
+                  os.path.join(r, MAPS_REL, "Town01.umap"),
+                  _write_bytes(fake_umap(name_count=100000)))))
+
         # Fix round 8 (defect 5): malformed marker state is
         # bounded — FIFO reads incomplete and invalidates
         # without blocking; a directory marker invalidates.
@@ -5056,6 +5342,37 @@ def _offline_checks():
                  "    def from_name(*a, **k):\n"
                  "        raise RuntimeError('Dict failed')\n"
                  "Dict = _Dict\n"),
+                # Fix round 9 (defect 7): constructors succeed
+                # but App.function()/local_entrypoint() raise at
+                # registration time.
+                ("fnraise",
+                 "class _Fn:\n"
+                 "    def function(self, *a, **k):\n"
+                 "        raise RuntimeError('function failed')\n"
+                 "    def local_entrypoint(self, *a, **k):\n"
+                 "        raise RuntimeError('entrypoint failed')\n"
+                 "class App(_Fn):\n"
+                 "    def __init__(self, *a, **k):\n"
+                 "        pass\n"
+                 "class _Vol:\n"
+                 "    @staticmethod\n"
+                 "    def from_name(*a, **k):\n"
+                 "        return object()\n"
+                 "Volume = _Vol\n"
+                 "class _Img:\n"
+                 "    @staticmethod\n"
+                 "    def from_registry(*a, **k):\n"
+                 "        return _Img()\n"
+                 "    def apt_install(self, *a, **k):\n"
+                 "        return self\n"
+                 "    def add_local_dir(self, *a, **k):\n"
+                 "        return self\n"
+                 "Image = _Img\n"
+                 "class _Dict:\n"
+                 "    @staticmethod\n"
+                 "    def from_name(*a, **k):\n"
+                 "        return object()\n"
+                 "Dict = _Dict\n"),
             ):
                 _fake = os.path.join(_td, _name)
                 os.mkdir(_fake)
@@ -5070,6 +5387,29 @@ def _offline_checks():
                     timeout=600)
                 check(f"sdk: broken modal ({_name}) offline-check "
                       "still passes", _p.returncode == 0)
+            # Fix round 9 (defect 7): the decorator guard itself,
+            # exercised without --offline-check in argv (so the
+            # offline import short-circuit cannot mask it):
+            # importing the module with a registration-raising
+            # SDK must succeed and leave plain callables behind.
+            _import_code = (
+                "import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location("
+                "'modal_probe_fnraise', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "assert callable(mod._offline_checks)\n"
+                "assert callable(mod.stage0)\n"
+                "print('import-ok')\n")
+            _env = dict(os.environ,
+                        PYTHONPATH=os.path.join(_td, "fnraise"))
+            _p = subprocess.run(
+                [_sys.executable, "-c", _import_code,
+                 os.path.abspath(__file__)],
+                capture_output=True, text=True, env=_env, timeout=600)
+            check("sdk: registration-raising modal imports "
+                  "(fix round 9, defect 7)",
+                  _p.returncode == 0 and "import-ok" in _p.stdout)
 
     # Source scan: every runner uses the fail-closed builder, the
     # semicolon form is gone, stage0 gates on the marker, the r5
@@ -5115,7 +5455,7 @@ def _offline_checks():
           < _stage0.index("rm -rf"))
     check("source: Modal SDK import guarded for offline runs",
           "except ImportError:" in src)
-    _stage0_body = _stage0[:_stage0.index("\n@app.function")]
+    _stage0_body = _stage0[:_stage0.index("\n@_modal_function")]
     _producer_src = src[:src.index("def _offline_checks")]
     check("source: stage0 resumes a mismatched cached tarball "
           "(fix round 8, defect 6)",
@@ -5125,6 +5465,13 @@ def _offline_checks():
           "(fix round 8, defect 9)",
           "json.dumps(plan, sort_keys=True).encode()" not in _producer_src
           and 'separators=(",", ":")' in _producer_src)
+    check("source: Modal registration guarded, offline import "
+          "skips SDK (fix round 9, defect 7)",
+          "def _modal_function" in _producer_src
+          and "def _modal_local_entrypoint" in _producer_src
+          and '"--offline-check" in sys.argv' in _producer_src
+          and "@app.function(" not in _producer_src
+          and "@app.local_entrypoint(" not in _producer_src)
 
     failed = [n for n, ok in checks if not ok]
     print(f"offline checks: {len(checks) - len(failed)}/{len(checks)} pass")

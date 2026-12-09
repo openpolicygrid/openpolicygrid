@@ -57,6 +57,36 @@ class EpisodeCheckTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_episode(stored, episode)
 
+    def test_legacy_v1_receipt_verifies_through_cli(self):
+        # Fix round 9 (Sol r9 defect 1): the CLI loaded the plan
+        # through load_plan(), normalizing stored yaw -10.0 to
+        # 350.0 before accepted digests were computed, so the
+        # same legacy-bound pair the direct API accepts exited
+        # 2 from disk.
+        from opg.carla_plan import legacy_plan_digest
+
+        stored = deepcopy(PLAN)
+        stored["adapter_config"]["car"]["yaw"] = -10.0
+        episode = deepcopy(self.episode)
+        episode["plan_sha256"] = legacy_plan_digest(stored)
+        with tempfile.TemporaryDirectory() as folder:
+            plan = Path(folder) / "plan.json"
+            result = Path(folder) / "result.json"
+            plan.write_text(json.dumps(stored), encoding="utf-8")
+            result.write_text(json.dumps(episode), encoding="utf-8")
+            cmd = [sys.executable, "-m", "opg.carla_episode_check",
+                   str(plan), str(result)]
+            success = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(success.returncode, 0, success.stderr)
+            report = json.loads(success.stdout)
+            self.assertEqual(report["status"], "internally_consistent")
+            self.assertEqual(report["plan_sha256"], episode["plan_sha256"])
+            # An unrelated digest still refuses through the CLI.
+            episode["plan_sha256"] = "c" * 64
+            result.write_text(json.dumps(episode), encoding="utf-8")
+            fail = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(fail.returncode, 2)
+
     def test_mismatches_refused(self):
         mutations = (
             lambda e: e.update(plan_sha256="a" * 64),
