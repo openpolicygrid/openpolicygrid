@@ -2590,6 +2590,96 @@ async function assertLatchRaces(script) {
     assert.equal(r.roomElements.tick.textContent, 'Map tick: 3');
     assert.ok(rolesEnabled(r.roomElements));
   }
+
+  // Sol r15 defect 1a: a second stop report must not erase the
+  // same room's loss confirmation. B recovers at tick 2 and its
+  // poll fails; B then also reports a corrected final tick of 5
+  // through a termination-only response. The correction is B's
+  // own stop report, so B's loss still confirms B: C's tick-0
+  // snapshot recovers instead of staying Ended at reference 5.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.issue('B-loss').lose(); // B's poll fails: loss latches Ended
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('B-corrected').answer(term(5)); // B's corrected final tick
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 5);
+    await r.world().answer(0); // C recovers on B's loss confirmation
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r15 defect 1b: the same erasure through replay order.
+  // B's tick-2 termination request is issued before B's failed
+  // poll but delivered after it, so replay ends B through the
+  // termination and consumes B's loss stop as a same-tick
+  // report. B's loss still confirms B, and C's tick-0 snapshot
+  // recovers at reference 2.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const bTerm = r.issue('B-term'); // issued before the failed poll, held
+    await r.issue('B-loss').lose(); // B's poll fails, delivered first
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await bTerm.answer(term(2)); // B's termination delivered after the loss
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 2);
+    await r.world().answer(0); // C recovers on B's loss confirmation
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r15 defect 2: an old loss must not enable roles after
+  // the next room ends. B recovers at tick 2 and loses its
+  // connection; C recovers at tick 0 on B's loss alone, then
+  // ends with a tick-1 termination-only response and no
+  // confirmation of its own. The next tick-2 snapshot must stay
+  // Ended with roles disabled — B's continuation state belongs
+  // to B and cannot resurrect C's room — until C's own 503
+  // confirms C and a fresh tick-0 snapshot recovers.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.issue('B-loss').lose(); // B's poll fails: loss latches Ended
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // C recovers on B's loss alone
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.issue('C-term').answer(term(1)); // C ends, unconfirmed
+    assert.equal(r.roomElements.status.textContent,
+      'Ended · Room stopped cleanly.');
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 1);
+    await r.world().answer(2); // B's continuation must not enable roles
+    assert.equal(r.roomElements.status.textContent,
+      'Ended · Room stopped cleanly.');
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('C-confirm').answer(s503(1)); // C's own 503 confirms C
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(0); // snapshot after C's confirmation recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
 }
 
 (async () => {
