@@ -158,6 +158,7 @@ inspection wiring against a live server is host qualification work; see
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 from fractions import Fraction
 import json
 import math
@@ -427,9 +428,23 @@ class _HostLock:
     interrupt boundary.
     """
 
+    # Distinctive file position recorded on the lock
+    # descriptor at acquire time (see _unlock_close): an
+    # lseek beyond EOF does not extend the file, and a
+    # replacement open description of the same inode starts
+    # at position 0, so position plus F_GETFL flags
+    # distinguish our open description from a reused
+    # descriptor number. The offset is randomized per
+    # acquire: a replacement hold taken through this same
+    # class records its own sentinel position, and a fixed
+    # offset would make that rival description
+    # indistinguishable from ours to a close retry.
+    _SENTINEL_OFFSET = 0x0BAD5EED
+
     def __init__(self, path):
         self._path = Path(path)
         self._fd = None
+        self._fd_sentinel = None
         self._token_ref = None
         self._pending_token = None
         # True when the most recent acquire found the lock file
@@ -471,11 +486,12 @@ class _HostLock:
             for _ in range(3):
                 box = {}
                 try:
-                    self._unlock_close(fd, box)
+                    self._unlock_close(fd, box, self._fd_sentinel)
                 except BaseException:
                     pass
                 if box.get("closed"):
                     self._fd = None
+                    self._fd_sentinel = None
                     self._token_ref = None
                     break
 
@@ -554,6 +570,24 @@ class _HostLock:
             os.write(fd, record)
             os.ftruncate(fd, len(record))
             os.fsync(fd)
+            # Record the open-description sentinel release
+            # verifies before closing: (device, inode) name
+            # the file, but only the file position and
+            # F_GETFL flags name this open description. The
+            # sentinel position is beyond EOF (lseek there
+            # does not extend the file); nothing in the
+            # supervisor moves the lock descriptor's position
+            # afterwards, so a descriptor number reused by
+            # a replacement description — same inode, fresh
+            # position — is recognized and never closed or
+            # unlocked by this hold's release.
+            stat = os.fstat(fd)
+            sentinel_offset = self._SENTINEL_OFFSET + int.from_bytes(
+                os.urandom(6), "little") * 0x1000 + 0x1000
+            os.lseek(fd, sentinel_offset, os.SEEK_SET)
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            self._fd_sentinel = (stat.st_dev, stat.st_ino,
+                                 sentinel_offset, flags)
             if token_box is not None:
                 # Weakly: the box must never keep a token alive
                 # past its owner's receipt. The return value
@@ -608,7 +642,69 @@ class _HostLock:
         return token
 
     @staticmethod
-    def _unlock_close(fd, box=None):
+    def _description_state(fd, sentinel):
+        """Classify ``fd`` against a recorded open-description sentinel.
+
+        Returns "same" when the descriptor still refers to
+        the recorded open description — same (device,
+        inode), same file position, same F_GETFL flags;
+        "gone" when the number no longer refers to any
+        description (EBADF); "different" when the number
+        now refers to another description (a different
+        inode, or the same inode reopened: a fresh
+        description starts at position 0, not at the
+        sentinel offset recorded at acquire time); and
+        "unknown" when verification itself fails (for
+        example EIO from fstat, or an interrupt), which
+        proves nothing either way.
+        """
+        dev, ino, position, flags = sentinel
+        try:
+            stat = os.fstat(fd)
+        except OSError as exc:
+            return "gone" if exc.errno == errno.EBADF else "unknown"
+        except BaseException:
+            return "unknown"
+        if (stat.st_dev, stat.st_ino) != (dev, ino):
+            return "different"
+        try:
+            current_position = os.lseek(fd, 0, os.SEEK_CUR)
+            current_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        except OSError as exc:
+            return "gone" if exc.errno == errno.EBADF else "unknown"
+        except BaseException:
+            return "unknown"
+        if current_position != position or current_flags != flags:
+            return "different"
+        return "same"
+
+    @staticmethod
+    def _capture_sentinel(fd):
+        """Record ``fd``'s current open-description sentinel.
+
+        Used when no acquire-time sentinel exists (a hold
+        abandoned before its sentinel was recorded). Returns
+        the sentinel, "gone" when the descriptor is already
+        closed (EBADF), or None when capture fails (for
+        example EIO): an uncapturable identity proves
+        nothing, and the caller must not treat the
+        descriptor as closed.
+        """
+        for _ in range(3):
+            try:
+                stat = os.fstat(fd)
+                position = os.lseek(fd, 0, os.SEEK_CUR)
+                flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+                return (stat.st_dev, stat.st_ino, position, flags)
+            except OSError as exc:
+                if exc.errno == errno.EBADF:
+                    return "gone"
+            except BaseException:
+                pass
+        return None
+
+    @staticmethod
+    def _unlock_close(fd, box=None, sentinel=None):
         """Unlock and close ``fd``, retrying past single interrupts.
 
         An interrupt delivered at any single boundary — at the
@@ -619,49 +715,78 @@ class _HostLock:
         recorded on the close's own line, so a caller whose
         call is interrupted at this function's return boundary
         still knows the descriptor is closed and never closes
-        a possibly reused descriptor number twice. A close
-        reporting OSError (for example EBADF) means the
-        descriptor is already gone and also counts closed.
+        a possibly reused descriptor number twice.
+
+        The close is description-checked, not merely
+        inode-checked: before unlocking or closing, the
+        descriptor must still match the sentinel recorded
+        at acquire time — (device, inode), the sentinel
+        file position, and F_GETFL flags. A number reused
+        by a replacement open description of the same inode
+        (fresh position, its own flock) therefore counts
+        this hold already closed and is never unlocked or
+        closed by the retry, so the replacement owner's
+        flock survives. Only EBADF (or a verified
+        description change) counts as closed: a
+        verification failure such as EIO proves nothing,
+        leaves ``box["closed"]`` unset, and the caller's
+        registration stays in place so release retries
+        until the owned descriptor is verifiably closed —
+        ``held`` never reports False while the owned
+        descriptor remains open.
         """
         if box is None:
             box = {}
-        # Record the descriptor's identity before closing:
-        # an interrupt after a successful close but before
-        # its recording must not let a retry close an
-        # unrelated descriptor that reused the number. A
-        # retry whose fstat identity differs (or whose
-        # descriptor is gone) counts the close done.
-        try:
-            stat = os.fstat(fd)
-            identity = (stat.st_dev, stat.st_ino)
-        except OSError:
-            box["closed"] = True
-            return
-        for _ in range(3):
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                break
-            except BaseException:
-                pass
-        for _ in range(3):
-            try:
-                stat = os.fstat(fd)
-                if (stat.st_dev, stat.st_ino) != identity:
-                    box["closed"] = True
-                    break
-            except OSError:
+        if sentinel is None:
+            sentinel = _HostLock._capture_sentinel(fd)
+            if sentinel == "gone":
                 box["closed"] = True
-                break
-            except BaseException:
-                pass
+                return
+            if sentinel is None:
+                return
+        for _ in range(3):
+            state = _HostLock._description_state(fd, sentinel)
+            if state in ("gone", "different"):
+                box["closed"] = True
+                return
+            if state == "unknown":
+                # Verification failed (EIO, an interrupt):
+                # retry it rather than guess. An unverified
+                # descriptor is neither unlocked nor closed
+                # here, and never reported closed.
+                continue
+            for _ in range(3):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    break
+                except BaseException:
+                    pass
+            state = _HostLock._description_state(fd, sentinel)
+            if state in ("gone", "different"):
+                box["closed"] = True
+                return
+            if state == "unknown":
+                continue
             try:
                 os.close(fd); box["closed"] = True
-                break
+                return
             except OSError:
-                box["closed"] = True
-                break
+                # A close error (including EBADF) is settled
+                # by re-verification: gone or different
+                # counts closed; still-same retries the
+                # close; unknown retries verification.
+                state = _HostLock._description_state(fd, sentinel)
+                if state in ("gone", "different"):
+                    box["closed"] = True
+                    return
+                continue
             except BaseException:
-                pass
+                # An interrupt around the close: the loop
+                # re-verifies. If the close landed, the
+                # number is gone or reused by a different
+                # description and counts closed without
+                # touching the replacement.
+                continue
 
     def _abandon_hold(self, fd):
         """Release a just-acquired flock after a holder-record failure.
@@ -676,11 +801,12 @@ class _HostLock:
         for _ in range(3):
             box = {}
             try:
-                self._unlock_close(fd, box)
+                self._unlock_close(fd, box, self._fd_sentinel)
             except BaseException:
                 pass
             if box.get("closed"):
                 self._fd = None
+                self._fd_sentinel = None
                 self._token = None
                 break
 
@@ -727,11 +853,12 @@ class _HostLock:
         for _ in range(3):
             box = {}
             try:
-                self._unlock_close(fd, box)
+                self._unlock_close(fd, box, self._fd_sentinel)
             except BaseException:
                 pass
             if box.get("closed"):
                 self._fd = None
+                self._fd_sentinel = None
                 self._token = None
                 break
 
@@ -752,11 +879,12 @@ class _HostLock:
             for _ in range(3):
                 box = {}
                 try:
-                    self._unlock_close(fd, box)
+                    self._unlock_close(fd, box, self._fd_sentinel)
                 except BaseException:
                     pass
                 if box.get("closed"):
                     self._fd = None
+                    self._fd_sentinel = None
                     self._token_ref = None
                     break
 
@@ -1259,9 +1387,16 @@ class NativeSupervisor:
             dir_fd = os.open(parent, os.O_RDONLY)
             try:
                 interrupt = None
+                saw_interrupt = False
                 for _ in range(3):
                     try:
                         os.fsync(dir_fd); box["durable"] = True
+                        # A completed fsync is the one event
+                        # that resolves ambiguity: it proves
+                        # the directory state durable, so any
+                        # earlier ambiguous attempt in this
+                        # sequence is settled.
+                        box["unknown"] = False
                         break
                     except BaseException as exc:
                         # An interrupt may land after the fsync
@@ -1274,18 +1409,25 @@ class NativeSupervisor:
                         # interrupt propagates.
                         if interrupt is None:
                             interrupt = exc
+                        if not isinstance(exc, OSError):
+                            saw_interrupt = True
                         continue
                 if interrupt is not None:
-                    if not box.get("durable") \
-                            and not isinstance(interrupt, OSError):
-                        # An interrupt (not a reported storage
-                        # failure) whose confirming fsyncs also
-                        # failed leaves completion ambiguous:
-                        # the fsync may have completed before
-                        # the interrupt landed. Record the
-                        # ambiguity so outcome decisions fail
-                        # closed instead of treating the sync
-                        # as proven non-completion.
+                    if not box.get("durable") and saw_interrupt:
+                        # Ambiguity is sticky across the whole
+                        # retry sequence, classified by every
+                        # attempt, never by the first exception
+                        # alone: an interrupt anywhere in the
+                        # sequence (for example EIO, then an
+                        # interrupt after the fsync completed,
+                        # then EIO) may have landed after a
+                        # completed fsync, so completion is
+                        # unproven until a confirming fsync
+                        # completes. Record the ambiguity so
+                        # outcome decisions fail closed instead
+                        # of treating the sync as proven
+                        # non-completion. Only a completed
+                        # fsync (above) clears it.
                         box["unknown"] = True
                     raise interrupt
             finally:
@@ -1599,11 +1741,19 @@ class NativeSupervisor:
                     # durable — unless the box shows the fsync
                     # itself completed (the reported failure
                     # then came after it, for example closing
-                    # the directory descriptor).
+                    # the directory descriptor). A mixed retry
+                    # sequence (a reported failure wrapping an
+                    # interrupt after completion) leaves the
+                    # box ambiguous: that ambiguity is sticky
+                    # and must reach the outcome decision, so
+                    # it is folded in here exactly like the
+                    # interrupt path below.
                     restored = True
                     landed_visible = True
                     if box["durable"]:
                         durable_denial = True
+                    if box.get("unknown"):
+                        denial_unknown = True
                 except BaseException:
                     if box["landed"]:
                         restored = True
@@ -1637,9 +1787,20 @@ class NativeSupervisor:
                         if box["durable"]:
                             durable_denial = True
                             break
+                    if box.get("unknown"):
+                        denial_unknown = True
                     continue
                 finally:
                     type(self)._durability_box_local.box = None
+                if box.get("unknown"):
+                    # The unlink's fsync sequence was ambiguous
+                    # (an interrupt after completion among
+                    # reported failures): the denial may
+                    # already be durable, and no later handler
+                    # may clear that ambiguity — only a
+                    # confirming fsync completing after the
+                    # last mutation settles it.
+                    denial_unknown = True
                 if landed:
                     restored = True
                     landed_visible = True
@@ -1672,12 +1833,16 @@ class NativeSupervisor:
                     landed_visible = True
                     if box["durable"]:
                         durable_denial = True
+                    if box.get("unknown"):
+                        denial_unknown = True
                 except BaseException:
                     if box["landed"]:
                         restored = True
                         landed_visible = True
                         if box["durable"]:
                             durable_denial = True
+                    if box.get("unknown"):
+                        denial_unknown = True
                 finally:
                     type(self)._durability_box_local.box = None
                 box = {"landed": False, "durable": False}
@@ -1689,12 +1854,16 @@ class NativeSupervisor:
                         restored = restored or landed
                         landed_visible = landed_visible or landed
                         durable_denial = durable_denial or durable
+                        if box.get("unknown"):
+                            denial_unknown = True
                 except BaseException:
                     if box["landed"]:
                         restored = True
                         landed_visible = True
                         if box["durable"]:
                             durable_denial = True
+                    if box.get("unknown"):
+                        denial_unknown = True
                 finally:
                     type(self)._durability_box_local.box = None
                 self._state = "quarantined"
@@ -1726,6 +1895,8 @@ class NativeSupervisor:
                 except SupervisorError:
                     if box["durable"]:
                         durable_denial = True
+                    if box.get("unknown"):
+                        denial_unknown = True
                 except BaseException:
                     # The confirming fsync counts only when it
                     # actually completed (the box records
@@ -1864,7 +2035,8 @@ class NativeSupervisor:
 
     def _fail_closed_after_unproven_commit(self, generation, attempt,
                                            target_state, target_detail,
-                                           outcome_box=None):
+                                           outcome_box=None,
+                                           denial_unknown=False):
         """Fail a reset closed when commit durability is unproven.
 
         The sealed trio is visible but its confirming
@@ -1876,18 +2048,34 @@ class NativeSupervisor:
         unrecorded), making denial the durable state.
         Reporting success would diverge from reboot replay.
 
-        Denial is therefore re-asserted visibly — quarantine
-        marker, then a commit-record unlink while evidence
-        remains — and a directory fsync is attempted so the
-        denial becomes durable whenever storage allows.
-        Returns False (the caller raises) once live denial
-        is visible. If denial cannot land visibly at all
-        (storage rejecting every mutation), the visible
-        sealed trio still grants live and the earlier
-        durable seal grants on replay, so the commit stands
-        instead of raising over a grantable record.
+        Denial is therefore re-asserted — quarantine marker,
+        then a commit-record unlink while evidence remains —
+        and the reset raises (returns False) only once that
+        denial is proven durable: a confirming directory
+        fsync completed after the denial mutations landed.
+        Visible-only denial is never enough to raise: when
+        every denial fsync cleanly reports failure, denial
+        is provably not durable and the earlier durable
+        seal governs replay, so the sealed trio is
+        re-asserted and the commit stands instead of
+        raising over a record replay grants. When a denial
+        fsync is ambiguous (an interrupt whose confirming
+        retries also fail), completion is indistinguishable
+        from non-completion under persistent storage
+        failure; the reset then fails closed without
+        granting — denial stays visible and the caller
+        raises. A verification read that fails (EIO, an
+        interrupt, unreadable records) never records a
+        commit once a denial mutation has landed: unreadable
+        verification fails closed with denial standing. If
+        denial cannot land at all (storage rejecting every
+        mutation), the visible sealed trio still grants
+        live and the earlier durable seal grants on replay,
+        so the commit stands instead of raising over a
+        grantable record.
         """
         denial_box = {"landed": False, "durable": False}
+        landed = False
         type(self)._durability_box_local.box = denial_box
         try:
             try:
@@ -1898,25 +2086,120 @@ class NativeSupervisor:
                     generation=generation, attempt=attempt)
             except BaseException:
                 pass
+            landed = bool(denial_box["landed"])
             try:
                 if self._evidence_record_count() > 1:
-                    self._unlink_record(self._commit_record_path)
+                    unlink_landed, _ = self._unlink_record(
+                        self._commit_record_path)
+                    landed = landed or unlink_landed
             except BaseException:
                 pass
-            try:
-                self._fsync_dir(self._state_path.parent)
-            except BaseException:
-                pass
+            landed = landed or bool(denial_box["landed"])
+            # Confirming fsyncs: denial counts durable only
+            # when one completes after the mutations above.
+            # Ambiguity is sticky across the attempts (see
+            # _fsync_dir); a clean reported failure on every
+            # attempt proves this denial was never made
+            # durable by these syncs.
+            for _ in range(3):
+                if denial_box["durable"]:
+                    break
+                try:
+                    self._fsync_dir(self._state_path.parent)
+                    break
+                except BaseException:
+                    if denial_box["durable"]:
+                        break
         finally:
             type(self)._durability_box_local.box = None
-        try:
-            visible_state, _ = self._load_state()
-        except BaseException:
-            visible_state = None
-        if visible_state == "quarantined" \
-                and not self._records_unreadable:
-            if denial_box["durable"] and outcome_box is not None:
+        denial_durable = bool(denial_box["durable"])
+        denial_ambiguous = bool(denial_box.get("unknown"))
+        if denial_durable:
+            # Denial is proven durable: the reset fails and
+            # claims deny live and after replay, whatever a
+            # verification read now returns — a failed
+            # verification read must never convert durable
+            # denial into a recorded commit.
+            if outcome_box is not None:
                 outcome_box["denial_durable"] = True
+            self._state = "quarantined"
+            self._detail = ("operator reset could not durably clear "
+                            "quarantine evidence; world remains "
+                            "quarantined")
+            return False
+        # Verification, with bounded retries for transient
+        # read failures. ``verified`` stays None when reads
+        # fail or records are unreadable.
+        verified = None
+        for _ in range(3):
+            try:
+                visible_state, _ = self._load_state()
+            except BaseException:
+                continue
+            if self._records_unreadable:
+                continue
+            verified = visible_state
+            break
+        if verified is None:
+            if landed:
+                # A denial mutation landed but verification
+                # cannot read the record: fail closed with
+                # denial standing, and never record a commit
+                # on an unreadable verification.
+                self._state = "quarantined"
+                self._detail = (
+                    "operator reset could not durably clear "
+                    "quarantine evidence; world remains "
+                    "quarantined")
+                return False
+            # Nothing landed and reads fail: storage is
+            # rejecting the denial mutations, so the sealed
+            # trio and its durable seal govern both live
+            # claims (once reads recover) and replay.
+            return self._record_commit_stands(
+                generation, attempt, target_state, target_detail,
+                outcome_box)
+        if verified == "quarantined":
+            # Visible denial whose durability is unproven.
+            # Raising now would raise over a record replay
+            # may grant, so first try to settle the durable
+            # state on the grant side: re-assert the sealed
+            # trio and fsync it. A completed trio fsync
+            # persists the trio over any earlier denial,
+            # ambiguous or not, and the commit stands
+            # consistently. Clean trio-fsync failures prove
+            # nothing was persisted by them; with no denial
+            # ambiguity outstanding the earlier durable seal
+            # still governs replay and the commit likewise
+            # stands. Only when a denial fsync (the
+            # rollback's, this denial's, or the trio's) is
+            # ambiguous — completion indistinguishable from
+            # non-completion under persistent storage
+            # failure — does the reset fail closed without
+            # granting: denial is re-asserted visibly and
+            # the caller raises.
+            trio = self._reassert_trio_durably(
+                generation, attempt, target_state, target_detail)
+            if trio == "denial_durable":
+                # The trio could not land, but readable
+                # denial was fsynced durable in its place:
+                # the reset raises over denial that replay
+                # also denies.
+                if outcome_box is not None:
+                    outcome_box["denial_durable"] = True
+                self._state = "quarantined"
+                self._detail = ("operator reset could not durably clear "
+                                "quarantine evidence; world remains "
+                                "quarantined")
+                return False
+            if trio == "durable" or (
+                    trio == "clean_failure"
+                    and not denial_ambiguous
+                    and not denial_unknown):
+                return self._record_commit_stands(
+                    generation, attempt, target_state,
+                    target_detail, outcome_box)
+            self._reassert_denial_visibly(generation, attempt)
             self._state = "quarantined"
             self._detail = ("operator reset could not durably clear "
                             "quarantine evidence; world remains "
@@ -1925,6 +2208,14 @@ class NativeSupervisor:
         # Denial could not land visibly: the sealed trio
         # grants live and its durable seal grants on replay,
         # so the commit stands.
+        return self._record_commit_stands(
+            generation, attempt, target_state, target_detail,
+            outcome_box)
+
+    def _record_commit_stands(self, generation, attempt,
+                              target_state, target_detail,
+                              outcome_box):
+        """Record the sealed commit as the reset outcome."""
         self._generation = generation
         self._attempt = attempt
         self._max_generation = max(self._max_generation, generation)
@@ -1933,6 +2224,121 @@ class NativeSupervisor:
         if outcome_box is not None:
             outcome_box["committed"] = True
         return True
+
+    def _reassert_trio_durably(self, generation, attempt,
+                               target_state, target_detail):
+        """Rewrite the sealed trio and fsync it; classify the sync.
+
+        Mutations land with directory fsyncs deferred, and
+        no directory fsync runs until a re-read verifies
+        the sealed trio visible (the same discipline as
+        _reassert_sealed_commit): a write that fails
+        part-way must never let a completing fsync persist
+        a partial trio behind a commit reported as
+        standing. Returns "durable" when the verified
+        trio's fsync completes, "clean_failure" when
+        every attempt cleanly reports failure (proving
+        these syncs persisted nothing, so the
+        pre-existing durable state still governs replay),
+        "denial_durable" when the trio cannot land but
+        readable denial is fsynced durable instead, and
+        "ambiguous" when an interrupt leaves completion
+        indistinguishable from non-completion. When reads
+        fail, no fsync runs against the unverified
+        directory state and the mutations retry.
+        """
+        deferred = type(self)._dir_fsync_deferred
+        ambiguous = False
+        for _round in range(3):
+            deferred.depth = getattr(deferred, "depth", 0) + 1
+            try:
+                for write in (
+                        lambda: self._write_init_marker(
+                            generation, attempt=attempt),
+                        lambda: self._write_state_record(
+                            target_state, target_detail,
+                            generation=generation, attempt=attempt),
+                        lambda: self._write_commit_record(
+                            generation, attempt=attempt, sealed=True)):
+                    try:
+                        write()
+                    except BaseException:
+                        pass
+                for _ in range(2):
+                    try:
+                        os.unlink(self._quarantine_marker_path)
+                        break
+                    except FileNotFoundError:
+                        break
+                    except BaseException:
+                        pass
+            finally:
+                deferred.depth -= 1
+            try:
+                visible_state, _ = self._load_state()
+            except BaseException:
+                visible_state = None
+            if visible_state == target_state \
+                    and self._generation == generation \
+                    and self._attempt == attempt \
+                    and not self._records_unreadable:
+                box = {"landed": False, "durable": False}
+                type(self)._durability_box_local.box = box
+                try:
+                    for _ in range(3):
+                        try:
+                            self._fsync_dir(self._state_path.parent)
+                            break
+                        except BaseException:
+                            if box["durable"]:
+                                break
+                finally:
+                    type(self)._durability_box_local.box = None
+                if box["durable"]:
+                    return "durable"
+                if box.get("unknown"):
+                    return "ambiguous"
+                return "clean_failure"
+            if visible_state == "quarantined" \
+                    and not self._records_unreadable:
+                # The trio did not land (a write failed);
+                # readable denial stands instead. A
+                # completed fsync now proves that denial
+                # durable, and the caller raises over it
+                # consistently; an uncompleted one retries
+                # the mutations.
+                box = {"landed": False, "durable": False}
+                type(self)._durability_box_local.box = box
+                try:
+                    self._fsync_dir(self._state_path.parent)
+                    return "denial_durable"
+                except BaseException:
+                    if box["durable"]:
+                        return "denial_durable"
+                    if box.get("unknown"):
+                        ambiguous = True
+                    continue
+                finally:
+                    type(self)._durability_box_local.box = None
+            # Reads fail: visibility is unproven either
+            # way. Retry the mutations and reads; no fsync
+            # runs against an unverified directory state.
+        return "ambiguous" if ambiguous else "clean_failure"
+
+    def _reassert_denial_visibly(self, generation, attempt):
+        """Best-effort visible denial after an ambiguous trio fsync."""
+        try:
+            self._write_quarantine_marker(
+                "operator reset could not durably clear "
+                "quarantine evidence; world remains quarantined",
+                generation=generation, attempt=attempt)
+        except BaseException:
+            pass
+        try:
+            if self._evidence_record_count() > 1:
+                self._unlink_record(self._commit_record_path)
+        except BaseException:
+            pass
 
     def _reassert_sealed_commit(self, generation, attempt,
                                 target_state, target_detail,
@@ -2041,7 +2447,9 @@ class NativeSupervisor:
                                             or box.get("unknown")):
                     return self._fail_closed_after_unproven_commit(
                         generation, attempt, target_state,
-                        target_detail, outcome_box)
+                        target_detail, outcome_box,
+                        denial_unknown=bool(
+                            denial_unknown or box.get("unknown")))
                 self._generation = generation
                 self._attempt = attempt
                 self._max_generation = max(
@@ -2079,12 +2487,23 @@ class NativeSupervisor:
                         if outcome_box is not None:
                             outcome_box["denial_durable"] = True
                         return False
+                    if box.get("unknown"):
+                        # Syncing visible denial was ambiguous:
+                        # that fsync may have completed and
+                        # made denial the durable state. The
+                        # ambiguity is sticky across rounds —
+                        # a later round may report success
+                        # only after a confirming fsync
+                        # completes over the verified trio.
+                        denial_unknown = True
                     continue
                 except BaseException:
                     if box["durable"]:
                         if outcome_box is not None:
                             outcome_box["denial_durable"] = True
                         return False
+                    if box.get("unknown"):
+                        denial_unknown = True
                     continue
                 finally:
                     type(self)._durability_box_local.box = None
@@ -2092,6 +2511,17 @@ class NativeSupervisor:
             # visibility is unproven either way. Retry the
             # mutations and reads; no fsync runs against an
             # unverified directory state.
+        if denial_unknown:
+            # Rounds exhausted with an ambiguous denial fsync
+            # outstanding: a rollback (or denial-sync) fsync
+            # may have completed, so replay may deny while
+            # the trio was never verified durable. Reporting
+            # success would diverge from that replay; fail
+            # closed through the proven-denial path instead.
+            return self._fail_closed_after_unproven_commit(
+                generation, attempt, target_state,
+                target_detail, outcome_box,
+                denial_unknown=True)
         self._generation = generation
         self._attempt = attempt
         self._max_generation = max(self._max_generation, generation)
@@ -2888,17 +3318,38 @@ class NativeSupervisor:
             # still catches it: a verified commit
             # recorded in shared state reports success
             # instead of raising over grantable records;
-            # anything else re-raises unchanged.
-            if outcome_box["committed"] \
-                    or outcome_box.get("decision") == "commit":
-                _HostLock._token_box_local.box = None
-                held_token = _box_token(token_box)
-                if held_token is not None:
-                    self._release_lock_retry(held_token)
-                return {"state": self._state,
-                        "detail": self._detail,
-                        "lock_held": self._lock.held}
-            raise
+            # anything else re-raises unchanged. The
+            # outcome check itself is interrupt-proof
+            # once a commit is recorded: an interrupt
+            # delivered at the check (or at the release
+            # or the return below) is absorbed and the
+            # recorded outcome re-read, so a recorded
+            # commit always returns success with the
+            # flock released. An interrupt before any
+            # commit is recorded re-raises unchanged —
+            # the loop below reaches that decision on
+            # its first uninterrupted read.
+            while True:
+                try:
+                    committed = bool(
+                        outcome_box.get("committed")
+                        or outcome_box.get("decision") == "commit")
+                except BaseException:
+                    continue
+                if not committed:
+                    raise
+                try:
+                    _HostLock._token_box_local.box = None
+                    held_token = _box_token(token_box)
+                    if held_token is not None:
+                        self._release_lock_retry(held_token)
+                    return {"state": self._state,
+                            "detail": self._detail,
+                            "lock_held": self._lock.held}
+                except BaseException:
+                    # Commit recorded: absorb and retry the
+                    # release/return until it lands.
+                    continue
 
     def _operator_reset_body(self, note, outcome_box, token_box):
         with self._mutex:
