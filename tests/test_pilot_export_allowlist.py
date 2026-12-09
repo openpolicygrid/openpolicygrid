@@ -20,7 +20,9 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 from opg.captured_policy_case import make_captured_policy_case
 from opg.captured_policy_handoff import (
@@ -272,6 +274,30 @@ def forbidden_values(actors, recording_id, root):
     return values
 
 
+@contextlib.contextmanager
+def _inventoried_tempdir(work_dir):
+    """Route every production TemporaryDirectory into inventoried scratch.
+
+    Production case verification (opg/captured_policy_case.py) copies the
+    trace, receipt, and termination record into a ``TemporaryDirectory``
+    with no explicit ``dir=``; the paired-pack publisher stages the same
+    way. ``tempfile`` resolves those under ``tempfile.tempdir`` (cached
+    from ``TMPDIR``), so pointing that cache at ``work_dir/tmp`` for the
+    duration of the build keeps every raw verification copy inside the
+    session inventory: a process kill leaves inventoried scratch that
+    withdrawal and expiry sweep, never a system-temp orphan.
+    """
+    tmp_dir = Path(work_dir) / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.chmod(0o700)
+    previous = tempfile.tempdir
+    tempfile.tempdir = str(tmp_dir)
+    try:
+        yield tmp_dir
+    finally:
+        tempfile.tempdir = previous
+
+
 def _build_case_and_handoff(sources, work_dir, handoff_dir, *, baseline_label, candidate_label):
     """Build the production case + handoff from given capture sources.
 
@@ -279,24 +305,28 @@ def _build_case_and_handoff(sources, work_dir, handoff_dir, *, baseline_label, c
     already-recorded trial; this helper never captures a new trial. Case
     and arm scratch files live under ``work_dir``; the handoff is written
     directly to ``handoff_dir`` (no copy from an outside scratch tree).
+    All production temporary directories are routed into ``work_dir/tmp``
+    (see ``_inventoried_tempdir``) so raw verification copies stay inside
+    the inventory even if the process dies mid-build.
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     case_dir = work_dir / "case"
-    case = make_captured_policy_case(*sources, case_dir, role="car", fixed="gap",
-                                     baseline_label=baseline_label,
-                                     candidate_label=candidate_label, seed=7, ticks=25)
-    plan = load_plan(case_dir / "plan.json")
-    scenario = load_scenario(case_dir / "scenario.json")
-    arm_paths = {}
-    for name, throttle in (("baseline", 0.), ("candidate", 1.)):
-        path = work_dir / f"{name}.json"
-        original = run_policy_offline("car", scenario, _ConstantWire(throttle), fixed="gap")
-        _write_json(path, {"schema": ARM_SCHEMA, "plan_sha256": plan_digest(plan), "arm": name,
-                           "label": plan["arms"][name], "steps": original["decisions"],
-                           "status": "complete", "result": original})
-        arm_paths[name] = path
-    handoff = make_captured_policy_handoff(case_dir, arm_paths["baseline"],
-                                           arm_paths["candidate"], handoff_dir)
+    with _inventoried_tempdir(work_dir):
+        case = make_captured_policy_case(*sources, case_dir, role="car", fixed="gap",
+                                         baseline_label=baseline_label,
+                                         candidate_label=candidate_label, seed=7, ticks=25)
+        plan = load_plan(case_dir / "plan.json")
+        scenario = load_scenario(case_dir / "scenario.json")
+        arm_paths = {}
+        for name, throttle in (("baseline", 0.), ("candidate", 1.)):
+            path = work_dir / f"{name}.json"
+            original = run_policy_offline("car", scenario, _ConstantWire(throttle), fixed="gap")
+            _write_json(path, {"schema": ARM_SCHEMA, "plan_sha256": plan_digest(plan), "arm": name,
+                               "label": plan["arms"][name], "steps": original["decisions"],
+                               "status": "complete", "result": original})
+            arm_paths[name] = path
+        handoff = make_captured_policy_handoff(case_dir, arm_paths["baseline"],
+                                               arm_paths["candidate"], handoff_dir)
     return case_dir, case, handoff
 
 
@@ -362,7 +392,8 @@ def build_production_artifacts(root, *, baseline_label="baseline-a", candidate_l
         "trace_sha256": digest, "termination_reason": "graceful_stop",
         "capture_tick": case["capture_tick"], "plan_sha256": case["plan_sha256"],
     })
-    support = preview_support(session)
+    with _inventoried_tempdir(root):
+        support = preview_support(session)
     return {"root": root, "sources": sources, "actors": actors, "recording_id": recording_id,
             "case_dir": case_dir, "case": case, "handoff_dir": handoff_dir,
             "handoff": handoff, "session": session, "support": support}
@@ -383,6 +414,13 @@ class ConsentFixture:
         self.day = 0
         self.records = {}
         self.inventory = {}
+        # One lock serializes publication commit against withdrawal and
+        # deletion; builders run outside it and consent is rechecked
+        # under it at commit time.
+        self._lock = threading.RLock()
+        # Every receipt emission is recorded with its exact bytes, so the
+        # identifier scan is tied to emission, not to a directory layout.
+        self.emitted_receipts = []
 
     # -- consent records -------------------------------------------------
     def create_session(self, session_id):
@@ -501,23 +539,24 @@ class ConsentFixture:
         return files
 
     def _verify_staged_artifact(self, stage, labels, expected_trace_sha256):
-        """Verify a staged build before it may be published.
+        """Verify a staged build before it may be published or released.
 
-        The staged output must be a complete flat set of regular files.
-        A staged production handoff must additionally contain exactly the
-        four handoff files, pass production verification, carry the
-        validated labels, and bind to the consented recording: its
-        ``trace_sha256`` must equal the consented trial's trace digest.
-        Returns ``(file_digests, trace_sha256_or_None)``; raises ValueError
-        on any mismatch.
+        The pilot release path accepts exactly one artifact shape: the
+        production handoff. The staged output must be a flat set of
+        regular files containing exactly the four handoff files, pass
+        production verification, carry the validated labels, and bind to
+        the consented recording (``trace_sha256`` equals the consented
+        trial's trace digest). There is no generic-export fallback: a
+        nonempty directory without ``captured-policy-handoff.json``, a
+        three-file placeholder set, or ``{}`` contents all refuse.
+        Returns ``(file_digests, trace_sha256)``; raises ValueError on
+        any mismatch.
         """
         files = self._artifact_files(stage)
         if not files:
             raise ValueError("staged artifact has no regular files")
-        if "captured-policy-handoff.json" not in files:
-            return files, None
         if set(files) != HANDOFF_FILES:
-            raise ValueError("staged handoff file set is incomplete")
+            raise ValueError("staged artifact is not the exact four-file production handoff")
         if verify_captured_policy_handoff(stage)["status"] != "verified_derived_consistency":
             raise ValueError("staged handoff failed production verification")
         manifest = json.loads((stage / "captured-policy-handoff.json").read_text())
@@ -530,6 +569,102 @@ class ConsentFixture:
             raise ValueError("staged handoff trace digest differs from the consented recording")
         return files, expected_trace_sha256
 
+    # -- publish journal: artifact, backup, and binding commit together --
+    def _journal_path(self, session_id):
+        return self.root / session_id / "derived.publish.json"
+
+    def _write_journal(self, session_id, payload):
+        path = self._journal_path(session_id)
+        staging = path.with_name("derived.publish.tmp")
+        _write_json(staging, payload)
+        os.replace(staging, path)
+
+    def _read_journal(self, session_id):
+        path = self._journal_path(session_id)
+        if not path.is_file():
+            return None
+        try:
+            return json.loads(path.read_text())
+        except (ValueError, OSError):
+            return {"state": "unreadable"}
+
+    def _publish_leftovers(self, session_id):
+        session_dir = self.root / session_id
+        backup = self.root / "backups" / session_id / "derived"
+        return (session_dir / "derived.old", backup.with_name("derived.old"),
+                session_dir / "derived.scratch")
+
+    def _cleanup_publish_leftovers(self, session_id):
+        """Best-effort removal of superseded copies; True when all gone.
+
+        Cleanup runs only after the commit is recorded, so a cleanup
+        failure can never split the active artifact from its binding:
+        the leftovers stay inventoried and the next operation retries.
+        """
+        clean = True
+        for leftover in self._publish_leftovers(session_id):
+            try:
+                self._remove_tree(leftover)
+            except Exception:
+                clean = False
+            if leftover.exists():
+                clean = False
+        return clean
+
+    def _apply_binding(self, session_id, journal):
+        inv = self.inventory[session_id]
+        session_dir = self.root / session_id
+        inv["derived_active"] = session_dir / "derived"
+        inv["derived_backup"] = self.root / "backups" / session_id / "derived"
+        inv["derived_scope"] = journal["scope"]
+        inv["derived_files"] = tuple(sorted(journal["digests"]))
+        inv["derived_digests"] = dict(journal["digests"])
+        inv["derived_labels"] = tuple(journal["labels"])
+        inv["derived_trace_sha256"] = journal["trace_sha256"]
+
+    def _recover_publish(self, session_id):
+        """Commit or roll back an interrupted publish, never split it.
+
+        A committed journal re-applies its binding and retries cleanup
+        of the superseded copies. A prepared (uncommitted) journal
+        either completes the commit when both swaps already landed
+        (active and backup digests equal the journal) or rolls back to
+        the superseded artifact and backup, leaving the old binding in
+        force. Runs at the start of build, release, and deletion.
+        """
+        journal = self._read_journal(session_id)
+        if journal is None:
+            return
+        session_dir = self.root / session_id
+        derived_active = session_dir / "derived"
+        backup = self.root / "backups" / session_id / "derived"
+        old, backup_old, _scratch = self._publish_leftovers(session_id)
+        if journal.get("state") == "prepared":
+            landed = (self._artifact_files(derived_active) == journal.get("digests")
+                      and self._artifact_files(backup) == journal.get("digests"))
+            if not landed:
+                if self._artifact_files(derived_active) == journal.get("digests"):
+                    self._remove_tree(derived_active)
+                if old.exists() and not derived_active.exists():
+                    old.rename(derived_active)
+                if self._artifact_files(backup) == journal.get("digests"):
+                    self._remove_tree(backup)
+                if backup_old.exists() and not backup.exists():
+                    backup_old.rename(backup)
+                for leftover in (session_dir / "derived.stage",
+                                 backup.with_name("derived.stage")):
+                    self._remove_tree(leftover)
+                self._journal_path(session_id).unlink(missing_ok=True)
+                return
+            journal = {**journal, "state": "committed"}
+            self._write_journal(session_id, journal)
+        if journal.get("state") == "committed":
+            self._apply_binding(session_id, journal)
+            if self._cleanup_publish_leftovers(session_id):
+                self._journal_path(session_id).unlink(missing_ok=True)
+                inv = self.inventory[session_id]
+                inv["staging"] = inv["scratch"] = None
+
     def build_derived(self, session_id, requested_scope, builder,
                       *, baseline_label="baseline-a", candidate_label="candidate-b"):
         """One consent-and-label gate governs every derived build.
@@ -541,12 +676,17 @@ class ConsentFixture:
         no independent label or source parameters, so what was checked
         is exactly what gets built.
 
-        Builds are staged inside the session inventory and verified
-        complete before publishing. Publishing swaps the replacement
-        artifact, its backup, and its scope binding together. A failed
-        build (builder error or verification mismatch) removes staging
-        and scratch and leaves the prior complete artifact intact and
-        still bound to its scope; no partial output is ever releasable.
+        Builds are staged inside the session inventory. The builder
+        runs outside the publish lock; the commit runs under it and
+        rechecks consent there, so a withdrawal that lands while the
+        builder runs aborts the publish instead of racing it. The
+        commit is journaled: the replacement artifact, its backup, and
+        the scope binding commit or roll back together, and cleanup of
+        the superseded copies happens only after the commit record, so
+        a cleanup failure leaves inventoried leftovers for recovery,
+        never new bytes under the old binding. A failed build removes
+        staging and scratch and leaves the prior complete artifact
+        intact and still bound to its scope.
         """
         gate = self.export_gate(session_id, requested_scope)
         if gate != "export_allowed":
@@ -568,8 +708,10 @@ class ConsentFixture:
         backup = self.root / "backups" / session_id / "derived"
         backup_stage = backup.with_name("derived.stage")
         backup_old = backup.with_name("derived.old")
-        for leftover in (stage, scratch, old, backup_stage, backup_old):
-            self._remove_tree(leftover)
+        with self._lock:
+            self._recover_publish(session_id)
+            for leftover in (stage, scratch, old, backup_stage, backup_old):
+                self._remove_tree(leftover)
         inv["staging"], inv["scratch"] = stage, scratch
         context = {"session_id": session_id, "sources": sources,
                    "trace_sha256": inv["trace_sha256"],
@@ -578,81 +720,124 @@ class ConsentFixture:
                    "scratch_dir": scratch}
         try:
             builder(stage, context)
-            file_digests, trace_digest = self._verify_staged_artifact(
-                stage, labels, inv["trace_sha256"])
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(stage, backup_stage)
-            if self._artifact_files(backup_stage) != self._artifact_files(stage):
-                raise ValueError("staged backup copy differs from the staged artifact")
         except Exception:
             for leftover in (stage, scratch, backup_stage):
                 self._remove_tree(leftover)
             inv["staging"] = inv["scratch"] = None
             return "refused_build_failed"
-        derived_active = session_dir / "derived"
-        swapped_derived = swapped_backup = False
-        try:
-            if derived_active.exists():
-                derived_active.rename(old)
-            stage.rename(derived_active)
-            swapped_derived = True
-            if backup.exists():
-                backup.rename(backup_old)
-            backup_stage.rename(backup)
-            swapped_backup = True
-        except Exception:
-            if swapped_backup:
-                self._remove_tree(backup)
-            if backup_old.exists():
-                backup_old.rename(backup)
-            if swapped_derived:
-                self._remove_tree(derived_active)
-            if old.exists():
-                old.rename(derived_active)
-            for leftover in (stage, scratch, backup_stage):
-                self._remove_tree(leftover)
-            inv["staging"] = inv["scratch"] = None
-            return "refused_build_failed"
-        self._remove_tree(old)
-        self._remove_tree(backup_old)
-        self._remove_tree(scratch)
-        inv["derived_active"], inv["derived_backup"] = derived_active, backup
-        inv["derived_scope"] = requested_scope
-        inv["derived_files"] = tuple(sorted(file_digests))
-        inv["derived_digests"] = file_digests
-        inv["derived_labels"] = labels
-        inv["derived_trace_sha256"] = trace_digest
-        inv["staging"] = inv["scratch"] = None
-        return "derived_built"
+        with self._lock:
+            # Consent is rechecked at commit, serialized against
+            # withdrawal: a revocation during the build aborts here.
+            gate = self.export_gate(session_id, requested_scope)
+            if gate != "export_allowed":
+                for leftover in (stage, scratch, backup_stage):
+                    self._remove_tree(leftover)
+                inv["staging"] = inv["scratch"] = None
+                return gate
+            try:
+                file_digests, trace_digest = self._verify_staged_artifact(
+                    stage, labels, inv["trace_sha256"])
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(stage, backup_stage)
+                if self._artifact_files(backup_stage) != self._artifact_files(stage):
+                    raise ValueError("staged backup copy differs from the staged artifact")
+            except Exception:
+                for leftover in (stage, scratch, backup_stage):
+                    self._remove_tree(leftover)
+                inv["staging"] = inv["scratch"] = None
+                return "refused_build_failed"
+            journal = {"state": "prepared", "scope": requested_scope,
+                       "digests": file_digests, "labels": list(labels),
+                       "trace_sha256": trace_digest}
+            try:
+                self._write_journal(session_id, journal)
+            except Exception:
+                for leftover in (stage, scratch, backup_stage):
+                    self._remove_tree(leftover)
+                inv["staging"] = inv["scratch"] = None
+                return "refused_build_failed"
+            derived_active = session_dir / "derived"
+            swapped_derived = swapped_backup = False
+            try:
+                if derived_active.exists():
+                    derived_active.rename(old)
+                stage.rename(derived_active)
+                swapped_derived = True
+                if backup.exists():
+                    backup.rename(backup_old)
+                backup_stage.rename(backup)
+                swapped_backup = True
+            except Exception:
+                if swapped_backup:
+                    self._remove_tree(backup)
+                if backup_old.exists():
+                    backup_old.rename(backup)
+                if swapped_derived:
+                    self._remove_tree(derived_active)
+                if old.exists():
+                    old.rename(derived_active)
+                for leftover in (stage, scratch, backup_stage):
+                    self._remove_tree(leftover)
+                self._journal_path(session_id).unlink(missing_ok=True)
+                inv["staging"] = inv["scratch"] = None
+                return "refused_build_failed"
+            # Commit point: record the commit and bind scope/digests to
+            # the new bytes before any destructive cleanup.
+            journal = {**journal, "state": "committed"}
+            try:
+                self._write_journal(session_id, journal)
+            except Exception:
+                # The prepared journal plus landed swaps still recover
+                # as a commit on the next operation; bind now so the
+                # active bytes never sit under the old binding.
+                pass
+            self._apply_binding(session_id, journal)
+            inv["staging"] = None
+            if self._cleanup_publish_leftovers(session_id):
+                self._journal_path(session_id).unlink(missing_ok=True)
+                inv["scratch"] = None
+            else:
+                # Committed, with superseded copies still inventoried;
+                # the next build/release/deletion recovers the cleanup.
+                inv["scratch"] = scratch if scratch.exists() else None
+            return "derived_built"
 
     def release(self, session_id, requested_scope, recipients):
-        gate = self.export_gate(session_id, requested_scope)
-        if gate != "export_allowed":
-            return gate
-        inv = self.inventory[session_id]
-        derived_active = inv["derived_active"]
-        files = self._artifact_files(derived_active) if derived_active is not None else None
-        if not files:
-            return "refused_no_derived_export"
-        if files != inv["derived_digests"]:
-            return "refused_incomplete_derived_export"
-        if inv["derived_trace_sha256"] is not None:
+        with self._lock:
+            self._recover_publish(session_id)
+            gate = self.export_gate(session_id, requested_scope)
+            if gate != "export_allowed":
+                return gate
+            inv = self.inventory[session_id]
+            derived_active = inv["derived_active"]
+            files = self._artifact_files(derived_active) if derived_active is not None else None
+            if not files:
+                return "refused_no_derived_export"
+            if files != inv["derived_digests"]:
+                return "refused_incomplete_derived_export"
+            backup = inv["derived_backup"]
+            if backup is not None and Path(backup).exists() \
+                    and self._artifact_files(backup) != inv["derived_digests"]:
+                return "refused_incomplete_derived_export"
+            # Release always production-verifies the exact four-file
+            # handoff and its trace/label binding; no generic artifact
+            # is releasable on the pilot path.
             try:
                 self._verify_staged_artifact(Path(derived_active), inv["derived_labels"],
                                              inv["derived_trace_sha256"])
             except Exception:
                 return "refused_incomplete_derived_export"
-        if inv["derived_scope"] != requested_scope:
-            return "refused_artifact_scope_mismatch"
-        record = self.records[session_id]
-        record["released"] = True
-        record["release_scope"] = requested_scope
-        record["releases"].append({"scope": requested_scope,
-                                   "recipients": list(recipients), "day": self.day})
-        for recipient in recipients:
-            if recipient not in record["recipients"]:
-                record["recipients"].append(recipient)
-        return "released"
+            if inv["derived_scope"] != requested_scope:
+                return "refused_artifact_scope_mismatch"
+            record = self.records[session_id]
+            record["released"] = True
+            record["release_scope"] = requested_scope
+            record["releases"].append({"scope": requested_scope,
+                                       "recipients": list(recipients), "day": self.day})
+            for recipient in recipients:
+                if recipient not in record["recipients"]:
+                    record["recipients"].append(recipient)
+            return "released"
 
     # -- deletion --------------------------------------------------------
     def _verify_absent(self, path, markers):
@@ -663,28 +848,37 @@ class ConsentFixture:
                 assert item.name not in markers, f"{item} survived deletion"
 
     def delete_scope(self, session_id, scope):
-        inv = self.inventory[session_id]
-        if scope in inv["deletions"]:
+        """Delete one scope; retries re-sweep and keep the first horizon.
+
+        A repeated deletion never returns early: it removes any copy
+        that (re)appeared after the first deletion — a late publish, a
+        staging leftover, a publish journal — while the backup horizon
+        stays fixed by the first deletion. Serialized with publication
+        under the same lock, after publish recovery.
+        """
+        with self._lock:
+            self._recover_publish(session_id)
+            inv = self.inventory[session_id]
+            active = inv[f"{scope}_active"]
+            if active is not None and Path(active).exists():
+                shutil.rmtree(active)
+            if scope == "derived":
+                session_dir = self.root / session_id
+                backup = self.root / "backups" / session_id / "derived"
+                for leftover in (inv["staging"], inv["scratch"],
+                                 session_dir / "derived.stage", session_dir / "derived.scratch",
+                                 session_dir / "derived.old",
+                                 session_dir / "derived.publish.json",
+                                 session_dir / "derived.publish.tmp",
+                                 backup.with_name("derived.stage"),
+                                 backup.with_name("derived.old")):
+                    self._remove_tree(leftover)
+                inv["staging"] = inv["scratch"] = None
+            self._verify_absent(active, self._SCOPE_MARKERS[scope])
+            if scope not in inv["deletions"]:
+                inv["deletions"][scope] = {"deletion_day": self.day,
+                                           "backup_horizon_day": self.day + BACKUP_HORIZON_DAYS}
             return self.deletion_receipt(session_id, (scope,))
-        active = inv[f"{scope}_active"]
-        if active is not None and Path(active).exists():
-            shutil.rmtree(active)
-        if scope == "derived":
-            # Staging, scratch, and swap leftovers are derived-scope
-            # copies: deletion removes them and absence verifies them.
-            session_dir = self.root / session_id
-            backup = self.root / "backups" / session_id / "derived"
-            for leftover in (inv["staging"], inv["scratch"],
-                             session_dir / "derived.stage", session_dir / "derived.scratch",
-                             session_dir / "derived.old",
-                             backup.with_name("derived.stage"),
-                             backup.with_name("derived.old")):
-                self._remove_tree(leftover)
-            inv["staging"] = inv["scratch"] = None
-        self._verify_absent(active, self._SCOPE_MARKERS[scope])
-        inv["deletions"][scope] = {"deletion_day": self.day,
-                                   "backup_horizon_day": self.day + BACKUP_HORIZON_DAYS}
-        return self.deletion_receipt(session_id, (scope,))
 
     def delete(self, session_id, scopes=("raw", "derived")):
         for scope in scopes:
@@ -711,6 +905,8 @@ class ConsentFixture:
             for leftover in (inv["staging"], inv["scratch"],
                              session_dir / "derived.stage", session_dir / "derived.scratch",
                              session_dir / "derived.old",
+                             session_dir / "derived.publish.json",
+                             session_dir / "derived.publish.tmp",
                              backup.with_name("derived.stage"),
                              backup.with_name("derived.old")):
                 if leftover is not None and Path(leftover).exists():
@@ -756,17 +952,31 @@ class ConsentFixture:
         }
         receipts_dir = self.root / "receipts"
         receipts_dir.mkdir(parents=True, exist_ok=True)
-        _write_json(receipts_dir / f"{session_id}-{receipt['scope']}.json", receipt)
+        path = receipts_dir / f"{session_id}-{receipt['scope']}.json"
+        _write_json(path, receipt)
+        # Tie the scan to emission: record the exact emitted bytes so
+        # every receipt ever emitted is scanned, wherever it lives.
+        self.emitted_receipts.append((path, path.read_bytes()))
         return receipt
 
     def receipt_paths(self):
-        """Every receipt file this fixture has emitted, enumerated."""
+        """Every receipt file this fixture has emitted, enumerated.
+
+        Emission records are the source of truth (placement-independent);
+        the receipts directory is also swept so a receipt file present
+        on disk is never missed because its emission predates tracking.
+        """
+        paths = {path for path, _raw in self.emitted_receipts if path.is_file()}
         receipts_dir = self.root / "receipts"
-        if not receipts_dir.is_dir():
-            return []
-        return sorted(item for item in receipts_dir.rglob("*") if item.is_file())
+        if receipts_dir.is_dir():
+            paths.update(item for item in receipts_dir.rglob("*") if item.is_file())
+        return sorted(paths)
 
     def withdraw(self, session_id, role):
+        with self._lock:
+            return self._withdraw_locked(session_id, role)
+
+    def _withdraw_locked(self, session_id, role):
         record = self.records[session_id]
         record["seats"][role]["revoked"] = True
         inv = self.inventory[session_id]
@@ -801,13 +1011,18 @@ class ConsentFixture:
                         and Path(backup).exists():
                     shutil.rmtree(backup)
                     assert not Path(backup).exists()
+                if scope == "derived" and self.day >= deletion["backup_horizon_day"]:
+                    # Horizon expiry re-sweeps: no staging, scratch,
+                    # superseded, or journal copy may survive it.
+                    self.delete_scope(session_id, "derived")
 
 
 def _trial_runner(path):
     return capture_inputs(path)
 
 
-def _derived_builder(path, context=None):
+def _placeholder_builder(path, context=None):
+    """Synthetic placeholder export; must never pass the pilot gate."""
     path.mkdir(parents=True)
     _write_private(path / "derived-export.json", b'{"derived": "synthetic"}\n')
 
@@ -956,19 +1171,56 @@ class ConsentDryRunTest(unittest.TestCase):
             self.fx.record_consent_b(SESSION_ID, role, True, scope=scope)
 
     def assert_all_receipts_clean(self):
-        """Enumerate every emitted receipt; scan each filename and bytes."""
-        paths = self.fx.receipt_paths()
-        self.assertTrue(paths, "expected at least one emitted receipt")
+        """Scan every emitted receipt and notification output, any placement.
+
+        Coverage is tied to emission, not to the receipts directory:
+        (1) the exact bytes recorded at each receipt emission, (2) every
+        emitted receipt file still on disk, and (3) every other file in
+        the pilot tree outside the raw recording and its raw backup, so
+        a sibling receipt placed outside ``receipts/`` is scanned too.
+        Filenames (relative to the pilot root) and bytes are both
+        checked against the shared forbidden set.
+        """
         forbidden = forbidden_values(self.trial_actors, self.trial_recording_id, self.root)
-        receipts_dir = self.root / "pilot" / "receipts"
-        for path in paths:
-            relative = str(path.relative_to(receipts_dir))
+        emitted = self.fx.emitted_receipts
+        self.assertTrue(emitted, "expected at least one emitted receipt")
+        for path, raw in emitted:
+            for needle in forbidden:
+                self.assertNotIn(needle, path.name,
+                                 f"{needle} leaked into emitted receipt filename {path.name}")
+                self.assertNotIn(needle.encode(), raw,
+                                 f"{needle} leaked into emitted receipt {path.name}")
+        pilot_root = self.root / "pilot"
+        raw_dirs = (pilot_root / SESSION_ID / "recording",
+                    pilot_root / "backups" / SESSION_ID / "raw")
+        scanned = []
+        for item in sorted(pilot_root.rglob("*")):
+            if not item.is_file():
+                continue
+            if any(item == raw_dir or raw_dir in item.parents for raw_dir in raw_dirs):
+                continue  # raw recording legitimately holds its own IDs
+            relative = str(item.relative_to(pilot_root))
+            scanned.append(item)
             for needle in forbidden:
                 self.assertNotIn(needle, relative,
-                                 f"{needle} leaked into receipt filename {relative}")
-                self.assertNotIn(needle.encode(), path.read_bytes(),
-                                 f"{needle} leaked into receipt {relative}")
-        return paths
+                                 f"{needle} leaked into filename {relative}")
+                self.assertNotIn(needle.encode(), item.read_bytes(),
+                                 f"{needle} leaked into {relative}")
+        self.assertTrue(scanned, "expected files to scan in the pilot tree")
+        return self.fx.receipt_paths()
+
+    def assert_receipt_object_clean(self, receipt):
+        """Scan a notification-bearing receipt object as emitted bytes."""
+        forbidden = forbidden_values(self.trial_actors, self.trial_recording_id, self.root)
+        raw = json.dumps(receipt, sort_keys=True).encode()
+        for needle in forbidden:
+            self.assertNotIn(needle.encode(), raw,
+                             f"{needle} leaked into receipt object")
+        for note in receipt["notifications"]:
+            note_raw = json.dumps(note, sort_keys=True).encode()
+            for needle in forbidden:
+                self.assertNotIn(needle.encode(), note_raw,
+                                 f"{needle} leaked into notification {note}")
 
     def complete_trial(self):
         self.consent_both_a()
@@ -1012,7 +1264,7 @@ class ConsentDryRunTest(unittest.TestCase):
         self.complete_trial()
         self.consent_both_b()
         self.assertEqual(self.fx.export_gate(SESSION_ID, "named-investigator"), "export_allowed")
-        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator", _derived_builder),
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator", real_handoff_builder()),
                          "derived_built")
         self.assertEqual(self.fx.release(SESSION_ID, "named-investigator", ["investigator-1"]),
                          "released")
@@ -1023,7 +1275,7 @@ class ConsentDryRunTest(unittest.TestCase):
         self.fx.record_consent_b(SESSION_ID, "car", True, scope="named-investigator")
         self.assertEqual(self.fx.export_gate(SESSION_ID, "named-investigator"),
                          "refused_no_share_consent")
-        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator", _derived_builder),
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator", real_handoff_builder()),
                          "refused_no_share_consent")
 
     def test_missing_and_changed_scope_refuse_until_both_reconsent(self):
@@ -1041,7 +1293,7 @@ class ConsentDryRunTest(unittest.TestCase):
     def test_withdrawal_before_release_deletes_with_stable_horizon(self):
         self.complete_trial()
         self.consent_both_b()
-        self.fx.build_derived(SESSION_ID, "named-investigator", _derived_builder)
+        self.fx.build_derived(SESSION_ID, "named-investigator", real_handoff_builder())
         receipt = self.fx.withdraw(SESSION_ID, "walker")
         self.assertEqual(self.fx.export_gate(SESSION_ID, "named-investigator"), "refused_revoked")
         session_dir = self.root / "pilot" / SESSION_ID
@@ -1069,7 +1321,7 @@ class ConsentDryRunTest(unittest.TestCase):
     def test_raw_ttl_deletes_raw_only_derived_kept_until_derived_deadline(self):
         self.complete_trial()
         self.consent_both_b()
-        self.fx.build_derived(SESSION_ID, "named-investigator", _derived_builder)
+        self.fx.build_derived(SESSION_ID, "named-investigator", real_handoff_builder())
         session_dir = self.root / "pilot" / SESSION_ID
         self.fx.advance(RAW_TTL_DAYS - 1)
         self.assertEqual(self.fx.deletion_status(SESSION_ID, ("raw",)), "retained")
@@ -1085,7 +1337,7 @@ class ConsentDryRunTest(unittest.TestCase):
     def test_post_release_withdrawal_deletes_operator_copies_and_notifies(self):
         self.complete_trial()
         self.consent_both_b()
-        self.fx.build_derived(SESSION_ID, "named-investigator", _derived_builder)
+        self.fx.build_derived(SESSION_ID, "named-investigator", real_handoff_builder())
         self.fx.release(SESSION_ID, "named-investigator", ["investigator-1", "investigator-2"])
         receipt = self.fx.withdraw(SESSION_ID, "car")
         session_dir = self.root / "pilot" / SESSION_ID
@@ -1095,6 +1347,8 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertEqual([note["recipient"] for note in receipt["notifications"]],
                          ["investigator-1", "investigator-2"])
         assert_typed_allowlist(self, receipt, RECEIPT_PATHS)
+        self.assert_receipt_object_clean(receipt)
+        self.assert_all_receipts_clean()
         self.assertEqual(self.fx.release(SESSION_ID, "named-investigator", ["investigator-1"]),
                          "refused_revoked")
 
@@ -1120,7 +1374,7 @@ class ConsentDryRunTest(unittest.TestCase):
     def test_release_binds_artifact_to_approved_scope(self):
         self.complete_trial()
         self.consent_both_b("scope-one")
-        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one", _derived_builder),
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one", real_handoff_builder()),
                          "derived_built")
         # Explicit one-seat refusal blocks release.
         self.fx.record_consent_b(SESSION_ID, "walker", False)
@@ -1136,7 +1390,7 @@ class ConsentDryRunTest(unittest.TestCase):
                          "refused_artifact_scope_mismatch")
         self.assertFalse(self.fx.records[SESSION_ID]["released"])
         # Rebuilding under the new scope rebinds the artifact; release allowed.
-        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-two", _derived_builder),
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-two", real_handoff_builder()),
                          "derived_built")
         self.assertEqual(self.fx.release(SESSION_ID, "scope-two", ["investigator-1"]),
                          "released")
@@ -1257,7 +1511,7 @@ class ConsentDryRunTest(unittest.TestCase):
     def test_withdrawal_removes_staging_leftovers_before_expiry(self):
         self.complete_trial()
         self.consent_both_b()
-        self.fx.build_derived(SESSION_ID, "named-investigator", _derived_builder)
+        self.fx.build_derived(SESSION_ID, "named-investigator", real_handoff_builder())
         session_dir = self.root / "pilot" / SESSION_ID
         leftover = session_dir / "derived.stage"
         leftover.mkdir()
@@ -1273,14 +1527,14 @@ class ConsentDryRunTest(unittest.TestCase):
     def test_failed_rebuild_leaves_prior_artifact_intact_and_bound(self):
         self.complete_trial()
         self.consent_both_b("scope-one")
-        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one", _derived_builder),
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one", real_handoff_builder()),
                          "derived_built")
         derived_dir = self.root / "pilot" / SESSION_ID / "derived"
         prior_bytes = {item.name: item.read_bytes() for item in derived_dir.iterdir()}
         self.consent_both_b("scope-two")
 
         def partial_builder(stage_path, context=None):
-            _derived_builder(stage_path, context)
+            _placeholder_builder(stage_path, context)
             raise RuntimeError("simulated partial build")
 
         self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-two", partial_builder),
@@ -1331,7 +1585,7 @@ class ConsentDryRunTest(unittest.TestCase):
     def test_planted_recording_id_in_receipt_filename_is_caught(self):
         self.complete_trial()
         self.consent_both_b()
-        self.fx.build_derived(SESSION_ID, "named-investigator", _derived_builder)
+        self.fx.build_derived(SESSION_ID, "named-investigator", real_handoff_builder())
         self.fx.withdraw(SESSION_ID, "walker")
         self.assert_all_receipts_clean()  # clean before planting
         receipts_dir = self.root / "pilot" / "receipts"
@@ -1342,6 +1596,18 @@ class ConsentDryRunTest(unittest.TestCase):
         planted.unlink()
         bytes_planted = receipts_dir / "extra-bytes.json"
         _write_json(bytes_planted, {"note": self.trial_recording_id})
+        with self.assertRaises(AssertionError):
+            self.assert_all_receipts_clean()
+        bytes_planted.unlink()
+        # Placement must not matter: a sibling receipt outside receipts/
+        # carrying the recording ID is caught by the same scan.
+        sibling = self.root / "pilot" / "sibling-receipt.json"
+        _write_json(sibling, {"session_id": SESSION_ID, "note": self.trial_recording_id})
+        with self.assertRaises(AssertionError):
+            self.assert_all_receipts_clean()
+        sibling.unlink()
+        sibling_named = self.root / "pilot" / f"{self.trial_recording_id}-receipt.json"
+        _write_json(sibling_named, {"session_id": SESSION_ID})
         with self.assertRaises(AssertionError):
             self.assert_all_receipts_clean()
 
@@ -1372,18 +1638,18 @@ class ConsentDryRunTest(unittest.TestCase):
         self.complete_trial()
         self.consent_both_b()
         self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
-                                               _derived_builder),
+                                               real_handoff_builder()),
                          "derived_built")
         # Stale inventory pointer: artifact gone, release must refuse.
         shutil.rmtree(self.root / "pilot" / SESSION_ID / "derived")
         self.assertEqual(self.fx.release(SESSION_ID, "named-investigator", ["investigator-1"]),
                          "refused_no_derived_export")
         self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
-                                               _derived_builder),
+                                               real_handoff_builder()),
                          "derived_built")
         self.fx.advance(DERIVED_TTL_DAYS + 1)
         self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
-                                               _derived_builder),
+                                               real_handoff_builder()),
                          "refused_derived_expired")
         self.assertEqual(self.fx.release(SESSION_ID, "named-investigator", ["investigator-1"]),
                          "refused_derived_expired")
@@ -1391,11 +1657,11 @@ class ConsentDryRunTest(unittest.TestCase):
     def test_double_release_retains_every_recipient_and_scope(self):
         self.complete_trial()
         self.consent_both_b("scope-one")
-        self.fx.build_derived(SESSION_ID, "scope-one", _derived_builder)
+        self.fx.build_derived(SESSION_ID, "scope-one", real_handoff_builder())
         self.assertEqual(self.fx.release(SESSION_ID, "scope-one", ["investigator-1"]),
                          "released")
         self.consent_both_b("scope-two")
-        self.fx.build_derived(SESSION_ID, "scope-two", _derived_builder)
+        self.fx.build_derived(SESSION_ID, "scope-two", real_handoff_builder())
         self.assertEqual(self.fx.release(SESSION_ID, "scope-two", ["investigator-2"]),
                          "released")
         record = self.fx.records[SESSION_ID]
@@ -1406,6 +1672,161 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertEqual({(n["recipient"], n["scope"]) for n in receipt["notifications"]},
                          {("investigator-1", "scope-one"), ("investigator-2", "scope-two")})
         assert_typed_allowlist(self, receipt, RECEIPT_PATHS)
+        # The multiple-release receipt is scanned as emitted bytes and
+        # as a notification-bearing object, not only shape-checked.
+        self.assert_receipt_object_clean(receipt)
+        self.assert_all_receipts_clean()
+
+    def test_placeholder_and_partial_handoffs_are_refused(self):
+        # The pilot release path has no generic-export fallback: a
+        # three-file placeholder set, four {} files, and a synthetic
+        # placeholder export all refuse before publish.
+        self.complete_trial()
+        self.consent_both_b()
+        session_dir = self.root / "pilot" / SESSION_ID
+
+        def three_file_builder(stage_path, context):
+            stage_path.mkdir(parents=True)
+            for name in ("scenario.json", "plan.json", "comparison-summary.json"):
+                _write_private(stage_path / name, b"{}\n")
+
+        def four_empty_builder(stage_path, context):
+            stage_path.mkdir(parents=True)
+            for name in HANDOFF_FILES:
+                _write_private(stage_path / name, b"{}\n")
+
+        for builder in (three_file_builder, four_empty_builder, _placeholder_builder):
+            self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                                   builder),
+                             "refused_build_failed")
+            self.assertFalse((session_dir / "derived").exists())
+            self.assertFalse((session_dir / "derived.stage").exists())
+            self.assertEqual(self.fx.release(SESSION_ID, "named-investigator",
+                                             ["investigator-1"]),
+                             "refused_no_derived_export")
+        self.assertFalse(self.fx.records[SESSION_ID]["released"])
+
+    def test_publish_cleanup_failure_commits_consistently(self):
+        # A cleanup failure on derived.old after the swaps must not
+        # leave new bytes under the old binding: the commit is recorded
+        # first, the superseded copy stays inventoried, and recovery
+        # finishes the cleanup on the next operation.
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one",
+                                               real_handoff_builder()),
+                         "derived_built")
+        self.consent_both_b("scope-two")
+        real_remove = ConsentFixture._remove_tree
+        raised = []
+
+        def flaky_remove(path):
+            if (path is not None and Path(path).name == "derived.old"
+                    and Path(path).exists() and not raised):
+                raised.append(path)
+                raise OSError("injected cleanup failure")
+            return real_remove(path)
+
+        with mock.patch.object(ConsentFixture, "_remove_tree",
+                               staticmethod(flaky_remove)):
+            self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-two",
+                                                   real_handoff_builder()),
+                             "derived_built")
+        self.assertTrue(raised, "cleanup failure was not injected")
+        session_dir = self.root / "pilot" / SESSION_ID
+        self.assertEqual(self.fx.inventory[SESSION_ID]["derived_scope"], "scope-two")
+        self.assertTrue((session_dir / "derived.old").exists())  # inventoried leftover
+        # Release works under the new binding and recovers the cleanup.
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-two", ["investigator-1"]),
+                         "released")
+        self.assertFalse((session_dir / "derived.old").exists())
+        self.assertFalse((session_dir / "derived.publish.json").exists())
+
+    def test_withdrawal_during_build_aborts_publish(self):
+        # Withdrawal serialized against publication: a revocation that
+        # lands while the builder runs is rechecked at commit, the
+        # publish aborts, and no active copy survives retry or horizon.
+        self.complete_trial()
+        self.consent_both_b()
+        inner = real_handoff_builder()
+        outcomes = {}
+
+        def withdrawing_builder(stage_path, context):
+            inner(stage_path, context)
+            outcomes["receipt"] = self.fx.withdraw(SESSION_ID, "walker")
+
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               withdrawing_builder),
+                         "refused_revoked")
+        session_dir = self.root / "pilot" / SESSION_ID
+        self.assertFalse((session_dir / "derived").exists())
+        self.assertFalse((session_dir / "derived.stage").exists())
+        self.assertFalse((session_dir / "derived.scratch").exists())
+        self.assertEqual(outcomes["receipt"]["status"], "active_deleted")
+        retry = self.fx.withdraw(SESSION_ID, "walker")
+        self.assertEqual(retry["backup_horizon_day"], BACKUP_HORIZON_DAYS)
+        self.assertFalse((session_dir / "derived").exists())
+        self.fx.advance(BACKUP_HORIZON_DAYS)
+        self.assertEqual(self.fx.deletion_status(SESSION_ID), "fully_expired")
+        for base in (session_dir, self.root / "pilot" / "backups" / SESSION_ID):
+            survivors = [item for item in base.rglob("*") if item.name in HANDOFF_FILES]
+            self.assertEqual(survivors, [], f"handoff copy survived: {survivors}")
+        self.assert_all_receipts_clean()
+
+    def test_deletion_retry_sweeps_reappeared_copy(self):
+        # A copy that reappears after the first deletion (late publish,
+        # restored leftover) is removed by the retry, horizon unmoved.
+        self.complete_trial()
+        self.consent_both_b()
+        self.fx.build_derived(SESSION_ID, "named-investigator", real_handoff_builder())
+        self.fx.withdraw(SESSION_ID, "car")
+        session_dir = self.root / "pilot" / SESSION_ID
+        reappeared = session_dir / "derived"
+        reappeared.mkdir()
+        _write_private(reappeared / "captured-policy-handoff.json", b"{}\n")
+        retry = self.fx.withdraw(SESSION_ID, "car")
+        self.assertFalse(reappeared.exists())
+        self.assertEqual(retry["deletion_day"], 0)
+        self.assertEqual(retry["backup_horizon_day"], BACKUP_HORIZON_DAYS)
+        self.fx.advance(BACKUP_HORIZON_DAYS)
+        self.assertEqual(self.fx.deletion_status(SESSION_ID), "fully_expired")
+
+    def test_production_temp_scratch_stays_inventoried(self):
+        # Production verification copies (trace/receipt/termination)
+        # land in inventoried scratch, never system temp; a simulated
+        # kill leftover there is swept by withdrawal.
+        self.complete_trial()
+        self.consent_both_b()
+        session_dir = self.root / "pilot" / SESSION_ID
+        scratch = session_dir / "derived.scratch"
+        recorded = []
+        real_tempdir_class = tempfile.TemporaryDirectory
+
+        class RecordingTemporaryDirectory(real_tempdir_class):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                recorded.append(Path(self.name))
+
+        with mock.patch("tempfile.TemporaryDirectory", RecordingTemporaryDirectory), \
+                mock.patch("opg.paired_pack.TemporaryDirectory", RecordingTemporaryDirectory):
+            self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                                   real_handoff_builder()),
+                             "derived_built")
+        self.assertTrue(recorded, "production build created no temporary directories")
+        for created in recorded:
+            self.assertTrue(created == scratch or scratch in created.parents,
+                            f"production temp dir escaped inventory: {created}")
+        # Simulate a process kill mid-verification: raw copies left in
+        # the inventoried temp area are removed by withdrawal.
+        leftover = scratch / "tmp" / "opg-captured-policy-verify-killed"
+        leftover.mkdir(parents=True)
+        _write_private(leftover / "source-trace.jsonl",
+                       (session_dir / "recording" / "trace.jsonl").read_bytes())
+        self.fx.withdraw(SESSION_ID, "walker")
+        self.assertFalse(leftover.exists())
+        self.assertFalse(scratch.exists())
+        self.fx.advance(BACKUP_HORIZON_DAYS)
+        self.assertEqual(self.fx.deletion_status(SESSION_ID), "fully_expired")
 
     def test_consent_record_holds_opaque_per_seat_fields_only(self):
         record = self.fx.records[SESSION_ID]
@@ -1438,7 +1859,13 @@ class DocumentTieInTest(unittest.TestCase):
                        "literal", '"source.tick"',
                        "consented recording", "trace_sha256",
                        "staging", "failed rebuild", "every emitted",
-                       "stdout", "second capture", "partial output"):
+                       "stdout", "second capture", "partial output",
+                       "four-file", "no generic-export fallback",
+                       "tempfile.tempdir", "system-temp orphan",
+                       "journaled commit", "rechecks consent at commit",
+                       "commit or recover together", "cleanup failure",
+                       "re-sweeps", "sibling receipt",
+                       "every receipt emission", "notification-bearing"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)
         for name in HANDOFF_FILES:

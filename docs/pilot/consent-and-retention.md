@@ -202,18 +202,47 @@ rather than substituting another capture.
 writes only to an inventoried staging area (plus an inventoried
 scratch area for case/arm intermediates) inside the session inventory;
 it never copies a finished handoff in from an uninventoried scratch
-tree. The staged output must be a complete flat set of regular files
-— for the production handoff, exactly the four files below — before
-publishing swaps the replacement artifact, its backup copy, and its
-scope binding together. A failed rebuild (builder error, incomplete
-file set, label or trace-digest mismatch) removes staging and scratch
-and leaves the prior complete artifact intact and still bound to its
-scope: partial output is never releasable, and the prior artifact
-remains releasable only while consent for its bound scope currently
-holds. Release re-verifies completeness against the recorded file
-set and digests (and, for a handoff, production verification and the
-trace binding): a directory with no handoff files, a missing or extra
-file, or altered bytes refuses release.
+tree. The pilot release path accepts exactly one artifact shape: the
+staged output must be a flat set of regular files containing exactly
+the four production handoff files below, pass production verification
+(`verify_captured_policy_handoff`), carry the validated labels, and
+bind to the consented recording. There is no generic-export fallback:
+a nonempty directory without `captured-policy-handoff.json`, the other
+three filenames with placeholder contents, or any synthetic placeholder
+export refuses before publish, and release applies the same four-file
+production verification again. Production temporary directories are
+part of the inventory, not an exception: the build wrapper routes
+`tempfile` (the `tempfile.tempdir` cache behind `TMPDIR`) into the
+inventoried scratch area for the whole production build, so the raw
+trace/receipt/termination copies that production case verification
+makes in a `TemporaryDirectory` — and the publisher's staging
+directory — land in inventoried scratch. A process kill mid-build
+therefore leaves inventoried scratch that withdrawal and expiry sweep,
+never a system-temp orphan outside the inventory.
+
+Publishing is a journaled commit serialized against withdrawal. The
+builder runs outside the publish lock; the commit runs under it and
+**rechecks consent at commit**, so a withdrawal that lands while the
+builder runs aborts the publish (`refused_revoked`) instead of racing
+it, and no active copy survives the withdrawal retry or the backup
+horizon. The commit writes a publish journal, swaps the replacement
+artifact and its backup copy, records the commit, and binds scope and
+digests to the new bytes **before** any destructive cleanup of the
+superseded copies. The active artifact, backup, and binding therefore
+commit or recover together: a cleanup failure after the swaps leaves
+the committed binding in force with the superseded copies inventoried
+as leftovers, and the next build, release, or deletion recovers by
+finishing the cleanup; an interrupted uncommitted publish rolls back
+to the superseded artifact under its old binding. A failed rebuild
+(builder error, incomplete file set, label or trace-digest mismatch)
+removes staging and scratch and leaves the prior complete artifact
+intact and still bound to its scope: partial output is never
+releasable, and the prior artifact remains releasable only while
+consent for its bound scope currently holds. Release re-verifies
+completeness against the recorded file set and digests, the backup
+copy's digests, production verification, and the trace binding: a
+directory with no handoff files, a missing or extra file, or altered
+bytes refuses release.
 
 The only exportable artifact is the private derived-only handoff already
 implemented by `opg/captured_policy_handoff.py`, containing exactly
@@ -355,15 +384,25 @@ storage owner:
    absence by scanning the inventoried active locations for the
    scope's artifact names. The first deletion of a scope fixes its
    backup horizon (deletion date + 35 days); retries return the same
-   horizon and never extend it.
+   horizon and never extend it. A retry never returns early: it
+   re-sweeps the scope, removing any copy that reappeared after the
+   first deletion (a late publish, a staging or publish-journal
+   leftover, a restored file), and horizon expiry re-sweeps as well,
+   so no derived copy survives a withdrawal retry or the horizon.
+   Deletion is serialized with publication under the same lock (§5):
+   withdrawal during a build aborts that build's commit.
 3. Records a deletion receipt containing only: opaque session ID, scope
    deleted (raw / derived / raw+derived), deletion date, backup horizon
    date, verification method, status, whether released copies exist
-   that cannot be recalled, and any recipient notifications. Every
-   emitted receipt file is enumerated and scanned by the executable
-   specification — filename and bytes — for seeded identifiers; an
-   extra receipt file is scanned too, never skipped because its path
-   was not expected.
+   that cannot be recalled, and any recipient notifications. The
+   identifier scan is tied to **every receipt emission**, not to a
+   directory layout: the exact bytes recorded at each emission, every
+   emitted receipt file, every other file in the pilot tree outside
+   the raw recording and its raw backup (so a sibling receipt placed
+   outside the receipts directory is scanned too), and the
+   notification-bearing receipt objects themselves are all scanned —
+   filename and bytes — for seeded identifiers. Placement never
+   exempts a receipt from the scan.
 4. Reports status honestly in three states: `active_deleted` (active
    copies verified absent at deletion; inventoried backup copies still
    exist), `backup_pending` (a later status check confirms active
@@ -447,7 +486,25 @@ production room machinery. No human data is involved.
    re-consent to it. Release refuses a derived directory containing
    no handoff files (for example only an empty subdirectory), a
    directory missing a handoff file, and a directory whose file
-   bytes were altered after publishing.
+   bytes were altered after publishing. Placeholder artifacts refuse
+   at build time: the three non-manifest handoff filenames with
+   placeholder contents, all four filenames with empty-object
+   contents, and a synthetic placeholder export each fail the exact
+   four-file production verification and publish nothing.
+8. **Publication/withdrawal interleavings and inventoried scratch.**
+   An injected cleanup failure on the superseded artifact after the
+   publish swaps leaves the replacement bytes bound to the new scope
+   (the journaled commit lands first); release under the new scope
+   succeeds and recovers the cleanup, removing the leftover and the
+   journal. A withdrawal issued while the builder runs aborts the
+   publish at the commit-time consent recheck: no active copy
+   survives the withdrawal retry or the backup horizon, and a copy
+   planted after the first deletion is removed by the retry with the
+   horizon unmoved. During a real production build, every temporary
+   directory the production code creates is recorded and lands inside
+   the inventoried scratch area (never system temp), and a simulated
+   kill leftover holding raw trace bytes in that temp area is swept
+   by withdrawal before `fully_expired`.
 
 The test also seeds a fake secret and identifying strings (participant
 name and label, voice transcript, location, account ID, seat token)
@@ -464,7 +521,11 @@ regression proves an extra receipt file carrying the recording ID in
 its filename (or bytes) is caught by that enumeration. A
 structural-path regression additionally proves an added literal
 `"source.tick"` key fails the allowlist instead of collapsing into
-the nested `source → tick` path.
+the nested `source → tick` path. Receipt regressions plant the
+recording ID in a receipt filename, in receipt bytes, and in a sibling
+receipt outside the receipts directory; each is caught by the
+emission-tied scan, and the multiple-release scenario scans its
+notification-bearing receipt as emitted bytes, not only by shape.
 
 ## 9. Gates that remain closed
 
