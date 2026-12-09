@@ -650,7 +650,16 @@ def _launcher_ok(path, tree_root):
     name); `pwd -P` physicalizes the logical directory
     the cd reached; and backtick substitutions are
     expansions under the same allowlist as $(), never
-    literal path components."""
+    literal path components.
+
+    Fix round 15 (Sol r15 defects 1-2): quote state carries
+    across physical lines. A line ending inside a single or
+    double quote (or an unclosed $()/${}/backtick) continues
+    the logical line, so interior lines are quoted value
+    text the shell never runs as commands — a multiline
+    NOTE='...' assignment whose interior line looks like an
+    exec invocation does not certify. An unterminated quote
+    or expansion at EOF fails the whole launcher closed."""
     import os
     import re
     import shutil
@@ -1459,51 +1468,122 @@ def _launcher_ok(path, tree_root):
         if b"\r" in line and not line.lstrip(b" \t").startswith(b"#"):
             return False
 
-    def _strip_comment(text):
-        # The code part of a line: a `#` at the start of a
-        # word outside quotes begins a comment (fix round
+    def _scan_line(text):
+        # (code, incomplete, quote, backtick_open): strip a
+        # trailing comment and report whether the text ends
+        # inside an open quote, $()/${} expansion, or
+        # backtick substitution (fix round 15, Sol r15
+        # defects 1-2). The scan mirrors _split_ops: quote
+        # state is restored when a command substitution
+        # closes, a backslash escapes the next character
+        # outside single quotes, and a `#` at the start of
+        # a word outside quotes begins a comment (fix round
         # 11, Sol r11 defect 2 — `ROOT=/missing # alternate
         # root` reassigns ROOT; the comment is not part of
-        # the value and does not turn the assignment into an
-        # invocation).
+        # the value). A `#` inside an open quote is literal
+        # text, and a quote character inside a comment
+        # opens nothing.
         quote = None
+        stack = []  # [paren level, quote to restore]
+        brace_level = 0
         index = 0
         while index < len(text):
             char = text[index]
-            if quote is not None:
-                if char == "\\" and quote == '"':
+            if quote == "'":
+                if char == "'":
+                    quote = None
+                index += 1
+                continue
+            if char == "\\":
+                index += 2
+                continue
+            if quote == '"':
+                if char == '"':
+                    quote = None
                     index += 1
-                elif char == "`" and quote == '"':
+                    continue
+                if char == "`":
                     _inner, end = _backtick_span(text, index)
                     if end is None:
-                        return text
+                        return text, True, quote, True
                     index = end
                     continue
-                elif char == quote:
+                if char == "$" and index + 1 < len(text) \
+                        and text[index + 1] == "(":
+                    stack.append([1, '"'])
                     quote = None
-            elif char == "`":
+                    index += 2
+                    continue
+                if char == "$" and index + 1 < len(text) \
+                        and text[index + 1] == "{":
+                    brace_level += 1
+                    index += 2
+                    continue
+                if char == "}" and brace_level:
+                    brace_level -= 1
+                index += 1
+                continue
+            if char == "'":
+                quote = "'"
+                index += 1
+                continue
+            if char == '"':
+                quote = '"'
+                index += 1
+                continue
+            if char == "`":
                 _inner, end = _backtick_span(text, index)
                 if end is None:
-                    return text
+                    return text, True, quote, True
                 index = end
                 continue
-            elif char in "\"'":
-                quote = char
-            elif char == "#" and (
-                    index == 0 or text[index - 1] in " \t;&|("):
-                return text[:index]
+            if char == "$" and index + 1 < len(text) \
+                    and text[index + 1] == "(":
+                stack.append([1, None])
+                index += 2
+                continue
+            if char == "$" and index + 1 < len(text) \
+                    and text[index + 1] == "{":
+                brace_level += 1
+                index += 2
+                continue
+            if char == "}" and brace_level:
+                brace_level -= 1
+                index += 1
+                continue
+            if char == "#" and (
+                    index == 0
+                    or text[index - 1] in " \t;&|(\n"):
+                return (text[:index],
+                        bool(stack) or brace_level > 0,
+                        None, False)
+            if stack:
+                if char == "(":
+                    stack[-1][0] += 1
+                elif char == ")":
+                    stack[-1][0] -= 1
+                    if stack[-1][0] == 0:
+                        quote = stack.pop()[1]
+                index += 1
+                continue
             index += 1
-        return text
+        return (text,
+                quote is not None or bool(stack)
+                or brace_level > 0,
+                quote, False)
 
     resolved = {}
 
     def _logical_lines():
         # Physical lines joined where the shell continues a
-        # command: a trailing backslash, or a line ending in
+        # command: a trailing backslash, a line ending in
         # `||`, `&&`, or `|` (fix round 13, Sol r13 defect
-        # 2). Without the join, an assignment on the next
-        # line loses its conditional/pipeline scope and
-        # records a value the shell never keeps.
+        # 2), or a line ending inside an open quote or
+        # expansion (fix round 15, Sol r15 defects 1-2).
+        # Without the joins, an assignment on the next line
+        # loses its conditional/pipeline scope, and text
+        # inside a multiline quoted value is scanned as a
+        # standalone command the shell never runs.
         #
         # Continuations join BEFORE comment stripping (fix
         # round 14, Sol r14 defect 1): a `#` at the start of
@@ -1518,25 +1598,42 @@ def _launcher_ok(path, tree_root):
         # inside single quotes is literal and never
         # continues; inside double quotes backslash-newline
         # is removed, so it does.
+        #
+        # Quote state carries across physical lines: a line
+        # ending inside a single or double quote (or an
+        # unclosed $()/${}/backtick) continues the logical
+        # line, and interior lines are value text, never
+        # commands. An unterminated quote or expansion at
+        # EOF fails the whole launcher closed. A logical
+        # line containing non-ASCII bytes is tainted and
+        # never certifies (the pre-r15 decode failure
+        # skipped such lines); latin-1 decoding keeps the
+        # quote tracking exact for the ASCII metacharacters
+        # while the taint preserves the fail-closed skip.
+        logical = []
         pending = None
         joiner = " "
+        tainted = False
         for line in lines[1:]:
-            try:
-                text = line.decode("ascii")
-            except UnicodeDecodeError:
-                if pending is not None:
-                    yield pending
-                    pending = None
-                continue
+            text = line.decode("latin-1")
+            line_tainted = any(byte > 127 for byte in line)
             if pending is not None:
                 text = pending + joiner + text
+                tainted = tainted or line_tainted
                 pending = None
-            code = _strip_comment(text)
+            else:
+                tainted = line_tainted
+            code, incomplete, quote, backtick_open = \
+                _scan_line(text)
             trailing = len(code) - len(code.rstrip("\\"))
-            if trailing % 2 == 1 and not _ends_in_single_quote(
-                    code):
+            if trailing % 2 == 1 and quote != "'":
                 pending = code[:-1]
                 joiner = ""
+                continue
+            if incomplete:
+                pending = code
+                joiner = "\n" if (quote is not None
+                                   or backtick_open) else " "
                 continue
             segments = _split_ops(code)
             if len(segments) > 1 \
@@ -1545,29 +1642,22 @@ def _launcher_ok(path, tree_root):
                 pending = code
                 joiner = " "
                 continue
-            yield code
+            logical.append((code, tainted))
+            tainted = False
         if pending is not None:
-            yield pending
+            _code, incomplete, _quote, _backtick = \
+                _scan_line(pending)
+            if incomplete:
+                return logical, True
+            logical.append((pending, tainted))
+        return logical, False
 
-    def _ends_in_single_quote(code):
-        # True when the final character of `code` sits
-        # inside a single-quoted span, where a backslash is
-        # literal text and cannot continue the line.
-        quote = None
-        index = 0
-        while index < len(code):
-            char = code[index]
-            if quote is not None:
-                if char == "\\" and quote == '"':
-                    index += 1
-                elif char == quote:
-                    quote = None
-            elif char in "\"'":
-                quote = char
-            index += 1
-        return quote == "'"
-
-    for code in _logical_lines():
+    _logical, _unterminated = _logical_lines()
+    if _unterminated:
+        return False
+    for code, tainted in _logical:
+        if tainted:
+            continue
         for segment, op_before, op_after in _split_ops(code):
             segment = segment.strip()
             if not segment:
@@ -6531,6 +6621,73 @@ def _offline_checks():
                              b"\"$ROOT/CarlaUE4/Binaries/Linux/"
                              b"CarlaUE4-Linux-Shipping\"\n"
                              + b"#" * 64))
+
+        # Fix round 15 (Sol r15 defects 1-2): quote state
+        # carries across physical lines, so an apparent exec
+        # inside a multiline quoted assignment is value text
+        # the shell never runs; an unterminated quote fails
+        # the whole launcher closed; a quote that closes on
+        # a later line leaves following commands live.
+        check("inventory: single-quoted multiline assignment fails",
+              _launcher_tree("squote-multiline-launcher-tree",
+                             b"#!/bin/sh\nNOTE='\\\n"
+                             b"exec \"./CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             b"'\n" + b"#" * 64))
+        check("inventory: double-quoted multiline assignment fails",
+              _launcher_tree("dquote-multiline-launcher-tree",
+                             b"#!/bin/sh\nNOTE=\"\\\\\n"
+                             b"exec \"./CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             b"\"\n" + b"#" * 64))
+        check("inventory: unterminated quote launcher fails",
+              _launcher_tree("unterminated-quote-launcher-tree",
+                             b"#!/bin/sh\nexec ./CarlaUE4/"
+                             b"Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\n"
+                             b"NOTE='abc\n" + b"#" * 64))
+        check("inventory: closed multiline single quote passes",
+              mutate_tree("squote-multiline-ok-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\nNOTE='hello\n"
+                                      b"world'\n"
+                                      b"exec ./CarlaUE4/Binaries/"
+                                      b"Linux/"
+                                      b"CarlaUE4-Linux-Shipping "
+                                      b"\"$@\"\n" + b"#" * 64)),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: closed multiline double quote passes",
+              mutate_tree("dquote-multiline-ok-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\nNOTE=\"hello\n"
+                                      b"world\"\n"
+                                      b"exec ./CarlaUE4/Binaries/"
+                                      b"Linux/"
+                                      b"CarlaUE4-Linux-Shipping "
+                                      b"\"$@\"\n" + b"#" * 64)),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: multiline substitution launcher passes",
+              mutate_tree("multiline-subst-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\nROOT=$(dirname\n"
+                                      b"\"$0\")\n"
+                                      b"exec \"$ROOT/CarlaUE4/"
+                                      b"Binaries/Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n" + b"#" * 64)),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
 
         def _pwdp_tree(root, data):
             os.makedirs(os.path.join(root, "nested", "deeper"))
