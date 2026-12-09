@@ -212,22 +212,28 @@ three filenames with placeholder contents, or any synthetic placeholder
 export refuses before publish, and release applies the same four-file
 production verification again. Production temporary directories are
 part of the inventory, not an exception: the build wrapper routes
-`tempfile` (the `tempfile.tempdir` cache behind `TMPDIR`) into the
-inventoried scratch area for the whole production build, so the raw
+every temporary-directory entry point on the exercised production
+path (`tempfile.TemporaryDirectory`, `mkdtemp`, `NamedTemporaryFile`,
+and the `TemporaryDirectory` names production modules imported
+directly) into the inventoried scratch area by passing an explicit
+`dir=` for the whole production build, so the raw
 trace/receipt/termination copies that production case verification
 makes in a `TemporaryDirectory` — and the publisher's staging
 directory — land in inventoried scratch. A process kill mid-build
 therefore leaves inventoried scratch that withdrawal and expiry sweep,
-never a system-temp orphan outside the inventory. Because
-`tempfile.tempdir` and `TMPDIR` are process-global, the redirect is
-serialized: production builds run under a cross-process file lock
-(and an in-process lock), `TMPDIR` is set in the environment so child
-processes inherit the inventoried directory, and both defaults are
-restored under the lock, so concurrent builds can never see each
-other's scratch or strand a stale default. The paired-pack staging
-directory (`pack_paired_reference`, a separate entry point from the
-case/handoff publisher) is exercised under the same redirect and
-lands in inventoried scratch as well.
+never a system-temp orphan outside the inventory. The routing never
+mutates the process-global `tempfile.tempdir` or `TMPDIR`: the
+routing target is thread-scoped, so a build thread routes only its
+own calls, concurrent builds route to their own scratch, and an
+unrelated thread observes only the system defaults — it can never
+read another session's scratch through `tempfile` or `TMPDIR`. Raw
+copies occur only inside the serialized build (build lock held, §5
+lock ordering below); routing covers the in-process production
+calls where every raw copy on this path is made, and unrelated temp
+use outside a build is out of contract and unaffected. The
+paired-pack staging directory (`pack_paired_reference`, a separate
+entry point from the case/handoff publisher) is exercised under the
+same routing and lands in inventoried scratch as well.
 
 Consent, binding, deletion, and clock state are disk state, not
 process memory: they are persisted in the pilot tree in receipt-safe
@@ -239,12 +245,32 @@ withdrawal in another process binds the publisher, and a fresh
 fixture on the same root recovers bindings and journals from disk
 alone.
 
-Publishing is a journaled commit serialized against withdrawal. The
-whole build, builder included, runs under the cross-process file
-lock; the commit re-reads consent from disk and
-**rechecks consent at commit**, so a withdrawal that lands while the builder runs
-aborts the publish (`refused_revoked`) instead of racing it, and no
-active copy survives the withdrawal retry or the backup horizon.
+Publishing is a journaled commit serialized against withdrawal.
+Locking follows one global order — build lock, then consent flock,
+then the temp-routing install lock (a leaf, held only while routing
+wrappers install or remove) — so no lock inversion can deadlock a
+build against a fixture operation. The build lock is held for the
+whole build; the consent flock is held only for the gate/prepare
+phase and again for commit, and the builder runs outside the
+consent flock. Withdrawal therefore preempts an in-flight build: it
+persists its revocation to disk state write-ahead, before deleting
+anything (§7.1), while the builder is still running, and the
+commit re-reads consent from disk and
+**rechecks consent at commit**, so the publish aborts (`refused_revoked`) instead of
+racing the withdrawal to commit, and no active copy survives the
+withdrawal retry or the backup horizon. Release likewise re-reads
+consent from disk under the flock, so a persisted revocation
+refuses release even if the withdrawal's deletions are unfinished.
+Both lock files are acquired with an inode check (the held fd's
+inode must still be the inode the path names, else release and
+retry), and pilot operations never sweep the lock files, so an
+external unlink-and-recreate cannot split the lock across two
+inodes. Recipients and sharing scopes are validated as opaque IDs
+before any state mutation: a recording ID, seat token, actor ID,
+session ID, token-shaped or path-like value refuses release
+(`refused_invalid_recipient`) and can never reach disk state, a
+receipt filename, or a notification; deletion accepts only the
+fixed scopes `raw`/`derived`.
 The commit writes a publish journal with explicit swap-phase
 markers (`prepared`, `derived_swapped`, `backup_swapped`,
 `committed`), swaps the replacement artifact and its backup copy,
@@ -254,22 +280,28 @@ superseded copies. Recovery distinguishes pre-swap from post-swap by
 those markers, never by byte equality: a byte-identical rebuild
 rolls back exactly like a changed one, an untouched backup is never
 deleted for matching the replacement digests, and only the
-`committed` marker commits. The active artifact, backup, and binding
-therefore commit or recover together: a cleanup failure after the
-swaps leaves the committed binding in force with the superseded
-copies inventoried as leftovers, and the next build, release, or
-deletion recovers by finishing the cleanup; an interrupted
-uncommitted publish rolls back to the superseded artifact under its
-old binding. A failed rebuild (builder error, incomplete file set,
-label or trace-digest mismatch) removes staging and scratch and
-leaves the prior complete artifact intact and still bound to its
-scope: partial output is never releasable, and the prior artifact
-remains releasable only while consent for its bound scope currently
-holds. Release re-verifies completeness against the recorded file
-set and digests, the backup copy's digests, production
-verification, and the trace binding: a directory with no handoff
-files, a missing or extra file, altered bytes, or a missing backup
-refuses release.
+`committed` marker commits. Recovery also covers the no-journal
+and malformed-journal cases: a kill before the first journal
+replacement (both stage directories and `derived.publish.tmp`
+present, no journal) and a journal that fails shape validation
+(unparseable, a JSON array, an incomplete committed record) both
+recover by sweeping the unjournaled leftovers under the prior
+binding, never by crashing before the deletion paths. The active
+artifact, backup, and binding therefore commit or recover together:
+a cleanup failure after the swaps leaves the committed binding in
+force with the superseded copies inventoried as leftovers, and the
+next build, release, or deletion recovers by finishing the cleanup;
+an interrupted uncommitted publish rolls back to the superseded
+artifact under its old binding. A failed rebuild (builder error,
+incomplete file set, label or trace-digest mismatch) removes
+staging and scratch and leaves the prior complete artifact intact
+and still bound to its scope: partial output is never releasable,
+and the prior artifact remains releasable only while consent for
+its bound scope currently holds. Release re-verifies completeness
+against the recorded file set and digests, the backup copy's
+digests, production verification, and the trace binding: a
+directory with no handoff files, a missing or extra file, altered
+bytes, or a missing backup refuses release.
 
 The only exportable artifact is the private derived-only handoff already
 implemented by `opg/captured_policy_handoff.py`, containing exactly
@@ -381,7 +413,13 @@ deletion status.
   seats. The operator marks that seat **revoked** in the consent record
   (opaque ID, timestamp), the export gate (§5) refuses the session, and
   raw + derived operator-held copies are deleted under §7.2.
-  Withdrawal needs no reason.
+  Withdrawal needs no reason. The revocation is persisted write-ahead,
+  before any file is deleted: a crash before that state replacement
+  deletes nothing, and a crash after it leaves a durable revocation
+  that every later gate, build commit, and release re-reads — a
+  withdrawal that began never leaves releasable consent behind, even
+  if its deletions were interrupted. Withdrawal preempts an in-flight
+  build the same way (§5).
 - **After release:** revocation stops all future distribution and
   triggers deletion of operator-held copies under §7.2. Copies already
   shared with named recipients cannot be recalled by the operator; the
@@ -409,21 +447,31 @@ storage owner:
    expiry while one survives.
 2. Deletes the scope in question from active storage, then verifies
    absence by scanning the inventoried active locations for the
-   scope's artifact names. The first deletion of a scope fixes its
-   backup horizon (deletion date + 35 days); retries return the same
-   horizon and never extend it. A retry never returns early: it
-   re-sweeps the scope at its canonical derived, backup, scratch,
-   and journal paths — never only at inventory pointers, which are
-   empty before the first binding — removing any copy that
-   reappeared after the first deletion (a late publish, a staging or
-   publish-journal leftover, a restored file), and horizon expiry
-   re-sweeps the canonical paths as well, so no derived copy
-   survives a withdrawal retry or the horizon. Deletion handles
-   files and directories alike (a leftover journal file cannot abort
-   it), and `active_deleted` is reported only when the canonical
-   active paths are actually gone. Deletion is serialized with
-   publication under the same cross-process file lock (§5):
-   withdrawal during a build aborts that build's commit.
+   scope's artifact names. The deletion record and its backup
+   horizon (deletion date + 35 days) are persisted write-ahead,
+   before any file is removed, so a crash mid-deletion cannot lose
+   the horizon; the first deletion of a scope fixes its horizon and
+   retries return the same horizon, never extending it. A retry
+   never returns early: it re-sweeps the scope at its canonical
+   derived, backup, scratch, and journal paths — never only at
+   inventory pointers, which are empty before the first binding —
+   removing any copy that reappeared after the first deletion (a
+   late publish, a staging or publish-journal leftover, a restored
+   file), and horizon expiry re-sweeps the canonical paths as well,
+   so no derived copy survives a withdrawal retry or the horizon.
+   Derived expiry and status treat scratch presence alone as
+   retained data: an interrupted first build leaving only
+   `derived.scratch` (with a raw verification copy) expires at the
+   derived deadline, and a scratch replanted after withdrawal
+   reports `retained`, never `active_deleted`. Recovery sweeps
+   stage directories and `derived.publish.tmp` even when no journal
+   exists, and a malformed journal is quarantined by sweeping, never
+   a crash before deletion. Deletion handles files and directories
+   alike (a leftover journal file cannot abort it), and
+   `active_deleted` is reported only when the canonical active
+   paths are actually gone. Deletion is serialized with publication
+   under the build lock and consent flock (§5): withdrawal during a
+   build aborts that build's commit.
 3. Records a deletion receipt containing only: opaque session ID, scope
    deleted (raw / derived / raw+derived), deletion date, backup horizon
    date, verification method, status, whether released copies exist
@@ -538,19 +586,26 @@ production room machinery. No human data is involved.
    the inventoried scratch area (never system temp), and a simulated
    kill leftover holding raw trace bytes in that temp area is swept
    by withdrawal before `fully_expired`.
-9. **Concurrency, crash recovery, and canonical sweeps.** Two
-   threads redirecting the inventoried temp area serialize: each
-   sees only its own scratch, child processes inherit its `TMPDIR`,
-   and the defaults are restored whatever the exit order; two
-   fixtures building concurrently on one root keep every production
-   temp directory in its own session's scratch, and the paired-pack
-   staging directory lands in inventoried scratch too. A
-   byte-identical rebuild interrupted before any swap keeps the
-   prior binding and both copies; interrupted just after the active
-   copy moves aside, recovery restores it and keeps the untouched
-   backup; release refuses when the bound backup is missing. A
-   forked worker's withdrawal binds the publisher process (the
-   publisher's gate then refuses as revoked), and a fresh fixture
+9. **Concurrency, crash recovery, and canonical sweeps.** Temp
+   routing is explicit-dir and thread-scoped: concurrent sections
+   land their temp directories in their own scratch while an
+   unrelated thread keeps the system defaults (`tempfile.tempdir`
+   and `TMPDIR` are never mutated), a routing section that calls
+   back into the fixture during a build cannot deadlock against the
+   build/consent lock order, and during a real production build an
+   unrelated thread's temp directory stays outside the session
+   scratch; two fixtures building concurrently on one root keep
+   every production temp directory in its own session's scratch,
+   and the paired-pack staging directory lands in inventoried
+   scratch too. A byte-identical rebuild interrupted before any
+   swap keeps the prior binding and both copies; interrupted just
+   after the active copy moves aside, recovery restores it and
+   keeps the untouched backup; release refuses when the bound
+   backup is missing. A forked worker's withdrawal binds the
+   publisher process (the publisher's gate then refuses as
+   revoked), a forked withdrawal started mid-build preempts the
+   in-flight publish (its write-ahead revocation lands while the
+   builder runs and the commit aborts), and a fresh fixture
    recovers the committed binding and finishes a committed
    journal's cleanup from disk state alone. A withdrawal before any
    binding, followed by a late copy at the canonical derived path
@@ -558,6 +613,26 @@ production room machinery. No human data is involved.
    exists, removes everything on retry with the horizon unmoved,
    and sweeps a replanted copy at the horizon before
    `fully_expired`.
+10. **Write-ahead revocation, poisoned inputs, and journal
+    recovery.** A crash during withdrawal deletion (after the
+    write-ahead revocation) leaves fresh consent state refusing
+    release; a crash during the revocation persist itself deletes
+    nothing and the retry completes from a consistent state.
+    Release refuses a recording ID, seat token, actor ID, session
+    ID, token-shaped or path-like recipient before any state
+    mutation, poisoned sharing scopes refuse, and arbitrary
+    deletion scopes raise before reaching a receipt filename or
+    payload. Lock acquisition retries onto the current inode when
+    `.pilot.lock` is replaced between open and flock, and pilot
+    operations never sweep the lock files. A kill before the first
+    journal replacement leaves both stage directories and
+    `derived.publish.tmp`; release recovery sweeps them. A lone
+    `derived.scratch` from an interrupted first build reports
+    `retained` and expires at the derived deadline, and a scratch
+    replanted after withdrawal is never `active_deleted`. A
+    malformed journal (`[]`, `{}`, an incomplete committed record)
+    recovers by sweeping under the prior binding without crashing,
+    and withdrawal still reaches `fully_expired`.
 
 The test also seeds a fake secret and identifying strings (participant
 name and label, voice transcript, location, account ID, seat token)
