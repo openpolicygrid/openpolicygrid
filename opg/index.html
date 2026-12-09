@@ -72,7 +72,14 @@ function invalidateCapture(message='checking…'){
 function expireCapture(){clearCapture('confirmation expired; checking again…');}
 let session=null, busy=false, changing=false, notice="", spectatorAt=0;
 let trialGeneration=0, roomEnded=false, terminationMessage='';
-let lastLiveTick=null, endedLastTick=null, endConfirmedByStop=false;
+let lastLiveTick=null, endedLastTick=null;
+// Request sequence discipline: every request() call takes the next sequence
+// number at issue time. When the ended latch is set, latchSeq records the
+// sequence of the request that set it; snapshot responses from requests
+// issued at or before latchSeq are pre-end responses and can never clear the
+// latch or re-enable roles, however late they arrive.
+let requestSeq=0, latchSeq=-1, lastSnapshotSeq=-1;
+let stopConfirmed=false, lossSinceLatch=false;
 function showText(element, text){
  if(element.textContent!==text)element.textContent=text;
 }
@@ -168,24 +175,32 @@ function syncButtons(){
  showText(roleLabel,'Role: '+(session?roleNames[session.role]:'Spectator'));
  showInput();showTargets();
 }
-function noteLiveSnapshot(path,httpStatus,data){
- // A valid snapshot from a fresh room clears the ended latch. Snapshots carry
- // no room identity, so freshness is tick-based: tick 0, a tick below the
- // ended room's last tick, or any live snapshot after a stop response (503 or
- // listener loss) confirmed the old room is gone. A bare 503 or listener loss
- // produces no snapshot, so established evidence survives both.
+function noteLiveSnapshot(path,httpStatus,data,seq){
+ // Snapshots carry no room identity, so recovery from the ended latch is
+ // narrowed to what the browser can establish: the snapshot must come from a
+ // request issued after the latch was set (seq>latchSeq, so a delayed
+ // pre-end response can never revive the stopped room), the stop must be
+ // confirmed (an HTTP 503, or a listener loss after the latch), and the tick
+ // must restart (tick 0 or below the ended room's last tick). An equal or
+ // continuing tick cannot distinguish a fresh room from the ended one, so
+ // the latch holds and a fresh room at such a tick requires a reload.
  if(httpStatus!==200||(path!=='/world'&&path!=='/observation'))return;
  if(!data||typeof data!=='object'||!Number.isSafeInteger(data.tick)||data.tick<0)return;
+ if(seq<=lastSnapshotSeq)return; // out-of-order response; a newer snapshot already applied
  if(roomEnded){
-  const reference=Math.max(endedLastTick??0,lastLiveTick??0);
-  if(data.tick!==0&&data.tick>=reference&&!endConfirmedByStop)return;
-  roomEnded=false;terminationMessage='';endConfirmedByStop=false;endedLastTick=null;
+  if(seq<=latchSeq)return; // pre-end response delivered late; never clears the latch
+  const reference=endedLastTick??lastLiveTick??0;
+  const restarted=data.tick===0||data.tick<reference;
+  if(!restarted||(!stopConfirmed&&!lossSinceLatch))return;
+  roomEnded=false;terminationMessage='';endedLastTick=null;
+  stopConfirmed=false;lossSinceLatch=false;latchSeq=-1;
   notice='';spectatorAt=0;trialGeneration++;
   clearInput();trialUI(null);invalidateCapture();syncButtons();
  }
+ lastSnapshotSeq=seq;
  lastLiveTick=data.tick;
 }
-function recordRoomEnd(httpStatus,data){
+function recordRoomEnd(httpStatus,data,seq){
  // An HTTP stop confirms that the room ended. A reason requires a termination
  // record. The shipped server writes termination reasons to a local sidecar
  // after HTTP shutdown and does not deliver them to the browser today, so
@@ -204,9 +219,9 @@ function recordRoomEnd(httpStatus,data){
   if(end.last_tick>0&&end.reason==='lease_expired')terminationMessage='Trial interrupted because a seat timed out.';
  }
  if(httpStatus!==503&&!terminationMessage)return;
- if(httpStatus===503)endConfirmedByStop=true;
+ if(httpStatus===503)stopConfirmed=true;
  if(!roomEnded){
-  roomEnded=true;session=null;trialGeneration++;
+  roomEnded=true;latchSeq=seq;session=null;trialGeneration++;
   endedLastTick=validTermination?end.last_tick:lastLiveTick;
   clearInput();trialUI(null);syncButtons();clearMap();invalidateCapture('room stopped.');
  }else if(validTermination){
@@ -217,20 +232,24 @@ function recordRoomEnd(httpStatus,data){
 async function request(path,method='GET',body,token,invite){
  if(invite&&(path!=='/join'||method!=='POST'||token||location.protocol!=='http:'||location.hostname!=='127.0.0.1'))
   throw new Error('Seat invites can only be used to join a local room at 127.0.0.1.');
+ const seq=++requestSeq;
  const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),REQUEST_TIMEOUT_MS);
  try{
   const r=await fetch(path,{method,signal:abort.signal,...(invite?{redirect:'error',cache:'no-store'}:{}),...(['/capture-status','/capture-ticket'].includes(path)?{cache:'no-store'}:{}),headers:{...(invite?{'X-OPG-Seat-Invite':invite}:{}),...(token?{Authorization:'Bearer '+token}:{}),...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});
   let data;
   try{data=await r.json();}
   catch(e){if(r.status!==503)throw e;}
-  noteLiveSnapshot(path,r.status,data);
-  recordRoomEnd(r.status,data);
+  noteLiveSnapshot(path,r.status,data,seq);
+  recordRoomEnd(r.status,data,seq);
   if(!r.ok||roomEnded)throw Object.assign(new Error(invite?'Seat invite not accepted. Check the role and use an unused invite.':data?.error||'Room request failed'),{status:r.status});
   return data;
  }catch(e){
   if(invite&&!e.status)throw new Error('Could not complete the local invite request. Check the room before trying again.');
   if(e instanceof TypeError&&!e.status)e.disconnected=true;
-  if(roomEnded&&(e.disconnected||e.name==='AbortError'))endConfirmedByStop=true;
+  // A listener loss after the latch is not stop confirmation by itself; it
+  // only permits recovery when a later post-latch snapshot shows a tick
+  // restart (see noteLiveSnapshot).
+  if(roomEnded&&(e.disconnected||e.name==='AbortError'))lossSinceLatch=true;
   if(e.name==='AbortError')throw Object.assign(new Error('Room request timed out.'),{disconnected:true});
   throw e;
  }
@@ -434,7 +453,7 @@ async function tick(){
  try{
   if(s){
    const obs=await request('/observation','GET',null,s.token);
-   if(session!==s||changing||document.hidden)return;
+   if(session!==s||changing||document.hidden||roomEnded)return;
    s.disconnected=false;
    if(!obs.ego){showText(status,'Waiting · Receiving role observation…');return;}
    const receipt=obs.observation_receipt;
@@ -465,7 +484,7 @@ async function tick(){
   }else{
    spectatorAt=performance.now()+SPECTATE_MS;
    const frame=await request('/world');
-   if(!session&&!changing&&!document.hidden){
+   if(!session&&!changing&&!document.hidden&&!roomEnded){
     draw(frame);observeTick(frame.tick);
     showText(status,notice||(frame.tick===0?'Waiting · Watching the room at tick 0.':'Live · Watching the room.'));
    }
