@@ -3261,23 +3261,31 @@ async function assertLatchRaces(script) {
     // typed stop sets are disjoint, so no record may
     // intersect two different rooms' stop sets — a record
     // matching two rooms would confirm both. The visible
-    // room sets are the chain-end room's, its predecessor's,
-    // and a live candidate's predecessor set.
+    // room identities are the chain-end room (RStopSet; a
+    // live candidate's predecessor set is that same room)
+    // and its predecessor (RPredStopSet). The two identities
+    // are never deduped by value: identical sets under both
+    // identities are exactly the collision this check exists
+    // to catch.
     const roomSets = JSON.parse(vm.runInContext(
       'JSON.stringify((() => { const o = adjudicate(episode);' +
-      ' const sets = [[...o.RStopSet], [...(o.RPredStopSet ?? [])]];' +
-      ' if (o.live) sets.push([...o.live.predStopSet]);' +
-      ' return sets; })())', r.ctx))
-      .filter(set => set.length)
-      .filter((set, i, all) => all.findIndex(other =>
-        other.length === set.length &&
-        other.every(tok => set.includes(tok))) === i);
-    for (let i = 0; i < roomSets.length; i++)
-      for (let j = i + 1; j < roomSets.length; j++)
-        assert.ok(!roomSets[i].some(tok => roomSets[j].includes(tok)),
+      ' return {end: [...o.RStopSet],' +
+      ' pred: [...(o.RPredStopSet ?? [])],' +
+      ' livePred: o.live ? [...o.live.predStopSet] : null}; })())',
+      r.ctx));
+    const identities = [roomSets.end, roomSets.pred]
+      .filter(set => set.length);
+    if (roomSets.livePred)
+      assert.deepEqual([...roomSets.livePred].sort(),
+        [...roomSets.end].sort(),
+        'live predecessor set is not the chain-end room: ' +
+        JSON.stringify(roomSets));
+    for (let i = 0; i < identities.length; i++)
+      for (let j = i + 1; j < identities.length; j++)
+        assert.ok(!identities[i].some(tok => identities[j].includes(tok)),
           'two rooms share a stop token: ' + JSON.stringify(roomSets));
     for (const rec of records)
-      assert.ok(roomSets.filter(set =>
+      assert.ok(identities.filter(set =>
         rec.stopSet.some(tok => set.includes(tok))).length <= 1,
         'loss record matches two rooms: ' + JSON.stringify(records) +
         ' rooms: ' + JSON.stringify(roomSets));
@@ -3660,12 +3668,22 @@ async function assertLatchRaces(script) {
     assert.match(r.roomElements.status.textContent, /^Live/);
     assert.ok(rolesEnabled(r.roomElements));
     // B's synthetic set is not confirmed by C's record; C's
-    // typed set is.
+    // typed set is. Checked against the sets replay itself
+    // assigns the two rooms (predecessor B, chain-end C), so
+    // any token collision between them fails here.
     assert.equal(vm.runInContext(
       `lossConfirmsRoom(episode, new Set(['snap:' + ${mixedSeq}]), 999)`,
       r.ctx), false);
     assert.equal(vm.runInContext(
       `lossConfirmsRoom(episode, new Set(['term:' + ${mixedSeq}]), 999)`,
+      r.ctx), true);
+    assert.equal(vm.runInContext(
+      '(() => { const o = adjudicate(episode);' +
+      ' return lossConfirmsRoom(episode, o.RPredStopSet, 999); })()',
+      r.ctx), false);
+    assert.equal(vm.runInContext(
+      '(() => { const o = adjudicate(episode);' +
+      ' return lossConfirmsRoom(episode, o.RStopSet, 999); })()',
       r.ctx), true);
   }
 
