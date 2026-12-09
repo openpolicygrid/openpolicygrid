@@ -47,6 +47,12 @@ for T25–T28 native claims.
   survey's preflight/plan contract, conditional on preserving
   verification of existing v1 plan receipts (legacy digest
   acceptance, fix round 8) and clearing the r8 blockers.
+  **Fix round 10 scope addition (Sol r10 residual b):**
+  `opg/carla_compare.py` is approved T21 scope for the single
+  change of loading the stored plan document verbatim in its
+  CLI (the same legacy-receipt preservation the r8 condition
+  requires), so legacy-bound sessions verify through the
+  compare CLI as they do through the episode-check CLI.
 - Fix-round runs (Sol r1 ACCEPT-WITH-FIXES, 2026-12-09): exact-transform
   probe `ap-0BjzyUDO6v4ac0DUos8tO2`; signal-status survey
   `ap-iGs54R0bJPnS7mnLGDNCZb` (Town02 + Town01 restart race, §4);

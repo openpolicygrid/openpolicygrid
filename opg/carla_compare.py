@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 from .carla_episode_check import SESSION_SCHEMA, _read_local, check_episode, load_result
-from .carla_plan import load_plan, plan_digest
+from .carla_plan import load_plan_document, plan_digest
 
 SCHEMA = "opg.carla-compare.v1"
 ROLES = ("car", "walker")
@@ -85,8 +85,13 @@ def main(argv=None):
     parser.add_argument("--start-speed-tolerance", type=float, required=True)
     args = parser.parse_args(argv)
     try:
+        # Fix round 10 (Sol r10 residual b): load the stored plan
+        # document verbatim, like the episode-check CLI, so
+        # legacy v1 sessions bound before yaw canonicalization
+        # verify here too; load_plan() normalized stored yaw
+        # -10.0 to 350.0 first and orphaned those receipts.
         report = compare_sessions(
-            _read_local(args.plan, load_plan), _read_local(args.baseline_session, load_result),
+            _read_local(args.plan, load_plan_document), _read_local(args.baseline_session, load_result),
             _read_local(args.candidate_session, load_result), role=args.role,
             position_tolerance=args.start_position_tolerance,
             yaw_tolerance=args.start_yaw_tolerance, speed_tolerance=args.start_speed_tolerance,
