@@ -453,6 +453,10 @@ async function assertLatchRaces(script) {
   // can be delivered after another poll reports 503. Pre-end responses must
   // never clear the latch or re-enable roles.
   const worldAt = tick => ({tick, actors: [], road: {crossing_x: 0, half_width: 4, crossing_half_width: 1.6}});
+  // Compile the page script once: the order sweeps below create
+  // hundreds of rooms, and recompiling per room pushed the
+  // harness past its subprocess timeout.
+  const compiledScript = new vm.Script(script);
   const stopped = 'Ended · Room stopped. Trial outcome unconfirmed.';
   const rolesEnabled = room => room.car.disabled === false && room.walker.disabled === false;
   const rolesDisabled = room => room.car.disabled === true && room.walker.disabled === true;
@@ -469,7 +473,7 @@ async function assertLatchRaces(script) {
       setInterval(fn, ms) {if (ms === 50) tickRoom = fn; else if (ms === 1000) slotRoom = fn; else if (ms === 1200) captureRoom = fn;},
       fetch: fetchImpl,
     });
-    vm.runInContext(script, ctx);
+    compiledScript.runInContext(ctx);
     return {ctx, roomElements,
       tick: () => {clock += 100; return tickRoom();},
       slots: () => slotRoom(),
@@ -2473,8 +2477,13 @@ async function assertLatchRaces(script) {
       ? items.flatMap((x, i) => permutations(items.filter((_, j) => i !== j)).map(p => x + p))
       : [''];
     assert.equal(permutations(['A', 'B', 'C', 'D', 'S']).length, 120);
+    // Rooms are independent, so the 240 orders run through a
+    // small worker pool: sequential macrotask sleeps otherwise
+    // push the harness past its subprocess timeout under load.
+    const sweepJobs = [];
     for (const matchingTick of [undefined, 4]) {
       for (const delivery of permutations(['A', 'B', 'C', 'D', 'S'])) {
+        sweepJobs.push(async () => {
         const r = await probeRoom();
         await r.issue('base-end').answer(s503(10));
         const older = r.issue('old-A'), impB = r.issue('B-implied'),
@@ -2497,8 +2506,89 @@ async function assertLatchRaces(script) {
         assert.match(r.roomElements.status.textContent, /^Live/, label);
         assert.equal(r.roomElements.tick.textContent, 'Map tick: 3', label);
         assert.ok(rolesEnabled(r.roomElements), label);
+        });
       }
     }
+    let sweepNext = 0;
+    await Promise.all(Array.from({length: 12}, async () => {
+      while (sweepNext < sweepJobs.length) await sweepJobs[sweepNext++]();
+    }));
+  }
+
+  // Sol r14 defect 1: a tickless 503 must bind to the earliest
+  // unconfirmed predecessor before candidate stop selection can
+  // consume it. Termination-only stops at ticks 7, 5, and 4 imply
+  // successive rooms; E's tick-3 snapshot is buffered; a tickless
+  // 503 is then requested, and E's termination-only stop at
+  // tick 3 after it. In either delivery order the tickless 503
+  // confirms the implied tick-4 predecessor, E's stop stays
+  // unconfirmed, and a fresh tick-0 snapshot stays Ended with
+  // roles disabled — selecting E's ticked stop first must not
+  // let confirmFor reassign the 503 to E. E's own tick-3 503
+  // then confirms E, and the next tick-0 snapshot recovers.
+  for (const order of ['503-first', 'term-first']) {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('implied-7').answer(term(7));
+    await r.issue('implied-5').answer(term(5));
+    await r.issue('implied-4').answer(term(4));
+    await r.world().answer(3); // E buffered below the tick-4 reference
+    assert.match(r.roomElements.status.textContent, /^Ended/, order);
+    assert.ok(rolesDisabled(r.roomElements), order);
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 4, order);
+    const tickless = r.issue('tickless-503'), eTerm = r.issue('E-term');
+    const deliveries = order === '503-first'
+      ? [() => tickless.answer(s503()), () => eTerm.answer(term(3))]
+      : [() => eTerm.answer(term(3)), () => tickless.answer(s503())];
+    for (const deliver of deliveries) {
+      await deliver();
+      assert.match(r.roomElements.status.textContent, /^Ended/, order);
+      assert.ok(rolesDisabled(r.roomElements), order);
+    }
+    await r.world().answer(0); // fresh snapshot: E still unconfirmed
+    assert.match(r.roomElements.status.textContent, /^Ended/, order);
+    assert.ok(rolesDisabled(r.roomElements), order);
+    await r.issue('E-confirm').answer(s503(3)); // E's own 503 confirms E
+    assert.match(r.roomElements.status.textContent, /^Ended/, order);
+    assert.ok(rolesDisabled(r.roomElements), order);
+    await r.world().answer(0); // snapshot after E's confirmation recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.', order);
+    assert.ok(rolesEnabled(r.roomElements), order);
+  }
+
+  // Sol r14 defect 2: a connection loss binds to its own room.
+  // B recovers at tick 8 and its poll fails with a connection
+  // loss; termination-only stops at ticks 7, 5, and 4 then imply
+  // successive later rooms. A tick-3 snapshot must stay Ended at
+  // reference 4 with roles disabled — B's loss confirms B only,
+  // never the tick-4 room — until the tick-4 room's own 503
+  // confirms it, after which a fresh tick-3 snapshot recovers.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(8); // B recovers at tick 8
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.issue('B-loss').lose(); // B's poll fails: loss latches Ended
+    assert.equal(r.roomElements.status.textContent, stopped);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('implied-7').answer(term(7));
+    await r.issue('implied-5').answer(term(5));
+    await r.issue('implied-4').answer(term(4));
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(3); // B's loss must not authorize this recovery
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 4);
+    await r.issue('C-confirm').answer(s503(4)); // tick-4 room's own 503
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(3); // snapshot after that confirmation recovers
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.equal(r.roomElements.tick.textContent, 'Map tick: 3');
+    assert.ok(rolesEnabled(r.roomElements));
   }
 }
 
