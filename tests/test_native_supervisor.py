@@ -4644,6 +4644,20 @@ class NativeSupervisorTest(unittest.TestCase):
                 raise OSError(errno.EIO, "state read EIO (injected)")
             return real_open(path, mode, *args, **kwargs)
 
+        real_stat = os.stat
+
+        def state_stat_eio(path, *args, **kwargs):
+            # The state destination's identity is also
+            # unobservable, so destination-state
+            # re-derivation cannot prove the interrupted
+            # rename landed either: the landing stays
+            # genuinely unproven, which is this test's
+            # premise. (Identity-proven landings are
+            # covered by the re-derivation regressions.)
+            if str(path) == self.state_path:
+                raise OSError(errno.EIO, "state stat EIO (injected)")
+            return real_stat(path, *args, **kwargs)
+
         def commit_unlink_eio(path, *args, **kwargs):
             if str(path) == self.commit_record_path:
                 raise OSError(errno.EIO, "commit unlink EIO (injected)")
@@ -4722,6 +4736,8 @@ class NativeSupervisorTest(unittest.TestCase):
                             os, "replace", scripted_replace), \
                             mock.patch.object(
                                 builtins, "open", state_read_eio), \
+                            mock.patch.object(
+                                os, "stat", state_stat_eio), \
                             mock.patch.object(
                                 os, "unlink", commit_unlink_eio), \
                             mock.patch.object(
@@ -5105,6 +5121,468 @@ class NativeSupervisorTest(unittest.TestCase):
             box_local.box = None
             side_local.side = None
             sink_local.box = None
+
+    def _classification_lines(self, state):
+        # Lines the classification recording actually
+        # executes for this state, collected by tracing
+        # one recording: interrupt subTests target
+        # exactly the statements an interrupt can
+        # preempt on this recording path.
+        import sys
+        code = NativeSupervisor \
+            ._record_mutation_classification.__func__.__code__
+        lines = []
+
+        def collector(frame, event, arg):
+            if event == "line" and frame.f_code is code:
+                lines.append(frame.f_lineno)
+            return collector
+
+        box = {"landed": False, "durable": False}
+        key = ("write", "probe", "a" * 32)
+        sys.settrace(collector)
+        try:
+            NativeSupervisor._record_mutation_classification(
+                box, key, state)
+        finally:
+            sys.settrace(None)
+        return sorted(set(lines))
+
+    def _interrupt_classification(self, target_line, state, op):
+        fired = []
+        code = NativeSupervisor \
+            ._record_mutation_classification.__func__.__code__
+
+        def tracer(frame, event, arg):
+            if event == "line" and frame.f_code is code \
+                    and frame.f_lineno == target_line \
+                    and frame.f_locals.get("state") == state \
+                    and frame.f_locals.get("key", (None,))[0] == op \
+                    and not fired:
+                fired.append(True)
+                raise KeyboardInterrupt(
+                    "interrupt at classification recording "
+                    "(injected)")
+            return tracer
+        return tracer, fired
+
+    def _fresh_supervisor(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.lock_path = os.path.join(tmp.name, "native.lock")
+        self.state_path = self.lock_path + ".state.json"
+        self.init_marker_path = self.state_path + ".init.json"
+        self.quarantine_marker_path = \
+            self.state_path + ".quarantine.json"
+        self.commit_record_path = self.state_path + ".commit.json"
+        self.world = FakeWorld()
+        self.clock = FakeClock()
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        return supervisor
+
+    def _fallback_with_rejected_denial(self, supervisor, attempt,
+                                       outcome, tracer=None):
+        import errno
+        import sys
+        real_replace = os.replace
+        real_unlink = os.unlink
+
+        def marker_rename_rejected(src, dst, *args, **kwargs):
+            if str(dst) == self.quarantine_marker_path:
+                raise OSError(
+                    errno.EIO, "marker rename EIO (injected)")
+            return real_replace(src, dst, *args, **kwargs)
+
+        def commit_unlink_rejected(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(
+                    errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    os, "replace", marker_rename_rejected), \
+                    mock.patch.object(
+                        os, "unlink", commit_unlink_rejected), \
+                    mock.patch.object(
+                        supervisor, "_load_state",
+                        side_effect=OSError(
+                            "read EIO (injected)")):
+                if tracer is not None:
+                    sys.settrace(tracer)
+                try:
+                    return supervisor \
+                        ._fail_closed_after_unproven_commit(
+                            1, attempt, "idle", "", outcome,
+                            denial_unknown=False)
+                finally:
+                    sys.settrace(None)
+        finally:
+            sink_local.box = None
+
+    def test_not_landed_recording_interrupt_rederived(self):
+        # Sol r23: the marker rename is rejected with its
+        # temp link intact (proven not landed), the
+        # commit unlink is rejected too, the confirming
+        # fsync persists the sealed grant, and reads
+        # fail. An interrupt at any statement of the
+        # not_landed classification recording preempts
+        # the record, but the marker's absence proves
+        # the rename never landed: the fallback must
+        # still resolve the grant, never record durable
+        # denial over it.
+        supervisor = self._fresh_supervisor()
+        attempt, outcome = self._grant_proven_by_landings_outcome(
+            supervisor)
+        result = self._fallback_with_rejected_denial(
+            supervisor, attempt, outcome)
+        self.assertTrue(result)
+        self.assertTrue(outcome["committed"])
+        self.assertFalse(outcome["denial_durable"])
+        for target_line in self._classification_lines("not_landed"):
+            with self.subTest(line=target_line):
+                supervisor = self._fresh_supervisor()
+                attempt, outcome = \
+                    self._grant_proven_by_landings_outcome(
+                        supervisor)
+                tracer, fired = self._interrupt_classification(
+                    target_line, "not_landed", "write")
+                result = self._fallback_with_rejected_denial(
+                    supervisor, attempt, outcome, tracer)
+                self.assertTrue(fired)
+                self.assertTrue(result)
+                self.assertTrue(outcome["committed"])
+                self.assertFalse(outcome["denial_durable"])
+                self.assertFalse(
+                    os.path.exists(self.quarantine_marker_path))
+                self.assertTrue(
+                    os.path.exists(self.commit_record_path))
+                self.assertEqual(
+                    supervisor.status()["state"], "idle")
+
+    def test_landed_recording_interrupt_rederived(self):
+        # The marker rename lands; an interrupt at any
+        # statement of its landed classification
+        # recording loses the record, but the visible
+        # marker proves the landing: the fallback fails
+        # closed with denial durable, agreeing with
+        # replay.
+        import errno
+        import sys
+        for target_line in self._classification_lines("landed"):
+            with self.subTest(line=target_line):
+                supervisor = self._fresh_supervisor()
+                attempt, outcome = \
+                    self._grant_proven_by_landings_outcome(
+                        supervisor)
+                real_unlink = os.unlink
+
+                def commit_unlink_rejected(path, *args,
+                                           **kwargs):
+                    if str(path) == self.commit_record_path:
+                        raise OSError(
+                            errno.EIO,
+                            "commit unlink EIO (injected)")
+                    return real_unlink(path, *args, **kwargs)
+
+                tracer, fired = self._interrupt_classification(
+                    target_line, "landed", "write")
+                sink_local = NativeSupervisor \
+                    ._ambiguity_sink_local
+                sink_local.box = outcome
+                try:
+                    with mock.patch.object(
+                            os, "unlink", commit_unlink_rejected), \
+                            mock.patch.object(
+                                supervisor, "_load_state",
+                                side_effect=OSError(
+                                    "read EIO (injected)")):
+                        sys.settrace(tracer)
+                        try:
+                            result = supervisor \
+                                ._fail_closed_after_unproven_commit(
+                                    1, attempt, "idle", "",
+                                    outcome, denial_unknown=False)
+                        finally:
+                            sys.settrace(None)
+                finally:
+                    sink_local.box = None
+                self.assertTrue(fired)
+                self.assertFalse(result)
+                self.assertFalse(outcome["committed"])
+                self.assertTrue(outcome["denial_durable"])
+                self.assertTrue(
+                    os.path.exists(self.quarantine_marker_path))
+                self.assertEqual(
+                    supervisor.status()["state"], "quarantined")
+
+    def test_unlink_landed_recording_interrupt_rederived(self):
+        # The commit unlink lands; an interrupt at any
+        # statement of its landed classification
+        # recording loses the record, but the commit
+        # record's absence proves the landing: the
+        # fallback fails closed, never committing over
+        # the missing commit record replay denies.
+        for target_line in self._classification_lines("landed"):
+            with self.subTest(line=target_line):
+                supervisor = self._fresh_supervisor()
+                attempt, outcome = \
+                    self._grant_proven_by_landings_outcome(
+                        supervisor)
+                tracer, fired = self._interrupt_classification(
+                    target_line, "landed", "unlink")
+                # Marker rename rejected, commit unlink
+                # allowed to land:
+                import errno
+                import sys
+                real_replace = os.replace
+
+                def marker_rename_rejected(src, dst, *args,
+                                           **kwargs):
+                    if str(dst) == self.quarantine_marker_path:
+                        raise OSError(
+                            errno.EIO,
+                            "marker rename EIO (injected)")
+                    return real_replace(src, dst, *args, **kwargs)
+
+                sink_local = NativeSupervisor \
+                    ._ambiguity_sink_local
+                sink_local.box = outcome
+                try:
+                    with mock.patch.object(
+                            os, "replace", marker_rename_rejected), \
+                            mock.patch.object(
+                                supervisor, "_load_state",
+                                side_effect=OSError(
+                                    "read EIO (injected)")):
+                        sys.settrace(tracer)
+                        try:
+                            result = supervisor \
+                                ._fail_closed_after_unproven_commit(
+                                    1, attempt, "idle", "",
+                                    outcome, denial_unknown=False)
+                        finally:
+                            sys.settrace(None)
+                finally:
+                    sink_local.box = None
+                self.assertTrue(fired)
+                self.assertFalse(result)
+                self.assertFalse(outcome["committed"])
+                self.assertTrue(outcome["denial_durable"])
+                self.assertFalse(
+                    os.path.exists(self.commit_record_path))
+                self.assertEqual(
+                    supervisor.status()["state"], "quarantined")
+
+    def test_uncertain_recording_interrupt_rederived(self):
+        # The marker rename's landing is genuinely
+        # unobservable: rename rejected, destination and
+        # temp stats fail, so the mutation layer records
+        # uncertainty. An interrupt at any statement of
+        # that recording still fails closed — the
+        # marker's unobservable destination proves
+        # nothing dismissible.
+        import errno
+        import sys
+        for target_line in self._classification_lines("uncertain"):
+            with self.subTest(line=target_line):
+                supervisor = self._fresh_supervisor()
+                attempt, outcome = \
+                    self._grant_proven_by_landings_outcome(
+                        supervisor)
+                real_replace = os.replace
+                real_unlink = os.unlink
+                real_stat = os.stat
+
+                def marker_rename_rejected(src, dst, *args,
+                                           **kwargs):
+                    if str(dst) == self.quarantine_marker_path:
+                        raise OSError(
+                            errno.EIO,
+                            "marker rename EIO (injected)")
+                    return real_replace(src, dst, *args, **kwargs)
+
+                def commit_unlink_rejected(path, *args,
+                                           **kwargs):
+                    if str(path) == self.commit_record_path:
+                        raise OSError(
+                            errno.EIO,
+                            "commit unlink EIO (injected)")
+                    return real_unlink(path, *args, **kwargs)
+
+                def marker_stat_eio(path, *args, **kwargs):
+                    if str(path) == self.quarantine_marker_path \
+                            or ".quarantine.json.tmp" in str(path):
+                        raise OSError(
+                            errno.EIO, "marker stat EIO (injected)")
+                    return real_stat(path, *args, **kwargs)
+
+                tracer, fired = self._interrupt_classification(
+                    target_line, "uncertain", "write")
+                sink_local = NativeSupervisor \
+                    ._ambiguity_sink_local
+                sink_local.box = outcome
+                try:
+                    with mock.patch.object(
+                            os, "replace", marker_rename_rejected), \
+                            mock.patch.object(
+                                os, "unlink",
+                                commit_unlink_rejected), \
+                            mock.patch.object(
+                                os, "stat", marker_stat_eio), \
+                            mock.patch.object(
+                                supervisor, "_load_state",
+                                side_effect=OSError(
+                                    "read EIO (injected)")):
+                        sys.settrace(tracer)
+                        try:
+                            result = supervisor \
+                                ._fail_closed_after_unproven_commit(
+                                    1, attempt, "idle", "",
+                                    outcome, denial_unknown=False)
+                        finally:
+                            sys.settrace(None)
+                finally:
+                    sink_local.box = None
+                self.assertTrue(fired)
+                self.assertFalse(result)
+                self.assertFalse(outcome["committed"])
+                self.assertTrue(outcome["denial_durable"])
+
+    def test_grant_landing_rederived_by_identity(self):
+        # Grant-side symmetry: the trio state rename
+        # lands under interrupt with its content read
+        # failing, so the mutation layer records
+        # uncertainty and revokes the proofs. The
+        # destination identity changed, proving the
+        # rename landed: the avenue is re-derived, the
+        # revocation this mutation caused is undone,
+        # and the fallback's landing proof resolves
+        # the grant under failing reads.
+        import builtins
+        import errno
+        from pathlib import Path
+        supervisor = self._fresh_supervisor()
+        attempt, outcome = self._grant_proven_by_landings_outcome(
+            supervisor)
+        outcome["grant_avenues"] = {
+            "init", "commit", "marker_absent"}
+        outcome["grant_overwrite_landed"] = False
+        real_replace = os.replace
+        real_open = builtins.open
+        real_unlink = os.unlink
+        real_read_text = Path.read_text
+
+        def scripted_replace(src, dst, *args, **kwargs):
+            if str(dst) == self.state_path:
+                result = real_replace(src, dst, *args, **kwargs)
+                raise KeyboardInterrupt(
+                    "interrupt after state rename (injected)")
+            if str(dst) == self.quarantine_marker_path:
+                raise OSError(
+                    errno.EIO, "marker rename EIO (injected)")
+            return real_replace(src, dst, *args, **kwargs)
+
+        def state_read_eio(path, mode="r", *args, **kwargs):
+            if str(path) == self.state_path and "b" in mode:
+                raise OSError(errno.EIO, "state read EIO (injected)")
+            return real_open(path, mode, *args, **kwargs)
+
+        def commit_unlink_eio(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        def record_read_eio(path, *args, **kwargs):
+            if str(path) in {self.state_path,
+                             self.commit_record_path,
+                             self.init_marker_path,
+                             self.quarantine_marker_path}:
+                raise OSError(errno.EIO, "record read EIO (injected)")
+            return real_read_text(path, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    os, "replace", scripted_replace), \
+                    mock.patch.object(
+                        builtins, "open", state_read_eio), \
+                    mock.patch.object(
+                        os, "unlink", commit_unlink_eio), \
+                    mock.patch.object(
+                        Path, "read_text", record_read_eio):
+                trio = supervisor._reassert_trio_durably(
+                    1, attempt, "idle", "")
+                self.assertEqual(trio, "clean_failure")
+                self.assertIn("state", outcome["grant_avenues"])
+                self.assertFalse(
+                    outcome["grant_mutation_uncertain"])
+                result = supervisor \
+                    ._fail_closed_after_unproven_commit(
+                        1, attempt, "idle", "", outcome,
+                        denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertTrue(result)
+        self.assertTrue(outcome["committed"])
+        self.assertFalse(outcome["denial_durable"])
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.clean_run(supervisor)
+
+    def test_rollback_landing_rederived_by_identity(self):
+        # Rollback: the marker avenue lands but an
+        # interrupt preempts its classification
+        # recording, and every other avenue is rejected.
+        # The marker's changed destination identity
+        # re-derives the landing, so the confirming
+        # fsync proves the denial durable instead of
+        # the outcome flipping to a seal-stands success
+        # on a lost record.
+        import errno
+        import sys
+        for target_line in self._classification_lines("landed"):
+            with self.subTest(line=target_line):
+                supervisor = self._fresh_supervisor()
+                real_replace = os.replace
+                real_unlink = os.unlink
+
+                def only_marker_lands(src, dst, *args, **kwargs):
+                    if str(dst) == self.quarantine_marker_path:
+                        return real_replace(
+                            src, dst, *args, **kwargs)
+                    raise OSError(
+                        errno.EIO, "rename EIO (injected)")
+
+                def unlink_rejected(path, *args, **kwargs):
+                    raise OSError(
+                        errno.EIO, "unlink EIO (injected)")
+
+                tracer, fired = self._interrupt_classification(
+                    target_line, "landed", "write")
+                restore_box = {}
+                with mock.patch.object(
+                        os, "replace", only_marker_lands), \
+                        mock.patch.object(
+                            os, "unlink", unlink_rejected):
+                    sys.settrace(tracer)
+                    try:
+                        restored, durable = supervisor \
+                            ._restore_quarantine_visibility(
+                                "probe", 1, "a" * 32,
+                                supervisor._attempt,
+                                restore_box=restore_box)
+                    finally:
+                        sys.settrace(None)
+                self.assertTrue(fired)
+                self.assertTrue(restored)
+                self.assertTrue(durable)
+                self.assertTrue(restore_box["durable_denial"])
+                self.assertTrue(
+                    os.path.exists(self.quarantine_marker_path))
 
     def _grant_proven_by_landings_outcome(self, supervisor):
         # Records for Sol r19's probes, on a real

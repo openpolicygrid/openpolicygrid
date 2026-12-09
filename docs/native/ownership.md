@@ -624,7 +624,30 @@ Transitions to quarantine:
   replay denies. Facts that only widen (some mutation
   landed, some fsync ambiguous) remain box-wide; the
   narrowing fact — proven not landed — never crosses
-  mutations.
+  mutations. A classification recording can itself be
+  preempted — an interrupt at the recording statement
+  leaves a proven non-landing unrecorded — so no
+  consumer treats a missing record as proof either
+  way: every consumer re-derives the landing from the
+  destination state the mutation produced before its
+  recording ran. The fallback reads its destinations
+  directly (a marker absent proves its rename never
+  landed, a commit record present proves its unlink
+  never landed, and the converse presences prove the
+  landings); the rollback avenues and the grant trio
+  mutations snapshot each destination's identity
+  before the write, and a changed identity afterwards
+  proves the rename landed while an unchanged one
+  proves it did not. A revocation an uncertain
+  classification caused is undone from a pre-mutation
+  snapshot only when that same mutation is then
+  proven landed (as its grant avenue) or proven not
+  landed; a destination that cannot be observed
+  leaves the revocation standing and the outcome
+  fails closed. A proven non-landing therefore
+  survives an interrupt at its recording, and a
+  completed fsync over an unchanged sealed grant is
+  never recorded as durable denial.
   Grant-side uncertainty is symmetric: an unproven
   grant mutation revokes the grant proofs built
   before it (avenues, verified overwrite, completed

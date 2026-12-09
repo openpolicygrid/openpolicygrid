@@ -1745,18 +1745,37 @@ class NativeSupervisor:
         direction. ``not_landed`` has no aggregate: it is
         consulted only through the specific mutation's
         record (see _mutation_proven_not_landed).
+
+        The widening aggregate is recorded first, in one
+        update, and the per-mutation record second, in
+        one assignment: an interrupt delivered at any
+        statement of this recording can still preempt
+        part of it, so no consumer may treat a missing
+        record as proof either way. Consumers therefore
+        re-derive a mutation's landing from the
+        destination state itself — the filesystem state
+        the mutation produced before its recording ran —
+        whenever the record is missing or weaker than
+        the destination proves (see _box_landed,
+        _write_landed_by_identity, and the fallback's
+        destination-state accounting). A proven
+        non-landing whose recording was preempted is
+        recovered the same way: the destination the
+        rename never replaced, or the record the unlink
+        never removed, is still there to be observed.
         """
         if box is None or key is None:
             return
-        mutations = box.setdefault("mutations", {})
-        current = mutations.get(key)
-        rank = {"not_landed": 0, "uncertain": 1, "landed": 2}
-        if current is None or rank[state] > rank[current]:
-            mutations[key] = state
         if state == "landed":
-            box["landed"] = True
+            box.update({"landed": True})
         elif state == "uncertain":
-            box["uncertain"] = True
+            box.update({"uncertain": True})
+        mutations = box.setdefault("mutations", {})
+        rank = {"not_landed": 0, "uncertain": 1, "landed": 2}
+        mutations[key] = state if (
+            key not in mutations
+            or rank[state] > rank[mutations[key]]) \
+            else mutations[key]
 
     @classmethod
     def _mutation_proven_not_landed(cls, box, op, path):
@@ -1783,6 +1802,159 @@ class NativeSupervisor:
                    if rec_op == op and rec_name == path.name]
         return bool(records) \
             and all(state == "not_landed" for state in records)
+
+    @classmethod
+    def _mutation_recorded_state(cls, box, op, path):
+        """Strongest classification recorded for one mutation.
+
+        The per-mutation record for this operation against
+        this target, or None when the box carries none —
+        the classification was preempted, or the mutation
+        was never classified. Records never downgrade, so
+        the strongest recorded state is the mutation's
+        recorded classification.
+        """
+        if box is None:
+            return None
+        rank = {"not_landed": 0, "uncertain": 1, "landed": 2}
+        records = [state for (rec_op, rec_name, _attempt), state
+                   in box.get("mutations", {}).items()
+                   if rec_op == op and rec_name == path.name]
+        if not records:
+            return None
+        return max(records, key=rank.__getitem__)
+
+    @classmethod
+    def _box_landed(cls, box):
+        """Whether any mutation in the box landed.
+
+        The widening aggregate or any per-mutation landed
+        record: an interrupt between the two recordings
+        leaves one without the other, and either alone
+        proves a landing the consumer must not lose.
+        """
+        if box is None:
+            return False
+        return bool(box.get("landed")) or any(
+            state == "landed"
+            for state in box.get("mutations", {}).values())
+
+    @classmethod
+    def _box_uncertain(cls, box):
+        """Whether any mutation in the box is uncertain.
+
+        The widening aggregate or any per-mutation
+        uncertain record, for the same reason as
+        _box_landed.
+        """
+        if box is None:
+            return False
+        return bool(box.get("uncertain")) or any(
+            state == "uncertain"
+            for state in box.get("mutations", {}).values())
+
+    @classmethod
+    def _dest_identity(cls, path):
+        """Identity of a record destination, for re-derivation.
+
+        ``(st_dev, st_ino)`` when the destination is
+        present, None when it is provably absent, and
+        ``"unknown"`` when stat fails: a failed stat
+        proves neither presence nor absence, so
+        re-derivation from it must stay unresolved
+        rather than guess.
+        """
+        try:
+            stat = os.stat(path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "unknown"
+        return (stat.st_dev, stat.st_ino)
+
+    @classmethod
+    def _write_landed_by_identity(cls, before, path):
+        """Re-derive a rename's landing from destination identity.
+
+        ``before`` is the destination identity observed
+        before the write (see _dest_identity). A rename
+        replaces its destination atomically with the
+        temp file's inode — allocated while the old
+        destination still existed, so never the old
+        destination's inode — hence a changed identity
+        proves the rename landed and an unchanged
+        identity proves it did not. A destination that
+        vanished, or any identity that could not be
+        observed, proves nothing: returns None, and the
+        caller treats the landing as uncertain. This
+        re-derivation reads only the filesystem state
+        the rename itself produced, so it survives an
+        interrupt that preempted the write's own
+        classification recording.
+        """
+        after = cls._dest_identity(path)
+        if before == "unknown" or after == "unknown":
+            return None
+        if after is None:
+            return False if before is None else None
+        return after != before
+
+    @classmethod
+    def _snapshot_grant_proofs(cls, sink):
+        """Snapshot the grant proofs a mutation may revoke.
+
+        An uncertain mutation revokes the proofs built
+        before it (see _record_uncertain_mutation). When
+        destination-state re-derivation then proves that
+        same mutation landed (as a grant avenue) or did
+        not land, the revocation it caused is undone
+        from this snapshot: the proofs described a
+        visible state the mutation provably did not
+        disturb beyond its own proven landing. A
+        revocation recorded by an earlier mutation is
+        never undone — the snapshot carries it.
+        """
+        if sink is None:
+            return None
+        return {
+            "grant_avenues": set(sink.get("grant_avenues", set())),
+            "grant_overwrite_verified": bool(
+                sink.get("grant_overwrite_verified")),
+            "grant_mutation_uncertain": bool(
+                sink.get("grant_mutation_uncertain")),
+        }
+
+    @classmethod
+    def _restore_grant_proofs(cls, sink, snapshot, avenue=None):
+        """Undo one mutation's revocation from its snapshot."""
+        if sink is None or snapshot is None:
+            return
+        avenues = set(snapshot["grant_avenues"])
+        if avenue is not None:
+            avenues.add(avenue)
+        sink.update({
+            "grant_avenues": avenues,
+            "grant_overwrite_verified":
+                snapshot["grant_overwrite_verified"],
+            "grant_mutation_uncertain":
+                snapshot["grant_mutation_uncertain"],
+        })
+
+    @classmethod
+    def _grant_overwrite_landed(cls, sink):
+        """Whether every grant avenue landed since the denial.
+
+        Derived from the avenue set itself, not only
+        from the recorded flag: the avenue is added and
+        the flag set in separate statements, and an
+        interrupt between them must not lose a completed
+        avenue set the set already proves.
+        """
+        if sink is None:
+            return False
+        return bool(sink.get("grant_overwrite_landed")) \
+            or cls._GRANT_AVENUES <= sink.get(
+                "grant_avenues", set())
 
     @classmethod
     def _active_ambiguity_sink(cls):
@@ -2358,14 +2530,32 @@ class NativeSupervisor:
         # nothing: the box distinguishes sync-never-ran from
         # sync-completed, and only completion counts durable.
         try:
-            for write in (
-                    lambda: self._write_quarantine_marker(
-                        detail, generation=attempt_generation, attempt=attempt),
-                    lambda: self._write_state_record(
-                        "quarantined", detail, generation=attempt_generation,
-                        attempt=attempt),
-                    lambda: self._write_init_marker(
-                        attempt_generation, attempt=committed_attempt)):
+            for path, write in (
+                    (self._quarantine_marker_path,
+                     lambda: self._write_quarantine_marker(
+                         detail, generation=attempt_generation,
+                         attempt=attempt)),
+                    (self._state_path,
+                     lambda: self._write_state_record(
+                         "quarantined", detail,
+                         generation=attempt_generation,
+                         attempt=attempt)),
+                    (self._init_marker_path,
+                     lambda: self._write_init_marker(
+                         attempt_generation,
+                         attempt=committed_attempt))):
+                # Snapshot the destination identity so an
+                # interrupt that preempts the write's own
+                # classification recording can still be
+                # re-derived from the destination state
+                # (see _write_landed_by_identity), and the
+                # grant proofs so a proven non-landing
+                # undoes the revocation an uncertain
+                # classification caused.
+                before = type(self)._dest_identity(path)
+                sink = type(self)._active_ambiguity_sink()
+                grant_snapshot = type(self) \
+                    ._snapshot_grant_proofs(sink)
                 box = {"landed": False, "durable": False}
                 type(self)._durability_box_local.box = box
                 try:
@@ -2397,11 +2587,20 @@ class NativeSupervisor:
                     if box.get("unknown"):
                         denial_unknown = True
                 except BaseException:
-                    if box["landed"]:
+                    identity_landed = type(self) \
+                        ._write_landed_by_identity(before, path)
+                    landed = type(self)._box_landed(box) \
+                        or identity_landed is True
+                    if landed:
                         restored = True
                         landed_visible = True
                         if box["durable"]:
                             durable_denial = True
+                    elif identity_landed is False:
+                        type(self)._restore_grant_proofs(
+                            sink, grant_snapshot)
+                    else:
+                        denial_unknown = True
                     if box.get("unknown"):
                         denial_unknown = True
                 finally:
@@ -2414,6 +2613,9 @@ class NativeSupervisor:
             if marker_present:
                 candidates.append(self._init_marker_path)
             for path in candidates:
+                sink = type(self)._active_ambiguity_sink()
+                grant_snapshot = type(self) \
+                    ._snapshot_grant_proofs(sink)
                 box = {"landed": False, "durable": False}
                 type(self)._durability_box_local.box = box
                 try:
@@ -2423,12 +2625,26 @@ class NativeSupervisor:
                         break
                     landed, durable = self._unlink_record(path)
                 except BaseException:
-                    if box["landed"]:
+                    # Re-derive from destination presence:
+                    # a record absent now landed its
+                    # unlink (or already denied by its
+                    # absence), whatever the interrupted
+                    # classification recording managed; a
+                    # record present proves the unlink did
+                    # not land and undoes its revocation.
+                    identity = type(self)._dest_identity(path)
+                    if type(self)._box_landed(box) \
+                            or identity is None:
                         restored = True
                         landed_visible = True
                         if box["durable"]:
                             durable_denial = True
                             break
+                    elif identity == "unknown":
+                        denial_unknown = True
+                    else:
+                        type(self)._restore_grant_proofs(
+                            sink, grant_snapshot)
                     if box.get("unknown"):
                         denial_unknown = True
                     continue
@@ -2449,6 +2665,14 @@ class NativeSupervisor:
                     if durable:
                         durable_denial = True
                         break
+                elif isinstance(
+                        type(self)._dest_identity(path), tuple):
+                    # The record is still present: the
+                    # unlink provably did not land, so any
+                    # revocation its uncertain
+                    # classification caused is undone.
+                    type(self)._restore_grant_proofs(
+                        sink, grant_snapshot)
             # Verify denial from the record itself; if claims would
             # still be grantable (for example a sealed commit landed
             # before the failure and every avenue above was
@@ -2462,6 +2686,11 @@ class NativeSupervisor:
             self._state = "quarantined"
             self._detail = detail
             if visible_state != "quarantined":
+                sink = type(self)._active_ambiguity_sink()
+                grant_snapshot = type(self) \
+                    ._snapshot_grant_proofs(sink)
+                before = type(self)._dest_identity(
+                    self._quarantine_marker_path)
                 box = {"landed": False, "durable": False}
                 type(self)._durability_box_local.box = box
                 try:
@@ -2478,15 +2707,29 @@ class NativeSupervisor:
                     if box.get("unknown"):
                         denial_unknown = True
                 except BaseException:
-                    if box["landed"]:
+                    identity_landed = type(self) \
+                        ._write_landed_by_identity(
+                            before,
+                            self._quarantine_marker_path)
+                    landed = type(self)._box_landed(box) \
+                        or identity_landed is True
+                    if landed:
                         restored = True
                         landed_visible = True
                         if box["durable"]:
                             durable_denial = True
+                    elif identity_landed is False:
+                        type(self)._restore_grant_proofs(
+                            sink, grant_snapshot)
+                    else:
+                        denial_unknown = True
                     if box.get("unknown"):
                         denial_unknown = True
                 finally:
                     type(self)._durability_box_local.box = None
+                sink = type(self)._active_ambiguity_sink()
+                grant_snapshot = type(self) \
+                    ._snapshot_grant_proofs(sink)
                 box = {"landed": False, "durable": False}
                 type(self)._durability_box_local.box = box
                 try:
@@ -2499,11 +2742,19 @@ class NativeSupervisor:
                         if box.get("unknown"):
                             denial_unknown = True
                 except BaseException:
-                    if box["landed"]:
+                    identity = type(self)._dest_identity(
+                        self._commit_record_path)
+                    if type(self)._box_landed(box) \
+                            or identity is None:
                         restored = True
                         landed_visible = True
                         if box["durable"]:
                             durable_denial = True
+                    elif identity == "unknown":
+                        denial_unknown = True
+                    else:
+                        type(self)._restore_grant_proofs(
+                            sink, grant_snapshot)
                     if box.get("unknown"):
                         denial_unknown = True
                 finally:
@@ -2669,7 +2920,8 @@ class NativeSupervisor:
             except BaseException as exc:
                 confirmed = self._confirm_seal(
                     generation, attempt, seal_box)
-                if confirmed != "landed" and not rename_box["landed"]:
+                if confirmed != "landed" \
+                        and not type(self)._box_landed(rename_box):
                     if seal_box is not None:
                         seal_box["state"] = confirmed
                         seal_box["durable"] = False
@@ -2839,6 +3091,15 @@ class NativeSupervisor:
         # classification, so only interrupts re-derive.
         marker_interrupted = False
         unlink_interrupted = False
+        # Grant proofs as they stand before this
+        # fallback's own mutations: an uncertain denial
+        # mutation revokes them, but destination-state
+        # re-derivation proving both mutations did not
+        # land undoes that revocation — the proofs
+        # described a visible state the mutations
+        # provably never disturbed.
+        grant_snapshot = type(self)._snapshot_grant_proofs(
+            outcome_box)
         try:
             try:
                 self._write_quarantine_marker(
@@ -2878,49 +3139,75 @@ class NativeSupervisor:
                         break
         finally:
             # Re-derive this fallback's own mutation
-            # uncertainty before anything else: a denial
-            # mutation interrupted without a proven
-            # non-landing recorded in the box may have
-            # taken effect, and a quarantine marker
-            # visible now is denial standing in the
-            # directory state the confirming fsync just
-            # persisted, whatever the mutations' own
-            # recording managed to record. Either fact
-            # counts the denial landed and invalidates
-            # the outcome's grant proofs in one update,
-            # before the accounting below reads them.
-            # Dismissal is per mutation: an interrupted
+            # outcomes from the destination state before
+            # anything else. A mutation's classification
+            # recording can itself be preempted — an
+            # interrupt at the recording statement leaves
+            # a proven non-landing unrecorded — so the
+            # box alone cannot settle what landed. The
+            # destinations can: nothing in this fallback
+            # removes the quarantine marker or rewrites
+            # the commit record, so a marker absent now
+            # proves its rename never landed, a marker
+            # present proves denial standing in the state
+            # the confirming fsync persisted, a commit
+            # record present proves its unlink never
+            # landed, and a commit record absent proves
+            # the denial avenue effective. A destination
+            # that cannot be observed (stat failure)
+            # proves nothing and falls back to the box
+            # records. Dismissal stays per mutation: each
             # mutation is excused only by its OWN proven
-            # non-landing. The marker write and the commit
-            # unlink share this box, so a box-wide
-            # non-landing fact would let the marker's
-            # proven non-landing mask a commit unlink that
-            # landed under interrupt before its landing
-            # was recorded — the confirming fsync would
-            # then persist the missing commit record while
-            # stale grant proofs record a commit replay
-            # denies. The aggregate ``uncertain`` remains
-            # as a backstop for classifications recorded
-            # without a mutation key.
-            mutation_uncertain = bool(
-                denial_box.get("uncertain")
-                or (marker_interrupted
-                    and not type(self)._mutation_proven_not_landed(
-                        denial_box, "write",
-                        self._quarantine_marker_path))
-                or (unlink_interrupted
-                    and not type(self)._mutation_proven_not_landed(
-                        denial_box, "unlink",
-                        self._commit_record_path)))
-            try:
-                os.stat(self._quarantine_marker_path)
-                marker_visible = True
-            except FileNotFoundError:
-                marker_visible = False
-            except OSError:
-                marker_visible = True
-            if mutation_uncertain or marker_visible:
-                landed = True
+            # non-landing — its box record, or its
+            # destination state — never by the other
+            # mutation's. The aggregate ``uncertain``
+            # remains as a backstop for classifications
+            # recorded without a mutation key, excused
+            # only when both destinations prove their
+            # mutations did not land.
+            cls = type(self)
+            marker_identity = cls._dest_identity(
+                self._quarantine_marker_path)
+            marker_visible = marker_identity != None
+            commit_identity = cls._dest_identity(
+                self._commit_record_path)
+            marker_excused = marker_identity is None \
+                or cls._mutation_proven_not_landed(
+                    denial_box, "write",
+                    self._quarantine_marker_path)
+            unlink_excused = isinstance(commit_identity, tuple) \
+                or cls._mutation_proven_not_landed(
+                    denial_box, "unlink",
+                    self._commit_record_path)
+            marker_state = cls._mutation_recorded_state(
+                denial_box, "write",
+                self._quarantine_marker_path)
+            unlink_state = cls._mutation_recorded_state(
+                denial_box, "unlink",
+                self._commit_record_path)
+            keyless_uncertain = cls._box_uncertain(denial_box) \
+                and marker_state is None and unlink_state is None
+            marker_unresolved = not marker_excused and bool(
+                marker_interrupted
+                or marker_state == "uncertain"
+                or keyless_uncertain)
+            unlink_unresolved = not unlink_excused and bool(
+                unlink_interrupted
+                or unlink_state == "uncertain"
+                or keyless_uncertain)
+            landed = bool(
+                marker_visible
+                or commit_identity is None
+                or marker_unresolved
+                or unlink_unresolved
+                or (marker_state == "landed"
+                    and marker_identity is not None)
+                or (unlink_state == "landed"
+                    and not isinstance(commit_identity, tuple)))
+            if not landed:
+                cls._restore_grant_proofs(
+                    outcome_box, grant_snapshot)
+            if landed:
                 if outcome_box is not None:
                     outcome_box.update({
                         "denial_landed": True,
@@ -2950,8 +3237,8 @@ class NativeSupervisor:
                 and outcome_box.get("denial_landed")
                 and not outcome_box.get(
                     "grant_overwrite_verified")
-                and not outcome_box.get(
-                    "grant_overwrite_landed"))
+                and not cls._grant_overwrite_landed(
+                    outcome_box))
             # Record the sync facts in shared state on
             # every exit, before any classification line
             # below runs: an interrupt delivered at those
@@ -3062,8 +3349,8 @@ class NativeSupervisor:
                     and outcome_box is not None \
                     and not outcome_box.get(
                         "grant_mutation_uncertain") \
-                    and (outcome_box.get(
-                            "grant_overwrite_landed")
+                    and (type(self)._grant_overwrite_landed(
+                            outcome_box)
                          or outcome_box.get(
                             "grant_overwrite_verified")):
                 # Landing-proof grant classification: the
@@ -3382,6 +3669,102 @@ class NativeSupervisor:
             outcome_box["committed"] = True
         return True
 
+    def _run_grant_mutations(self, generation, attempt,
+                             target_state, target_detail):
+        """Run the sealed-trio grant mutations once.
+
+        The trio writes and the marker unlink are
+        grant-side: their landings record grant avenues,
+        so a later completing fsync can be classified
+        against the trio it actually persisted (see
+        _record_landed_mutation). A reported storage
+        failure is classified by the mutation layer
+        itself — proven non-landing leaves grant proof
+        intact, uncertainty already revoked it — so it
+        needs nothing here. An interrupt is different:
+        it can preempt the mutation's own classification
+        recording, so the landing is re-derived from
+        the destination identity observed before the
+        write (see _write_landed_by_identity): a changed
+        identity records the avenue the interrupted
+        recording lost, an unchanged identity proves
+        the write never landed and leaves proof intact,
+        and an unobservable identity records the
+        uncertainty that revokes proof until a re-read
+        verifies the trio. The marker unlink re-derives
+        the same way from marker presence.
+        """
+        side_local = type(self)._mutation_side_local
+        previous_side = getattr(side_local, "side", None)
+        side_local.side = "grant"
+        try:
+            for path, avenue, write in (
+                    (self._init_marker_path, "init",
+                     lambda: self._write_init_marker(
+                         generation, attempt=attempt)),
+                    (self._state_path, "state",
+                     lambda: self._write_state_record(
+                         target_state, target_detail,
+                         generation=generation, attempt=attempt)),
+                    (self._commit_record_path, "commit",
+                     lambda: self._write_commit_record(
+                         generation, attempt=attempt, sealed=True))):
+                before = type(self)._dest_identity(path)
+                sink = type(self)._active_ambiguity_sink()
+                snapshot = type(self) \
+                    ._snapshot_grant_proofs(sink)
+                try:
+                    write()
+                except (OSError, SupervisorError, BaseException):
+                    # The mutation layer classified a
+                    # reported failure itself; an interrupt
+                    # may have preempted that recording.
+                    # Either way the destination identity
+                    # settles the landing: proven landed
+                    # records the avenue and undoes any
+                    # revocation this mutation's uncertain
+                    # classification caused, proven not
+                    # landed undoes it without the avenue,
+                    # and unobservable identity leaves the
+                    # revocation standing (recording the
+                    # uncertainty when the mutation layer
+                    # could not).
+                    landed = type(self) \
+                        ._write_landed_by_identity(before, path)
+                    if landed is True:
+                        type(self)._restore_grant_proofs(
+                            sink, snapshot, avenue)
+                    elif landed is False:
+                        type(self)._restore_grant_proofs(
+                            sink, snapshot)
+                    else:
+                        type(self)._record_uncertain_mutation()
+            for _ in range(2):
+                try:
+                    os.unlink(self._quarantine_marker_path)
+                    type(self)._record_landed_mutation(
+                        "marker_absent")
+                    break
+                except FileNotFoundError:
+                    type(self)._record_landed_mutation(
+                        "marker_absent")
+                    break
+                except BaseException:
+                    identity = type(self)._dest_identity(
+                        self._quarantine_marker_path)
+                    if identity is None:
+                        type(self)._record_landed_mutation(
+                            "marker_absent")
+                        break
+                    if identity == "unknown":
+                        type(self)._record_uncertain_mutation()
+                    # A marker still present proves the
+                    # unlink did not land: grant proof
+                    # built before it stands, and the
+                    # retry may still remove it.
+        finally:
+            side_local.side = previous_side
+
     def _reassert_trio_durably(self, generation, attempt,
                                target_state, target_detail):
         """Rewrite the sealed trio and fsync it; classify the sync.
@@ -3408,58 +3791,12 @@ class NativeSupervisor:
         ambiguous = False
         for _round in range(3):
             deferred.depth = getattr(deferred, "depth", 0) + 1
-            # Trio mutations are grant-side: their landings
-            # record grant avenues, so a later completing
-            # fsync can be classified against the trio it
-            # actually persisted (see
-            # _record_landed_mutation).
-            side_local = type(self)._mutation_side_local
-            previous_side = getattr(side_local, "side", None)
-            side_local.side = "grant"
             try:
-                for write in (
-                        lambda: self._write_init_marker(
-                            generation, attempt=attempt),
-                        lambda: self._write_state_record(
-                            target_state, target_detail,
-                            generation=generation, attempt=attempt),
-                        lambda: self._write_commit_record(
-                            generation, attempt=attempt, sealed=True)):
-                    try:
-                        write()
-                    except (OSError, SupervisorError):
-                        pass
-                    except BaseException:
-                        # An interrupt may have preempted
-                        # the write's own uncertain-mutation
-                        # recording; re-record here so the
-                        # revocation cannot be lost between
-                        # the mutation and its record. A
-                        # second interrupt propagates and
-                        # aborts the round instead.
-                        type(self)._record_uncertain_mutation()
-                        pass
-                for _ in range(2):
-                    try:
-                        os.unlink(self._quarantine_marker_path)
-                        type(self)._record_landed_mutation(
-                            "marker_absent")
-                        break
-                    except FileNotFoundError:
-                        type(self)._record_landed_mutation(
-                            "marker_absent")
-                        break
-                    except BaseException:
-                        # The unlink's landing is unproven:
-                        # the marker may or may not be
-                        # gone, so grant proof built
-                        # before it is revoked until a
-                        # re-read verifies the trio.
-                        type(self)._record_uncertain_mutation()
-                        pass
+                self._run_grant_mutations(
+                    generation, attempt, target_state,
+                    target_detail)
             finally:
                 deferred.depth -= 1
-                side_local.side = previous_side
             try:
                 visible_state, _ = self._load_state()
             except BaseException:
@@ -3627,58 +3964,12 @@ class NativeSupervisor:
             outcome_box and outcome_box.get("denial_unknown"))
         for _round in range(3):
             deferred.depth = getattr(deferred, "depth", 0) + 1
-            # Re-assertion mutations are grant-side: their
-            # landings record grant avenues, so a later
-            # completing fsync can be classified against
-            # the trio it actually persisted (see
-            # _record_landed_mutation).
-            side_local = type(self)._mutation_side_local
-            previous_side = getattr(side_local, "side", None)
-            side_local.side = "grant"
             try:
-                for write in (
-                        lambda: self._write_init_marker(
-                            generation, attempt=attempt),
-                        lambda: self._write_state_record(
-                            target_state, target_detail,
-                            generation=generation, attempt=attempt),
-                        lambda: self._write_commit_record(
-                            generation, attempt=attempt, sealed=True)):
-                    try:
-                        write()
-                    except (OSError, SupervisorError):
-                        pass
-                    except BaseException:
-                        # An interrupt may have preempted
-                        # the write's own uncertain-mutation
-                        # recording; re-record here so the
-                        # revocation cannot be lost between
-                        # the mutation and its record. A
-                        # second interrupt propagates and
-                        # aborts the round instead.
-                        type(self)._record_uncertain_mutation()
-                        pass
-                for _ in range(2):
-                    try:
-                        os.unlink(self._quarantine_marker_path)
-                        type(self)._record_landed_mutation(
-                            "marker_absent")
-                        break
-                    except FileNotFoundError:
-                        type(self)._record_landed_mutation(
-                            "marker_absent")
-                        break
-                    except BaseException:
-                        # The unlink's landing is unproven:
-                        # the marker may or may not be
-                        # gone, so grant proof built
-                        # before it is revoked until a
-                        # re-read verifies the trio.
-                        type(self)._record_uncertain_mutation()
-                        pass
+                self._run_grant_mutations(
+                    generation, attempt, target_state,
+                    target_detail)
             finally:
                 deferred.depth -= 1
-                side_local.side = previous_side
             try:
                 visible_state, _ = self._load_state()
             except BaseException:
