@@ -598,7 +598,30 @@ Transitions to quarantine:
   earlier grant proof, because it may have replaced
   the visible state those proofs described; only a
   mutation proven not landed leaves grant proof
-  intact. A grant fsync's completion is recorded in
+  intact. The invalidation is interrupt-atomic: it
+  lands as a single update swapping in the
+  invalidated proof state, so no interrupt point
+  exists between "mutation uncertain" and "proofs
+  invalid", and the durability box is marked on
+  every uncertain recording, sink or no sink. The
+  fail-closed fallback additionally re-derives
+  uncertainty from its own interrupted denial
+  mutations and from quarantine-marker visibility
+  after its confirming fsyncs, so classification
+  never depends solely on a mutation's own recording
+  having run — an interrupt inside that recording
+  still fails closed over the synced marker.
+  Grant-side uncertainty is symmetric: an unproven
+  grant mutation revokes the grant proofs built
+  before it (avenues, verified overwrite, completed
+  fsync) and blocks every proof-based shortcut —
+  landing-proof classification, fsync-completion
+  recovery — until a fresh re-read verifies the
+  sealed trio visible; seal-standing, which rests
+  on the seal's own classification, additionally
+  requires the quarantine marker freshly absent, so
+  an uncertain marker unlink cannot leave denial
+  visible over a reported success. A grant fsync's completion is recorded in
   the shared outcome at the fsync itself, superseding
   any stale denial flag in the same step, so an
   interrupt between the completed fsync and the

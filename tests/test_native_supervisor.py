@@ -4376,6 +4376,398 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(supervisor.status()["state"], "idle")
         self.clean_run(supervisor)
 
+    def test_uncertain_mutation_interrupt_at_every_line_fails_closed(self):
+        # Sol r21 defect: _record_uncertain_mutation set
+        # denial_landed before clearing the grant proofs
+        # and before marking the durability box, so a
+        # KeyboardInterrupt at line 1784 left stale proofs
+        # standing; the fallback absorbed the interrupt,
+        # synced the marker, and recorded a commit over
+        # it. The invalidation is now a single leading
+        # update, and the fallback re-derives uncertainty
+        # from its own interrupted mutation and from
+        # marker visibility. Inject an interrupt at every
+        # statement line of the helper: every injection
+        # must fail closed with denial durable, never a
+        # commit over the synced marker.
+        import ast
+        import builtins
+        import errno
+        import inspect
+        import sys
+        import textwrap
+        from pathlib import Path
+        source_lines, start = inspect.getsourcelines(
+            NativeSupervisor._record_uncertain_mutation)
+        tree = ast.parse(textwrap.dedent("".join(source_lines)))
+        function = tree.body[0]
+        docstring_lines = set()
+        if function.body and isinstance(
+                function.body[0], ast.Expr):
+            docstring_lines = set(range(
+                function.body[0].lineno,
+                function.body[0].end_lineno + 1))
+        # Statement lines reachable on the denial path:
+        # the grant/else branches never execute here and
+        # get their own injections in the grant-side
+        # test below.
+        denial_lines = set()
+        for stmt in function.body:
+            if stmt.lineno in docstring_lines:
+                continue
+            if isinstance(stmt, ast.If):
+                denial_lines.add(stmt.lineno)
+                for branch_stmt in stmt.body:
+                    for node in ast.walk(branch_stmt):
+                        if isinstance(node, ast.stmt):
+                            denial_lines.add(node.lineno)
+            else:
+                denial_lines.add(stmt.lineno)
+        target_lines = sorted(
+            start + lineno - 1 for lineno in denial_lines)
+        self.assertTrue(target_lines)
+        real_replace = os.replace
+        real_open = builtins.open
+        real_unlink = os.unlink
+        real_read_text = Path.read_text
+
+        def marker_rename_then_interrupt(src, dst, *args, **kwargs):
+            result = real_replace(src, dst, *args, **kwargs)
+            if str(dst) == self.quarantine_marker_path:
+                raise KeyboardInterrupt(
+                    "interrupt after marker rename (injected)")
+            return result
+
+        def marker_read_eio(path, mode="r", *args, **kwargs):
+            if str(path) == self.quarantine_marker_path \
+                    and "b" in mode:
+                raise OSError(errno.EIO, "marker read EIO (injected)")
+            return real_open(path, mode, *args, **kwargs)
+
+        def commit_unlink_eio(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        def record_read_eio(path, *args, **kwargs):
+            if str(path) in {self.state_path,
+                             self.commit_record_path,
+                             self.init_marker_path,
+                             self.quarantine_marker_path}:
+                raise OSError(errno.EIO, "record read EIO (injected)")
+            return real_read_text(path, *args, **kwargs)
+
+        for target_line in target_lines:
+            with self.subTest(line=target_line):
+                # Fresh directory per injection: the
+                # previous iteration leaves a durable
+                # quarantine marker behind.
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                self.lock_path = os.path.join(
+                    tmp.name, "native.lock")
+                self.state_path = self.lock_path + ".state.json"
+                self.init_marker_path = \
+                    self.state_path + ".init.json"
+                self.quarantine_marker_path = \
+                    self.state_path + ".quarantine.json"
+                self.commit_record_path = \
+                    self.state_path + ".commit.json"
+                self.world = FakeWorld()
+                self.clock = FakeClock()
+                supervisor = self.supervisor()
+                self.clean_run(supervisor)
+                attempt, outcome = \
+                    self._grant_proven_by_landings_outcome(
+                        supervisor)
+                outcome["grant_overwrite_verified"] = True
+                fired = []
+
+                def tracer(frame, event, arg,
+                           target_line=target_line, fired=fired):
+                    if event == "line" \
+                            and frame.f_lineno == target_line \
+                            and frame.f_code.co_name == \
+                                "_record_uncertain_mutation" \
+                            and not fired:
+                        fired.append(True)
+                        raise KeyboardInterrupt(
+                            "interrupt inside uncertain-mutation "
+                            "recording (injected)")
+                    return tracer
+
+                sink_local = NativeSupervisor._ambiguity_sink_local
+                sink_local.box = outcome
+                try:
+                    with mock.patch.object(
+                            os, "replace",
+                            marker_rename_then_interrupt), \
+                            mock.patch.object(
+                                builtins, "open", marker_read_eio), \
+                            mock.patch.object(
+                                os, "unlink", commit_unlink_eio), \
+                            mock.patch.object(
+                                Path, "read_text", record_read_eio):
+                        sys.settrace(tracer)
+                        try:
+                            result = supervisor \
+                                ._fail_closed_after_unproven_commit(
+                                    1, attempt, "idle", "", outcome,
+                                    denial_unknown=False)
+                        finally:
+                            sys.settrace(None)
+                finally:
+                    sink_local.box = None
+                self.assertTrue(
+                    fired, f"line {target_line} never executed")
+                self.assertFalse(result)
+                self.assertFalse(outcome["committed"])
+                self.assertTrue(outcome["denial_durable"])
+                self.assertTrue(
+                    os.path.exists(self.quarantine_marker_path))
+
+    def test_uncertain_mutation_inactive_sink_fails_closed(self):
+        # Sol r21 inactive-sink probe: the same uncertain
+        # denial rename, but the outcome is not installed
+        # as the thread-local ambiguity sink. The helper
+        # must still mark the durability box, and the
+        # fallback must re-derive the uncertainty from
+        # its own interrupted mutation and marker
+        # visibility: classification fails closed instead
+        # of recording a commit over the synced marker.
+        import builtins
+        import errno
+        from pathlib import Path
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._grant_proven_by_landings_outcome(
+            supervisor)
+        outcome["grant_overwrite_verified"] = True
+        real_replace = os.replace
+        real_open = builtins.open
+        real_unlink = os.unlink
+        real_read_text = Path.read_text
+        record_paths = {self.state_path, self.commit_record_path,
+                        self.init_marker_path,
+                        self.quarantine_marker_path}
+
+        def marker_rename_then_interrupt(src, dst, *args, **kwargs):
+            result = real_replace(src, dst, *args, **kwargs)
+            if str(dst) == self.quarantine_marker_path:
+                raise KeyboardInterrupt(
+                    "interrupt after marker rename (injected)")
+            return result
+
+        def marker_read_eio(path, mode="r", *args, **kwargs):
+            if str(path) == self.quarantine_marker_path \
+                    and "b" in mode:
+                raise OSError(errno.EIO, "marker read EIO (injected)")
+            return real_open(path, mode, *args, **kwargs)
+
+        def commit_unlink_eio(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        def record_read_eio(path, *args, **kwargs):
+            if str(path) in record_paths:
+                raise OSError(errno.EIO, "record read EIO (injected)")
+            return real_read_text(path, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = None
+        with mock.patch.object(
+                os, "replace", marker_rename_then_interrupt), \
+                mock.patch.object(builtins, "open", marker_read_eio), \
+                mock.patch.object(os, "unlink", commit_unlink_eio), \
+                mock.patch.object(Path, "read_text", record_read_eio):
+            result = supervisor._fail_closed_after_unproven_commit(
+                1, attempt, "idle", "", outcome,
+                denial_unknown=False)
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
+        self.assertTrue(outcome["denial_durable"])
+        self.assertFalse(outcome["grant_overwrite_verified"])
+        self.assertTrue(os.path.exists(self.quarantine_marker_path))
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+
+    def test_uncertain_grant_mutation_revokes_proofs_until_fresh_read(self):
+        # Sol r21 grant-side note: an uncertain grant
+        # rename can change visibility while an earlier
+        # durable denial still governs replay, so it
+        # revokes the grant proofs built before it and
+        # blocks proof-based classification shortcuts
+        # until fresh evidence rebuilds them. A grant
+        # state rewrite lands under interrupt with its
+        # destination read failing: avenues and verified
+        # proof clear, grant_mutation_uncertain sets, and
+        # the fallback — denial mutations proven not
+        # landed, fsync completing, verification reads
+        # failing — fails closed instead of classifying
+        # by the revoked landing proof. A later
+        # re-assertion whose re-read verifies the trio
+        # supplies the fresh evidence and the commit
+        # stands.
+        import builtins
+        import errno
+        import inspect
+        import sys
+        from pathlib import Path
+        # Grant-branch invalidation line: interrupt at
+        # the grant sink.update itself. The trio write
+        # loop re-records the uncertainty, so the
+        # revocation must still be in effect afterwards.
+        source_lines, start = inspect.getsourcelines(
+            NativeSupervisor._record_uncertain_mutation)
+        sink_update_lines = [
+            start + index for index, line in enumerate(source_lines)
+            if "sink.update({" in line]
+        self.assertEqual(len(sink_update_lines), 2)
+        grant_update_lines = [sink_update_lines[1]]
+        real_replace = os.replace
+        real_open = builtins.open
+        real_unlink = os.unlink
+        real_read_text = Path.read_text
+
+        def scripted_replace(src, dst, *args, **kwargs):
+            if str(dst) == self.state_path:
+                result = real_replace(src, dst, *args, **kwargs)
+                raise KeyboardInterrupt(
+                    "interrupt after state rename (injected)")
+            if str(dst) == self.quarantine_marker_path:
+                raise OSError(
+                    errno.EIO, "marker rename EIO (injected)")
+            return real_replace(src, dst, *args, **kwargs)
+
+        def state_read_eio(path, mode="r", *args, **kwargs):
+            if str(path) == self.state_path and "b" in mode:
+                raise OSError(errno.EIO, "state read EIO (injected)")
+            return real_open(path, mode, *args, **kwargs)
+
+        def commit_unlink_eio(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        def record_read_eio(path, *args, **kwargs):
+            if str(path) in {self.state_path,
+                             self.commit_record_path,
+                             self.init_marker_path,
+                             self.quarantine_marker_path}:
+                raise OSError(errno.EIO, "record read EIO (injected)")
+            return real_read_text(path, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        side_local = NativeSupervisor._mutation_side_local
+        # The durability box is marked on every uncertain
+        # recording, sink or no sink, so box-folding
+        # callers see the uncertainty.
+        box = {"landed": False, "durable": False}
+        NativeSupervisor._durability_box_local.box = box
+        try:
+            side_local.side = "grant"
+            NativeSupervisor._record_uncertain_mutation()
+            self.assertTrue(box["uncertain"])
+            self.assertFalse(box["landed"])
+            side_local.side = "denial"
+            NativeSupervisor._record_uncertain_mutation()
+            self.assertTrue(box["landed"])
+            self.assertTrue(box["uncertain"])
+        finally:
+            side_local.side = None
+            NativeSupervisor._durability_box_local.box = None
+        supervisor = None
+        outcome = None
+        attempt = None
+        for target_line in grant_update_lines:
+            with self.subTest(line=target_line):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                self.lock_path = os.path.join(
+                    tmp.name, "native.lock")
+                self.state_path = self.lock_path + ".state.json"
+                self.init_marker_path = \
+                    self.state_path + ".init.json"
+                self.quarantine_marker_path = \
+                    self.state_path + ".quarantine.json"
+                self.commit_record_path = \
+                    self.state_path + ".commit.json"
+                self.world = FakeWorld()
+                self.clock = FakeClock()
+                supervisor = self.supervisor()
+                self.clean_run(supervisor)
+                attempt, outcome = \
+                    self._grant_proven_by_landings_outcome(
+                        supervisor)
+                outcome["grant_overwrite_verified"] = True
+                outcome["grant_mutation_uncertain"] = False
+                fired = []
+
+                def tracer(frame, event, arg,
+                           target_line=target_line, fired=fired):
+                    if event == "line" \
+                            and frame.f_lineno == target_line \
+                            and frame.f_code.co_name == \
+                                "_record_uncertain_mutation" \
+                            and not fired:
+                        fired.append(True)
+                        raise KeyboardInterrupt(
+                            "interrupt inside grant-uncertainty "
+                            "recording (injected)")
+                    return tracer
+
+                sink_local.box = outcome
+                try:
+                    with mock.patch.object(
+                            os, "replace", scripted_replace), \
+                            mock.patch.object(
+                                builtins, "open", state_read_eio), \
+                            mock.patch.object(
+                                os, "unlink", commit_unlink_eio), \
+                            mock.patch.object(
+                                Path, "read_text", record_read_eio):
+                        sys.settrace(tracer)
+                        try:
+                            trio = supervisor._reassert_trio_durably(
+                                1, attempt, "idle", "")
+                        finally:
+                            sys.settrace(None)
+                        self.assertTrue(fired)
+                        self.assertEqual(trio, "clean_failure")
+                        self.assertTrue(
+                            outcome["grant_mutation_uncertain"])
+                        self.assertFalse(
+                            outcome["grant_overwrite_verified"])
+                        self.assertFalse(
+                            outcome["grant_overwrite_landed"])
+                        self.assertNotIn(
+                            "state", outcome["grant_avenues"])
+                        result = supervisor \
+                            ._fail_closed_after_unproven_commit(
+                                1, attempt, "idle", "", outcome,
+                                denial_unknown=False)
+                        self.assertFalse(result)
+                        self.assertFalse(outcome["committed"])
+                        self.assertTrue(outcome["denial_durable"])
+                finally:
+                    sink_local.box = None
+        # Fresh evidence: reads recover, re-assertion
+        # verifies the trio by re-read, the uncertainty
+        # clears, and the commit stands.
+        sink_local.box = outcome
+        try:
+            result = supervisor._reassert_sealed_commit(
+                1, attempt, "idle", "", outcome,
+                denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertTrue(result)
+        self.assertTrue(outcome["committed"])
+        self.assertFalse(outcome["grant_mutation_uncertain"])
+        self.assertFalse(outcome["denial_durable"])
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.clean_run(supervisor)
+
     def _grant_proven_by_landings_outcome(self, supervisor):
         # Records for Sol r19's probes, on a real
         # supervisor: the attempt trio (init, idle state,
