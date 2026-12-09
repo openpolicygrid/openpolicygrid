@@ -99,22 +99,32 @@ Ownership model, stated plainly:
   recorded in shared state before the call that could be
   interrupted at its return boundary: each restore avenue
   records landing and durability at its rename and fsync
-  boundaries (an interrupt after a rollback fsync completed
-  still counts the denial durable), and a verified reset
-  commit is recorded before the persistence call returns (an
-  interrupt at that return boundary still reports the
-  committed reset). Reset raises exactly when claims
-  deny, live and after reboot replay, and never raises over
-  a grantable record. A denied claim's quarantine persistence
-  likewise carries the scanned generation into its rewrites,
-  so it can never erase a malformed record's generation and
-  let a later reset reuse it. The host lock's acquisition is
-  guarded by a BaseException cleanup from before the flock
-  call through the token return, with the hold registered
-  before the holder record is written, so an interrupt at
-  holder registration, at the holder-record fsync, or on the
+  boundaries — durability recorded inside the fsync itself,
+  so an interrupt after a rollback fsync completed still
+  counts the denial durable while an interrupt delivered
+  before a sync runs never does — the rollback and
+  re-assertion outcomes are recorded before their calls
+  return, the outcome decision is recorded and idempotent
+  (an interrupt inside the failure handler still runs it),
+  and a verified reset commit is recorded before the
+  persistence call returns (an interrupt at that return
+  boundary still reports the committed reset). Reset raises
+  exactly when claims deny, live and after reboot replay,
+  and never raises over a grantable record. A denied claim's
+  quarantine persistence likewise carries the scanned
+  generation into its rewrites, so it can never erase a
+  malformed record's generation and let a later reset reuse
+  it. The host lock's acquisition is guarded by a
+  BaseException cleanup from before the flock call through
+  the token return, with the hold registered before the
+  holder record is written, so an interrupt at holder
+  registration, at the holder-record fsync, or on the
   token-return line releases the flock instead of stranding
-  a lock reported as not held. The lock file itself is
+  a lock reported as not held; the lock holds its token only
+  weakly, so a token that never reaches an owner (an
+  interrupt at the return boundary, an interrupted lease
+  handoff) abandons the hold, and release retries past
+  single interrupts until the flock is free. The lock file itself is
   prior-use evidence by existence: a lock file present before
   initialization — even size-zero or partial, as a holder
   interrupted mid-write leaves it — refuses fresh
@@ -153,10 +163,12 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 from time import monotonic
 import uuid
+import weakref
 
 try:
     import fcntl
@@ -368,6 +380,28 @@ class FrameGuard:
         return tick_frame
 
 
+class _LockToken:
+    """Opaque ownership token for one _HostLock hold.
+
+    Weak-referenceable so the lock can abandon a hold whose
+    token never reached (or no longer has) an owner: see
+    _HostLock._token_died.
+    """
+
+    __slots__ = ("__weakref__",)
+
+
+def _box_token(token_box):
+    """The live token recorded in a token box, or None.
+
+    Boxes hold tokens weakly (see _HostLock.acquire): a dead
+    reference means the token never reached an owner and
+    the hold has already been abandoned.
+    """
+    ref = token_box.get("token")
+    return ref() if ref is not None else None
+
+
 class _HostLock:
     """Nonblocking exclusive flock on a host-local file. Never stolen.
 
@@ -378,12 +412,25 @@ class _HostLock:
     only ``release`` with that exact token frees the flock. A stale lease
     closing after a newer lease was granted on the same supervisor
     therefore cannot drop the newer lease's lock.
+
+    The lock holds its token only weakly. The token's owner —
+    the caller that received it, a lease, or a token box a
+    caller activated before acquiring — holds the strong
+    reference for exactly as long as the hold is owned. If
+    the token is dropped without a release (an interrupt at
+    acquire's return boundary, a handoff interrupted between
+    flock success and caller receipt, a lease abandoned
+    without closing), the token dies and the hold is
+    abandoned: the flock is unlocked and the descriptor
+    closed. A hold therefore cannot strand the flock behind
+    a caller that never received the token, at any single
+    interrupt boundary.
     """
 
     def __init__(self, path):
         self._path = Path(path)
         self._fd = None
-        self._token = None
+        self._token_ref = None
         # True when the most recent acquire found the lock file
         # already present (created by an earlier holder, however
         # briefly). Fresh initialization consults this: only an
@@ -393,6 +440,43 @@ class _HostLock:
         # creating the file and writing its record still counts
         # as prior-use evidence.
         self._file_preexisted = False
+
+    @property
+    def _token(self):
+        """The live hold's token, or None (weakly held; see class doc)."""
+        return self._token_ref() if self._token_ref is not None else None
+
+    @_token.setter
+    def _token(self, token):
+        self._token_ref = None if token is None else weakref.ref(
+            token, self._token_died)
+
+    def _token_died(self, ref):
+        """Abandon the hold when its token loses its last owner.
+
+        Fires when the token object is collected: an interrupt
+        at acquire's return boundary (the caller never binds
+        the return value), a handoff interrupted before the
+        token reaches a lease, or an owner dropping the token
+        without releasing. Only the current hold's token can
+        abandon it: a superseded or already-released hold's
+        token dying is a no-op. The unlock/close retries past
+        single interrupts (including one at its own entry):
+        the registration is cleared only once the descriptor
+        is closed.
+        """
+        if self._token_ref is ref and self._fd is not None:
+            fd = self._fd
+            for _ in range(3):
+                box = {}
+                try:
+                    self._unlock_close(fd, box)
+                except BaseException:
+                    pass
+                if box.get("closed"):
+                    self._fd = None
+                    self._token_ref = None
+                    break
 
     @property
     def file_preexisted(self):
@@ -411,6 +495,7 @@ class _HostLock:
         token_box = getattr(type(self)._token_box_local, "box", None)
         if fcntl is None:
             raise SupervisorError("flock is unavailable on this platform; refusing to lease")
+        self._reap_dead_token()
         if self._fd is not None:
             raise LeaseUnavailable("this supervisor already holds the host lock")
         # One cleanup guard covers the whole acquisition, from
@@ -444,7 +529,7 @@ class _HostLock:
             # so ``held`` reports the true flock state even while
             # the holder record is being written.
             self._fd = fd
-            token = object()
+            token = _LockToken()
             self._token = token
             self._file_preexisted = preexisted
             # Informational only: who holds the lock. This record is
@@ -468,7 +553,15 @@ class _HostLock:
             os.ftruncate(fd, len(record))
             os.fsync(fd)
             if token_box is not None:
-                token_box["token"] = token
+                # Weakly: the box must never keep a token alive
+                # past its owner's receipt. The return value
+                # carries the strong reference to the caller;
+                # if an interrupt at the return boundary drops
+                # it, the token dies and the hold is abandoned
+                # (see _token_died), and the caller's handler
+                # finds the box reference dead rather than a
+                # token the thread-local box retained.
+                token_box["token"] = weakref.ref(token)
             return token
         except BlockingIOError:
             if fd is not None:
@@ -491,24 +584,60 @@ class _HostLock:
                 self._abandon_hold(fd)
             raise
 
+    @staticmethod
+    def _unlock_close(fd, box=None):
+        """Unlock and close ``fd``, retrying past single interrupts.
+
+        An interrupt delivered at any single boundary — at the
+        unlock, at the close, between them — must not strand
+        the flock: each step retries, and closing the
+        descriptor releases the flock even if every explicit
+        unlock attempt is interrupted. ``box["closed"]`` is
+        recorded on the close's own line, so a caller whose
+        call is interrupted at this function's return boundary
+        still knows the descriptor is closed and never closes
+        a possibly reused descriptor number twice. A close
+        reporting OSError (for example EBADF) means the
+        descriptor is already gone and also counts closed.
+        """
+        if box is None:
+            box = {}
+        for _ in range(3):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                break
+            except BaseException:
+                pass
+        for _ in range(3):
+            try:
+                os.close(fd); box["closed"] = True
+                break
+            except OSError:
+                box["closed"] = True
+                break
+            except BaseException:
+                pass
+
     def _abandon_hold(self, fd):
         """Release a just-acquired flock after a holder-record failure.
 
-        Clears the registered hold first so ``held`` is truthful
-        throughout, then unlocks and closes best-effort: closing
-        the descriptor releases the flock even if the explicit
-        unlock is interrupted.
+        Unlocks and closes retry-safely (including past an
+        interrupt at the unlock/close entry) and clears the
+        registered hold once the descriptor is closed, so
+        ``held`` is truthful throughout. If the descriptor
+        somehow remains open, the registration stays and the
+        token's death retries the abandonment.
         """
-        self._fd = None
-        self._token = None
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except BaseException:
-            pass
-        try:
-            os.close(fd)
-        except BaseException:
-            pass
+        for _ in range(3):
+            box = {}
+            try:
+                self._unlock_close(fd, box)
+            except BaseException:
+                pass
+            if box.get("closed"):
+                self._fd = None
+                self._token = None
+                break
 
     def release(self, token=None):
         """Release the flock only for its current owner.
@@ -516,20 +645,83 @@ class _HostLock:
         ``token`` must be the token ``acquire`` returned for the live
         hold; a stale or foreign token is a no-op, so closing a refused
         or superseded lease can never free a newer lease's lock.
+
+        Release is idempotent and retry-safe under interrupt:
+        the unlock and close each retry past an interrupt at
+        any single boundary, and the hold is unregistered
+        only once the descriptor is recorded closed, so an
+        interrupted release still frees the flock and a
+        repeated release after completion is a no-op. An
+        interrupt delivered before this body runs (at the
+        call boundary), or at the unlock/close entry, leaves
+        the registration in place for the caller's retry:
+        supervisor release paths retry until the lock reports
+        free, and a token dropped without a completed release
+        abandons the hold (see _token_died).
         """
+        try:
+            self._release_once(token)
+        finally:
+            # An interrupt anywhere inside the release attempt
+            # — at its checks, its unlock, its close — must
+            # still free the flock before the interrupt
+            # propagates: finish the release here, retry-safe,
+            # while the hold is still registered to this token.
+            if self._fd is not None and token is self._token:
+                for _ in range(2):
+                    try:
+                        self._release_once(token)
+                        break
+                    except BaseException:
+                        pass
+
+    def _release_once(self, token):
         if self._fd is None or token is not self._token:
             return
-        fd, self._fd, self._token = self._fd, None, None
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        fd = self._fd
+        for _ in range(3):
+            box = {}
+            try:
+                self._unlock_close(fd, box)
+            except BaseException:
+                pass
+            if box.get("closed"):
+                self._fd = None
+                self._token = None
+                break
+
+    def _reap_dead_token(self):
+        """Abandon a hold whose token died without its callback running.
+
+        The weakref callback (_token_died) abandons the hold
+        when the token is collected, but an interrupt
+        delivered at the callback's own entry can prevent it
+        from running, and the callback never refires. Every
+        lock observation therefore reaps lazily: a registered
+        hold whose token reference is dead is abandoned here,
+        retry-safely, before the observation is answered.
+        """
+        if self._fd is not None and self._token_ref is not None \
+                and self._token_ref() is None:
+            fd = self._fd
+            for _ in range(3):
+                box = {}
+                try:
+                    self._unlock_close(fd, box)
+                except BaseException:
+                    pass
+                if box.get("closed"):
+                    self._fd = None
+                    self._token_ref = None
+                    break
 
     def owns(self, token):
+        self._reap_dead_token()
         return token is not None and token is self._token
 
     @property
     def held(self):
+        self._reap_dead_token()
         return self._fd is not None
 
 
@@ -623,25 +815,23 @@ class NativeSupervisor:
             # a verified cleanup and released the lock between that read
             # and this acquisition — so the state is re-read under the
             # flock and recovery acts only on what the re-read shows.
+            # One guard covers acquisition through release: the
+            # token box receives the token inside acquire()
+            # before it returns, and the finally releases
+            # whichever token the hold produced — bound local
+            # or box — so an interrupt at any single boundary
+            # (acquire's return, the handoff into the recovery
+            # body, the re-read) frees the flock instead of
+            # stranding it behind a failed construction.
             token_box = {}
             _HostLock._token_box_local.box = token_box
+            token = None
             try:
-                token = self._lock.acquire()
-                _HostLock._token_box_local.box = None
-            except LeaseUnavailable:
-                _HostLock._token_box_local.box = None
-                self._detail = "a cooperating lease is in progress on this host"
-            except BaseException:
-                _HostLock._token_box_local.box = None
-                held_token = token_box.get("token")
-                if held_token is not None:
-                    try:
-                        self._lock.release(held_token)
-                    except BaseException:
-                        pass
-                raise
-            else:
                 try:
+                    token = self._lock.acquire()
+                except LeaseUnavailable:
+                    self._detail = "a cooperating lease is in progress on this host"
+                else:
                     state, detail = self._load_state()
                     if state in _INTERRUPTED_STATES:
                         self._transition(
@@ -652,8 +842,12 @@ class NativeSupervisor:
                         # A rival completed cleanup (or quarantined)
                         # under the lock; adopt its persisted truth.
                         self._state, self._detail = state, detail
-                finally:
-                    self._lock.release(token)
+            finally:
+                _HostLock._token_box_local.box = None
+                held_token = token if token is not None \
+                    else _box_token(token_box)
+                if held_token is not None:
+                    self._release_lock(held_token)
 
     # -- state persistence -------------------------------------------------
     #
@@ -699,26 +893,23 @@ class NativeSupervisor:
             return self._load_state()
         # Fresh directory: initialize explicitly under the host lock so a
         # simultaneous fresh contender cannot interleave marker writes.
+        # One guard covers acquisition through release: the token
+        # box receives the token inside acquire() before it
+        # returns, and the finally releases whichever token the
+        # hold produced — bound local or box — so an interrupt
+        # at any single boundary (acquire's return, the handoff
+        # into the initialization body, a marker write) frees
+        # the flock instead of stranding it.
         token_box = {}
         _HostLock._token_box_local.box = token_box
+        token = None
         try:
-            token = self._lock.acquire()
-            _HostLock._token_box_local.box = None
-        except SupervisorError:
-            _HostLock._token_box_local.box = None
-            # A rival is initializing or holding a lease; report the
-            # persisted truth (fail-closed until initialization lands).
-            return self._load_state()
-        except BaseException:
-            _HostLock._token_box_local.box = None
-            held_token = token_box.get("token")
-            if held_token is not None:
-                try:
-                    self._lock.release(held_token)
-                except BaseException:
-                    pass
-            raise
-        try:
+            try:
+                token = self._lock.acquire()
+            except SupervisorError:
+                # A rival is initializing or holding a lease; report the
+                # persisted truth (fail-closed until initialization lands).
+                return self._load_state()
             # Under our own lock the holder record we just wrote is not
             # prior-use evidence; only markers/state count here. But a
             # lock file that predates this acquire is prior-use
@@ -746,7 +937,11 @@ class NativeSupervisor:
             self._persist_state(initialize=True)
             return self._state, self._detail
         finally:
-            self._lock.release(token)
+            _HostLock._token_box_local.box = None
+            held_token = token if token is not None \
+                else _box_token(token_box)
+            if held_token is not None:
+                self._release_lock(held_token)
 
     @staticmethod
     def _generation_of(raw):
@@ -995,15 +1190,29 @@ class NativeSupervisor:
         detail = raw.get("detail")
         return raw["state"], detail if type(detail) is str else ""
 
-    @staticmethod
-    def _fsync_dir(parent):
+    @classmethod
+    def _fsync_dir(cls, parent):
         # A directory fsync failure means the rename/unlink it was meant
         # to make durable may not survive a crash. Propagate it: the
         # persistence step must fail closed, never report durable.
+        #
+        # An active durability box records completion here, at
+        # the fsync itself: ``durable`` is set on the fsync's
+        # own line, immediately after os.fsync returns, so it
+        # is true exactly when the fsync completed. An
+        # interrupt delivered before the fsync runs (at the
+        # call boundary, or on the fsync line) leaves it
+        # false; an interrupt at or after completion — at this
+        # call's return boundary, in the close, in the caller
+        # before it can record the outcome — finds it true.
+        # Callers therefore never infer durability from the
+        # kind of exception a sync raised: an uncompleted sync
+        # is not durable, whatever interrupted it.
+        box = cls._active_durability_box() or {}
         try:
             dir_fd = os.open(parent, os.O_RDONLY)
             try:
-                os.fsync(dir_fd)
+                os.fsync(dir_fd); box["durable"] = True
             finally:
                 os.close(dir_fd)
         except OSError as exc:
@@ -1033,20 +1242,21 @@ class NativeSupervisor:
     # so a caller interrupted at a return boundary (the fsync
     # completed, but the interrupt arrived before the caller
     # could record completion) still sees the true
-    # classification in shared state. The recording happens in
-    # the exception handlers around the rename and the fsync:
-    # a SupervisorError from the fsync is a known failure and
-    # leaves ``durable`` false, while any other BaseException
-    # (KeyboardInterrupt / SystemExit delivered at or after
-    # the fsync boundary) records ``durable`` true, because
-    # the fsync may already have completed and a completed
-    # fsync must govern the caller's outcome. An interrupt at
-    # the rename boundary likewise records ``landed``: the
-    # rename may have taken effect, and only an OSError from
-    # the rename itself proves it did not. Thread-local for
-    # the same reason as the deferred-fsync depth above:
-    # writes run synchronously on the caller's thread under
-    # the supervisor mutex.
+    # classification in shared state. The recording is exact,
+    # never inferred from an exception kind: ``durable`` is
+    # set inside _fsync_dir on the fsync's own line, after
+    # os.fsync returns, so an interrupt delivered before the
+    # fsync runs leaves it false and only an interrupt at or
+    # after actual fsync completion counts durable. ``landed``
+    # is set after the rename/unlink returns, and an
+    # interrupt around it is classified by the filesystem
+    # itself (the temp file gone proves the rename landed;
+    # the record absent proves the unlink landed), so an
+    # interrupt delivered before the mutation runs never
+    # counts as landed. Thread-local for the same reason as
+    # the deferred-fsync depth above: writes run
+    # synchronously on the caller's thread under the
+    # supervisor mutex.
     _durability_box_local = threading.local()
 
     @classmethod
@@ -1068,7 +1278,14 @@ class NativeSupervisor:
             except OSError:
                 raise
             except BaseException:
-                if durability_box is not None:
+                # An interrupt around the rename is classified
+                # by the filesystem: the temp file is gone
+                # exactly when the rename took effect. An
+                # interrupt delivered before the rename runs
+                # leaves the temp file in place and never
+                # counts as landed.
+                if durability_box is not None \
+                        and not os.path.exists(tmp):
                     durability_box["landed"] = True
                 raise
             if durability_box is not None:
@@ -1081,16 +1298,12 @@ class NativeSupervisor:
             except OSError:
                 pass
         if not getattr(cls._dir_fsync_deferred, "depth", 0):
-            try:
-                cls._fsync_dir(path.parent)
-            except SupervisorError:
-                raise
-            except BaseException:
-                if durability_box is not None:
-                    durability_box["durable"] = True
-                raise
-            if durability_box is not None:
-                durability_box["durable"] = True
+            # _fsync_dir records ``durable`` in the active box
+            # at the fsync itself (see there): a sync
+            # interrupted before it runs leaves the box false,
+            # a completed one leaves it true, and the
+            # exception kind never decides durability.
+            cls._fsync_dir(path.parent)
 
     def _persist_state(self, *, clear_quarantine=False, repair_init=False,
                        initialize=False, outcome_box=None):
@@ -1166,6 +1379,11 @@ class NativeSupervisor:
         fsync boundaries, so an interrupt delivered after the
         fsync completed but before this call could return
         still leaves the true classification in shared state.
+        The classification is exact: an interrupt around the
+        unlink counts landed only when the record is actually
+        absent afterwards, and ``durable`` is set inside
+        _fsync_dir only when the fsync completed — a sync
+        interrupted before it runs is never durable.
         """
         durability_box = type(self)._active_durability_box()
         try:
@@ -1175,7 +1393,8 @@ class NativeSupervisor:
         except OSError:
             return False, False
         except BaseException:
-            if durability_box is not None:
+            if durability_box is not None \
+                    and not os.path.exists(path):
                 durability_box["landed"] = True
             raise
         if durability_box is not None:
@@ -1183,13 +1402,13 @@ class NativeSupervisor:
         try:
             self._fsync_dir(path.parent)
         except SupervisorError:
-            return True, False
-        except BaseException:
-            if durability_box is not None:
-                durability_box["durable"] = True
-            raise
-        if durability_box is not None:
-            durability_box["durable"] = True
+            # A reported fsync failure leaves durability
+            # unproven — unless the box shows the fsync
+            # itself completed (for example the failure came
+            # from closing the directory descriptor after a
+            # completed fsync).
+            return True, bool(durability_box
+                              and durability_box["durable"])
         return True, True
 
     def _evidence_record_count(self):
@@ -1201,7 +1420,8 @@ class NativeSupervisor:
                    if path.exists())
 
     def _restore_quarantine_visibility(self, detail, attempt_generation,
-                                       attempt, committed_attempt):
+                                       attempt, committed_attempt,
+                                       restore_box=None):
         """Best-effort: make the on-disk record non-claimable again.
 
         Restore re-asserts denial through independent avenues,
@@ -1247,7 +1467,12 @@ class NativeSupervisor:
         shared state at the rename and fsync boundaries (see
         _write_json_atomic), so an interrupt delivered after an
         avenue's fsync completed but before its caller could
-        record completion still proves durable denial.
+        record completion still proves durable denial — and
+        an interrupt delivered before a sync runs never does:
+        only a completed fsync counts durable. The outcome is
+        likewise recorded into ``restore_box`` (when supplied)
+        on every exit, so an interrupt at this call's return
+        boundary cannot skip the caller's seal reassertion.
         """
         self._state = "quarantined"
         self._detail = detail
@@ -1269,156 +1494,188 @@ class NativeSupervisor:
         # before its caller could record completion therefore
         # still records durable denial: the completed fsync
         # governs the reset outcome, never the lost return.
-        for write in (
-                lambda: self._write_quarantine_marker(
-                    detail, generation=attempt_generation, attempt=attempt),
-                lambda: self._write_state_record(
-                    "quarantined", detail, generation=attempt_generation,
-                    attempt=attempt),
-                lambda: self._write_init_marker(
-                    attempt_generation, attempt=committed_attempt)):
-            box = {"landed": False, "durable": False}
-            type(self)._durability_box_local.box = box
-            try:
-                write()
-                # A write that returns normally fsynced its file
-                # and directory: this denial avenue survives a
-                # crash, and no later avenue removes the marker
-                # or otherwise undoes it durably.
-                restored = True
-                durable_denial = True
-                landed_visible = True
-            except SupervisorError:
-                # The write's rename landed and its directory
-                # fsync failed: denial is visible but not yet
-                # durable.
-                restored = True
-                landed_visible = True
-            except BaseException:
-                if box["landed"]:
+        # An interrupt delivered before a sync runs records
+        # nothing: the box distinguishes sync-never-ran from
+        # sync-completed, and only completion counts durable.
+        try:
+            for write in (
+                    lambda: self._write_quarantine_marker(
+                        detail, generation=attempt_generation, attempt=attempt),
+                    lambda: self._write_state_record(
+                        "quarantined", detail, generation=attempt_generation,
+                        attempt=attempt),
+                    lambda: self._write_init_marker(
+                        attempt_generation, attempt=committed_attempt)):
+                box = {"landed": False, "durable": False}
+                type(self)._durability_box_local.box = box
+                try:
+                    write()
+                    # A write that returns normally fsynced its file
+                    # and directory: this denial avenue survives a
+                    # crash, and no later avenue removes the marker
+                    # or otherwise undoes it durably.
+                    restored = True
+                    durable_denial = True
+                    landed_visible = True
+                except SupervisorError:
+                    # The write's rename landed and its directory
+                    # fsync failed: denial is visible but not yet
+                    # durable — unless the box shows the fsync
+                    # itself completed (the reported failure
+                    # then came after it, for example closing
+                    # the directory descriptor).
                     restored = True
                     landed_visible = True
                     if box["durable"]:
                         durable_denial = True
-            finally:
-                type(self)._durability_box_local.box = None
-        candidates = [self._commit_record_path, self._state_path]
-        try:
-            marker_present = self._quarantine_marker_path.exists()
-        except BaseException:
-            marker_present = False
-        if marker_present:
-            candidates.append(self._init_marker_path)
-        for path in candidates:
-            box = {"landed": False, "durable": False}
-            type(self)._durability_box_local.box = box
+                except BaseException:
+                    if box["landed"]:
+                        restored = True
+                        landed_visible = True
+                        if box["durable"]:
+                            durable_denial = True
+                finally:
+                    type(self)._durability_box_local.box = None
+            candidates = [self._commit_record_path, self._state_path]
             try:
-                if self._evidence_record_count() <= 1:
-                    # Never delete the last evidence record: it
-                    # already denies claims by itself.
-                    break
-                landed, durable = self._unlink_record(path)
+                marker_present = self._quarantine_marker_path.exists()
             except BaseException:
-                if box["landed"]:
+                marker_present = False
+            if marker_present:
+                candidates.append(self._init_marker_path)
+            for path in candidates:
+                box = {"landed": False, "durable": False}
+                type(self)._durability_box_local.box = box
+                try:
+                    if self._evidence_record_count() <= 1:
+                        # Never delete the last evidence record: it
+                        # already denies claims by itself.
+                        break
+                    landed, durable = self._unlink_record(path)
+                except BaseException:
+                    if box["landed"]:
+                        restored = True
+                        landed_visible = True
+                        if box["durable"]:
+                            durable_denial = True
+                            break
+                    continue
+                finally:
+                    type(self)._durability_box_local.box = None
+                if landed:
                     restored = True
                     landed_visible = True
-                    if box["durable"]:
+                    if durable:
                         durable_denial = True
                         break
-                continue
-            finally:
-                type(self)._durability_box_local.box = None
-            if landed:
-                restored = True
-                landed_visible = True
-                if durable:
-                    durable_denial = True
-                    break
-        # Verify denial from the record itself; if claims would
-        # still be grantable (for example a sealed commit landed
-        # before the failure and every avenue above was
-        # interrupted), retry the two strongest avenues once. An
-        # interrupted verification read proves nothing either
-        # way, so it also triggers the retry.
-        try:
-            visible_state, _ = self._load_state()
-        except BaseException:
-            visible_state = None
-        self._state = "quarantined"
-        self._detail = detail
-        if visible_state != "quarantined":
-            box = {"landed": False, "durable": False}
-            type(self)._durability_box_local.box = box
-            try:
-                self._write_quarantine_marker(
-                    detail, generation=attempt_generation, attempt=attempt)
-                restored = True
-                durable_denial = True
-                landed_visible = True
-            except SupervisorError:
-                restored = True
-                landed_visible = True
-            except BaseException:
-                if box["landed"]:
-                    restored = True
-                    landed_visible = True
-                    if box["durable"]:
-                        durable_denial = True
-            finally:
-                type(self)._durability_box_local.box = None
-            box = {"landed": False, "durable": False}
-            type(self)._durability_box_local.box = box
-            try:
-                if self._evidence_record_count() > 1:
-                    landed, durable = self._unlink_record(
-                        self._commit_record_path)
-                    restored = restored or landed
-                    landed_visible = landed_visible or landed
-                    durable_denial = durable_denial or durable
-            except BaseException:
-                if box["landed"]:
-                    restored = True
-                    landed_visible = True
-                    if box["durable"]:
-                        durable_denial = True
-            finally:
-                type(self)._durability_box_local.box = None
-            self._state = "quarantined"
-            self._detail = detail
+            # Verify denial from the record itself; if claims would
+            # still be grantable (for example a sealed commit landed
+            # before the failure and every avenue above was
+            # interrupted), retry the two strongest avenues once. An
+            # interrupted verification read proves nothing either
+            # way, so it also triggers the retry.
             try:
                 visible_state, _ = self._load_state()
             except BaseException:
                 visible_state = None
             self._state = "quarantined"
             self._detail = detail
-        if visible_state == "quarantined" and landed_visible \
-                and not durable_denial \
-                and not self._records_unreadable:
-            # Landed denial is visible and readable but no
-            # avenue proved durability. One confirming directory
-            # fsync makes the visible directory state — renames
-            # whose file contents were fsynced before landing,
-            # and unlinks — durable. Only landed, readable
-            # denial may be fsynced this way: denial that reads
-            # as quarantined merely because a record is
-            # unreadable proves nothing about the visible
-            # directory state, and fsyncing then could make a
-            # sealed grant durable instead.
-            try:
-                self._fsync_dir(self._state_path.parent)
-                durable_denial = True
-            except SupervisorError:
-                pass
-            except BaseException:
-                # An interrupt at the confirming fsync's boundary
-                # may arrive after the fsync completed: the
-                # completed fsync governs, so the landed denial
-                # counts as durable. Only a reported fsync
-                # failure (SupervisorError) leaves it unproven.
-                durable_denial = True
-        return restored, durable_denial
+            if visible_state != "quarantined":
+                box = {"landed": False, "durable": False}
+                type(self)._durability_box_local.box = box
+                try:
+                    self._write_quarantine_marker(
+                        detail, generation=attempt_generation, attempt=attempt)
+                    restored = True
+                    durable_denial = True
+                    landed_visible = True
+                except SupervisorError:
+                    restored = True
+                    landed_visible = True
+                    if box["durable"]:
+                        durable_denial = True
+                except BaseException:
+                    if box["landed"]:
+                        restored = True
+                        landed_visible = True
+                        if box["durable"]:
+                            durable_denial = True
+                finally:
+                    type(self)._durability_box_local.box = None
+                box = {"landed": False, "durable": False}
+                type(self)._durability_box_local.box = box
+                try:
+                    if self._evidence_record_count() > 1:
+                        landed, durable = self._unlink_record(
+                            self._commit_record_path)
+                        restored = restored or landed
+                        landed_visible = landed_visible or landed
+                        durable_denial = durable_denial or durable
+                except BaseException:
+                    if box["landed"]:
+                        restored = True
+                        landed_visible = True
+                        if box["durable"]:
+                            durable_denial = True
+                finally:
+                    type(self)._durability_box_local.box = None
+                self._state = "quarantined"
+                self._detail = detail
+                try:
+                    visible_state, _ = self._load_state()
+                except BaseException:
+                    visible_state = None
+                self._state = "quarantined"
+                self._detail = detail
+            if visible_state == "quarantined" and landed_visible \
+                    and not durable_denial \
+                    and not self._records_unreadable:
+                # Landed denial is visible and readable but no
+                # avenue proved durability. One confirming directory
+                # fsync makes the visible directory state — renames
+                # whose file contents were fsynced before landing,
+                # and unlinks — durable. Only landed, readable
+                # denial may be fsynced this way: denial that reads
+                # as quarantined merely because a record is
+                # unreadable proves nothing about the visible
+                # directory state, and fsyncing then could make a
+                # sealed grant durable instead.
+                box = {"landed": False, "durable": False}
+                type(self)._durability_box_local.box = box
+                try:
+                    self._fsync_dir(self._state_path.parent)
+                    durable_denial = True
+                except SupervisorError:
+                    if box["durable"]:
+                        durable_denial = True
+                except BaseException:
+                    # The confirming fsync counts only when it
+                    # actually completed (the box records
+                    # completion at the fsync itself): an
+                    # interrupt delivered before the fsync runs
+                    # leaves the denial unproven, exactly like
+                    # a reported fsync failure.
+                    if box["durable"]:
+                        durable_denial = True
+                finally:
+                    type(self)._durability_box_local.box = None
+            return restored, durable_denial
+        finally:
+            # Record the rollback outcome in shared state on
+            # every exit — normal return, or an interrupt at
+            # the return boundary itself — so the caller's
+            # handler consults the recorded outcome and still
+            # runs seal reassertion instead of letting the
+            # interrupt skip it. ``durable_denial`` here is
+            # proven-only: it is set solely from completed
+            # fsyncs (see _fsync_dir), never from an
+            # interrupted sync.
+            if restore_box is not None:
+                restore_box["restored"] = restored
+                restore_box["durable_denial"] = durable_denial
+                restore_box["completed"] = True
 
-    def _confirm_seal(self, generation, attempt):
+    def _confirm_seal(self, generation, attempt, seal_box=None):
         """Classify the seal rename from the commit record.
 
         Returns "landed" when a sealed commit record bound to
@@ -1429,20 +1686,30 @@ class NativeSupervisor:
         fail or return anything else. Bounded retries ride out a
         single interrupted read; persistent read failure stays
         "unknown" and the caller decides by rollback durability,
-        never by guessing.
+        never by guessing. The classification is recorded into
+        ``seal_box`` (when supplied) before every return, so
+        an interrupt at this call's return boundary cannot
+        lose a classification the re-read already proved.
         """
-        for _ in range(3):
-            try:
-                status, seen_generation, seen_attempt, sealed = \
-                    self._read_commit_record()
-            except BaseException:
-                continue
-            if status == "ok" and seen_generation == generation \
-                    and seen_attempt == attempt:
-                return "landed" if sealed else "not_landed"
-            if status == "ok":
-                return "not_landed"
-        return "unknown"
+        classification = "unknown"
+        try:
+            for _ in range(3):
+                try:
+                    status, seen_generation, seen_attempt, sealed = \
+                        self._read_commit_record()
+                except BaseException:
+                    continue
+                if status == "ok" and seen_generation == generation \
+                        and seen_attempt == attempt:
+                    classification = "landed" if sealed else "not_landed"
+                    return classification
+                if status == "ok":
+                    classification = "not_landed"
+                    return classification
+            return classification
+        finally:
+            if seal_box is not None:
+                seal_box["state"] = classification
 
     def _seal_commit_record(self, generation, attempt, seal_box=None):
         """Seal the commit record; classify the outcome.
@@ -1479,7 +1746,7 @@ class NativeSupervisor:
                 seal_box["durable"] = True
             return "landed", True, None
         except BaseException as exc:
-            confirmed = self._confirm_seal(generation, attempt)
+            confirmed = self._confirm_seal(generation, attempt, seal_box)
             if confirmed == "landed":
                 if seal_box is not None:
                     seal_box["state"] = "landed"
@@ -1490,22 +1757,25 @@ class NativeSupervisor:
                 # fsync; the commit stands in this boot either
                 # way — after a crash the unsealed record may
                 # resurrect, which denies claims, never grants
-                # them.
+                # them. The fsync counts durable only when it
+                # actually completed (recorded in the box at
+                # the fsync itself): an interrupt delivered
+                # before it runs leaves the seal landed but
+                # not durable, exactly like a reported failure.
+                box = {"landed": False, "durable": False}
+                type(self)._durability_box_local.box = box
                 try:
                     self._fsync_dir(self._state_path.parent)
-                    if seal_box is not None:
-                        seal_box["durable"] = True
-                    return "landed", True, None
+                    durable = True
                 except SupervisorError:
-                    return "landed", False, None
+                    durable = box["durable"]
                 except BaseException:
-                    # Interrupt at the confirming fsync's boundary:
-                    # the fsync may have completed, so record the
-                    # seal durable rather than losing the
-                    # completion with the return.
-                    if seal_box is not None:
-                        seal_box["durable"] = True
-                    return "landed", True, None
+                    durable = box["durable"]
+                finally:
+                    type(self)._durability_box_local.box = None
+                if seal_box is not None:
+                    seal_box["durable"] = durable
+                return "landed", durable, None
             if seal_box is not None:
                 seal_box["state"] = confirmed
                 seal_box["durable"] = False
@@ -1612,21 +1882,37 @@ class NativeSupervisor:
                 return True
             if visible_state == "quarantined" \
                     and not self._records_unreadable:
-                # Denial is readable. A successful fsync now
-                # proves it durable and the caller raises;
-                # a failed one retries the mutations, whose
-                # landing was evidently incomplete. An interrupt
-                # at the fsync's boundary may arrive after the
-                # fsync completed, so it proves durable denial
-                # exactly like a clean return; only a reported
-                # fsync failure retries.
+                # Denial is readable. A completed fsync now
+                # proves it durable and the caller raises; an
+                # uncompleted one retries the mutations, whose
+                # landing was evidently incomplete. Completion
+                # is recorded in the box at the fsync itself:
+                # an interrupt delivered before the fsync runs
+                # proves nothing and retries, exactly like a
+                # reported fsync failure, while an interrupt
+                # at or after completion proves durable denial
+                # like a clean return.
+                box = {"landed": False, "durable": False}
+                type(self)._durability_box_local.box = box
                 try:
                     self._fsync_dir(self._state_path.parent)
+                    if outcome_box is not None:
+                        outcome_box["denial_durable"] = True
                     return False
                 except SupervisorError:
+                    if box["durable"]:
+                        if outcome_box is not None:
+                            outcome_box["denial_durable"] = True
+                        return False
                     continue
                 except BaseException:
-                    return False
+                    if box["durable"]:
+                        if outcome_box is not None:
+                            outcome_box["denial_durable"] = True
+                        return False
+                    continue
+                finally:
+                    type(self)._durability_box_local.box = None
             # Reads fail (or the re-read was interrupted):
             # visibility is unproven either way. Retry the
             # mutations and reads; no fsync runs against an
@@ -1639,6 +1925,136 @@ class NativeSupervisor:
         if outcome_box is not None:
             outcome_box["committed"] = True
         return True
+
+    def _reassert_recorded(self, generation, attempt,
+                           target_state, target_detail,
+                           outcome_box=None):
+        """Re-assert the sealed commit, deciding by recorded outcome.
+
+        _reassert_sealed_commit records its outcome in
+        ``outcome_box`` before returning (``committed`` when
+        the commit stands, ``denial_durable`` when it proves
+        denial durable). An interrupt at its return boundary
+        therefore still decides by the recorded outcome
+        instead of propagating past the caller's outcome rule.
+        An interrupt delivered before re-assertion records
+        anything (at its entry lines) retries the idempotent
+        re-assertion instead of abandoning the commit over a
+        visible-but-undurable rollback whose durable replay
+        grants.
+        """
+        pending = None
+        for _ in range(3):
+            try:
+                return self._reassert_sealed_commit(
+                    generation, attempt, target_state, target_detail,
+                    outcome_box)
+            except BaseException as exc:
+                if outcome_box is not None:
+                    if outcome_box.get("committed"):
+                        return True
+                    if outcome_box.get("denial_durable"):
+                        return False
+                pending = exc
+        raise pending
+
+    def _decide_reset_failure(self, outcome_box):
+        """Decide a failed reset's outcome by durable state.
+
+        Returns True when the sealed commit stands (reset
+        reports success) and False when the failure must
+        propagate (claims deny). The decision is recorded in
+        ``outcome_box["decision"]`` before returning, and the
+        method is idempotent — restore and re-assertion may
+        run again — so a caller whose decision attempt was
+        interrupted (including inside the failure handler
+        itself) can simply run it again instead of raising
+        over a record whose durable state may grant.
+        """
+        seal_state = outcome_box["state"]
+        new_generation = outcome_box["generation"]
+        attempt = outcome_box["attempt"]
+        committed_generation = outcome_box["committed_generation"]
+        committed_attempt = outcome_box["committed_attempt"]
+        target_state = outcome_box["target_state"]
+        target_detail = outcome_box["target_detail"]
+        self._generation = committed_generation
+        self._attempt = committed_attempt
+        self._max_generation = max(self._max_generation,
+                                   new_generation)
+        # The rollback outcome is recorded in shared state
+        # before restore returns: an interrupt at restore's
+        # return boundary must not skip the post-seal rule
+        # below (seal reassertion), so the decision consults
+        # the recorded outcome whenever the call itself is
+        # interrupted. The recorded durable_denial is
+        # proven-only — set solely from completed fsyncs — so
+        # consulting it after an interrupt is exact.
+        restore_box = {"restored": False,
+                       "durable_denial": False,
+                       "completed": False}
+        try:
+            _restored, durable_denial = \
+                self._restore_quarantine_visibility(
+                    "operator reset could not durably clear "
+                    "quarantine evidence; world remains "
+                    "quarantined",
+                    new_generation, attempt, committed_attempt,
+                    restore_box)
+        except BaseException:
+            _restored = restore_box["restored"]
+            durable_denial = restore_box["durable_denial"]
+        if seal_state in ("landed", "unknown") \
+                and not durable_denial:
+            # Post-seal outcome rule: the rollback denial is
+            # not proven durable — storage rejected the
+            # restore mutations, or every restore directory
+            # fsync failed, so replaying the last durable
+            # directory state could resurrect the sealed trio.
+            # The sealed commit is then the durable outcome:
+            # it stands, its visibility is re-asserted over
+            # any visible-but-undurable rollback, and reset
+            # reports success. Raising here would raise over
+            # a record claims may grant. The re-assertion
+            # returns False only when it proves denial durable
+            # after all (a readable denial plus a completed
+            # directory fsync), in which case the failure
+            # propagates consistently below.
+            if self._reassert_recorded(
+                    new_generation, attempt,
+                    target_state, target_detail, outcome_box):
+                outcome_box["decision"] = "commit"
+                return True
+        if seal_state in ("pre_seal", "not_landed") \
+                and not durable_denial:
+            # Pre-commit safety net: a sealed, agreeing
+            # attempt trio can only be visible if a seal rename
+            # landed despite the classification; if restore
+            # could not re-deny it durably, the commit stands
+            # rather than raising over a grantable record. An
+            # unreadable re-read proves nothing, but pre-seal
+            # the durable record (marker asserted, or the
+            # fsynced unsealed commit) already denies, so the
+            # failure propagates.
+            try:
+                visible_state, _ = self._load_state()
+            except BaseException:
+                visible_state = None
+            if visible_state == target_state \
+                    and self._generation == new_generation \
+                    and self._attempt == attempt \
+                    and not self._records_unreadable:
+                if self._reassert_recorded(
+                        new_generation, attempt,
+                        target_state, target_detail, outcome_box):
+                    outcome_box["decision"] = "commit"
+                    return True
+        self._state = "quarantined"
+        self._detail = ("operator reset could not durably clear "
+                        "quarantine evidence; world remains "
+                        "quarantined")
+        outcome_box["decision"] = "raise"
+        return False
 
     def _persist_state_inner(self, *, clear_quarantine=False,
                              repair_init=False, initialize=False,
@@ -1761,9 +2177,23 @@ class NativeSupervisor:
             # as the seal call returns — before the result can
             # be unpacked into a local — must not leave the
             # handler reading a stale "pre_seal" over a durable
-            # seal that already grants.
-            seal_box = {"state": "pre_seal", "durable": False}
+            # seal that already grants. The box is the caller's
+            # outcome box when one is supplied, and the attempt
+            # parameters are recorded into it up front: if this
+            # handler itself is interrupted before deciding,
+            # the caller (operator_reset) can still run the
+            # outcome decision from the recorded state instead
+            # of raising over a possibly grantable record.
+            seal_box = outcome_box if outcome_box is not None else {}
+            seal_box["state"] = "pre_seal"
+            seal_box["durable"] = False
             seal_state = "pre_seal"
+            seal_box["generation"] = new_generation
+            seal_box["attempt"] = attempt
+            seal_box["committed_generation"] = committed_generation
+            seal_box["committed_attempt"] = committed_attempt
+            seal_box["target_state"] = target_state
+            seal_box["target_detail"] = target_detail
             try:
                 self._write_quarantine_marker(
                     detail, generation=new_generation, attempt=attempt)
@@ -1876,77 +2306,23 @@ class NativeSupervisor:
                 if outcome_box is not None:
                     outcome_box["committed"] = True
             except BaseException:
-                if outcome_box is not None \
-                        and outcome_box.get("committed"):
-                    # The commit was already verified and recorded
-                    # in shared state; an interrupt arriving
-                    # after that recording must not roll it back.
+                # Decide the outcome by durable state, retrying
+                # the decision itself past single interrupts:
+                # an interrupt inside this handler — at its
+                # first lines, during restore, before
+                # re-assertion — must not abandon the decision
+                # and raise over a record whose durable state
+                # may grant. The decision records itself in
+                # the outcome box; if this handler is
+                # interrupted before any decision is recorded,
+                # operator_reset runs the same decision from
+                # the recorded attempt state.
+                if self._run_reset_decision(seal_box):
+                    # The commit was already verified (or the
+                    # decision found it stands) and recorded in
+                    # shared state; an interrupt arriving after
+                    # that recording must not roll it back.
                     return
-                # The box, not the unpacked local, is the seal
-                # classification: it was updated inside the seal
-                # call, so it survives an interrupt delivered at
-                # the call's return boundary.
-                seal_state = seal_box["state"]
-                self._generation = committed_generation
-                self._attempt = committed_attempt
-                self._max_generation = max(self._max_generation,
-                                           new_generation)
-                _restored, durable_denial = \
-                    self._restore_quarantine_visibility(
-                        "operator reset could not durably clear "
-                        "quarantine evidence; world remains "
-                        "quarantined",
-                        new_generation, attempt, committed_attempt)
-                if seal_state in ("landed", "unknown") \
-                        and not durable_denial:
-                    # Post-seal outcome rule: the rollback denial
-                    # is not proven durable — storage rejected
-                    # the restore mutations, or every restore
-                    # directory fsync failed, so replaying the
-                    # last durable directory state could
-                    # resurrect the sealed trio. The sealed
-                    # commit is then the durable outcome: it
-                    # stands, its visibility is re-asserted over
-                    # any visible-but-undurable rollback, and
-                    # reset reports success. Raising here would
-                    # raise over a record claims may grant. The
-                    # re-assertion returns False only when it
-                    # proves denial durable after all (a
-                    # readable denial plus a successful
-                    # directory fsync), in which case the
-                    # failure propagates consistently below.
-                    if self._reassert_sealed_commit(
-                            new_generation, attempt,
-                            target_state, target_detail, outcome_box):
-                        return
-                if seal_state in ("pre_seal", "not_landed") \
-                        and not durable_denial:
-                    # Pre-commit safety net: a sealed, agreeing
-                    # attempt trio can only be visible if a seal
-                    # rename landed despite the classification;
-                    # if restore could not re-deny it durably,
-                    # the commit stands rather than raising over
-                    # a grantable record. An unreadable re-read
-                    # proves nothing, but pre-seal the durable
-                    # record (marker asserted, or the fsynced
-                    # unsealed commit) already denies, so the
-                    # failure propagates.
-                    try:
-                        visible_state, _ = self._load_state()
-                    except BaseException:
-                        visible_state = None
-                    if visible_state == target_state \
-                            and self._generation == new_generation \
-                            and self._attempt == attempt \
-                            and not self._records_unreadable:
-                        if self._reassert_sealed_commit(
-                                new_generation, attempt,
-                                target_state, target_detail, outcome_box):
-                            return
-                self._state = "quarantined"
-                self._detail = ("operator reset could not durably clear "
-                                "quarantine evidence; world remains "
-                                "quarantined")
                 raise
             return
         if initialize:
@@ -2016,6 +2392,105 @@ class NativeSupervisor:
         except OSError as exc:
             raise SupervisorError(
                 f"supervisor state could not be persisted: {exc}") from exc
+
+    def _release_lock_retry(self, token):
+        """Release the flock, retrying past the helper's own boundaries.
+
+        _release_lock already retries release entry/return
+        interrupts; this wrapper additionally retries an
+        interrupt delivered at _release_lock's own entry or
+        return boundary, so callers in guard-critical regions
+        need no bare try of their own around the call.
+        """
+        for _ in range(2):
+            try:
+                self._release_lock(token)
+                break
+            except BaseException:
+                pass
+
+    def _run_reset_decision(self, outcome_box):
+        """Run the reset failure decision, retrying past interrupts.
+
+        Returns True when the commit stands. The decision
+        records itself in the outcome box; an interrupt
+        delivered before any decision is recorded retries the
+        idempotent decision instead of abandoning it.
+        """
+        for _ in range(3):
+            try:
+                if outcome_box.get("committed") \
+                        or outcome_box.get("decision") == "commit":
+                    return True
+                if self._decide_reset_failure(outcome_box):
+                    return True
+                return False
+            except BaseException:
+                if outcome_box.get("committed") \
+                        or outcome_box.get("decision") == "commit":
+                    return True
+                if outcome_box.get("decision") == "raise":
+                    return False
+        return bool(outcome_box.get("committed")
+                    or outcome_box.get("decision") == "commit")
+
+    def _reset_finally_guard(self, outcome_box, token, token_box,
+                             result):
+        """Last-resort reset outcome guard, run from operator_reset's finally.
+
+        If no result was produced, run any unrecorded
+        durable-state decision under the flock, free the
+        flock, and report the committed outcome when the
+        commit stands; a decided raise (or a pre-decision
+        failure) re-raises the propagating exception
+        unchanged. An interrupt that escapes operator_reset's
+        handler entirely therefore still cannot strand the
+        flock or raise over a grantable record.
+        """
+        if result is not None:
+            return result
+        _HostLock._token_box_local.box = None
+        held_token = token if token is not None \
+            else _box_token(token_box)
+        if not outcome_box["committed"] \
+                and outcome_box.get("decision") != "raise" \
+                and "generation" in outcome_box \
+                and held_token is not None:
+            self._run_reset_decision(outcome_box)
+        if held_token is not None:
+            self._release_lock_retry(held_token)
+        if outcome_box["committed"] \
+                or outcome_box.get("decision") == "commit":
+            return {"state": self._state,
+                    "detail": self._detail,
+                    "lock_held": self._lock.held}
+        propagating = sys.exception()
+        if propagating is not None:
+            raise propagating
+        return {"state": self._state,
+                "detail": self._detail,
+                "lock_held": self._lock.held}
+
+    def _release_lock(self, token):
+        """Release the flock, retrying past single interrupts.
+
+        ``_HostLock.release`` is itself retry-safe once its
+        body runs, but an interrupt delivered at the call
+        boundary never enters the body. Every supervisor
+        release path therefore retries until the lock reports
+        free, so no single interrupt — at release entry, at
+        the unlock, or at the close — can leave a committed
+        or abandoned path returning with the flock held. A
+        stale token is a no-op inside release and simply
+        exhausts the retries against a newer hold.
+        """
+        for _ in range(3):
+            try:
+                self._lock.release(token)
+            except BaseException:
+                pass
+            if not self._lock.held:
+                break
 
     def status(self):
         with self._mutex:
@@ -2128,12 +2603,21 @@ class NativeSupervisor:
             # filled inside acquire() before it returns, so an
             # interrupt between the flock succeeding and the
             # assignment below still leaves the cleanup handler
-            # the token it needs to release the flock.
+            # the token it needs to release the flock. The guard
+            # covers the whole handoff through Lease
+            # construction: the lease is built inside it and
+            # recorded in shared state (the ``lease`` local the
+            # handler consults) before any return, so an
+            # interrupt during construction releases the flock,
+            # and an interrupt at this call's return boundary
+            # drops the lease and its token with it, abandoning
+            # the hold (see _HostLock._token_died).
             token_box = {}
             _HostLock._token_box_local.box = token_box
+            token = None
+            lease = None
             try:
                 token = self._lock.acquire()
-                _HostLock._token_box_local.box = None
                 state, detail = self._load_state()
                 if state == "quarantined":
                     self._state, self._detail = state, detail
@@ -2166,16 +2650,16 @@ class NativeSupervisor:
                     self._transition("idle", "lease inspection failed before mutation")
                     raise LeaseRefused(
                         f"world inspection failed before mutation: {exc}") from exc
+                lease = Lease(self, inspection, binding, token)
             except BaseException:
                 _HostLock._token_box_local.box = None
-                held_token = token_box.get("token")
+                held_token = token if token is not None \
+                    else _box_token(token_box)
                 if held_token is not None:
-                    try:
-                        self._lock.release(held_token)
-                    except BaseException:
-                        pass
+                    self._release_lock(held_token)
                 raise
-            return Lease(self, inspection, binding, token)
+            _HostLock._token_box_local.box = None
+            return lease
 
     def operator_reset(self, note):
         """Clear quarantine after operator reinspection of the world.
@@ -2199,9 +2683,10 @@ class NativeSupervisor:
             token_box = {}
             outcome_box = {"committed": False}
             _HostLock._token_box_local.box = token_box
+            token = None
+            result = None
             try:
                 token = self._lock.acquire()
-                _HostLock._token_box_local.box = None
                 state, detail = self._load_state()
                 self._state, self._detail = state, detail
                 if self._records_unreadable:
@@ -2227,41 +2712,58 @@ class NativeSupervisor:
                     "idle", f"operator reset after reinspection: {note.strip()}",
                     clear_quarantine=True, repair_init=True,
                     outcome_box=outcome_box)
+                # The reset committed under the flock.
+                # Post-commit reporting is best-effort and runs
+                # inside this guard: an interrupt or read
+                # failure in the release or the status re-read
+                # after unlock must not convert a committed
+                # reset into a raise over a grantable record.
+                # The release retries past single interrupts
+                # (entry, unlock, close) so the flock is freed
+                # before the outcome is reported — a committed
+                # reset never returns with the flock still
+                # held — and the handler below reports the
+                # committed outcome from in-memory state.
+                _HostLock._token_box_local.box = None
+                self._release_lock_retry(token)
+                result = self.status()
+                return result
             except BaseException:
                 _HostLock._token_box_local.box = None
-                held_token = token_box.get("token")
+                held_token = token if token is not None \
+                    else _box_token(token_box)
+                if not outcome_box["committed"] \
+                        and outcome_box.get("decision") != "raise" \
+                        and "generation" in outcome_box \
+                        and held_token is not None:
+                    # The reset persistence was interrupted
+                    # before its failure decision was recorded
+                    # (for example inside its handler): run the
+                    # same durable-state decision here, under
+                    # the flock, from the recorded attempt
+                    # state, instead of raising over a record
+                    # whose durable state may grant.
+                    self._run_reset_decision(outcome_box)
                 if held_token is not None:
-                    try:
-                        self._lock.release(held_token)
-                    except BaseException:
-                        pass
-                if outcome_box["committed"]:
+                    # The flock must be free before any outcome
+                    # is reported from this handler.
+                    self._release_lock_retry(held_token)
+                if outcome_box["committed"] \
+                        or outcome_box.get("decision") == "commit":
                     # The reset committed durably and the outcome
                     # was recorded in shared state before the
                     # interrupted call returned: report the
-                    # committed reset from in-memory state, as
-                    # the post-commit path below does, instead of
-                    # raising over the grantable record.
-                    return {"state": self._state,
-                            "detail": self._detail,
-                            "lock_held": self._lock.held}
+                    # committed reset from in-memory state
+                    # instead of raising over the grantable
+                    # record.
+                    result = {"state": self._state,
+                              "detail": self._detail,
+                              "lock_held": self._lock.held}
+                    return result
                 raise
-            # The reset committed under the flock. Post-commit
-            # reporting is best-effort: an interrupt or read
-            # failure in the status re-read after unlock must
-            # not convert a committed reset into a raise over a
-            # grantable record. Release and status failures are
-            # absorbed and the committed outcome is reported
-            # from the supervisor's in-memory state.
-            try:
-                self._lock.release(token)
-            except BaseException:
-                pass
-            try:
-                return self.status()
-            except BaseException:
-                return {"state": self._state, "detail": self._detail,
-                        "lock_held": self._lock.held}
+            finally:
+                return self._reset_finally_guard(
+                    outcome_box, token, token_box, result)
 
     # -- run execution (called by Lease) --------------------------------------
 
@@ -2315,7 +2817,7 @@ class NativeSupervisor:
         try:
             self._transition("idle", detail)
         finally:
-            self._lock.release(lease._lock_token)
+            self._release_lock(lease._lock_token)
 
     def _read_clock(self):
         """Return an exact finite clock reading, or raise SupervisorError.
@@ -2554,7 +3056,7 @@ class NativeSupervisor:
                 # persistence failure leaves the persisted record
                 # interrupted (leased/running), so the next claim
                 # quarantines. Here we only guarantee the lock is free.
-                self._lock.release(lease._lock_token)
+                self._release_lock(lease._lock_token)
                 raise
         # The mutex is not held across the run: status stays readable and a
         # same-process rival observes state "running" and is refused. The
@@ -2650,7 +3152,7 @@ class NativeSupervisor:
                 # The lock is released even when a persistence step
                 # fails; the persisted state then still shows an
                 # interrupted lease, which the next claim quarantines.
-                self._lock.release(lease._lock_token)
+                self._release_lock(lease._lock_token)
             if failure is not None:
                 raise failure
             return result
@@ -2768,7 +3270,7 @@ class NativeSupervisor:
                 # persisted record is left as the refusal path left it
                 # — an interrupted record quarantines the next claim
                 # rather than claiming nothing mutated.
-                self._lock.release(lease._lock_token)
+                self._release_lock(lease._lock_token)
                 return
             lease._consumed = True
             if self._state == "leased" and self._lock.owns(lease._lock_token):
@@ -2776,7 +3278,7 @@ class NativeSupervisor:
                 try:
                     self._transition("idle", "lease released without running")
                 finally:
-                    self._lock.release(lease._lock_token)
+                    self._release_lock(lease._lock_token)
 
 
 class Lease:

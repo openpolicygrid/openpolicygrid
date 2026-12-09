@@ -150,7 +150,21 @@ must be quoted narrowly:
   is also recorded in shared state inside `acquire()` before
   it returns, so a caller interrupted between the flock
   succeeding and its own assignment still has the token its
-  cleanup handler needs to release the flock.
+  cleanup handler needs to release the flock. The lock holds
+  its token only weakly — the token's owner (the caller that
+  received it, or the lease it was handed to) holds the
+  strong reference — so a token that never reaches an owner
+  (an interrupt at `acquire()`'s return boundary, a handoff
+  interrupted between flock success and lease construction,
+  an owner dropping the token without releasing) abandons
+  the hold: the flock is unlocked and the descriptor closed
+  instead of stranding behind a caller that never received
+  the token. Every lock-holding path — fresh initialization,
+  interrupted-lease recovery, lease grant, operator reset —
+  enters its cleanup guard before acquiring and records the
+  token or lease in shared state before any return, so no
+  single interrupt boundary between flock success and caller
+  receipt can leak the flock.
 - **Release is ownership-checked.** Each acquisition returns an opaque
   token and only the lease holding the current token can release the
   flock. Closing a refused or superseded lease after a newer lease was
@@ -159,6 +173,14 @@ must be quoted narrowly:
   same mutex `close()` takes, before the runner is invoked, so a
   `close()` racing run start cannot drop the flock ahead of the
   runner: the runner only ever enters with its lease's flock held.
+  Release is idempotent and retry-safe under interrupt: the
+  unlock and close each retry past an interrupt at any single
+  boundary, the hold is unregistered only once the descriptor
+  is recorded closed, and supervisor release paths retry the
+  release itself until the lock reports free — an interrupt
+  on entry to `release()` after a verified reset therefore
+  still frees the flock before the reset reports, and a
+  committed reset never returns with the flock held.
 
 ## 3. State machine
 
@@ -368,16 +390,32 @@ Transitions to quarantine:
   interrupt delivered after a rollback fsync completed but
   before its caller could record completion still counts the
   denial durable — the completed fsync governs the outcome,
-  never the lost return — and only a reported fsync failure
-  leaves durability unproven. The same recording covers the
-  reset transition's own outcome: a verified commit is
-  recorded in shared state before the persistence call
-  returns, so an interrupt at that return boundary (or the
-  transition's) reports the committed reset instead of
-  raising over the grantable record, and an interrupt at the
-  re-assertion fsync that would prove denial durable counts
-  as that proof rather than retrying into a reported
-  success.
+  never the lost return. The recording is exact, never
+  inferred from the kind of exception a sync raised:
+  durability is recorded inside the directory fsync itself,
+  immediately after the fsync completes, so an interrupt
+  delivered before a rollback sync runs — sync-never-ran —
+  leaves durability unproven exactly like a reported fsync
+  failure, and only an interrupt at or after actual fsync
+  completion counts the denial durable. Landing is likewise
+  classified by the filesystem (the temp file gone proves
+  the rename landed; the record absent proves the unlink
+  landed), so an interrupt delivered before a mutation runs
+  never counts as landed. The same recording covers every
+  helper handoff in the reset paths: the seal classification,
+  the rollback outcome, the re-assertion outcome, and the
+  reset transition's own outcome are each recorded in shared
+  state before the producing call returns, and the outcome
+  decision itself is recorded and idempotent — so an
+  interrupt at any return boundary (the rollback helper
+  returning its outcome, the seal confirmation, the
+  re-assertion, the persistence call, the transition), or
+  inside the failure handler before it decides, still runs
+  the durable-state decision (rollback, then seal
+  re-assertion when rollback durability is unproven) instead
+  of raising over the grantable record. An interrupt at the
+  re-assertion fsync counts as proof of durable denial only
+  when that fsync actually completed, by the same recording.
   When rollback durability cannot be proven — storage
   rejecting every restore mutation, or restore renames and
   unlinks landing visibly while every restore directory fsync
