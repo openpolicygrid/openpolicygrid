@@ -1,9 +1,13 @@
 // Runs the actual page script in a small DOM/event harness over real room HTTP.
 // It does not emulate browser defaults, pointer capture, or timer scheduling.
+// For paired-strict, pass the strict room's --termination path as the fourth argument.
 const assert = require('node:assert/strict');
+const {readFile} = require('node:fs/promises');
 const vm = require('node:vm');
 const {setTimeout: sleep} = require('node:timers/promises');
 const base = process.argv[2];
+const mode = process.argv[3];
+const terminationPath = process.argv[4];
 
 const events = new Map(), documentEvents = new Map(), calls = [];
 const makeButton = (key) => ({
@@ -140,6 +144,32 @@ async function pollUntil(predicate) {
   assert.fail('Expected browser state did not arrive');
 }
 
+async function assertStagingHolds(pose) {
+  for(let i=0;i<4;++i){
+    await sleep(55);
+    await polling.fn();
+    assert.equal(elements.tick.textContent,'Map tick: 0');
+    assert.equal(lastObservation.tick,0);
+    assert.deepEqual(lastObservation.ego,pose);
+  }
+  assert.equal(actions().length,0);
+}
+
+async function joinPeer(role) {
+  const response=await fetch(base+'/join',{method:'POST',body:JSON.stringify({role,mode:'policy'})});
+  assert.equal(response.status,201);
+  return response.json();
+}
+
+async function readTermination() {
+  for(let tries=0;tries<40;++tries){
+    try{return JSON.parse(await readFile(terminationPath,'utf8'));}
+    catch(error){if(error.code!=='ENOENT')throw error;}
+    await sleep(25);
+  }
+  assert.fail('Strict room did not publish termination evidence');
+}
+
 (async () => {
   const html = await (await fetch(base)).text();
   vm.runInContext(html.split('<script>')[1].split('</script>')[0], context);
@@ -148,45 +178,80 @@ async function pollUntil(predicate) {
   assert.equal(elements.leave.disabled, true);
   assert.equal(elements.role.textContent, 'Role: Spectator');
 
-  if(process.argv[3]==='paired'){
-    await elements.car.onclick();
-    await pollUntil(()=>!elements.ready.hidden&&!elements.ready.disabled);
-    assert.match(elements.status.textContent,/^Waiting/);
-    const stagingPose=lastObservation.ego;
-    key('keydown','Up');
-    assert.match(elements['current-input'].textContent,/accelerate/);
-    for(let i=0;i<4;++i){
-      await sleep(55);
-      await polling.fn();
-      assert.equal(lastObservation.tick,0);
-      assert.deepEqual(lastObservation.ego,stagingPose);
+  if(mode==='paired'||mode==='paired-strict'){
+    if(mode==='paired-strict')assert.ok(terminationPath,'Pass the strict room termination path');
+    assert.match(html,/<button id="leave" aria-describedby="seat-release-help" disabled>Leave seat<\/button>/);
+    assert.match(html,/<p id="seat-release-help">Once tick 1 has run in a strict trial, leaving your seat or switching roles interrupts the trial\. An interrupted trial is ineligible for comparison\.<\/p>/);
+    for(const role of ['car','walker']){
+      assert.ok(html.includes('<button id="'+role+'" aria-describedby="seat-release-help">'));
     }
-    assert.equal(elements.tick.textContent,'Map tick: 0');
-    assert.equal(actions().length,0);
-    assert.equal(calls.filter(c=>c.path==='/ready').length,0);
-    await elements.ready.onclick();
-    const ready=calls.filter(c=>c.path==='/ready');
-    assert.deepEqual(ready.map(c=>c.body),[{action:{steer:0,throttle:1,brake:0}}]);
-    assert.ok(ready[0].auth);
+    const submitted=elements['submitted-target'], acknowledged=elements['acknowledged-target'];
+    const readyCalls=()=>calls.filter(c=>c.path==='/ready');
+    const enterStaging=async role=>{
+      await elements[role].onclick();
+      await pollUntil(()=>!elements.ready.hidden&&!elements.ready.disabled);
+      assert.match(elements.status.textContent,/^Waiting/);
+      assert.equal(submitted.textContent,'Staged submission: none');
+      assert.equal(acknowledged.textContent,'Staging acknowledgment: none');
+    };
+    const stageMovement=async (direction,input,action)=>{
+      const pose=lastObservation.ego, count=readyCalls().length;
+      key('keydown',direction);
+      assert.match(elements['current-input'].textContent,input);
+      await assertStagingHolds(pose);
+      assert.equal(readyCalls().length,count);
+      const pending=elements.ready.onclick();
+      assert.equal(submitted.textContent,'Staged submission: tick 1');
+      assert.equal(acknowledged.textContent,'Staging acknowledgment: none');
+      await pending;
+      assert.deepEqual(readyCalls().slice(count).map(c=>c.body),[{action}]);
+      assert.ok(readyCalls().at(-1).auth);
+      assert.match(elements['trial-feedback'].textContent,/First action received/);
+      assert.match(elements.status.textContent,/^Ready/);
+      assert.equal(acknowledged.textContent,'Staging acknowledgment: tick 1');
+      await assertStagingHolds(pose);
+      assert.equal(acknowledged.textContent,'Staging acknowledgment: tick 1');
+    };
+
+    const stagingCar=await joinPeer('car');
+    await enterStaging('walker');
+    await stageMovement('Down',/walk down/,{dx:0,dy:1,speed:1.8});
+    const stagingLeave=await fetch(base+'/leave',{method:'POST',
+      headers:{Authorization:'Bearer '+stagingCar.token},body:'{}'});
+    assert.equal(stagingLeave.status,200);
+    await pollUntil(()=>acknowledged.textContent==='Staging acknowledgment: none');
+    assert.equal(submitted.textContent,'Staged submission: none');
+    assert.match(elements.status.textContent,/^Waiting/);
+    assert.match(elements['trial-feedback'].textContent,/Car: waiting · Pedestrian: waiting/);
+    await assertStagingHolds(lastObservation.ego);
+
+    await enterStaging('car');
+    const peer=await joinPeer('walker');
+    const carAction={steer:0,throttle:1,brake:0};
+    await stageMovement('Up',/accelerate/,carAction);
     assert.ok(calls.filter(c=>c.path==='/trial-status').every(c=>!c.auth));
-    assert.match(elements['trial-feedback'].textContent,/First action received/);
-    assert.match(elements.status.textContent,/^Ready/);
-    assert.equal(elements['acknowledged-target'].textContent,'Last acknowledged target: none');
-    await sleep(55);
-    await polling.fn();
-    assert.equal(lastObservation.tick,0);
-    assert.deepEqual(lastObservation.ego,stagingPose);
-    assert.equal(actions().length,0);
-    const join=await fetch(base+'/join',{method:'POST',body:JSON.stringify({role:'walker',mode:'policy'})});
-    assert.equal(join.status,201);
-    const peer=await join.json();
     const start=await fetch(base+'/ready',{method:'POST',headers:{Authorization:'Bearer '+peer.token},
       body:JSON.stringify({action:{dx:0,dy:1,speed:1}})});
     assert.equal(start.status,200);
-    assert.deepEqual(await nextCommand(),{steer:0,throttle:1,brake:0});
+    assert.deepEqual(await nextCommand(),carAction);
+    await pollUntil(()=>/^Last live queue acknowledgment: \d+$/.test(acknowledged.textContent));
+    assert.equal(submitted.textContent,'Last live submission target: '+actions().at(-1).body.tick);
     assert.equal(elements.ready.hidden,true);
     assert.match(elements.status.textContent,/^Live/);
+    const beforeLeave=actions().length;
     await elements.leave.onclick();
+    assert.equal(calls.filter(c=>c.path==='/leave').at(-1).auth,readyCalls().at(-1).auth);
+    assert.equal(elements.role.textContent,'Role: Spectator');
+    assert.equal(elements.status.textContent,'Seat released. Trial outcome unconfirmed.');
+    await polling.fn();
+    assert.match(elements.status.textContent,/^(Room stopped\. )?Seat released\. Trial outcome unconfirmed\.$/);
+    assert.equal(actions().length,beforeLeave);
+    if(mode==='paired-strict'){
+      const termination=await readTermination();
+      assert.equal(termination.stage,'started');
+      assert.equal(termination.reason,'actor_left');
+      assert.ok(termination.last_tick>=lastObservation.tick);
+    }
     return;
   }
 
@@ -204,7 +269,7 @@ async function pollUntil(predicate) {
   rejectAction=true;
   await nextCommand();
   rejectAction=false;
-  assert.equal(elements['submitted-target'].textContent,'Last submitted target: '+actions().at(-1).body.tick);
+  assert.equal(elements['submitted-target'].textContent,'Last live submission target: '+actions().at(-1).body.tick);
   assert.equal(elements['acknowledged-target'].textContent,acknowledged);
   assert.equal(slotPolling.ms, 1000);
   for(let tries=0; tries<5 && !elements.slots.textContent.includes('Car: active'); tries++){
@@ -382,7 +447,7 @@ async function pollUntil(predicate) {
   assert.equal(actions().length, afterLeave);
   assert.equal(elements.leave.disabled, true);
   assert.equal(key('keydown', 'Down').prevented, undefined);
-  assert.match(elements.status.textContent,/^Ended/);
+  assert.equal(elements.status.textContent,'Seat released. Trial outcome unconfirmed.');
   assert.equal(elements.role.textContent,'Role: Spectator');
 
   await elements.car.onclick();
@@ -393,10 +458,10 @@ async function pollUntil(predicate) {
   await polling.fn();
   assert.match(elements.status.textContent,/^Interrupted/);
   assert.equal(elements.role.textContent,'Role: Spectator');
-  assert.equal(elements['acknowledged-target'].textContent,'Last acknowledged target: none');
+  assert.equal(elements['acknowledged-target'].textContent,'Last live queue acknowledgment: none');
   await elements.walker.onclick();
   assert.equal(elements.role.textContent,'Role: Pedestrian');
-  assert.equal(elements['acknowledged-target'].textContent,'Last acknowledged target: none');
+  assert.equal(elements['acknowledged-target'].textContent,'Last live queue acknowledgment: none');
   await nextCommand();
   assert.match(elements.status.textContent,/^Live/);
   assert.notEqual(actions().at(-1).auth,disconnectedAuth);
