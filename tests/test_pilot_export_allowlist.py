@@ -3529,6 +3529,28 @@ class ConsentFixture:
         elsewhere, or a staging pathname
         reoccupied after the claim rename, is
         named in the report.
+
+        Round 30 (Sol r29 defects 1-4):
+        exception-path reporting runs after
+        teardown, so a staging pathname teardown
+        itself preserves — a failed parent open,
+        exhausted teardown names, or an entry
+        arriving after recovery — is named in
+        the raised diagnostic instead of being
+        preserved silently behind an exception
+        that was already pending. Teardown
+        records its candidate name before the
+        claim rename, so an interruption during
+        identity verification still names the
+        teardown location, and every descriptor
+        close is attempted even when teardown is
+        interrupted. After a removal, both a
+        surviving claimed directory and a
+        reoccupied staging pathname are probed
+        and named; a survivor gets one second
+        identity-verified removal attempt and
+        is preserved and reported when it
+        cannot be removed empty.
         """
         def verified(entry, parent_fd=None):
             rel = entry.relative_to(trash).as_posix()
@@ -3615,7 +3637,9 @@ class ConsentFixture:
         # evidence after a §5 confirmation).
         staging = {"path": None, "fd": None, "counter": 0,
                    "preserved": [], "current": None,
-                   "identity": None, "candidate": None}
+                   "identity": None, "candidate": None,
+                   "report_paths": [], "teardown_intent": None,
+                   "teardown_error": None}
 
         def claim_staging():
             if staging["fd"] is not None:
@@ -3730,6 +3754,7 @@ class ConsentFixture:
             finally:
                 os.close(fd)
 
+        pending_error = None
         try:
             try:
                 held_dirs["."] = os.open(
@@ -4010,6 +4035,22 @@ class ConsentFixture:
                 if preserved:
                     owned.pop(rel, None)
         except BaseException as error:
+            # Round 30 (Sol r29 defects 1-2): the
+            # pending error is recorded and the
+            # mid-staging entry is recovered here,
+            # but reporting is deferred until
+            # after teardown. Teardown can itself
+            # preserve the staging pathname (a
+            # failed parent open, exhausted
+            # teardown names) or an entry can
+            # arrive after this recovery; naming
+            # only what a pre-teardown scan saw
+            # preserved those silently behind the
+            # already-pending exception. The
+            # post-teardown scan below names every
+            # preserved path before the diagnostic
+            # is raised.
+            pending_error = error
             # An entry caught mid-staging by an
             # interruption is renamed back to its
             # path before the failure propagates; if
@@ -4095,40 +4136,14 @@ class ConsentFixture:
                     notes.append(
                         "removal staging entry preserved at "
                         f"{staging['path'] / current[0]}")
-            accounted = set()
-            for rel, staged_path in staging["preserved"]:
-                notes.append(
-                    f"{rel} preserved in removal staging "
-                    f"at {staged_path}")
-                accounted.add(Path(staged_path).name)
-            if current is not None and notes:
-                accounted.add(current[0])
-            scan_path = staging["path"] or staging["candidate"]
-            leftovers = []
-            if staging["fd"] is not None:
-                try:
-                    leftovers = os.listdir(staging["fd"])
-                except BaseException:
-                    leftovers = []
-            if not leftovers and scan_path is not None:
-                # No descriptor scan available (a
-                # failed claim open holds none) or
-                # it was interrupted: name what
-                # remains by pathname instead.
-                try:
-                    leftovers = os.listdir(scan_path)
-                except BaseException:
-                    leftovers = []
-            for leftover in sorted(leftovers):
-                if leftover not in accounted:
-                    notes.append(
-                        "removal staging leftover "
-                        "preserved at "
-                        f"{scan_path / leftover}")
-            if notes:
-                raise OSError(
-                    "; ".join(notes) + f": {error}") from error
-            raise
+            # Round 30 (Sol r29 defects 1-2): no
+            # scan and no raise here. The
+            # post-teardown reporting below scans
+            # every staging location teardown left
+            # behind and raises the diagnostic
+            # naming them, so paths preserved by
+            # teardown itself are never stranded
+            # behind this pending error.
         finally:
             # Round 28 (Sol r27 defect 2): an
             # emptied staging directory is removed
@@ -4166,158 +4181,378 @@ class ConsentFixture:
             # pathname reoccupied after the claim
             # rename is likewise preserved and
             # reported.
-            if staging["path"] is not None \
-                    and staging["current"] is None \
-                    and not staging["preserved"] \
-                    and staging["identity"] is not None \
-                    and staging["fd"] is not None:
-                staging_path = staging["path"]
-                parent_fd = None
+            #
+            # Round 30 (Sol r29 defects 1-4):
+            # every path teardown preserves is
+            # recorded in ``report_paths`` —
+            # including when the parent open fails
+            # or every teardown name is occupied —
+            # so both the normal report and the
+            # post-teardown exception diagnostic
+            # name it. The teardown candidate name
+            # is recorded before the claim rename,
+            # so an interruption during identity
+            # verification still names the teardown
+            # location; teardown failures are
+            # captured instead of escaping the
+            # ``finally`` unnamed, and every
+            # descriptor close is attempted even
+            # when teardown or an earlier close is
+            # interrupted. After a removal, the
+            # survivor scan and the reoccupation
+            # probe both run unconditionally, and
+            # a survivor gets one second
+            # identity-verified removal attempt.
+            def record_report_path(path):
+                if path is not None and path not in (
+                        staging["report_paths"]):
+                    staging["report_paths"].append(path)
+
+            def close_quietly(fd):
                 try:
-                    parent_fd = os.open(
-                        staging_path.parent,
-                        os.O_RDONLY | os.O_DIRECTORY
-                        | os.O_NOFOLLOW)
-                    held_stat = os.fstat(staging["fd"])
-                    if (held_stat.st_dev, held_stat.st_ino) \
-                            == staging["identity"]:
-                        teardown_name = None
-                        for n in range(33):
-                            candidate_name = (
-                                staging_path.name
-                                + f".teardown-{n}")
-                            try:
-                                cls._rename_noreplace_at(
-                                    parent_fd,
-                                    staging_path.name,
-                                    parent_fd, candidate_name)
-                            except FileExistsError:
-                                continue
-                            except OSError:
-                                break
-                            teardown_name = candidate_name
-                            break
-                        if teardown_name is not None:
-                            teardown_path = (
-                                staging_path.parent
-                                / teardown_name)
-                            # The claimed entry now
-                            # sits at the teardown
-                            # name; record it before
-                            # verifying so an
-                            # interruption still names
-                            # the right location.
-                            staging["path"] = teardown_path
-                            try:
-                                renamed_stat = os.stat(
-                                    teardown_name,
-                                    dir_fd=parent_fd,
-                                    follow_symlinks=False)
-                                identity_ok = (
-                                    (renamed_stat.st_dev,
-                                     renamed_stat.st_ino)
-                                    == staging["identity"]
-                                    and stat.S_ISDIR(
-                                        renamed_stat.st_mode))
-                            except OSError:
-                                identity_ok = False
-                            if identity_ok:
-                                try:
-                                    os.rmdir(
-                                        teardown_name,
-                                        dir_fd=parent_fd)
-                                except OSError:
-                                    identity_ok = False
-                            if identity_ok:
-                                # The removal landed;
-                                # confirm the claimed
-                                # directory is actually
-                                # gone. The held
-                                # descriptor pins its
-                                # inode, so finding the
-                                # claimed identity in
-                                # the parent proves the
-                                # claimed directory
-                                # survived elsewhere.
-                                survivor = None
-                                try:
-                                    for sibling in os.listdir(
-                                            parent_fd):
-                                        try:
-                                            sibling_stat = os.stat(
-                                                sibling,
-                                                dir_fd=parent_fd,
-                                                follow_symlinks=False)
-                                        except OSError:
-                                            continue
-                                        if (sibling_stat.st_dev,
-                                                sibling_stat.st_ino) \
-                                                == staging["identity"]:
-                                            survivor = sibling
-                                            break
-                                except OSError:
-                                    survivor = None
-                                if survivor is not None:
-                                    staging["path"] = (
-                                        staging_path.parent
-                                        / survivor)
-                                else:
-                                    staging["path"] = None
-                                    # A staging pathname
-                                    # reoccupied after
-                                    # the claim rename is
-                                    # another writer's
-                                    # directory: name it
-                                    # for the report.
-                                    try:
-                                        os.lstat(staging_path)
-                                    except OSError:
-                                        pass
-                                    else:
-                                        staging["path"] = (
-                                            staging_path)
-                            else:
-                                # The renamed entry is
-                                # not the claimed
-                                # directory (or its
-                                # removal failed):
-                                # rename it back and
-                                # preserve it.
-                                try:
-                                    cls._rename_noreplace_at(
-                                        parent_fd,
-                                        teardown_name,
-                                        parent_fd,
-                                        staging_path.name)
-                                    staging["path"] = (
-                                        staging_path)
-                                except OSError:
-                                    pass
-                except OSError:
-                    pass
-                finally:
-                    if parent_fd is not None:
+                    os.close(fd)
+                except BaseException as close_error:
+                    if staging["teardown_error"] is None:
+                        staging["teardown_error"] = close_error
+
+            try:
+                if staging["path"] is not None \
+                        and staging["current"] is None \
+                        and not staging["preserved"] \
+                        and staging["identity"] is not None \
+                        and staging["fd"] is not None:
+                    staging_path = staging["path"]
+                    parent_fd = None
+                    try:
                         try:
-                            os.close(parent_fd)
+                            parent_fd = os.open(
+                                staging_path.parent,
+                                os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_NOFOLLOW)
                         except OSError:
-                            pass
+                            # The staging pathname
+                            # cannot be claimed for
+                            # removal: preserve it and
+                            # record it so every exit
+                            # path names it.
+                            record_report_path(staging_path)
+                            parent_fd = None
+                        if parent_fd is not None:
+                            try:
+                                held_stat = os.fstat(
+                                    staging["fd"])
+                            except OSError:
+                                held_stat = None
+                            if held_stat is None or (
+                                    held_stat.st_dev,
+                                    held_stat.st_ino) != (
+                                        staging["identity"]):
+                                record_report_path(staging_path)
+                            else:
+                                teardown_name = None
+                                for n in range(33):
+                                    candidate_name = (
+                                        staging_path.name
+                                        + f".teardown-{n}")
+                                    # Record the
+                                    # candidate before
+                                    # the rename: an
+                                    # interruption after
+                                    # the rename takes
+                                    # effect still finds
+                                    # the teardown
+                                    # location recorded.
+                                    # A rename that
+                                    # provably moved
+                                    # nothing (occupied
+                                    # name, other
+                                    # failure) clears it.
+                                    staging["teardown_intent"] = (
+                                        staging_path.parent
+                                        / candidate_name)
+                                    try:
+                                        cls._rename_noreplace_at(
+                                            parent_fd,
+                                            staging_path.name,
+                                            parent_fd,
+                                            candidate_name)
+                                    except FileExistsError:
+                                        staging[
+                                            "teardown_intent"
+                                        ] = None
+                                        continue
+                                    except OSError:
+                                        staging[
+                                            "teardown_intent"
+                                        ] = None
+                                        break
+                                    teardown_name = candidate_name
+                                    break
+                                if teardown_name is None:
+                                    # Every teardown
+                                    # name is occupied
+                                    # or the claim
+                                    # rename failed: the
+                                    # staging pathname
+                                    # stays and is named
+                                    # on every exit.
+                                    record_report_path(
+                                        staging_path)
+                                else:
+                                    teardown_path = (
+                                        staging["teardown_intent"])
+                                    staging["path"] = teardown_path
+                                    try:
+                                        renamed_stat = os.stat(
+                                            teardown_name,
+                                            dir_fd=parent_fd,
+                                            follow_symlinks=False)
+                                        identity_ok = (
+                                            (renamed_stat.st_dev,
+                                             renamed_stat.st_ino)
+                                            == staging["identity"]
+                                            and stat.S_ISDIR(
+                                                renamed_stat.st_mode))
+                                    except OSError:
+                                        identity_ok = False
+                                    if identity_ok:
+                                        try:
+                                            os.rmdir(
+                                                teardown_name,
+                                                dir_fd=parent_fd)
+                                        except OSError:
+                                            identity_ok = False
+                                    if identity_ok:
+                                        # The removal
+                                        # landed; confirm
+                                        # the claimed
+                                        # directory is
+                                        # actually gone.
+                                        # The held
+                                        # descriptor pins
+                                        # its inode, so
+                                        # finding the
+                                        # claimed identity
+                                        # in the parent
+                                        # proves the
+                                        # claimed directory
+                                        # survived
+                                        # elsewhere. Both
+                                        # probes run
+                                        # unconditionally:
+                                        # a survivor and a
+                                        # reoccupied
+                                        # staging pathname
+                                        # are each named.
+                                        survivor = None
+                                        try:
+                                            for sibling in (
+                                                    os.listdir(
+                                                        parent_fd)):
+                                                try:
+                                                    sibling_stat = (
+                                                        os.stat(
+                                                            sibling,
+                                                            dir_fd=(
+                                                                parent_fd),
+                                                            follow_symlinks=False))
+                                                except OSError:
+                                                    continue
+                                                if (sibling_stat.st_dev,
+                                                        sibling_stat.st_ino) \
+                                                        == staging["identity"]:
+                                                    survivor = sibling
+                                                    break
+                                        except OSError:
+                                            survivor = None
+                                        reoccupied = False
+                                        try:
+                                            os.lstat(staging_path)
+                                        except OSError:
+                                            reoccupied = False
+                                        else:
+                                            reoccupied = True
+                                        if survivor is not None:
+                                            # One second
+                                            # removal
+                                            # attempt: the
+                                            # scan verified
+                                            # the claimed
+                                            # identity, and
+                                            # rmdir removes
+                                            # only an empty
+                                            # directory, so
+                                            # a survivor
+                                            # still holding
+                                            # entries is
+                                            # preserved and
+                                            # reported.
+                                            try:
+                                                os.rmdir(
+                                                    survivor,
+                                                    dir_fd=parent_fd)
+                                            except OSError:
+                                                record_report_path(
+                                                    staging_path.parent
+                                                    / survivor)
+                                            else:
+                                                survivor = None
+                                        if reoccupied:
+                                            record_report_path(
+                                                staging_path)
+                                        staging["path"] = (
+                                            staging_path.parent
+                                            / survivor
+                                            if survivor is not None
+                                            else staging_path
+                                            if reoccupied
+                                            else None)
+                                    else:
+                                        # The renamed
+                                        # entry is not
+                                        # the claimed
+                                        # directory (or
+                                        # its removal
+                                        # failed): rename
+                                        # it back and
+                                        # preserve it.
+                                        try:
+                                            cls._rename_noreplace_at(
+                                                parent_fd,
+                                                teardown_name,
+                                                parent_fd,
+                                                staging_path.name)
+                                        except OSError:
+                                            record_report_path(
+                                                teardown_path)
+                                        else:
+                                            staging["path"] = (
+                                                staging_path)
+                                            record_report_path(
+                                                staging_path)
+                    finally:
+                        if parent_fd is not None:
+                            close_quietly(parent_fd)
+            except BaseException as teardown_error:
+                # An interruption or failure inside
+                # teardown must not escape unnamed
+                # or skip the descriptor closes
+                # below: capture it, record the
+                # location teardown was working on,
+                # and let the post-teardown
+                # reporting name it.
+                if staging["teardown_error"] is None:
+                    staging["teardown_error"] = teardown_error
+                if staging["teardown_intent"] is not None:
+                    record_report_path(
+                        staging["teardown_intent"])
+                    staging["path"] = (
+                        staging["teardown_intent"])
+                elif staging["path"] is not None:
+                    record_report_path(staging["path"])
             for dir_fd in held_dirs.values():
-                try:
-                    os.close(dir_fd)
-                except OSError:
-                    pass
+                close_quietly(dir_fd)
             if staging["fd"] is not None:
-                try:
-                    os.close(staging["fd"])
-                except OSError:
-                    pass
+                close_quietly(staging["fd"])
                 staging["fd"] = None
             temp_parent_fd = staging.get("temp_parent_fd")
             if temp_parent_fd is not None:
+                close_quietly(temp_parent_fd)
+        if pending_error is not None or (
+                staging["teardown_error"] is not None):
+            # Round 30 (Sol r29 defects 1-3):
+            # reporting runs after teardown. Scan
+            # every staging location that may hold
+            # preserved entries — the staging
+            # pathname, the recorded claim
+            # candidate, the teardown location, and
+            # every path teardown recorded as
+            # preserved — and name what remains in
+            # the raised diagnostic. An entry that
+            # arrived after recovery, a staging
+            # pathname teardown could not claim,
+            # and a teardown interrupted mid-
+            # verification are all named here
+            # instead of being preserved silently
+            # behind the pending error.
+            primary_error = pending_error
+            if primary_error is None:
+                primary_error = staging["teardown_error"]
+            notes = []
+            roots = []
+
+            def add_root(path):
+                if path is not None and path not in roots:
+                    roots.append(path)
+
+            add_root(staging["path"])
+            add_root(staging["candidate"])
+            add_root(staging["teardown_intent"])
+            for report_path in staging["report_paths"]:
+                add_root(report_path)
+            accounted = set()
+            current = staging["current"]
+            if current is not None:
+                current_root = (
+                    staging["path"] or staging["candidate"])
+                notes.append(
+                    "removal staging entry preserved at "
+                    f"{current_root / current[0]}")
+                accounted.add((str(current_root), current[0]))
+            for rel, staged_path in staging["preserved"]:
+                notes.append(
+                    f"{rel} preserved in removal staging "
+                    f"at {staged_path}")
+                accounted.add((
+                    str(Path(staged_path).parent),
+                    Path(staged_path).name))
+            named_roots = set()
+            for root in roots:
                 try:
-                    os.close(temp_parent_fd)
-                except OSError:
-                    pass
+                    leftovers = os.listdir(root)
+                except BaseException:
+                    continue
+                for leftover in sorted(leftovers):
+                    if (str(root), leftover) not in accounted:
+                        notes.append(
+                            "removal staging leftover "
+                            "preserved at "
+                            f"{root / leftover}")
+                        named_roots.add(str(root))
+            for root in roots:
+                if str(root) in named_roots:
+                    continue
+                if any(str(Path(staged_path).parent)
+                        == str(root)
+                        for _rel, staged_path
+                        in staging["preserved"]):
+                    continue
+                if current is not None and str(
+                        staging["path"]
+                        or staging["candidate"]) == str(root):
+                    continue
+                if root in staging["report_paths"] or (
+                        staging["teardown_error"] is not None
+                        and root == staging["teardown_intent"]):
+                    try:
+                        os.lstat(root)
+                    except BaseException:
+                        continue
+                    notes.append(
+                        "removal staging directory preserved "
+                        f"at {root}")
+            if staging["teardown_error"] is not None and (
+                    staging["teardown_intent"] is not None) and (
+                    not any(str(staging["teardown_intent"])
+                            in note for note in notes)):
+                notes.append(
+                    "removal staging directory preserved at "
+                    f"{staging['teardown_intent']}")
+            if notes:
+                raise OSError(
+                    "; ".join(notes)
+                    + f": {primary_error}") from primary_error
+            raise primary_error
         foreign = []
         for root, dirs, files in os.walk(trash):
             for name in dirs + files:
@@ -4325,7 +4560,7 @@ class ConsentFixture:
                 rel = entry.relative_to(trash).as_posix()
                 if rel not in owned:
                     foreign.append(rel)
-        if staging["path"] is not None:
+        if staging["path"] is not None or staging["report_paths"]:
             # Round 28 (Sol r27 defect 2): the
             # staging directory survived teardown —
             # it holds preserved entries, its
@@ -4334,28 +4569,48 @@ class ConsentFixture:
             # or removal failed. Name what remains
             # instead of retrying an unverified
             # rmdir by pathname.
+            #
+            # Round 30 (Sol r29 defect 4): teardown
+            # can preserve more than one location
+            # at once — a surviving claimed
+            # directory and a reoccupied staging
+            # pathname — so every recorded report
+            # path is walked and named, not only
+            # the single staging pathname.
             accounted = set()
             for rel, staged_path in staging["preserved"]:
                 foreign.append(
                     f"{rel} (preserved in removal staging "
                     f"at {staged_path})")
-                accounted.add(Path(staged_path).name)
-            leftovers = []
-            for root, dirs, files in os.walk(staging["path"]):
-                for name in dirs + files:
-                    leftover = Path(root) / name
-                    if leftover.parent == staging["path"] \
-                            and leftover.name in accounted:
-                        continue
-                    leftovers.append(leftover)
-            for leftover in leftovers:
-                foreign.append(
-                    "removal staging leftover preserved "
-                    f"at {leftover}")
-            if not leftovers and not staging["preserved"]:
-                foreign.append(
-                    "removal staging directory preserved "
-                    f"at {staging['path']}")
+                accounted.add((
+                    str(Path(staged_path).parent),
+                    Path(staged_path).name))
+            roots = []
+            for path in [staging["path"],
+                         *staging["report_paths"]]:
+                if path is not None and path not in roots:
+                    roots.append(path)
+            for root in roots:
+                leftovers = []
+                for walk_root, dirs, files in os.walk(root):
+                    for name in dirs + files:
+                        leftover = Path(walk_root) / name
+                        if (str(leftover.parent),
+                                leftover.name) in accounted:
+                            continue
+                        leftovers.append(leftover)
+                for leftover in leftovers:
+                    foreign.append(
+                        "removal staging leftover preserved "
+                        f"at {leftover}")
+                if not leftovers and not any(
+                        str(Path(staged_path).parent)
+                        == str(root)
+                        for _rel, staged_path
+                        in staging["preserved"]):
+                    foreign.append(
+                        "removal staging directory preserved "
+                        f"at {root}")
         return foreign
 
     def _discard_attempt_backup(self, backup, proof):
@@ -14662,6 +14917,224 @@ class ConsentDryRunTest(unittest.TestCase):
             any("removal staging" in entry for entry in foreign),
             f"staging substitution not reported: {foreign}")
 
+    def test_parent_open_failure_with_pending_error_names_late_entry(self):
+        # Round 30 (Sol r29 defect 1): cleanup is
+        # already raising (an interruption after
+        # the forward staging rename, recovered by
+        # rename-back) when teardown's parent open
+        # fails, and a foreign entry arrives in
+        # staging after recovery but before that
+        # failed open. Reporting runs after
+        # teardown, so the raised diagnostic names
+        # the late entry instead of preserving it
+        # silently behind the pending exception.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-parent-open-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        real_open = os.open
+        interrupted = []
+        parent_failed = []
+
+        def rename_forward_then_interrupt(cls, src_fd, src_name,
+                                          dst_fd, dst_name):
+            result = real_rename_at(src_fd, src_name,
+                                    dst_fd, dst_name)
+            if dst_name.startswith("e") and not interrupted:
+                interrupted.append(True)
+                raise KeyboardInterrupt
+            return result
+
+        def open_parent_then_fail(path, flags, *args, **kwargs):
+            if str(path) == str(self.root) \
+                    and flags & os.O_DIRECTORY \
+                    and not parent_failed:
+                parent_failed.append(True)
+                (staging / "late-entry").write_bytes(
+                    b"late-bytes")
+                raise PermissionError(
+                    errno.EACCES, "denied", str(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(rename_forward_then_interrupt)), \
+                mock.patch("os.open", open_parent_then_fail):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(interrupted and parent_failed,
+                        "pending error with parent open "
+                        "failure not exercised")
+        self.assertEqual((staging / "late-entry").read_bytes(),
+                         b"late-bytes",
+                         "late staging entry altered")
+        self.assertIn(str(staging / "late-entry"),
+                      str(raised.exception),
+                      "late staging entry preserved without "
+                      "being named behind the pending error")
+
+    def test_teardown_names_exhausted_with_pending_error_named(self):
+        # Round 30 (Sol r29 defect 2): every
+        # teardown candidate name is occupied
+        # while an exception is already pending.
+        # Teardown leaves the staging pathname in
+        # place, and the post-teardown diagnostic
+        # names it instead of letting the pending
+        # exception escape with the preserved
+        # directory unreported.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-teardown-names-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        candidates = [
+            self.root / (staging.name + f".teardown-{n}")
+            for n in range(33)]
+        for candidate in candidates:
+            candidate.mkdir()
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        interrupted = []
+
+        def rename_forward_then_interrupt(cls, src_fd, src_name,
+                                          dst_fd, dst_name):
+            result = real_rename_at(src_fd, src_name,
+                                    dst_fd, dst_name)
+            if dst_name.startswith("e") and not interrupted:
+                interrupted.append(True)
+                raise KeyboardInterrupt
+            return result
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(rename_forward_then_interrupt)):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(interrupted,
+                        "pending error not exercised")
+        self.assertTrue(staging.is_dir(),
+                        "staging directory removed despite "
+                        "exhausted teardown names")
+        self.assertTrue(
+            all(candidate.is_dir() for candidate in candidates),
+            "teardown removed an occupied candidate "
+            "directory")
+        self.assertIn(str(staging), str(raised.exception),
+                      "staging directory preserved without "
+                      "being named behind the pending error")
+
+    def test_interrupt_during_teardown_verification_names_location(self):
+        # Round 30 (Sol r29 defect 3): an
+        # interruption lands during teardown's
+        # identity verification of the renamed
+        # staging directory. The teardown
+        # candidate was recorded before the claim
+        # rename, so the raised diagnostic names
+        # the teardown location, and every
+        # descriptor close is still attempted.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-teardown-interrupt-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        teardown_path = self.root / (
+            staging.name + ".teardown-0")
+        real_stat = os.stat
+        real_open = os.open
+        real_close = os.close
+        verification_interrupted = []
+        opened_fds = []
+        closed_fds = []
+
+        def stat_then_interrupt(path, *args, **kwargs):
+            if ".teardown" in str(path) \
+                    and kwargs.get("dir_fd") is not None \
+                    and not verification_interrupted:
+                verification_interrupted.append(True)
+                raise KeyboardInterrupt
+            return real_stat(path, *args, **kwargs)
+
+        def open_tracking(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        def close_tracking(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        with mock.patch("os.stat", stat_then_interrupt), \
+                mock.patch("os.open", open_tracking), \
+                mock.patch("os.close", close_tracking):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(verification_interrupted,
+                        "teardown verification interruption "
+                        "not exercised")
+        self.assertTrue(teardown_path.is_dir(),
+                        "claimed staging directory lost "
+                        "after teardown interruption")
+        self.assertIn(str(teardown_path), str(raised.exception),
+                      "teardown location not named after "
+                      "verification interruption")
+        self.assertTrue(opened_fds, "no descriptors opened")
+        self.assertTrue(
+            all(fd in closed_fds for fd in opened_fds),
+            "descriptor closes skipped after teardown "
+            f"interruption: opened {opened_fds}, "
+            f"closed {closed_fds}")
+
+    def test_survivor_and_reoccupied_staging_both_named(self):
+        # Round 30 (Sol r29 defect 4): after the
+        # teardown removal, the claimed staging
+        # directory survives elsewhere in the
+        # parent AND the original staging
+        # pathname is reoccupied. Both locations
+        # are probed and named; the survivor
+        # still holds an entry, so its second
+        # removal attempt preserves it.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-survivor-reoccupied-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        survivor = self.root / (staging.name + ".survivor")
+        real_rmdir = os.rmdir
+        relocated = []
+
+        def rmdir_relocating_claimed(path, *args, **kwargs):
+            if ".teardown" in str(path) \
+                    and kwargs.get("dir_fd") is not None \
+                    and not relocated:
+                relocated.append(True)
+                os.rename(path, survivor.name,
+                          src_dir_fd=kwargs["dir_fd"],
+                          dst_dir_fd=kwargs["dir_fd"])
+                (survivor / "kept.txt").write_bytes(
+                    b"survivor-bytes")
+                staging.mkdir()
+                return None
+            return real_rmdir(path, *args, **kwargs)
+
+        with mock.patch("os.rmdir", rmdir_relocating_claimed):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(relocated,
+                        "survivor relocation not exercised")
+        self.assertEqual((survivor / "kept.txt").read_bytes(),
+                         b"survivor-bytes",
+                         "surviving claimed directory removed "
+                         "or altered")
+        self.assertTrue(staging.is_dir(),
+                        "reoccupied staging pathname removed")
+        self.assertTrue(
+            any(str(survivor) in entry for entry in foreign),
+            f"survivor not named in report: {foreign}")
+        self.assertIn(
+            f"removal staging directory preserved at {staging}",
+            foreign,
+            f"reoccupied staging pathname not named: {foreign}")
+
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
         # substituted for the verified file after
@@ -15061,6 +15534,11 @@ class DocumentTieInTest(unittest.TestCase):
                        "candidate is recorded before its open",
                        "claimed by a no-replace\nrename to a teardown-unique name",
                        "renamed\ndirectory still names the claimed directory",
+                       "Reporting on an exception exit\nruns after teardown",
+                       "records its candidate name before the\nclaim rename",
+                       "every descriptor close is attempted",
+                       "both a surviving claimed directory and a\nreoccupied staging pathname",
+                       "second\nidentity-verified removal attempt",
                        "substitute directory installed at the",
                        "type-check before",
                        "hanging cleanup on a blocking open",

@@ -321,7 +321,24 @@ removed; after a removal the parent directory is
 scanned for the claimed identity, so a claimed
 directory that survived elsewhere, or a staging
 pathname reoccupied after the claim rename, is
-likewise named. Staged identity checks type-check before
+likewise named. Reporting on an exception exit
+runs after teardown, so a staging pathname
+teardown itself preserves — a failed parent
+open, exhausted teardown names, or an entry
+arriving after recovery — is named in the raised
+diagnostic instead of being preserved silently
+behind an exception that was already pending.
+Teardown records its candidate name before the
+claim rename, so an interruption during identity
+verification still names the teardown location,
+and every descriptor close is attempted even
+when teardown is interrupted. After a removal,
+both a surviving claimed directory and a
+reoccupied staging pathname are probed and
+named; a survivor gets one second
+identity-verified removal attempt and is
+preserved and reported when it cannot be
+removed empty. Staged identity checks type-check before
 opening and open nonblocking, so a non-regular
 entry substituted for a verified file (a FIFO, for
 example) takes the mismatch restore path instead
