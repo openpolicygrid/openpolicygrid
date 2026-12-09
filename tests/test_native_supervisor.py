@@ -3547,19 +3547,29 @@ class NativeSupervisorTest(unittest.TestCase):
             scripted_trio))
         return ctl, stack
 
-    def test_sentinel_offset_is_randomized_per_acquire(self):
-        # Sol r15 defect 1: the acquire-time sentinel
-        # offset is randomized per acquire (48 bits of
-        # entropy over a 0x1000 stride), so an ordinary
-        # same-class replacement acquire cannot reproduce
-        # the first hold's sentinel and be closed by its
-        # interrupted release retry.
+    def test_sentinel_content_token_randomized_and_position_bounded(self):
+        # Sol r15 defect 1 + r16 defect 5: the acquire-time
+        # sentinel is a 16-byte random content token written
+        # into the lock file (128-bit entropy) plus a
+        # randomized file position bounded below 2**43, so
+        # an ordinary same-class replacement acquire cannot
+        # reproduce the first hold's sentinel, and acquire
+        # stays inside the ~16 TiB seek bound ext4 imposes
+        # on extent-mapped 4 KiB-block files.
         from opg.native_supervisor import _HostLock
         lock = _HostLock(self.lock_path)
         offsets = []
+        tokens = []
         for _ in range(4):
             token = lock.acquire()
-            offsets.append(lock._fd_sentinel[2])
+            sentinel = lock._fd_sentinel
+            offsets.append(sentinel[2])
+            tokens.append(sentinel[4])
+            self.assertEqual(
+                len(sentinel[4]), _HostLock._SENTINEL_TOKEN_BYTES)
+            self.assertEqual(
+                os.pread(lock._fd, len(sentinel[4]), sentinel[5]),
+                sentinel[4])
             lock.release(token)
             del token
         for offset in offsets:
@@ -3567,11 +3577,9 @@ class NativeSupervisorTest(unittest.TestCase):
             self.assertEqual(
                 (offset - _HostLock._SENTINEL_OFFSET - 0x1000)
                 % 0x1000, 0)
-            self.assertLess(
-                offset,
-                _HostLock._SENTINEL_OFFSET
-                + (1 << 48) * 0x1000 + 0x1000)
+            self.assertLess(offset, 1 << 43)
         self.assertGreater(len(set(offsets)), 1)
+        self.assertGreater(len(set(tokens)), 1)
 
     def test_partial_trio_fsync_reports_reset_failure(self):
         # Sol r15 defect 2, end to end: the fallback denial
@@ -3834,6 +3842,486 @@ class NativeSupervisorTest(unittest.TestCase):
             armed["on"] = False
         gc.collect()
         self.assertFalse(restarted.status()["lock_held"])
+        self.clean_run(restarted)
+
+    def test_acquire_succeeds_under_ext4_seek_bound(self):
+        # Sol r16 defect 5: ext4 bounds seeks on
+        # extent-mapped 4 KiB-block files to roughly
+        # 16 TiB; a sentinel offset reaching ~1 EiB made
+        # nearly every acquire fail with EINVAL. With the
+        # kernel bound modeled, acquire and release must
+        # succeed and the recorded position stays below
+        # 2**43.
+        import errno
+        from opg.native_supervisor import _HostLock
+        real_lseek = os.lseek
+
+        def bounded_lseek(fd, offset, whence):
+            if whence == os.SEEK_SET and offset >= (1 << 44):
+                raise OSError(
+                    errno.EINVAL, "seek beyond ext4 bound (modeled)")
+            return real_lseek(fd, offset, whence)
+
+        lock = _HostLock(self.lock_path)
+        with mock.patch.object(os, "lseek", bounded_lseek):
+            token = lock.acquire()
+            self.assertLess(lock._fd_sentinel[2], 1 << 43)
+            lock.release(token)
+        self.assertFalse(lock.held)
+        del token
+
+    def test_content_token_distinguishes_same_position_replacement(self):
+        # Sol r16 defect 5: with the position draw forced
+        # equal, the content token alone must distinguish
+        # a same-class replacement description: the stale
+        # close retry leaves the rival descriptor open and
+        # its flock held.
+        import fcntl
+        from opg.native_supervisor import _HostLock
+        real_urandom = os.urandom
+        draws = {"token": 0}
+
+        def scripted_urandom(count):
+            if count == 3:
+                return b"\x01\x02\x03"
+            if count == 6:
+                return b"\x01\x02\x03\x04\x05\x06"
+            if count == 16:
+                draws["token"] += 1
+                return bytes([draws["token"]]) * 16
+            return real_urandom(count)
+
+        lock = _HostLock(self.lock_path)
+        rival = _HostLock(self.lock_path)
+        rival_token = {}
+        real_close = os.close
+        with mock.patch.object(os, "urandom", scripted_urandom):
+            token = lock.acquire()
+            owner_fd = lock._fd
+
+            def close_and_reacquire(close_fd):
+                result = real_close(close_fd)
+                if close_fd == owner_fd and "token" not in rival_token:
+                    rival_token["token"] = rival.acquire()
+                    self.assertEqual(rival._fd, owner_fd)
+                    raise KeyboardInterrupt
+                return result
+
+            with mock.patch.object(os, "close", close_and_reacquire):
+                lock.release(token)
+        self.assertFalse(lock.held)
+        self.assertTrue(rival.held)
+        os.fstat(rival._fd)
+        contender = os.open(self.lock_path, os.O_RDWR)
+        try:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(contender,
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(contender)
+        rival.release(rival_token["token"])
+        self.assertFalse(rival.held)
+        del token
+
+    def test_forced_equal_sentinel_is_trust_boundary(self):
+        # Documented bound (ownership.md): trusted
+        # in-process code that reproduces the full
+        # sentinel — content token, position, and flags —
+        # on the reused descriptor number is
+        # indistinguishable from the original description.
+        # Asserted so a future change notices if the
+        # boundary moves.
+        import fcntl
+        from opg.native_supervisor import _HostLock
+
+        def fixed_urandom(count):
+            return bytes(range(count))
+
+        lock = _HostLock(self.lock_path)
+        rival = _HostLock(self.lock_path)
+        rival_token = {}
+        real_close = os.close
+        with mock.patch.object(os, "urandom", fixed_urandom):
+            token = lock.acquire()
+            owner_fd = lock._fd
+
+            def close_and_reacquire(close_fd):
+                result = real_close(close_fd)
+                if close_fd == owner_fd and "token" not in rival_token:
+                    rival_token["token"] = rival.acquire()
+                    self.assertEqual(rival._fd, owner_fd)
+                    raise KeyboardInterrupt
+                return result
+
+            with mock.patch.object(os, "close", close_and_reacquire):
+                lock.release(token)
+        # The replacement reproduced the sentinel exactly,
+        # so the stale retry closed it: its descriptor is
+        # gone and the flock is free. This is the
+        # documented operator-trust bound.
+        with self.assertRaises(OSError):
+            os.fstat(rival._fd)
+        contender = os.open(self.lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(contender, fcntl.LOCK_UN)
+        finally:
+            os.close(contender)
+        del token
+
+    def test_fallback_accounts_for_rollback_landed_denial(self):
+        # Sol r16 defect 1: a quarantine marker lands
+        # during rollback and its fsync is
+        # interrupt-ambiguous; every later mutation is
+        # rejected, the fallback fsync completes, and
+        # commit reads return EIO. The completing fsync
+        # persisted the rollback marker, so the reset must
+        # raise — attempt-wide denial accounting — never
+        # record a commit over denial live claims and
+        # replay both report.
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+
+        def script(phase, index):
+            if phase == "restore":
+                if index == 0:
+                    ctl["mutations_rejected"] = True
+                    return "complete_ki"
+                return "eio"
+            if phase == "reassert":
+                return "eio"
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        ctl["on_fallback"] = lambda: ctl.__setitem__(
+            "commit_read_eio", True)
+        real_unlink = os.unlink
+
+        def guarded_unlink(path, *args, **kwargs):
+            if ctl["mutations_rejected"] \
+                    and str(path) == self.quarantine_marker_path:
+                raise OSError("marker unlink rejected (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        stack.enter_context(mock.patch.object(
+            os, "unlink", guarded_unlink))
+        with stack:
+            with self.assertRaises((KeyboardInterrupt,
+                                    SupervisorError, OSError)):
+                restarted.operator_reset(
+                    "init corrupt; reinspected")
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        self.assertFalse(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease(horizon_ticks=4)
+        restarted.operator_reset(
+            "rollback denial investigated; reinspected")
+        self.clean_run(restarted)
+
+    def test_fallback_no_rollback_denial_still_commits_under_eio(self):
+        # Sol r16 defect 1 control: no rollback mutation
+        # lands, the fallback fsync completes over the
+        # sealed trio, and verification reads return EIO.
+        # Nothing denial-side landed during the attempt,
+        # so the confirmed seal governs and the commit
+        # stands.
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+
+        def script(phase, index):
+            if phase == "restore":
+                return "eio"
+            if phase == "reassert":
+                return "complete_ki" if index == 0 else "eio"
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        ctl["reject_mutations_on_restore"] = True
+        ctl["on_fallback"] = lambda: ctl.__setitem__(
+            "commit_read_eio", True)
+        with stack:
+            # Returns normally: the commit stands. The
+            # status re-read under EIO still reports
+            # quarantined (claims deny while records are
+            # unreadable), so the idle outcome is asserted
+            # after reads recover, below.
+            restarted.operator_reset("init corrupt; reinspected")
+        self.assertTrue(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        status = restarted.status()
+        self.assertEqual(status["state"], "idle")
+        self.assertFalse(status["lock_held"])
+        self.clean_run(restarted)
+
+    def test_other_directory_fsync_does_not_clear_ambiguity(self):
+        # Sol r16 defect 2: ambiguity is keyed by
+        # directory identity. A successful fsync of a
+        # different directory on the same thread must not
+        # clear the state directory's ambiguity; only a
+        # completing fsync of the state directory does.
+        import errno
+        state_dir = os.path.dirname(self.state_path)
+        other_dir = os.path.join(self.tmp.name, "other")
+        os.mkdir(other_dir)
+        outcome_box = {"denial_unknown": False}
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome_box
+        real_fsync = os.fsync
+        state_stat = os.stat(state_dir)
+        state_identity = (state_stat.st_dev, state_stat.st_ino)
+        armed = {"ambiguous": True, "calls": 0}
+
+        def scripted_fsync(fd):
+            stat = os.fstat(fd)
+            if (stat.st_dev, stat.st_ino) == state_identity \
+                    and armed["ambiguous"]:
+                armed["calls"] += 1
+                if armed["calls"] == 1:
+                    real_fsync(fd)
+                    raise KeyboardInterrupt
+                raise OSError(errno.EIO, "fsync EIO (injected)")
+            return real_fsync(fd)
+
+        try:
+            with mock.patch.object(os, "fsync", scripted_fsync):
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(state_dir)
+                self.assertTrue(outcome_box["denial_unknown"])
+                NativeSupervisor._fsync_dir(other_dir)
+                self.assertTrue(outcome_box["denial_unknown"])
+                armed["ambiguous"] = False
+                NativeSupervisor._fsync_dir(state_dir)
+                self.assertFalse(outcome_box["denial_unknown"])
+        finally:
+            sink_local.box = None
+
+    def test_ambiguity_survives_other_directory_fsync_end_to_end(self):
+        # Sol r16 defect 2, end to end: a denial fsync
+        # completes but its recording is interrupted; an
+        # unrelated directory fsync is injected before the
+        # re-assertion retry; the retry restores the
+        # visible trio while every state-directory fsync
+        # fails. Ambiguity must survive the unrelated
+        # fsync, so the reset fails closed instead of
+        # returning idle over a replay that denies.
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+        other_dir = os.path.join(self.tmp.name, "other")
+        os.mkdir(other_dir)
+        real_fsync = os.fsync
+        real_unlink = os.unlink
+
+        def script(phase, index):
+            if phase == "restore":
+                return "eio"
+            if phase == "reassert":
+                return "complete_ki" if index == 0 else "eio"
+            if phase in ("fallback", "trio"):
+                return "eio"
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        ctl["block_marker_unlink"] = False
+        ctl["on_reassert"] = lambda: ctl.__setitem__(
+            "block_marker_unlink", True)
+
+        def guarded_unlink(path, *args, **kwargs):
+            if ctl["block_marker_unlink"] \
+                    and str(path) == self.quarantine_marker_path:
+                raise OSError("marker unlink blocked (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        stack.enter_context(mock.patch.object(
+            os, "unlink", guarded_unlink))
+        current_fallback = NativeSupervisor \
+            ._fail_closed_after_unproven_commit
+        injected = {"done": False}
+
+        def interrupting_fallback(supervisor, *args, **kwargs):
+            if not injected["done"]:
+                injected["done"] = True
+                with mock.patch.object(os, "fsync", real_fsync):
+                    NativeSupervisor._fsync_dir(other_dir)
+                ctl["block_marker_unlink"] = False
+                raise KeyboardInterrupt
+            return current_fallback(supervisor, *args, **kwargs)
+
+        stack.enter_context(mock.patch.object(
+            NativeSupervisor, "_fail_closed_after_unproven_commit",
+            interrupting_fallback))
+        with stack:
+            with self.assertRaises((KeyboardInterrupt,
+                                    SupervisorError)):
+                restarted.operator_reset(
+                    "init corrupt; reinspected")
+        self.assertTrue(injected["done"])
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        self.assertFalse(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease(horizon_ticks=4)
+        restarted.operator_reset(
+            "ambiguity investigated; reinspected")
+        self.clean_run(restarted)
+
+    def test_seal_landing_requires_positive_proof_temp_removed(self):
+        # Sol r16 defect 3: the seal rename is interrupted
+        # before landing and the temp file is removed
+        # independently, so a missing temp file must not
+        # prove the seal landed. With commit reads
+        # failing, the seal stays unproven and the reset
+        # raises over the unsealed record.
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+
+        def script(phase, index):
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        real_replace = os.replace
+        real_unlink = os.unlink
+        commit_replaces = {"count": 0}
+
+        def guarded_replace(src, dst, *args, **kwargs):
+            if str(dst) == self.commit_record_path:
+                commit_replaces["count"] += 1
+                if commit_replaces["count"] == 2:
+                    real_unlink(src)
+                    ctl["commit_read_eio"] = True
+                    ctl["mutations_rejected"] = True
+                    raise KeyboardInterrupt
+            return real_replace(src, dst, *args, **kwargs)
+
+        stack.enter_context(mock.patch.object(
+            os, "replace", guarded_replace))
+        with stack:
+            with self.assertRaises((KeyboardInterrupt,
+                                    SupervisorError, OSError)):
+                restarted.operator_reset(
+                    "init corrupt; reinspected")
+        self.assertEqual(commit_replaces["count"], 2)
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        self.assertFalse(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease(horizon_ticks=4)
+        restarted.operator_reset(
+            "seal failure investigated; reinspected")
+        self.clean_run(restarted)
+
+    def test_seal_landing_stat_eio_is_unproven(self):
+        # Sol r16 defect 3: the seal rename is interrupted
+        # before landing, the temp file remains, and stat
+        # returns EIO — which exists() reads as absence.
+        # Landing proof requires the destination to carry
+        # the temp file's inode; a failed stat leaves the
+        # seal unproven and the reset raises.
+        import errno
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+
+        def script(phase, index):
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        real_replace = os.replace
+        real_stat = os.stat
+        commit_replaces = {"count": 0}
+        armed = {"on": False}
+
+        def guarded_replace(src, dst, *args, **kwargs):
+            if str(dst) == self.commit_record_path:
+                commit_replaces["count"] += 1
+                if commit_replaces["count"] == 2:
+                    armed["on"] = True
+                    ctl["commit_read_eio"] = True
+                    ctl["mutations_rejected"] = True
+                    raise KeyboardInterrupt
+            return real_replace(src, dst, *args, **kwargs)
+
+        def guarded_stat(path, *args, **kwargs):
+            if armed["on"] and (
+                    str(path) == self.commit_record_path
+                    or ".tmp" in str(path)):
+                raise OSError(errno.EIO, "stat EIO (injected)")
+            return real_stat(path, *args, **kwargs)
+
+        stack.enter_context(mock.patch.object(
+            os, "replace", guarded_replace))
+        stack.enter_context(mock.patch.object(
+            os, "stat", guarded_stat))
+        with stack:
+            with self.assertRaises((KeyboardInterrupt,
+                                    SupervisorError, OSError)):
+                restarted.operator_reset(
+                    "init corrupt; reinspected")
+        self.assertEqual(commit_replaces["count"], 2)
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        self.assertFalse(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease(horizon_ticks=4)
+        restarted.operator_reset(
+            "seal failure investigated; reinspected")
+        self.clean_run(restarted)
+
+    def test_retained_release_incomplete_error_still_reaps(self):
+        # Sol r16 defect 4: retaining the
+        # ReleaseIncompleteError (and its traceback) keeps
+        # the token referenced through traceback frames.
+        # Recovery must not wait for the caller to drop
+        # it: once fstat succeeds again, the next lock
+        # observation reaps the flock, a contender
+        # acquires, and a reset retry refuses the
+        # already-idle world with the generation unchanged.
+        import errno
+        import fcntl
+        restarted = self._corrupt_init_with_idle_state()
+        real_fstat = os.fstat
+        real_release_lock = NativeSupervisor._release_lock
+        armed = {"on": False, "fd": None}
+
+        def arm_eio(supervisor, token):
+            armed["fd"] = supervisor._lock._fd
+            armed["on"] = True
+            return real_release_lock(supervisor, token)
+
+        def eio_fstat(fd):
+            if armed["on"] and fd == armed["fd"]:
+                raise OSError(errno.EIO, "fstat EIO (injected)")
+            return real_fstat(fd)
+
+        retained = None
+        with mock.patch.object(NativeSupervisor, "_release_lock",
+                               arm_eio), \
+                mock.patch.object(os, "fstat", eio_fstat):
+            try:
+                restarted.operator_reset(
+                    "init corrupt; reinspected")
+            except ReleaseIncompleteError as exc:
+                retained = exc
+            self.assertIsNotNone(retained)
+            status = restarted.status()
+            self.assertEqual(status["state"], "idle")
+            self.assertTrue(status["lock_held"])
+            armed["on"] = False
+            # The exception is still retained here; the
+            # observation itself must reap the flock.
+            status = restarted.status()
+            self.assertFalse(status["lock_held"])
+            contender = os.open(self.lock_path, os.O_RDWR)
+            try:
+                fcntl.flock(contender,
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(contender, fcntl.LOCK_UN)
+            finally:
+                os.close(contender)
+            generation = restarted._generation
+            with self.assertRaises(SupervisorError):
+                restarted.operator_reset("already idle; retry")
+            self.assertEqual(restarted._generation, generation)
+        del retained
         self.clean_run(restarted)
 
     def test_reset_refusal_not_masked_without_sys_exception(self):
