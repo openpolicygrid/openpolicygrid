@@ -127,6 +127,14 @@ must be quoted narrowly:
   a rival lock a fresh inode while the holder keeps the old one). The
   holder record written into it (pid, schema) is informational only and
   grants no clock authority.
+- **Release is ownership-checked.** Each acquisition returns an opaque
+  token and only the lease holding the current token can release the
+  flock. Closing a refused or superseded lease after a newer lease was
+  granted on the same supervisor is a no-op for the lock; it can never
+  free the newer lease's hold. The run-started flag is set under the
+  same mutex `close()` takes, before the runner is invoked, so a
+  `close()` racing run start cannot drop the flock ahead of the
+  runner: the runner only ever enters with its lease's flock held.
 
 ## 3. State machine
 
@@ -174,9 +182,14 @@ idle ──acquire──▶ leased ──run──▶ running ──verified cle
 
 Transitions to quarantine:
 
-- **Timeout.** The runner raises `TimeoutError`, or returns after its
-  deadline. A hard process timeout cannot prove the world was restored,
-  so a late result is not trusted either. No automatic retry follows.
+- **Timeout.** The runner raises `TimeoutError`, or returns at or
+  after its deadline (`elapsed >= timeout`, matching the gated
+  session's own expiry comparison). A hard process timeout cannot
+  prove the world was restored, so a late result is not trusted
+  either. A clock that raises or returns a non-finite reading after
+  invocation is treated the same way — deadline compliance is
+  unproven — and the flock is still released on that path. No
+  automatic retry follows.
 - **Verification failure.** Snapshotted settings subset not restored,
   handles changed, foreign tick owners reported, tick/snapshot
   mismatch, a frame advance or guard record that does not match the
@@ -213,10 +226,16 @@ Transitions to quarantine:
   including a failure entering `running` and a failure writing the
   lock holder record — so a persistence failure can never strand the
   lock, and `close()` can always free a lease whose run never
-  started. A reset whose evidence-clearing cannot be made durable
-  restores the quarantine marker and fails; reset asserts quarantine
-  evidence first and removes it last (fsync after every step), so a
-  failed reset can never briefly reopen claims — in particular,
+  started. Reset ordering keeps every prefix of steps
+  non-claimable, including under combined failures: reset asserts
+  the quarantine marker first, repairs the initialization marker,
+  writes a quarantined state record (which denies claims on its own
+  once the marker is unlinked), unlinks the marker, and writes the
+  idle record last. If the marker-unlink fsync fails, the
+  quarantined state record still denies claims with no marker
+  restore needed; if the idle write fails, non-claimable visibility
+  is restored through either record before the failure propagates.
+  A failed reset therefore never reopens claims — in particular,
   repairing a corrupt initialization marker cannot combine with a
   stale idle state file into a claimable world before the reset
   completes durably.
@@ -253,12 +272,14 @@ path back to idle.
    and corrupt evidence is **repaired**: the initialization marker is
    rewritten and the state file replaced, so a completed reset
    actually re-enables claims instead of leaving a corrupt marker
-   reporting quarantined forever. The write order asserts quarantine
-   evidence first and removes it last (directory fsync after every
-   step), so a reset that fails partway — including after the
-   init-marker repair — leaves the world quarantined rather than
-   briefly claimable. The next lease proceeds through the normal
-   inspection path.
+   reporting quarantined forever. The write order asserts the
+   quarantine marker first, repairs the init marker, writes a
+   quarantined state record, unlinks the marker, and writes idle
+   last (directory fsync after every step), so a reset that fails
+   partway — including after the init-marker repair, and including
+   combined failures of the unlink fsync and any restore write —
+   leaves the world quarantined rather than briefly claimable. The
+   next lease proceeds through the normal inspection path.
 
 Reset destroys nothing and changes no settings; it records that a human
 reinspected the world and that machine inspection agrees the world is
@@ -267,8 +288,9 @@ again dedicated and consistent.
 ## 5. Hard timeouts and the external worker
 
 The supervisor enforces its deadline cooperatively: it measures the run
-against `timeout_seconds` and quarantines on overrun, but it cannot
-preempt a hung in-process runner. Hard process timeout enforcement
+against `timeout_seconds` and quarantines on overrun (elapsed at or
+past the deadline, matching the gated session's `>=` expiry), but it
+cannot preempt a hung in-process runner. Hard process timeout enforcement
 belongs to the external worker wrapper on the host (for example a
 service manager timeout that kills the worker process). The contract
 between the two is the persisted state: a killed worker leaves
@@ -279,7 +301,7 @@ retries the episode automatically.
 
 ## 6. Verification status
 
-Verified with fakes (`tests/test_native_supervisor.py`, 65 tests):
+Verified with fakes (`tests/test_native_supervisor.py`, 73 tests):
 simultaneous claim with exactly one winner and no concurrent episodes;
 live lock never stolen; foreign tick owners and incompatible substepping
 refused before mutation; handle drift refused; foreign frame increment
@@ -288,8 +310,15 @@ guard record, and grant-bound tick-count mismatch quarantine; zero,
 short, and long run-time tick declarations refused before mutation
 while an omitted count uses the grant-bound value and releases the
 lease; malformed run calls (oversized, non-finite, or boolean
-timeouts, misspelled keywords, extra positional arguments) refuse
-without stranding the lease or the flock; a caught duplicate-frame
+timeouts, misspelled keywords, extra positional arguments, a
+duplicate runner argument given positionally and by keyword) refuse
+without stranding the lease or the flock, while the keyword-only
+runner form runs clean; closing a stale lease cannot release a
+newer lease's flock, and a `close()` racing run start cannot drop
+the flock ahead of the runner; a clock failure after invocation
+quarantines and releases, and before invocation releases with the
+next claim quarantined; a return at exactly the deadline
+quarantines while one just under it cleans; a caught duplicate-frame
 guard mismatch latches and quarantines; a result echoing a mutated
 plan digest, omitting the digest under a plan grant, or carrying a
 digest under a horizon-only grant quarantines; a run-time timeout
@@ -309,7 +338,9 @@ marker so claims succeed again; directory fsync failures fail closed
 durably clear evidence keeps quarantine); a fsync failure entering
 `running` or writing the lock holder record releases the flock
 instead of stranding it, and a reset fsync failure after the
-init-marker repair or after the marker unlink keeps quarantine;
+init-marker repair or after the marker unlink keeps quarantine, as
+does a combined unlink-fsync failure with every restore write
+failing;
 startup recovery re-reads under the lock and adopts a rival's
 completed cleanup instead of overwriting it, while a still-interrupted
 lease quarantines; quarantine persists across supervisor instances;

@@ -496,6 +496,116 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(self.world.runner_calls, 0)
         self.clean_run(supervisor)
 
+    def test_duplicate_runner_argument_refused_without_stranding_lease(self):
+        # lease.run(fn, run_episode=fn) must reach the refusal path,
+        # not raise at Python argument binding with the flock held.
+        supervisor = self.supervisor()
+        lease = supervisor.acquire_lease(horizon_ticks=4)
+        with self.assertRaises(TypeError):
+            lease.run(self.world.make_runner(),
+                      run_episode=self.world.make_runner(),
+                      timeout_seconds=30)
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.assertFalse(supervisor.status()["lock_held"])
+        self.assertEqual(self.world.runner_calls, 0)
+        self.clean_run(supervisor)
+
+    def test_run_accepts_keyword_runner_argument(self):
+        supervisor = self.supervisor()
+        with supervisor.acquire_lease(horizon_ticks=4) as lease:
+            result = lease.run(run_episode=self.world.make_runner(),
+                               timeout_seconds=30)
+        self.assertEqual(result["cleanup_status"], "complete")
+        self.assertEqual(supervisor.status()["state"], "idle")
+
+    def test_stale_close_cannot_release_newer_lease_lock(self):
+        # Closing a refused lease after a newer lease was granted on
+        # the same supervisor must not free the newer lease's flock:
+        # lock release is ownership-checked by token.
+        supervisor = self.supervisor()
+        stale = supervisor.acquire_lease(horizon_ticks=4)
+        with self.assertRaises(ValueError):
+            stale.run(self.world.make_runner(), timeout_seconds=10 ** 1000)
+        self.assertFalse(supervisor.status()["lock_held"])
+        current = supervisor.acquire_lease(horizon_ticks=4)
+        stale.close()
+        self.assertTrue(supervisor.status()["lock_held"])
+        result = current.run(self.world.make_runner(), timeout_seconds=30)
+        self.assertEqual(result["cleanup_status"], "complete")
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.assertFalse(supervisor.status()["lock_held"])
+
+    def test_close_racing_run_start_cannot_drop_flock(self):
+        # A close() landing while the run is starting (here: from the
+        # start-clock read) must not release the flock before the
+        # runner enters: the started flag is set under the same mutex
+        # close() takes, before the runner is invoked.
+        base_clock = FakeClock()
+        holder = {}
+
+        def closing_clock():
+            lease = holder.get("lease")
+            if lease is not None and not holder.get("closed"):
+                holder["closed"] = True
+                lease.close()
+            return base_clock()
+
+        supervisor = self.supervisor(clock=closing_clock)
+        lease = supervisor.acquire_lease(horizon_ticks=4)
+        holder["lease"] = lease
+        base_runner = self.world.make_runner()
+        observed = {}
+
+        def probing_runner(guard):
+            observed["lock_held"] = supervisor.status()["lock_held"]
+            return base_runner(guard)
+
+        result = lease.run(probing_runner, timeout_seconds=30)
+        self.assertTrue(holder["closed"])
+        self.assertTrue(observed["lock_held"])
+        self.assertEqual(result["cleanup_status"], "complete")
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.assertFalse(supervisor.status()["lock_held"])
+
+    def test_clock_failure_after_invocation_quarantines_and_releases(self):
+        # A clock that raises after the runner returns must
+        # quarantine and release the flock, never strand it.
+        calls = {"count": 0}
+
+        def failing_clock():
+            calls["count"] += 1
+            if calls["count"] > 1:
+                raise RuntimeError("clock fault (injected)")
+            return 1000.0
+
+        supervisor = self.supervisor(clock=failing_clock)
+        lease = supervisor.acquire_lease(horizon_ticks=4)
+        with self.assertRaises(TimeoutError):
+            lease.run(self.world.make_runner(), timeout_seconds=30)
+        self.assertEqual(self.world.runner_calls, 1)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        self.assertFalse(supervisor.status()["lock_held"])
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease(horizon_ticks=4)
+
+    def test_clock_failure_before_invocation_releases_flock(self):
+        # A clock that raises on the start read: the runner never
+        # starts, the flock is released, and the persisted running
+        # record quarantines the next claim.
+        def broken_clock():
+            raise RuntimeError("clock fault (injected)")
+
+        supervisor = self.supervisor(clock=broken_clock)
+        lease = supervisor.acquire_lease(horizon_ticks=4)
+        with self.assertRaises(RuntimeError):
+            lease.run(self.world.make_runner(), timeout_seconds=30)
+        self.assertEqual(self.world.runner_calls, 0)
+        self.assertFalse(supervisor.status()["lock_held"])
+        lease.close()
+        self.assertFalse(supervisor.status()["lock_held"])
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease(horizon_ticks=4)
+
     def test_close_during_run_preserves_flock_until_verification(self):
         # close() from inside the runner must not release the flock
         # early: the run's own verification path owns release.
@@ -651,6 +761,24 @@ class NativeSupervisorTest(unittest.TestCase):
                 lease.run(self.world.make_runner(clock=self.clock, clock_advance=60),
                           timeout_seconds=30, expected_ticks=5)
         self.assertEqual(supervisor.status()["state"], "quarantined")
+
+    def test_exact_deadline_return_quarantines(self):
+        # Elapsed == timeout is expired, matching the gated session's
+        # >= comparison; returning just under the deadline is clean.
+        supervisor = self.supervisor()
+        with supervisor.acquire_lease(horizon_ticks=4) as lease:
+            with self.assertRaises(TimeoutError):
+                lease.run(self.world.make_runner(clock=self.clock,
+                                                 clock_advance=30),
+                          timeout_seconds=30, expected_ticks=5)
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        supervisor.operator_reset("deadline boundary checked; reinspected")
+        with supervisor.acquire_lease(horizon_ticks=4) as lease:
+            result = lease.run(
+                self.world.make_runner(clock=self.clock, clock_advance=29.5),
+                timeout_seconds=30, expected_ticks=5)
+        self.assertEqual(result["cleanup_status"], "complete")
+        self.assertEqual(supervisor.status()["state"], "idle")
 
     def test_uncertain_teardown_quarantines(self):
         supervisor = self.supervisor()
@@ -1075,6 +1203,47 @@ class NativeSupervisorTest(unittest.TestCase):
             restarted.acquire_lease(horizon_ticks=4)
         restarted.operator_reset("fsync healthy again; reinspected")
         self.clean_run(restarted)
+
+    def test_reset_double_fault_keeps_quarantine(self):
+        # Combined failure: the marker-unlink fsync fails AND every
+        # restore write fails. The reset must still deny claims,
+        # because the quarantined state record written before the
+        # unlink denies claims on its own — no marker restore is
+        # load-bearing.
+        restarted = self._corrupt_init_with_idle_state()
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_write = NativeSupervisor._write_json_atomic
+        fsyncs = {"count": 0}
+        writes = {"count": 0}
+
+        def fail_unlink_fsync(parent):
+            # Reset fsyncs: quarantine marker (1), init repair (2),
+            # quarantined state record (3), marker unlink (4).
+            fsyncs["count"] += 1
+            if fsyncs["count"] == 4:
+                raise SupervisorError("directory fsync failed (injected)")
+            return real_fsync_dir(parent)
+
+        def fail_restore_writes(path, payload):
+            writes["count"] += 1
+            if writes["count"] > 3:
+                raise SupervisorError("marker replacement fails (injected)")
+            return real_write(path, payload)
+
+        with mock.patch.object(NativeSupervisor, "_fsync_dir",
+                               staticmethod(fail_unlink_fsync)), \
+                mock.patch.object(NativeSupervisor, "_write_json_atomic",
+                                  staticmethod(fail_restore_writes)):
+            with self.assertRaises(SupervisorError):
+                restarted.operator_reset("init marker corrupt; reinspected")
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "quarantined")
+        with open(self.state_path, encoding="utf-8") as stream:
+            self.assertEqual(json.load(stream)["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            fresh.acquire_lease(horizon_ticks=4)
+        fresh.operator_reset("faults cleared; reinspected")
+        self.clean_run(fresh)
 
     def test_startup_recovery_rereads_state_under_lock(self):
         # A rival completes a verified cleanup between this instance's
