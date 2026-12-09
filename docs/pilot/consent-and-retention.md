@@ -132,7 +132,12 @@ deadlines (§7). It contains no participant name in any artifact that
 leaves the operator workstation. A session ID is single-use: a trial
 start is refused for a revoked session ID and for an ID whose trial
 already started, and a revoked or started ID is never recycled for a
-new session.
+new session. The start gate re-reads the revocation evidence itself,
+not only the persisted per-seat flags: a session whose withdrawal is
+still pending (a visible marker without a validated witness and
+receipt, §5) is refused before any trial runs, exactly like a
+durably revoked one, and a marker landing while a trial runs
+discards the recording instead of completing the session.
 
 ## 4. Opaque session IDs and artifact naming
 
@@ -341,7 +346,16 @@ acting reader confirms durability with its own syncs — fsync
 the marker, witness, and receipt in place and the state
 directory, then re-validate — and only a successful
 confirmation authorizes destruction, so a sync failure leaves
-copies intact. The witness is itself a complete record carrying the
+copies intact. Confirmation binds the identity of the
+evidence it synced, not only its content: the reader records
+the device and inode of each descriptor it fsynced and,
+after re-validation, requires every evidence file in place to
+be one of those synced inodes. An evidence file replaced
+after its fsync — even byte-identically, so content
+re-validation still passes — was never itself synced, and
+neither was its directory entry, so confirmation fails as
+pending and authorizes nothing until a fresh confirmation
+syncs the replacement inode and its directory entry. The witness is itself a complete record carrying the
 session, role, and day plus the SHA-256 of the exact marker
 bytes it attests and a checksum over all of them; the receipt
 carries the session, role, and day plus the SHA-256 of the
