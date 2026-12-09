@@ -22,6 +22,7 @@ from opg.native_supervisor import (
     LeaseUnavailable,
     NativeSupervisor,
     QuarantinedError,
+    ReleaseIncompleteError,
     SupervisorError,
     VerificationError,
 )
@@ -3392,6 +3393,448 @@ class NativeSupervisorTest(unittest.TestCase):
             fresh.acquire_lease(horizon_ticks=4)
         fresh.operator_reset("partial trio investigated; reinspected")
         self.clean_run(fresh)
+
+    def _record_paths(self):
+        return [self.init_marker_path, self.quarantine_marker_path,
+                self.commit_record_path, self.state_path]
+
+    def _scripted_reset_faults(self, fsync_script):
+        """Phase-scripted storage faults for reset outcome tests.
+
+        ``fsync_script(phase, index)`` returns "real" (the
+        directory fsync completes and the durable snapshot
+        advances), "eio" (clean storage failure), or
+        "complete_ki" (the fsync completes, then
+        KeyboardInterrupt is delivered, so completion is
+        unrecorded). Phases advance reset -> sealed (the
+        seventh reset directory fsync: marker, init,
+        quarantined state, idle state, commit, marker
+        unlink, seal) -> restore (the sealed-phase state
+        read is interrupted) -> reassert -> fallback ->
+        trio. The control dict carries the durable
+        snapshot and fault flags tests arm:
+        ``mutations_rejected``, ``commit_write_fails``,
+        ``seal_write_fails``, ``commit_read_eio``, plus
+        ``on_reassert`` / ``on_fallback`` entry hooks.
+        Returns (control, exit_stack); enter the stack for
+        the faulted reset.
+        """
+        import contextlib
+        import errno
+        import stat as stat_module
+        from pathlib import Path
+
+        record_paths = self._record_paths()
+        ctl = {"phase": "reset",
+               "snapshot": self._durable_snapshot(record_paths),
+               "fsync_counts": {}, "fsync_dir_calls": 0,
+               "mutations_rejected": False,
+               "reject_mutations_on_restore": False,
+               "commit_write_fails": False,
+               "seal_write_fails": False,
+               "commit_read_eio": False,
+               "on_reassert": None, "on_fallback": None}
+        real_fsync = os.fsync
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_write_json_atomic = NativeSupervisor._write_json_atomic
+        real_unlink_record = NativeSupervisor._unlink_record
+        real_write_commit = NativeSupervisor._write_commit_record
+        real_reassert = NativeSupervisor._reassert_sealed_commit
+        real_fallback = \
+            NativeSupervisor._fail_closed_after_unproven_commit
+        real_trio = NativeSupervisor._reassert_trio_durably
+        real_read_text = Path.read_text
+
+        def scripted_fsync(fd):
+            if not stat_module.S_ISDIR(os.fstat(fd).st_mode):
+                return real_fsync(fd)
+            phase = ctl["phase"]
+            index = ctl["fsync_counts"].get(phase, 0)
+            ctl["fsync_counts"][phase] = index + 1
+            action = fsync_script(phase, index)
+            if action == "eio":
+                raise OSError(errno.EIO,
+                              "directory fsync EIO (injected)")
+            result = real_fsync(fd)
+            ctl["snapshot"] = self._durable_snapshot(record_paths)
+            if action == "complete_ki":
+                raise KeyboardInterrupt
+            return result
+
+        def counting_fsync_dir(parent):
+            ctl["fsync_dir_calls"] += 1
+            if ctl["phase"] == "reset" \
+                    and ctl["fsync_dir_calls"] >= 7:
+                ctl["phase"] = "sealed"
+            return real_fsync_dir(parent)
+
+        def scripted_read_text(path, *args, **kwargs):
+            if str(path) == self.commit_record_path \
+                    and ctl["commit_read_eio"]:
+                raise OSError(errno.EIO,
+                              "commit read EIO (injected)")
+            if str(path) == self.state_path \
+                    and ctl["phase"] == "sealed":
+                ctl["phase"] = "restore"
+                if ctl["reject_mutations_on_restore"]:
+                    ctl["mutations_rejected"] = True
+                raise KeyboardInterrupt
+            return real_read_text(path, *args, **kwargs)
+
+        def scripted_write_json_atomic(cls, path, payload):
+            if ctl["mutations_rejected"]:
+                raise OSError(
+                    "mutation rejected before landing (injected)")
+            return real_write_json_atomic(path, payload)
+
+        def scripted_unlink_record(supervisor, path):
+            if ctl["mutations_rejected"]:
+                raise OSError(
+                    "unlink rejected before landing (injected)")
+            return real_unlink_record(supervisor, path)
+
+        def scripted_write_commit(supervisor, generation, **kwargs):
+            if kwargs.get("sealed") and ctl["seal_write_fails"]:
+                ctl["seal_write_fails"] = False
+                ctl["commit_read_eio"] = True
+                ctl["mutations_rejected"] = True
+                raise OSError("seal rename failed (injected)")
+            if kwargs.get("sealed") and ctl["commit_write_fails"]:
+                raise OSError("commit rewrite EIO (injected)")
+            return real_write_commit(supervisor, generation, **kwargs)
+
+        def scripted_reassert(supervisor, *args, **kwargs):
+            ctl["phase"] = "reassert"
+            if ctl["on_reassert"] is not None:
+                ctl["on_reassert"]()
+            return real_reassert(supervisor, *args, **kwargs)
+
+        def scripted_fallback(supervisor, *args, **kwargs):
+            ctl["phase"] = "fallback"
+            if ctl["on_fallback"] is not None:
+                ctl["on_fallback"]()
+            return real_fallback(supervisor, *args, **kwargs)
+
+        def scripted_trio(supervisor, *args, **kwargs):
+            ctl["phase"] = "trio"
+            return real_trio(supervisor, *args, **kwargs)
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(
+            os, "fsync", scripted_fsync))
+        stack.enter_context(mock.patch.object(
+            NativeSupervisor, "_fsync_dir",
+            staticmethod(counting_fsync_dir)))
+        stack.enter_context(mock.patch.object(
+            Path, "read_text", scripted_read_text))
+        stack.enter_context(mock.patch.object(
+            NativeSupervisor, "_write_json_atomic",
+            classmethod(scripted_write_json_atomic)))
+        stack.enter_context(mock.patch.object(
+            NativeSupervisor, "_unlink_record",
+            scripted_unlink_record))
+        stack.enter_context(mock.patch.object(
+            NativeSupervisor, "_write_commit_record",
+            scripted_write_commit))
+        stack.enter_context(mock.patch.object(
+            NativeSupervisor, "_reassert_sealed_commit",
+            scripted_reassert))
+        stack.enter_context(mock.patch.object(
+            NativeSupervisor, "_fail_closed_after_unproven_commit",
+            scripted_fallback))
+        stack.enter_context(mock.patch.object(
+            NativeSupervisor, "_reassert_trio_durably",
+            scripted_trio))
+        return ctl, stack
+
+    def test_sentinel_offset_is_randomized_per_acquire(self):
+        # Sol r15 defect 1: the acquire-time sentinel
+        # offset is randomized per acquire (48 bits of
+        # entropy over a 0x1000 stride), so an ordinary
+        # same-class replacement acquire cannot reproduce
+        # the first hold's sentinel and be closed by its
+        # interrupted release retry.
+        from opg.native_supervisor import _HostLock
+        lock = _HostLock(self.lock_path)
+        offsets = []
+        for _ in range(4):
+            token = lock.acquire()
+            offsets.append(lock._fd_sentinel[2])
+            lock.release(token)
+            del token
+        for offset in offsets:
+            self.assertGreater(offset, _HostLock._SENTINEL_OFFSET)
+            self.assertEqual(
+                (offset - _HostLock._SENTINEL_OFFSET - 0x1000)
+                % 0x1000, 0)
+            self.assertLess(
+                offset,
+                _HostLock._SENTINEL_OFFSET
+                + (1 << 48) * 0x1000 + 0x1000)
+        self.assertGreater(len(set(offsets)), 1)
+
+    def test_partial_trio_fsync_reports_reset_failure(self):
+        # Sol r15 defect 2, end to end: the fallback denial
+        # removes the commit record, the sealed trio
+        # rewrite then fails, and a completing fsync
+        # persists readable denial. The reset must report
+        # failure (denial proven), never success over a
+        # partial trio: live claims and reboot replay both
+        # deny.
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+
+        def script(phase, index):
+            if phase == "restore":
+                return "eio"
+            if phase == "reassert":
+                return "complete_ki" if index == 0 else "eio"
+            if phase == "fallback":
+                return "eio"
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        ctl["on_fallback"] = lambda: ctl.__setitem__(
+            "commit_write_fails", True)
+        with stack:
+            with self.assertRaises((KeyboardInterrupt,
+                                    SupervisorError)):
+                restarted.operator_reset(
+                    "init corrupt; reinspected")
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        self.assertFalse(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease(horizon_ticks=4)
+        restarted.operator_reset("partial trio investigated; reinspected")
+        self.clean_run(restarted)
+
+    def test_fallback_denial_durable_requires_landed_mutation(self):
+        # Sol r15 defect 3: both fallback denial mutations
+        # fail before landing, yet the confirming fsync
+        # completes. The fsync persisted the sealed grant,
+        # not denial: the reset must classify the synced
+        # state by re-reading the disk and report the
+        # commit standing, not raise over a grantable
+        # record while live claims and replay grant.
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+
+        def script(phase, index):
+            if phase == "restore":
+                return "eio"
+            if phase == "reassert":
+                if index == 0:
+                    return "eio"
+                if index == 1:
+                    return "complete_ki"
+                return "eio"
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        ctl["reject_mutations_on_restore"] = True
+        with stack:
+            status = restarted.operator_reset(
+                "init corrupt; reinspected")
+        self.assertEqual(status["state"], "idle")
+        self.assertFalse(status["lock_held"])
+        self.assertTrue(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        self.clean_run(restarted)
+
+    def test_ambiguity_carries_across_reassert_retry(self):
+        # Sol r15 defect 4: the fallback's confirming
+        # fsync completes over landed denial, but an
+        # interrupt lands at the classification line
+        # before the decision is recorded. The retry must
+        # carry the recorded outcome (denial proven
+        # durable) instead of re-deriving a clean slate:
+        # with retry fsyncs failing, the reset raises and
+        # live claims and replay both deny, instead of
+        # recording a commit over durable denial.
+        import inspect
+        import sys
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+        fallback_code = NativeSupervisor \
+            ._fail_closed_after_unproven_commit.__code__
+        source_lines, first_line = inspect.getsourcelines(
+            NativeSupervisor._fail_closed_after_unproven_commit)
+        classify_line = None
+        for offset, text in enumerate(source_lines):
+            if "denial_durable = bool(" in text:
+                classify_line = first_line + offset
+                break
+        self.assertIsNotNone(classify_line)
+
+        def script(phase, index):
+            if phase == "restore":
+                return "eio"
+            if phase == "reassert":
+                return "complete_ki" if index == 0 else "eio"
+            if phase == "fallback":
+                return "eio" if index < 2 else "real"
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        ctl["on_reassert"] = lambda: ctl.__setitem__(
+            "commit_write_fails", True)
+        fired = []
+
+        def interrupt_at_classify(frame, event, arg):
+            if frame.f_code is fallback_code:
+                if event == "line" \
+                        and frame.f_lineno == classify_line \
+                        and not fired:
+                    fired.append(True)
+                    ctl["commit_write_fails"] = False
+                    raise KeyboardInterrupt
+                return interrupt_at_classify
+            return None
+
+        with stack:
+            sys.settrace(interrupt_at_classify)
+            try:
+                with self.assertRaises((KeyboardInterrupt,
+                                        SupervisorError)):
+                    restarted.operator_reset(
+                        "init corrupt; reinspected")
+            finally:
+                sys.settrace(None)
+        self.assertEqual(fired, [True])
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        self.assertFalse(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease(horizon_ticks=4)
+        restarted.operator_reset("ambiguity investigated; reinspected")
+        self.clean_run(restarted)
+
+    def test_unreadable_commit_record_fails_reset_closed(self):
+        # Sol r15 defect 5: the seal rename fails before
+        # landing, commit reads then fail with EIO, and
+        # recovery mutations are rejected. The seal is
+        # unproven, so no commit may be recorded:
+        # operator_reset must raise with the world
+        # quarantined, not return a quarantined status
+        # normally over a recorded commit.
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+
+        def script(phase, index):
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        ctl["seal_write_fails"] = True
+        with stack:
+            with self.assertRaises((OSError, SupervisorError)):
+                restarted.operator_reset(
+                    "init corrupt; reinspected")
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        self.assertFalse(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease(horizon_ticks=4)
+        restarted.operator_reset("seal failure investigated; reinspected")
+        self.clean_run(restarted)
+
+    def test_wrapper_outcome_branch_interrupt_absorbed(self):
+        # Sol r15 defect 6: an interrupt delivered at the
+        # wrapper's outcome branch itself — after the
+        # recorded commit was read — must not escape. The
+        # branch runs inside the protected loop, so the
+        # recorded commit still returns success with the
+        # flock released.
+        import inspect
+        import sys
+        restarted = self._corrupt_init_with_idle_state()
+        source_lines, first_line = inspect.getsourcelines(
+            NativeSupervisor.operator_reset)
+        branch_line = None
+        for offset, text in enumerate(source_lines):
+            if text.strip() == "if not committed:":
+                branch_line = first_line + offset
+                break
+        self.assertIsNotNone(branch_line)
+        fired = []
+
+        def failing_report(note, outcome_box, token_box):
+            outcome_box["committed"] = True
+            restarted._state = "idle"
+            restarted._detail = "operator reset after reinspection"
+            raise OSError("injected failure after commit")
+
+        def interrupt_at_branch(frame, event, arg):
+            if frame.f_code is NativeSupervisor.operator_reset.__code__:
+                if event == "line" \
+                        and frame.f_lineno == branch_line \
+                        and not fired:
+                    fired.append(True)
+                    raise KeyboardInterrupt
+                return interrupt_at_branch
+            return None
+
+        with mock.patch.object(restarted, "_operator_reset_body",
+                               side_effect=failing_report):
+            sys.settrace(interrupt_at_branch)
+            try:
+                status = restarted.operator_reset(
+                    "init corrupt; reinspected")
+            finally:
+                sys.settrace(None)
+        self.assertEqual(fired, [True])
+        self.assertEqual(status["state"], "idle")
+        self.assertFalse(status["lock_held"])
+
+    def test_incomplete_flock_release_surfaces_distinctly(self):
+        # Sol r15 defect 7: persistent EIO from the
+        # release identity check (fstat) exhausts the
+        # release retry budgets. The reset committed
+        # durably but the flock is still held:
+        # operator_reset must raise ReleaseIncompleteError
+        # instead of reporting ordinary success with
+        # lock_held True and contenders blocked. The
+        # registration is retained: once identity checks
+        # succeed and the token dies, reaping frees the
+        # flock and claims work again.
+        import errno
+        import fcntl
+        import gc
+        restarted = self._corrupt_init_with_idle_state()
+        real_fstat = os.fstat
+        real_release_lock = NativeSupervisor._release_lock
+        armed = {"on": False, "fd": None}
+
+        def arm_eio(supervisor, token):
+            armed["fd"] = supervisor._lock._fd
+            armed["on"] = True
+            return real_release_lock(supervisor, token)
+
+        def eio_fstat(fd):
+            if armed["on"] and fd == armed["fd"]:
+                raise OSError(errno.EIO, "fstat EIO (injected)")
+            return real_fstat(fd)
+
+        with mock.patch.object(NativeSupervisor, "_release_lock",
+                               arm_eio), \
+                mock.patch.object(os, "fstat", eio_fstat):
+            with self.assertRaises(ReleaseIncompleteError):
+                restarted.operator_reset(
+                    "init corrupt; reinspected")
+            status = restarted.status()
+            self.assertEqual(status["state"], "idle")
+            self.assertTrue(status["lock_held"])
+            contender = os.open(self.lock_path, os.O_RDWR)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(contender,
+                                fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(contender)
+            armed["on"] = False
+        gc.collect()
+        self.assertFalse(restarted.status()["lock_held"])
+        self.clean_run(restarted)
 
     def test_reset_refusal_not_masked_without_sys_exception(self):
         # Python 3.10 has no sys.exception(); the reset

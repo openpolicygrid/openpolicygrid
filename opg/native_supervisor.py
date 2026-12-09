@@ -194,6 +194,21 @@ class SupervisorError(RuntimeError):
     """Base class for native supervisor failures."""
 
 
+class ReleaseIncompleteError(SupervisorError):
+    """The reset committed but the flock could not be released.
+
+    Descriptor identity verification keeps failing (for
+    example persistent EIO from fstat), so the owned
+    descriptor was never verifiably closed and the flock
+    stays held. The hold registration is retained: once
+    identity checks succeed again, a release retry — or
+    token-death reaping — frees the flock. This is raised
+    instead of reporting ordinary reset success, which
+    would claim the world claimable while contenders stay
+    blocked.
+    """
+
+
 class LeaseUnavailable(SupervisorError):
     """The host lock is held by a cooperating rival, or a lease is active."""
 
@@ -580,7 +595,17 @@ class _HostLock:
             # afterwards, so a descriptor number reused by
             # a replacement description — same inode, fresh
             # position — is recognized and never closed or
-            # unlocked by this hold's release.
+            # unlocked by this hold's release. The offset
+            # is randomized per acquire (48 bits of entropy
+            # over a 0x1000 stride): a fixed offset would
+            # let an ordinary same-class replacement acquire
+            # reproduce the sentinel exactly, and an
+            # interrupted first release would then mistake
+            # the replacement for its own description and
+            # close it. With 2**48 offsets, two acquires
+            # collide with probability ~2**-48 per pair
+            # (birthday bound ~2**24 acquires for even
+            # odds), far beyond any plausible acquire count.
             stat = os.fstat(fd)
             sentinel_offset = self._SENTINEL_OFFSET + int.from_bytes(
                 os.urandom(6), "little") * 0x1000 + 0x1000
@@ -1383,6 +1408,7 @@ class NativeSupervisor:
         # kind of exception a sync raised: an uncompleted sync
         # is not durable, whatever interrupted it.
         box = cls._active_durability_box() or {}
+        sink = cls._active_ambiguity_sink()
         try:
             dir_fd = os.open(parent, os.O_RDONLY)
             try:
@@ -1395,8 +1421,16 @@ class NativeSupervisor:
                         # that resolves ambiguity: it proves
                         # the directory state durable, so any
                         # earlier ambiguous attempt in this
-                        # sequence is settled.
+                        # sequence is settled. The shared
+                        # ambiguity sink (when a reset decision
+                        # installed one) clears on the same
+                        # line: the completion persists every
+                        # pending directory change, settling
+                        # ambiguity recorded by earlier syncs
+                        # of the same decision as well.
                         box["unknown"] = False
+                        if sink is not None:
+                            sink["denial_unknown"] = False
                         break
                     except BaseException as exc:
                         # An interrupt may land after the fsync
@@ -1427,8 +1461,16 @@ class NativeSupervisor:
                         # outcome decisions fail closed instead
                         # of treating the sync as proven
                         # non-completion. Only a completed
-                        # fsync (above) clears it.
+                        # fsync (above) clears it. The shared
+                        # ambiguity sink records it on the same
+                        # line, so an interrupt delivered at any
+                        # later classification or return boundary
+                        # cannot lose it: every retry of the
+                        # same reset decision carries it forward
+                        # until a confirming fsync completes.
                         box["unknown"] = True
+                        if sink is not None:
+                            sink["denial_unknown"] = True
                     raise interrupt
             finally:
                 os.close(dir_fd)
@@ -1476,9 +1518,31 @@ class NativeSupervisor:
     # supervisor mutex.
     _durability_box_local = threading.local()
 
+    # While a reset failure decision runs, an ambiguity sink
+    # (the decision's outcome box) is active on the current
+    # thread: _fsync_dir records fsync ambiguity into it at
+    # the fsync itself, and clears it when a directory fsync
+    # completes. Ambiguity therefore lives in shared state
+    # across every retry of the same reset — restore,
+    # re-assertion, and the fail-closed fallback all consult
+    # and update the same flag — instead of in a frame local
+    # an interrupted return could discard. The sink is exact,
+    # never inferred: it is set on the same line that records
+    # ``unknown`` in the active durability box, and cleared
+    # on the same line that records ``durable``, because a
+    # completed directory fsync persists every pending
+    # directory change and so settles all earlier ambiguity
+    # about directory-state durability. Thread-local for the
+    # same reason as the durability box above.
+    _ambiguity_sink_local = threading.local()
+
     @classmethod
     def _active_durability_box(cls):
         return getattr(cls._durability_box_local, "box", None)
+
+    @classmethod
+    def _active_ambiguity_sink(cls):
+        return getattr(cls._ambiguity_sink_local, "box", None)
 
     @classmethod
     def _write_json_atomic(cls, path, payload_dict):
@@ -1937,8 +2001,10 @@ class NativeSupervisor:
         both deny claims, durably), and "unknown" when reads
         fail or return anything else. Bounded retries ride out a
         single interrupted read; persistent read failure stays
-        "unknown" and the caller decides by rollback durability,
-        never by guessing. The classification is recorded into
+        "unknown", and the failure decision re-runs this
+        classification before deciding: only a confirmed
+        "landed" may record a commit, never a guess. The
+        classification is recorded into
         ``seal_box`` (when supplied) before every return, so
         an interrupt at this call's return boundary cannot
         lose a classification the re-read already proved.
@@ -1967,15 +2033,20 @@ class NativeSupervisor:
         """Seal the commit record; classify the outcome.
 
         Returns ``(seal_state, durable, error)``. ``seal_state``
-        is "landed" when the seal rename is confirmed visible
-        (the write returned normally, or a confirmation re-read
-        shows this attempt's sealed record), "not_landed" when
+        is "landed" when the seal rename took effect (the write
+        returned normally, a confirmation re-read shows this
+        attempt's sealed record, or the rename is proven landed
+        by the filesystem itself — the temp file gone after an
+        interrupt at the rename boundary), "not_landed" when
         the seal definitively did not take effect and the
         unsealed record still denies, and "unknown" when the
-        rename's effect cannot be confirmed because reads fail.
-        A landed seal is the reset's commit point: from there
-        the outcome is decided by durable state, not by fallible
-        verification reads.
+        rename's effect cannot be confirmed because reads fail
+        and no rename proof exists. A landed seal is the
+        reset's commit point: from there the outcome is decided
+        by durable state, not by fallible verification reads.
+        An unproven seal never records a commit: the failure
+        decision re-reads the record and fails closed while it
+        stays unreadable.
 
         ``seal_box``, when supplied, is updated in place the
         moment the classification is known — before this
@@ -1990,16 +2061,32 @@ class NativeSupervisor:
         if seal_box is not None:
             seal_box["state"] = "unknown"
             seal_box["durable"] = False
+        # A durability box records the rename boundary
+        # exactly: ``landed`` is set when the rename returns,
+        # or — for an interrupt at the rename itself — when
+        # the temp file is gone, proving the rename took
+        # effect. A rename that failed before landing leaves
+        # it false. The classification below therefore
+        # distinguishes a landed-but-unreadable seal (commit
+        # point reached; outcome decided by rollback
+        # durability) from a seal that never landed behind
+        # failing reads (no commit may be recorded).
+        rename_box = {"landed": False, "durable": False}
+        type(self)._durability_box_local.box = rename_box
         try:
-            self._write_commit_record(generation, attempt=attempt,
-                                      sealed=True)
-            if seal_box is not None:
-                seal_box["state"] = "landed"
-                seal_box["durable"] = True
-            return "landed", True, None
-        except BaseException as exc:
-            confirmed = self._confirm_seal(generation, attempt, seal_box)
-            if confirmed == "landed":
+            try:
+                self._write_commit_record(generation, attempt=attempt,
+                                          sealed=True)
+            except BaseException as exc:
+                confirmed = self._confirm_seal(
+                    generation, attempt, seal_box)
+                if confirmed != "landed" and not rename_box["landed"]:
+                    if seal_box is not None:
+                        seal_box["state"] = confirmed
+                        seal_box["durable"] = False
+                    return confirmed, False, exc
+                # Landed: read-confirmed, or proven by the
+                # rename boundary above while reads fail.
                 if seal_box is not None:
                     seal_box["state"] = "landed"
                     seal_box["durable"] = False
@@ -2027,11 +2114,23 @@ class NativeSupervisor:
                     type(self)._durability_box_local.box = None
                 if seal_box is not None:
                     seal_box["durable"] = durable
-                return "landed", durable, None
+                # When the seal landed through an interrupt,
+                # the interrupt itself is the error: if the
+                # outcome decision later raises (durable
+                # rollback), the interrupt propagates, not a
+                # verification error standing in for it. A
+                # storage failure (OSError / fsync
+                # SupervisorError) needs no such carriage —
+                # the verification failure reports it.
+                error = None if isinstance(
+                    exc, (OSError, SupervisorError)) else exc
+                return "landed", durable, error
             if seal_box is not None:
-                seal_box["state"] = confirmed
-                seal_box["durable"] = False
-            return confirmed, False, exc
+                seal_box["state"] = "landed"
+                seal_box["durable"] = True
+            return "landed", True, None
+        finally:
+            type(self)._durability_box_local.box = None
 
     def _fail_closed_after_unproven_commit(self, generation, attempt,
                                            target_state, target_detail,
@@ -2053,6 +2152,13 @@ class NativeSupervisor:
         and the reset raises (returns False) only once that
         denial is proven durable: a confirming directory
         fsync completed after the denial mutations landed.
+        A completed fsync alone proves nothing about denial:
+        when every denial mutation failed before landing, the
+        fsync persisted the sealed grant instead, so denial
+        counts durable only when a mutation actually landed
+        (tracked in the durability box at the rename/unlink
+        itself) and the synced state is then classified by
+        re-reading the disk.
         Visible-only denial is never enough to raise: when
         every denial fsync cleanly reports failure, denial
         is provably not durable and the earlier durable
@@ -2074,6 +2180,12 @@ class NativeSupervisor:
         so the commit stands instead of raising over a
         grantable record.
         """
+        # Ambiguity recorded by earlier syncs of this same
+        # reset decision (the shared outcome box, updated at
+        # the fsync itself) carries into this fallback: a
+        # retry must never re-derive it from a fresh local.
+        denial_unknown = denial_unknown or bool(
+            outcome_box and outcome_box.get("denial_unknown"))
         denial_box = {"landed": False, "durable": False}
         landed = False
         type(self)._durability_box_local.box = denial_box
@@ -2112,8 +2224,26 @@ class NativeSupervisor:
                         break
         finally:
             type(self)._durability_box_local.box = None
-        denial_durable = bool(denial_box["durable"])
-        denial_ambiguous = bool(denial_box.get("unknown"))
+            # Record the denial classification in shared
+            # state on every exit, before any classification
+            # line below runs: an interrupt delivered at
+            # those lines (or at this call's return) must
+            # not lose a completed denial fsync or its
+            # ambiguity. Denial is durable only when a
+            # denial mutation actually landed and a
+            # confirming fsync then completed; a completed
+            # fsync over mutations that never landed
+            # persisted the grant, not denial.
+            if outcome_box is not None:
+                if denial_box["durable"] and (
+                        landed or denial_box["landed"]):
+                    outcome_box["denial_durable"] = True
+                    outcome_box["denial_unknown"] = False
+                elif denial_box.get("unknown"):
+                    outcome_box["denial_unknown"] = True
+        denial_durable = bool(denial_box["durable"]) and landed
+        denial_ambiguous = bool(denial_box.get("unknown")) \
+            or denial_unknown
         if denial_durable:
             # Denial is proven durable: the reset fails and
             # claims deny live and after replay, whatever a
@@ -2153,12 +2283,25 @@ class NativeSupervisor:
                     "quarantined")
                 return False
             # Nothing landed and reads fail: storage is
-            # rejecting the denial mutations, so the sealed
-            # trio and its durable seal govern both live
-            # claims (once reads recover) and replay.
-            return self._record_commit_stands(
-                generation, attempt, target_state, target_detail,
-                outcome_box)
+            # rejecting the denial mutations. The commit
+            # stands only when the seal is confirmed landed —
+            # the sealed trio and its seal then govern both
+            # live claims (once reads recover) and replay.
+            # With the seal unconfirmed, the unreadable
+            # record may be the unsealed denial, and
+            # recording a commit would report success over
+            # it; fail closed instead.
+            if outcome_box is not None \
+                    and outcome_box.get("state") == "landed":
+                return self._record_commit_stands(
+                    generation, attempt, target_state,
+                    target_detail, outcome_box)
+            self._state = "quarantined"
+            self._detail = (
+                "operator reset could not durably clear "
+                "quarantine evidence; world remains "
+                "quarantined")
+            return False
         if verified == "quarantined":
             # Visible denial whose durability is unproven.
             # Raising now would raise over a record replay
@@ -2199,6 +2342,12 @@ class NativeSupervisor:
                 return self._record_commit_stands(
                     generation, attempt, target_state,
                     target_detail, outcome_box)
+            # Ambiguity is outstanding: record it in shared
+            # state before returning, so a retry of this
+            # same reset carries it forward instead of
+            # re-deriving a clean slate.
+            if outcome_box is not None:
+                outcome_box["denial_unknown"] = True
             self._reassert_denial_visibly(generation, attempt)
             self._state = "quarantined"
             self._detail = ("operator reset could not durably clear "
@@ -2356,14 +2505,18 @@ class NativeSupervisor:
         into a raise.
 
         Returns True when the commit stands (the sealed trio
-        is visible, or visibility cannot be confirmed because
-        reads fail). Returns False only when a readable re-read
+        is visible and its confirming fsync completes, or the
+        seal is confirmed landed and no denial fsync is
+        ambiguous). Returns False when a readable re-read
         shows denial and a directory fsync succeeds, proving
         the denial durable after all — for example the seal
         never landed and the fsynced unsealed record is the
-        visible denial — in which case the caller raises
-        instead, keeping reset outcome and grant outcome in
-        agreement.
+        visible denial — and when the trio is never verified
+        visible while the seal itself is unconfirmed (commit
+        reads fail): recording a commit then would report
+        success over a record that may be the unsealed
+        denial. In both False cases the caller raises,
+        keeping reset outcome and grant outcome in agreement.
 
         Every re-assertion mutation lands with its directory
         fsync deferred, and no directory fsync is attempted
@@ -2383,6 +2536,12 @@ class NativeSupervisor:
         rollback the reads cannot see.
         """
         deferred = type(self)._dir_fsync_deferred
+        # Ambiguity recorded by earlier syncs of this same
+        # reset decision (the shared outcome box, updated at
+        # the fsync itself) carries into every round and
+        # every retry; a fresh local must never lose it.
+        denial_unknown = denial_unknown or bool(
+            outcome_box and outcome_box.get("denial_unknown"))
         for _round in range(3):
             deferred.depth = getattr(deferred, "depth", 0) + 1
             try:
@@ -2443,8 +2602,18 @@ class NativeSupervisor:
                                 break
                 finally:
                     type(self)._durability_box_local.box = None
+                # Without a completed fsync, the commit may
+                # stand on the seal alone only when the seal
+                # is confirmed landed and no denial fsync is
+                # ambiguous; an unconfirmed seal (commit
+                # reads failing) settles nothing, so the
+                # fail-closed fallback classifies the synced
+                # state by re-reading instead.
+                seal_confirmed = outcome_box is not None \
+                    and outcome_box.get("state") == "landed"
                 if not box["durable"] and (denial_unknown
-                                            or box.get("unknown")):
+                                            or box.get("unknown")
+                                            or not seal_confirmed):
                     return self._fail_closed_after_unproven_commit(
                         generation, attempt, target_state,
                         target_detail, outcome_box,
@@ -2494,8 +2663,13 @@ class NativeSupervisor:
                         # ambiguity is sticky across rounds —
                         # a later round may report success
                         # only after a confirming fsync
-                        # completes over the verified trio.
+                        # completes over the verified trio —
+                        # and across retries of this same
+                        # reset, so it is recorded in shared
+                        # state, not only in this frame.
                         denial_unknown = True
+                        if outcome_box is not None:
+                            outcome_box["denial_unknown"] = True
                     continue
                 except BaseException:
                     if box["durable"]:
@@ -2504,6 +2678,8 @@ class NativeSupervisor:
                         return False
                     if box.get("unknown"):
                         denial_unknown = True
+                        if outcome_box is not None:
+                            outcome_box["denial_unknown"] = True
                     continue
                 finally:
                     type(self)._durability_box_local.box = None
@@ -2522,6 +2698,23 @@ class NativeSupervisor:
                 generation, attempt, target_state,
                 target_detail, outcome_box,
                 denial_unknown=True)
+        if outcome_box is None \
+                or outcome_box.get("state") != "landed":
+            # Rounds exhausted without ever verifying the
+            # sealed trio visible (reads fail) and without a
+            # confirmed landed seal: the unreadable commit
+            # record may be the unsealed denial, so
+            # recording a commit would report success over
+            # it while live claims deny. Fail closed; the
+            # caller raises. A confirmed landed seal is the
+            # one case where unreadable re-reads still leave
+            # the commit standing (the seal governs replay,
+            # and live claims grant once reads recover).
+            self._state = "quarantined"
+            self._detail = ("operator reset could not durably clear "
+                            "quarantine evidence; world remains "
+                            "quarantined")
+            return False
         self._generation = generation
         self._attempt = attempt
         self._max_generation = max(self._max_generation, generation)
@@ -2551,9 +2744,18 @@ class NativeSupervisor:
         pending = None
         for _ in range(3):
             try:
+                # Re-read the shared ambiguity flag on every
+                # attempt: an interrupted attempt may have
+                # recorded ambiguity (at its fsync itself)
+                # that the original argument predates, and
+                # the retry must carry it forward until a
+                # confirming fsync completes.
+                carried = denial_unknown or bool(
+                    outcome_box
+                    and outcome_box.get("denial_unknown"))
                 return self._reassert_sealed_commit(
                     generation, attempt, target_state, target_detail,
-                    outcome_box, denial_unknown=denial_unknown)
+                    outcome_box, denial_unknown=carried)
             except BaseException as exc:
                 if outcome_box is not None:
                     if outcome_box.get("committed"):
@@ -2575,7 +2777,25 @@ class NativeSupervisor:
         interrupted (including inside the failure handler
         itself) can simply run it again instead of raising
         over a record whose durable state may grant.
+
+        The outcome box doubles as the decision's ambiguity
+        sink for the whole decision: _fsync_dir records
+        fsync ambiguity into it at the fsync itself and
+        clears it on completion, so ambiguity survives every
+        interrupted return and every retry of this same
+        reset until a confirming fsync completes.
         """
+        sink_local = type(self)._ambiguity_sink_local
+        previous_sink = getattr(sink_local, "box", None)
+        sink_local.box = outcome_box
+        outcome_box["denial_unknown"] = bool(
+            outcome_box.get("denial_unknown"))
+        try:
+            return self._decide_reset_failure_inner(outcome_box)
+        finally:
+            sink_local.box = previous_sink
+
+    def _decide_reset_failure_inner(self, outcome_box):
         seal_state = outcome_box["state"]
         new_generation = outcome_box["generation"]
         attempt = outcome_box["attempt"]
@@ -2610,8 +2830,26 @@ class NativeSupervisor:
         except BaseException:
             _restored = restore_box["restored"]
             durable_denial = restore_box["durable_denial"]
-        if seal_state in ("landed", "unknown") \
-                and not durable_denial:
+        if restore_box["denial_unknown"]:
+            # Fold restore's ambiguity into shared state:
+            # retries of this decision re-read it from the
+            # outcome box (the fsync sink already recorded
+            # it there at each ambiguous sync; this fold
+            # keeps the two in agreement on every path).
+            outcome_box["denial_unknown"] = True
+        if seal_state == "unknown":
+            # The seal rename's effect was never classified
+            # (commit reads failed at seal time). Re-read
+            # the commit record now: only a confirmed landed
+            # seal may enter the post-seal rule below. If
+            # reads still fail, the seal stays unproven and
+            # the failure propagates — an unreadable commit
+            # record must never yield a recorded commit,
+            # because the record may be the unsealed denial
+            # the failed rename left behind.
+            seal_state = self._confirm_seal(
+                new_generation, attempt, outcome_box)
+        if seal_state == "landed" and not durable_denial:
             # Post-seal outcome rule: the rollback denial is
             # not proven durable — storage rejected the
             # restore mutations, or every restore directory
@@ -2624,12 +2862,15 @@ class NativeSupervisor:
             # a record claims may grant. The re-assertion
             # returns False only when it proves denial durable
             # after all (a readable denial plus a completed
-            # directory fsync), in which case the failure
-            # propagates consistently below.
+            # directory fsync) or when the trio can never be
+            # verified while the seal stays unconfirmed, in
+            # which cases the failure propagates consistently
+            # below.
             if self._reassert_recorded(
                     new_generation, attempt,
                     target_state, target_detail, outcome_box,
-                    denial_unknown=restore_box["denial_unknown"]):
+                    denial_unknown=bool(
+                        outcome_box.get("denial_unknown"))):
                 outcome_box["decision"] = "commit"
                 return True
         if seal_state in ("pre_seal", "not_landed") \
@@ -2651,10 +2892,17 @@ class NativeSupervisor:
                     and self._generation == new_generation \
                     and self._attempt == attempt \
                     and not self._records_unreadable:
+                # The read just proved the seal rename
+                # landed (a sealed, agreeing trio is
+                # visible): record the classification so
+                # re-assertion's seal gate sees the same
+                # evidence.
+                outcome_box["state"] = "landed"
                 if self._reassert_recorded(
                         new_generation, attempt,
                         target_state, target_detail, outcome_box,
-                        denial_unknown=restore_box["denial_unknown"]):
+                        denial_unknown=bool(
+                            outcome_box.get("denial_unknown"))):
                     outcome_box["decision"] = "commit"
                     return True
         self._state = "quarantined"
@@ -2901,6 +3149,12 @@ class NativeSupervisor:
                         or self._generation != new_generation \
                         or self._attempt != attempt \
                         or self._records_unreadable:
+                    if seal_error is not None:
+                        # The seal landed through an interrupt:
+                        # carry the interrupt itself into the
+                        # outcome decision, so a decision to
+                        # raise propagates it unchanged.
+                        raise seal_error
                     raise SupervisorError(
                         "operator reset commit could not be verified "
                         "under the host lock")
@@ -3009,13 +3263,22 @@ class NativeSupervisor:
         interrupt delivered at _release_lock's own entry or
         return boundary, so callers in guard-critical regions
         need no bare try of their own around the call.
+
+        Returns True when this token's hold is fully
+        released (or was never this token's to release).
+        False means the retry budgets expired with the hold
+        still registered — descriptor identity verification
+        keeps failing — and the caller must surface the
+        incomplete release distinctly instead of reporting
+        success with the flock held.
         """
         for _ in range(2):
             try:
-                self._release_lock(token)
-                break
+                if self._release_lock(token):
+                    return True
             except BaseException:
                 pass
+        return not self._lock.owns(token)
 
     def _run_reset_decision(self, outcome_box):
         """Run the reset failure decision, retrying past interrupts.
@@ -3065,10 +3328,21 @@ class NativeSupervisor:
                 and "generation" in outcome_box \
                 and held_token is not None:
             self._run_reset_decision(outcome_box)
+        released = True
         if held_token is not None:
-            self._release_lock_retry(held_token)
+            released = self._release_lock_retry(held_token)
         if outcome_box["committed"] \
                 or outcome_box.get("decision") == "commit":
+            if not released:
+                # The reset committed but the flock could
+                # not be verifiably released: surface the
+                # incomplete release distinctly instead of
+                # reporting success with the flock held.
+                raise ReleaseIncompleteError(
+                    "operator reset committed but the flock "
+                    "could not be released (descriptor "
+                    "identity verification failing); hold "
+                    "registration retained for reap")
             return {"state": self._state,
                     "detail": self._detail,
                     "lock_held": self._lock.held}
@@ -3089,20 +3363,31 @@ class NativeSupervisor:
         ``_HostLock.release`` is itself retry-safe once its
         body runs, but an interrupt delivered at the call
         boundary never enters the body. Every supervisor
-        release path therefore retries until the lock reports
-        free, so no single interrupt — at release entry, at
-        the unlock, or at the close — can leave a committed
-        or abandoned path returning with the flock held. A
-        stale token is a no-op inside release and simply
-        exhausts the retries against a newer hold.
+        release path therefore retries until this token's
+        hold is verifiably released, so no single interrupt
+        — at release entry, at the unlock, or at the close
+        — can leave a committed or abandoned path returning
+        with the flock held. A stale token owns nothing and
+        completes immediately.
+
+        Returns False when the retry budget expires with
+        the hold still registered to this token: descriptor
+        identity verification keeps failing (for example
+        persistent EIO), the descriptor was never verifiably
+        closed, and the flock stays held. The registration
+        is retained — a later release retry, or token-death
+        reaping once identity checks succeed, frees it —
+        but callers must not report ordinary success over
+        an incomplete release.
         """
         for _ in range(3):
             try:
                 self._lock.release(token)
             except BaseException:
                 pass
-            if not self._lock.held:
-                break
+            if not self._lock.owns(token):
+                return True
+        return not self._lock.owns(token)
 
     def status(self):
         with self._mutex:
@@ -3309,7 +3594,7 @@ class NativeSupervisor:
         try:
             return self._operator_reset_body(
                 note, outcome_box, token_box)
-        except BaseException:
+        except BaseException as body_error:
             # Cross-frame outermost guard: an interrupt
             # delivered at the body's finally lines (its
             # try line included, which its own handler
@@ -3319,37 +3604,63 @@ class NativeSupervisor:
             # recorded in shared state reports success
             # instead of raising over grantable records;
             # anything else re-raises unchanged. The
-            # outcome check itself is interrupt-proof
-            # once a commit is recorded: an interrupt
-            # delivered at the check (or at the release
-            # or the return below) is absorbed and the
-            # recorded outcome re-read, so a recorded
-            # commit always returns success with the
-            # flock released. An interrupt before any
-            # commit is recorded re-raises unchanged —
-            # the loop below reaches that decision on
-            # its first uninterrupted read.
+            # whole outcome decision — the recorded-
+            # outcome read, the branch on it, the release,
+            # and the return — runs inside one protected
+            # loop: an interrupt delivered at any of those
+            # lines is absorbed and the recorded outcome
+            # re-read, so a recorded commit always returns
+            # success with the flock released, and no
+            # branch line sits outside the protection. An
+            # interrupt before any commit is recorded
+            # re-raises the body's error unchanged — the
+            # loop reaches that decision on its first
+            # uninterrupted read. A committed reset whose
+            # flock cannot be verifiably released raises
+            # ReleaseIncompleteError instead of success.
+            committed = False
             while True:
                 try:
                     committed = bool(
                         outcome_box.get("committed")
                         or outcome_box.get("decision") == "commit")
-                except BaseException:
-                    continue
-                if not committed:
-                    raise
-                try:
+                    if not committed:
+                        held_token = _box_token(token_box)
+                        if held_token is not None:
+                            self._release_lock_retry(held_token)
+                        raise body_error
                     _HostLock._token_box_local.box = None
                     held_token = _box_token(token_box)
-                    if held_token is not None:
-                        self._release_lock_retry(held_token)
+                    if held_token is not None and not \
+                            self._release_lock_retry(held_token):
+                        raise ReleaseIncompleteError(
+                            "operator reset committed but the "
+                            "flock could not be released "
+                            "(descriptor identity verification "
+                            "failing); hold registration "
+                            "retained for reap")
                     return {"state": self._state,
                             "detail": self._detail,
                             "lock_held": self._lock.held}
+                except ReleaseIncompleteError:
+                    raise
                 except BaseException:
-                    # Commit recorded: absorb and retry the
-                    # release/return until it lands.
-                    continue
+                    # Re-read the recorded outcome inside the
+                    # handler: an interrupt delivered at the
+                    # read above must not lose a commit the
+                    # shared state already recorded.
+                    try:
+                        committed = bool(
+                            outcome_box.get("committed")
+                            or outcome_box.get("decision")
+                            == "commit")
+                    except BaseException:
+                        continue
+                    if committed:
+                        # Commit recorded: absorb and retry
+                        # the release/return until it lands.
+                        continue
+                    raise
 
     def _operator_reset_body(self, note, outcome_box, token_box):
         with self._mutex:
@@ -3403,7 +3714,17 @@ class NativeSupervisor:
               # held — and the handler below reports the
               # committed outcome from in-memory state.
               _HostLock._token_box_local.box = None
-              self._release_lock_retry(token)
+              if not self._release_lock_retry(token):
+                  # Committed, but the flock is still held:
+                  # descriptor identity verification keeps
+                  # failing. Surface the incomplete release
+                  # distinctly; the handler below re-checks
+                  # it on the same rule.
+                  raise ReleaseIncompleteError(
+                      "operator reset committed but the flock "
+                      "could not be released (descriptor "
+                      "identity verification failing); hold "
+                      "registration retained for reap")
               result = self.status()
               return result
             except BaseException:
@@ -3422,12 +3743,25 @@ class NativeSupervisor:
                   # state, instead of raising over a record
                   # whose durable state may grant.
                   self._run_reset_decision(outcome_box)
+              released = True
               if held_token is not None:
                   # The flock must be free before any outcome
                   # is reported from this handler.
-                  self._release_lock_retry(held_token)
+                  released = self._release_lock_retry(held_token)
               if outcome_box["committed"] \
                       or outcome_box.get("decision") == "commit":
+                  if not released:
+                      # Committed, but the flock could not
+                      # be verifiably released: surface the
+                      # incomplete release distinctly instead
+                      # of reporting success with the flock
+                      # held.
+                      raise ReleaseIncompleteError(
+                          "operator reset committed but the "
+                          "flock could not be released "
+                          "(descriptor identity verification "
+                          "failing); hold registration "
+                          "retained for reap")
                   # The reset committed durably and the outcome
                   # was recorded in shared state before the
                   # interrupted call returned: report the
@@ -3452,8 +3786,14 @@ class NativeSupervisor:
                   if outcome_box["committed"] \
                           or outcome_box.get("decision") == "commit":
                       held_token = _box_token(token_box)
-                      if held_token is not None:
-                          self._release_lock_retry(held_token)
+                      if held_token is not None and not \
+                              self._release_lock_retry(held_token):
+                          raise ReleaseIncompleteError(
+                              "operator reset committed but "
+                              "the flock could not be released "
+                              "(descriptor identity "
+                              "verification failing); hold "
+                              "registration retained for reap")
                       return {"state": self._state,
                               "detail": self._detail,
                               "lock_held": self._lock.held}

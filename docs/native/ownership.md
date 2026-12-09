@@ -180,14 +180,27 @@ must be quoted narrowly:
   release itself until the lock reports free — an interrupt
   on entry to `release()` after a verified reset therefore
   still frees the flock before the reset reports, and a
-  committed reset never returns with the flock held. The
+  committed reset never returns ordinary success with the
+  flock held. If the retry budgets expire with the hold
+  still registered — descriptor identity verification
+  keeps failing, for example persistent `EIO` from
+  `fstat`, so the owned descriptor was never verifiably
+  closed — the reset raises `ReleaseIncompleteError`
+  instead: the commit stands durably, but reporting
+  success would claim the world claimable while contenders
+  stay blocked. The registration is retained, `held` stays
+  truthful, and once identity checks succeed a release
+  retry — or token-death reaping — frees the flock. The
   close is description-checked, not merely inode-checked:
   at acquire time the supervisor records a sentinel on the
   lock descriptor — its (device, inode), a distinctive file
   position beyond EOF (an `lseek` there does not extend the
-  file; the offset is randomized per acquire, so a
-  replacement hold taken through the same lock class
-  records a different position), and its `F_GETFL` flags —
+  file; the offset is randomized per acquire with 48 bits
+  of entropy over a `0x1000` stride, so a replacement hold
+  taken through the same lock class records a different
+  position — two acquires collide with probability
+  ~2**-48 per pair, birthday bound ~2**24 acquires), and
+  its `F_GETFL` flags —
   and release verifies all three before unlocking or
   closing. A descriptor number reused by a replacement
   open description of the same inode (fresh position, its
@@ -396,8 +409,20 @@ Transitions to quarantine:
   not by fallible verification reads. An interrupt delivered
   from the seal rename itself is classified by a confirmation
   re-read (sealed for this attempt: landed; unsealed or stale:
-  not landed; reads failing: unconfirmable), and the
-  classification is recorded in place before the seal call
+  not landed; reads failing: unconfirmable) and by the rename
+  boundary itself, recorded in shared state at the rename:
+  the temp file gone after an interrupt at the rename proves
+  the rename landed even while commit reads fail, so a
+  landed-but-unreadable seal reaches the commit point and
+  its outcome is decided by rollback durability. A rename
+  that failed before landing leaves no such proof; with
+  reads still failing the seal is unproven, the failure
+  decision re-reads the commit record before deciding, and
+  while it stays unreadable the reset fails closed — an
+  unreadable commit record never yields a recorded commit,
+  because the record may be the unsealed denial the failed
+  rename left behind. The classification is recorded in
+  place before the seal call
   returns, so an interrupt delivered at the call's return
   boundary — after the seal is durable, before the caller can
   unpack the result — is still decided by the post-seal rule
@@ -464,7 +489,23 @@ Transitions to quarantine:
   then a reported failure) stays ambiguous until a
   confirming fsync completes after the last mutation; no
   rollback, unlink, or re-assertion handler may clear the
-  ambiguity except that confirming fsync. A reported
+  ambiguity except that confirming fsync. Ambiguity lives
+  in the reset decision's shared outcome box, recorded by
+  the directory fsync itself on the same line that records
+  the sync ambiguous (and cleared on the line that records
+  a completion, which persists every pending directory
+  change and so settles earlier ambiguity too): an
+  interrupted return — at a classification line, at a
+  helper's return boundary — cannot discard it, and every
+  retry of the same reset (rollback, re-assertion, the
+  fail-closed fallback) carries it forward until a
+  confirming fsync completes. Commit recording is likewise
+  seal-gated: re-assertion records a commit only on a
+  completed fsync over the verified trio, a read-verified
+  sealed trio, or a confirmed landed seal; rounds that
+  exhaust with reads failing and the seal unconfirmed fail
+  closed instead of recording success over a possibly
+  unsealed record. A reported
   success requires the re-assertion fsync to actually
   complete whenever durability is ambiguous — an
   interrupt-ambiguous rollback or confirming fsync (an
@@ -475,7 +516,18 @@ Transitions to quarantine:
   reboot replay in agreement. The fail-closed path raises
   only on proven denial: it re-asserts denial and raises
   once a confirming fsync completes after the denial
-  mutations land; visible-only denial whose fsyncs cleanly
+  mutations land. A completed fsync alone proves nothing
+  about denial — when every denial mutation failed before
+  landing, the fsync persisted the sealed grant instead —
+  so denial counts durable only when a mutation actually
+  landed (tracked at the rename/unlink boundary), and the
+  synced state is then classified by re-reading the disk:
+  a sealed grant found standing keeps the commit. The
+  classification is recorded in shared state on every
+  exit from the denial syncs, so an interrupt at the
+  classification lines cannot lose a completed denial
+  fsync or its ambiguity. Visible-only denial whose
+  fsyncs cleanly
   report failure is provably not durable, so the sealed
   trio is re-asserted durably and the commit stands
   instead of raising over a record replay grants. That
@@ -502,10 +554,14 @@ Transitions to quarantine:
   delivered at the body's finally lines themselves — which
   no handler in that frame covers — still reports a
   verified committed reset instead of raising over it; the
-  wrapper's own outcome check is likewise interrupt-proof
-  once a commit is recorded, re-reading the recorded
-  outcome in a loop that absorbs interrupts so a recorded
-  commit always returns success with the flock released.
+  wrapper's whole outcome decision — the recorded-outcome
+  read, the branch on it, the release, and the return —
+  runs inside one protected loop, re-reading the recorded
+  outcome in the handler so an interrupt at any of those
+  lines is absorbed and a recorded commit always returns
+  success with the flock released (or raises
+  `ReleaseIncompleteError` when the flock cannot be
+  verifiably released).
   Post-commit reporting is likewise best-effort: an
   interrupt in the status re-read after unlock reports the
   committed outcome instead of raising over the sealed
