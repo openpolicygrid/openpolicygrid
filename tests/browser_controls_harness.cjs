@@ -172,7 +172,16 @@ async function readTermination() {
 
 (async () => {
   const html = await (await fetch(base)).text();
+  for(const anchor of ['<button id="car">','<output id="status"','<div id="keys">','function draw(','async function tick(']){
+    assert.ok(html.includes(anchor), 'Missing replay anchor: '+anchor);
+  }
+  assert.match(html,/<output id="status" aria-live="polite">/);
   vm.runInContext(html.split('<script>')[1].split('</script>')[0], context);
+  assert.match(html,/<button id="leave" aria-describedby="seat-release-help" disabled>Leave seat<\/button>/);
+  assert.match(html,/<p id="seat-release-help">Once tick 1 has run in a strict trial, leaving your seat or switching roles interrupts the trial\. An interrupted trial is ineligible for comparison\.<\/p>/);
+  for(const role of ['car','walker']){
+    assert.equal(elements[role].attributes['aria-describedby'],'seat-release-help');
+  }
   assert.equal(polling.ms, 50);
   assert.equal(key('keydown', 'Up').prevented, undefined); // spectator has no key grab
   assert.equal(elements.leave.disabled, true);
@@ -180,11 +189,6 @@ async function readTermination() {
 
   if(mode==='paired'||mode==='paired-strict'){
     if(mode==='paired-strict')assert.ok(terminationPath,'Pass the strict room termination path');
-    assert.match(html,/<button id="leave" aria-describedby="seat-release-help" disabled>Leave seat<\/button>/);
-    assert.match(html,/<p id="seat-release-help">Once tick 1 has run in a strict trial, leaving your seat or switching roles interrupts the trial\. An interrupted trial is ineligible for comparison\.<\/p>/);
-    for(const role of ['car','walker']){
-      assert.ok(html.includes('<button id="'+role+'" aria-describedby="seat-release-help">'));
-    }
     const submitted=elements['submitted-target'], acknowledged=elements['acknowledged-target'];
     const readyCalls=()=>calls.filter(c=>c.path==='/ready');
     const enterStaging=async role=>{
