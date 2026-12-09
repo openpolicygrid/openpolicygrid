@@ -25,8 +25,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
+import weakref
 
 from opg.captured_policy_case import make_captured_policy_case
 from opg.captured_policy_handoff import (
@@ -314,7 +316,7 @@ def forbidden_values(actors, recording_id, root):
 # either file lock, so a thread holding the consent flock can never
 # deadlock against a thread installing routing.
 #
-# Fork safety (round 7): a child forked from inside a routing
+# Fork safety (rounds 7-8): a child forked from inside a routing
 # section must not inherit the parent's scratch as its default, and
 # a child forked while another thread holds the install lock must
 # not block on a lock owned by a thread that does not exist in the
@@ -325,19 +327,35 @@ def forbidden_values(actors, recording_id, root):
 # even a fork mid-install restores exactly what was swapped), and
 # resets the refcount. The child starts from system-default
 # routing and installs its own wrappers on its first section.
+# Round 8: clearing the target alone is not enough — exiting an
+# inherited nested section would restore the parent's saved target
+# from the section's own frame. Each section therefore pushes a
+# token on a thread-local stack and captures the fork generation;
+# the at-fork handler clears the stack and bumps the generation,
+# so exiting any inherited section in the child finds no token
+# (and a stale generation) and is a no-op: it never restores the
+# parent's target and never touches the child's install refcount.
+# The same handler resets every live fixture's consent-lock state
+# (see ``_reset_fixtures_after_fork``) so a child can never enter
+# ``_locked()`` at inherited depth and persist lock-free.
 _ROUTE = threading.local()
 _ROUTE_INSTALL_LOCK = threading.Lock()
-_ROUTE_STATE = {"count": 0, "saved": [], "pid": None, "installed": False}
+_ROUTE_STATE = {"count": 0, "saved": [], "pid": None, "installed": False,
+                "fork_gen": 0}
 
 
 def _reset_routing_after_fork():
     """Reset routing state and locks in a forked child (at-fork)."""
     global _ROUTE_INSTALL_LOCK
     _ROUTE_INSTALL_LOCK = threading.Lock()
+    _ROUTE_STATE["fork_gen"] = _ROUTE_STATE.get("fork_gen", 0) + 1
     try:
         del _ROUTE.dir
     except AttributeError:
         pass
+    # Inherited section nesting is void in the child: clearing the
+    # stack makes every inherited section's exit a no-op.
+    _ROUTE.stack = []
     for owner, name, original in reversed(_ROUTE_STATE.get("saved") or []):
         try:
             setattr(owner, name, original)
@@ -353,6 +371,11 @@ def _reset_routing_after_fork():
     if "_BUILD_REGISTRY_LOCK" in globals():
         globals()["_BUILD_REGISTRY_LOCK"] = threading.Lock()
         globals()["_BUILD_REGISTRY"] = {}
+    # Consent-lock state has the same hazard per fixture instance:
+    # reset depth/fd/lock on every live fixture so the child always
+    # acquires its own flock before persisting.
+    if "_reset_fixtures_after_fork" in globals():
+        globals()["_reset_fixtures_after_fork"]()
 
 
 if hasattr(os, "register_at_fork"):
@@ -482,17 +505,38 @@ def _inventoried_tempdir(work_dir):
     _install_temp_routing()
     previous = getattr(_ROUTE, "dir", None)
     _ROUTE.dir = str(tmp_dir)
+    # Capture the section token only once this process owns the
+    # section (after install): a fork during install resumes here
+    # in the child with the child's generation and a cleared
+    # ``previous``, while a fork during the yield leaves a stale
+    # token whose exit must be a no-op.
+    token = object()
+    stack = getattr(_ROUTE, "stack", None)
+    if stack is None:
+        stack = _ROUTE.stack = []
+    stack.append(token)
+    entry_gen = _ROUTE_STATE.get("fork_gen", 0)
+    entry_pid = os.getpid()
     try:
         yield tmp_dir
     finally:
-        if previous is None:
-            try:
-                del _ROUTE.dir
-            except AttributeError:
-                pass
+        stack = getattr(_ROUTE, "stack", None) or []
+        if token not in stack or entry_gen != _ROUTE_STATE.get("fork_gen", 0) \
+                or entry_pid != os.getpid():
+            # Inherited section in a forked child: routing was
+            # already reset at fork. Never restore the parent's
+            # saved target and never adjust the child's refcount.
+            pass
         else:
-            _ROUTE.dir = previous
-        _uninstall_temp_routing()
+            stack.remove(token)
+            if previous is None:
+                try:
+                    del _ROUTE.dir
+                except AttributeError:
+                    pass
+            else:
+                _ROUTE.dir = previous
+            _uninstall_temp_routing()
 
 
 def _build_case_and_handoff(sources, work_dir, handoff_dir, *, baseline_label, candidate_label):
@@ -607,6 +651,31 @@ def make_pilot_handoff(root, *, baseline_label, candidate_label):
 _BUILD_REGISTRY = {}
 _BUILD_REGISTRY_LOCK = threading.Lock()
 
+# Live-fixture registry for fork reset: a child forked inside
+# ``_locked()`` inherits the parent's depth, RLock count, and flock
+# fd (an open file description shared with the parent). The
+# at-fork handler resets every live fixture so the child starts
+# with depth 0, a fresh RLock, and no fd — it must acquire its own
+# consent flock before persisting, and it must never close or
+# unlock the inherited fd (that would release the parent's hold).
+_FIXTURE_REGISTRY = weakref.WeakSet()
+
+
+def _reset_fixtures_after_fork():
+    """Reset consent-lock state on every live fixture (at-fork)."""
+    pid = os.getpid()
+    for fixture in list(_FIXTURE_REGISTRY):
+        try:
+            fixture._lock = threading.RLock()
+            fixture._depth = 0
+            # Drop the inherited fd reference without closing or
+            # unlocking it: the flock rides the open file
+            # description shared with the parent.
+            fixture._consent_lock_fd = None
+            fixture._lock_pid = pid
+        except Exception:
+            pass
+
 # Recipients and sharing scopes are opaque IDs only. Anything
 # path-like, token-shaped (64 hex, the seat-token shape), or equal to
 # a session/recording/actor identifier is refused before it can reach
@@ -657,6 +726,8 @@ class ConsentFixture:
         self._lock = threading.RLock()
         self._depth = 0
         self._consent_lock_fd = None
+        self._lock_pid = os.getpid()
+        _FIXTURE_REGISTRY.add(self)
         # Every receipt emission is recorded with its exact bytes, so the
         # identifier scan is tied to emission, not to a directory layout.
         self.emitted_receipts = []
@@ -766,13 +837,17 @@ class ConsentFixture:
                 entry = {"pid": os.getpid(), "rlock": threading.RLock(),
                          "depth": 0, "fd": None}
                 _BUILD_REGISTRY[root_key] = entry
+        entry_pid = os.getpid()
         with entry["rlock"]:
             if entry["depth"] > 0:
                 entry["depth"] += 1
                 try:
                     yield
                 finally:
-                    entry["depth"] -= 1
+                    if os.getpid() == entry_pid:
+                        entry["depth"] -= 1
+                    # else: inherited section exiting in a forked
+                    # child; the registry was reset at fork.
                 return
             lock_path = self.root / ".pilot-build.lock"
             fd = self._acquire_flock(lock_path)
@@ -795,26 +870,95 @@ class ConsentFixture:
             try:
                 yield
             finally:
-                entry["depth"] = 0
-                entry["fd"] = None
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
+                if os.getpid() == entry_pid:
+                    entry["depth"] = 0
+                    entry["fd"] = None
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                # else: inherited section exiting in a forked
+                # child — never unlock/close the shared fd.
+
+    def _reset_lock_state_if_forked(self):
+        """Drop inherited consent-lock state after fork (defense in depth).
+
+        The at-fork handler already resets every live fixture; this
+        pid check covers any fixture the handler could not see. The
+        inherited fd is dropped, never closed or unlocked, so the
+        parent's flock hold survives.
+        """
+        if getattr(self, "_lock_pid", None) != os.getpid():
+            self._lock = threading.RLock()
+            self._depth = 0
+            self._consent_lock_fd = None
+            self._lock_pid = os.getpid()
+
+    def _verify_locks_current(self, what):
+        """Fail closed unless every held lock fd still names its path.
+
+        Called immediately before every state-mutating operation
+        (state replace, journal write/replace, artifact rename or
+        removal, journal unlink): a lock file replaced after the
+        section-entry check must not let the stale holder mutate
+        canonical state under a dead inode. Locks this fixture does
+        not currently hold are skipped.
+        """
+        consent_fd = getattr(self, "_consent_lock_fd", None)
+        if consent_fd is not None and not self._lock_still_current(
+                consent_fd, self.root / ".pilot.lock"):
+            raise OSError(
+                f"consent lock file replaced during critical section; "
+                f"refusing {what} under a stale lock")
+        entry = _BUILD_REGISTRY.get(str(self.root))
+        if (entry is not None and entry.get("pid") == os.getpid()
+                and entry.get("fd") is not None
+                and not self._lock_still_current(
+                    entry["fd"], self.root / ".pilot-build.lock")):
+            raise OSError(
+                f"build lock file replaced during critical section; "
+                f"refusing {what} under a stale lock")
+
+    def _rename_checked(self, source, target):
+        """Rename only while the held lock inodes are still current."""
+        self._verify_locks_current(f"rename {source} -> {target}")
+        Path(source).rename(target)
+
+    def _remove_tree_checked(self, path):
+        """Remove only while the held lock inodes are still current."""
+        self._verify_locks_current(f"removal of {path}")
+        self._remove_tree(path)
 
     @contextlib.contextmanager
     def _locked(self):
-        """Hold the consent flock; reload state on entry, persist on exit."""
+        """Hold the consent flock; reload state on entry, persist on exit.
+
+        Fork safety (round 8): a child forked inside this section
+        inherits depth, RLock count, and the flock fd. The at-fork
+        reset (plus the pid check here) zeroes that state, so the
+        child's first ``_locked()`` acquires its own flock —
+        blocking while the parent holds it — instead of persisting
+        lock-free at inherited depth. Exiting an inherited section
+        in the child is a no-op: it neither persists nor unlocks
+        or closes the shared inherited fd.
+        """
+        self._reset_lock_state_if_forked()
+        entry_pid = os.getpid()
         with self._lock:
             if self._depth > 0:
                 self._depth += 1
                 try:
                     yield
                 finally:
-                    # Persist at every nesting level: the flock is held
-                    # throughout, so a reentrant withdrawal is durable
-                    # (and visible to the commit-time disk re-read)
-                    # before the outer operation continues.
-                    self._persist_all()
-                    self._depth -= 1
+                    if os.getpid() == entry_pid:
+                        # Persist at every nesting level: the flock
+                        # is held throughout, so a reentrant
+                        # withdrawal is durable (and visible to the
+                        # commit-time disk re-read) before the outer
+                        # operation continues.
+                        self._persist_all()
+                        self._depth -= 1
+                    # else: inherited section exiting in a forked
+                    # child — lock state was reset at fork; do not
+                    # persist under the parent's hold.
                 return
             lock_path = self.root / ".pilot.lock"
             fd = self._acquire_flock(lock_path)
@@ -862,17 +1006,23 @@ class ConsentFixture:
                 try:
                     yield
                 finally:
-                    self._depth = 0
-                    try:
-                        # Fail-closed: mutations already made (a
-                        # revocation, a binding) persist even if the
-                        # operation raised.
-                        self._persist_all()
-                    finally:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    if os.getpid() == entry_pid:
+                        self._depth = 0
+                        try:
+                            # Fail-closed: mutations already made (a
+                            # revocation, a binding) persist even if
+                            # the operation raised.
+                            self._persist_all()
+                        finally:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                    # else: inherited outermost section exiting in
+                    # a forked child — never persist, unlock, or
+                    # close the shared inherited fd; the parent's
+                    # hold must survive this child's exit.
             finally:
                 self._consent_lock_fd = None
-                os.close(fd)
+                if os.getpid() == entry_pid:
+                    os.close(fd)
 
     def _state_dir(self):
         return self.root / "state"
@@ -886,42 +1036,65 @@ class ConsentFixture:
 
     @staticmethod
     def _fsync_dir(path):
-        try:
-            fd = os.open(path, os.O_RDONLY)
-        except OSError:
-            return
+        """Fsync a directory, raising on any failure (fail closed).
+
+        Directory-entry durability is part of every write-ahead
+        guarantee here (revocation markers, state replacement,
+        journal replacement): a swallowed fsync failure would let
+        a storage crash lose the directory entry while the caller
+        believed the write durable. Failures therefore propagate;
+        the guarantee itself is bounded by storage honoring fsync.
+        """
+        fd = os.open(path, os.O_RDONLY)
         try:
             os.fsync(fd)
-        except OSError:
-            pass
         finally:
             os.close(fd)
 
     def _record_revocation_marker(self, session_id, role):
         """Durably record withdrawal intent before any lock or state write.
 
-        The marker file is created, written, and fsynced (with its
-        directory fsynced) as the very first step of withdrawal —
-        before the consent flock is taken and before any state temp
-        write — so no crash window can lose a withdrawal that
-        began: killed before the state temp write, after it but
-        before ``os.replace``, or after replacement, the marker
-        remains and every later gate, commit recheck, and release
-        refuses. The file's existence is the signal (a kill mid-
-        write still leaves a marker); markers are never removed,
-        and session IDs are never recycled.
+        Ordering (round 8): the role is validated before any file
+        is created (an invalid role never creates a marker); then
+        the marker is created and written, the marker file is
+        fsynced, and only then is its directory fsynced. The
+        withdrawal counts as durable only after the directory
+        fsync succeeds — a directory fsync failure raises and the
+        withdrawal fails closed (it never proceeds as if durable;
+        the operator retries, and the retry rewrites and re-fsyncs
+        the marker). Marker creation is visible to live processes
+        immediately, but a storage crash before the directory
+        fsync completes can lose the directory entry, which is
+        exactly why durability is claimed only after that fsync;
+        the guarantee is bounded by storage honoring fsync.
+        Recorded as the very first step of withdrawal — before the
+        consent flock is taken and before any state temp write —
+        so a process kill at any later cut (before the state temp
+        write, after it but before ``os.replace``, or after
+        replacement) leaves a marker every later gate, commit
+        recheck, and release refuses on. Markers are never
+        removed, and session IDs are never recycled.
         """
+        if role not in SEATS:
+            raise ValueError(f"withdrawal role must be one of {SEATS}")
         state_dir = self._state_dir()
+        created_dir = not state_dir.is_dir()
         state_dir.mkdir(parents=True, exist_ok=True)
+        if created_dir:
+            # The state directory's own entry must be durable too.
+            self._fsync_dir(state_dir.parent)
         path = self._revocation_marker_path(session_id, role)
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
         try:
             payload = (json.dumps({"session_id": session_id, "role": role,
                                    "day": self.day}, sort_keys=True) + "\n").encode()
-            os.write(fd, payload)
+            view = memoryview(payload)
+            while view:
+                view = view[os.write(fd, view):]
             os.fsync(fd)
         finally:
             os.close(fd)
+        # Durable only after this succeeds; failure raises.
         self._fsync_dir(state_dir)
 
     def _revocation_recorded(self, session_id):
@@ -1021,15 +1194,13 @@ class ConsentFixture:
         return scopes
 
     def _persist(self, session_id):
-        if (self._consent_lock_fd is not None
-                and not self._lock_still_current(self._consent_lock_fd,
-                                                 self.root / ".pilot.lock")):
-            # The lock file was replaced mid-section: another holder
-            # may own the current inode, so persisting this
-            # section's in-memory state could overwrite theirs.
-            # Fail closed instead of writing under a dead lock.
-            raise OSError("consent lock file replaced during critical "
-                          "section; refusing to persist stale state")
+        # The lock file may have been replaced mid-section: another
+        # holder may own the current inode, so persisting this
+        # section's in-memory state could overwrite theirs. Verify
+        # at entry and again immediately before the state replace
+        # (below), failing closed instead of writing under a dead
+        # lock.
+        self._verify_locks_current("state persist")
         record = self.records[session_id]
         inv = self.inventory[session_id]
         # Defense in depth: entry points validate first, but disk
@@ -1075,6 +1246,10 @@ class ConsentFixture:
         state_dir.mkdir(parents=True, exist_ok=True)
         staging = state_dir / f"{session_id}.tmp"
         _write_json(staging, payload)
+        # Re-verify immediately before the replace: a lock
+        # replacement landing during the staging write must not
+        # let this stale holder replace canonical state.
+        self._verify_locks_current("state replace")
         os.replace(staging, self._state_path(session_id))
         self._fsync_dir(state_dir)
 
@@ -1247,6 +1422,7 @@ class ConsentFixture:
                 inv["forbidden_digests"].update(self._trace_actor_digests(sources[0]))
             backup = self._raw_backup_dir(session_id)
             backup.parent.mkdir(parents=True, exist_ok=True)
+            self._verify_locks_current("raw backup copy")
             shutil.copytree(raw_active, backup)
             inv["raw_active"], inv["raw_backup"] = raw_active, backup
             record["completed"] = True
@@ -1344,9 +1520,15 @@ class ConsentFixture:
         return self.root / session_id / "derived.publish.json"
 
     def _write_journal(self, session_id, payload):
+        # Journal writes are state mutations: verify lock currency
+        # before the staging write and again immediately before
+        # the replace, so a stale holder can never journal a
+        # publish under a dead lock inode.
+        self._verify_locks_current("journal write")
         path = self._journal_path(session_id)
         staging = path.with_name("derived.publish.tmp")
         _write_json(staging, payload)
+        self._verify_locks_current("journal replace")
         os.replace(staging, path)
         self._fsync_dir(path.parent)
 
@@ -1366,13 +1548,20 @@ class ConsentFixture:
         digests = journal.get("digests")
         labels = journal.get("labels")
         trace = journal.get("trace_sha256")
+        # Type-check every field before any set()/comparison: a
+        # list-valued label (or any non-string label/digest) is
+        # malformed, never a TypeError that stops recovery.
         return (
             self._is_opaque_id(session_id, journal.get("scope"))
-            and type(digests) is dict and set(digests) == HANDOFF_FILES
+            and type(digests) is dict
+            and all(type(name) is str for name in digests)
+            and set(digests) == HANDOFF_FILES
             and all(type(digest) is str and _TOKEN_SHAPE_RE.fullmatch(digest)
                     for digest in digests.values())
-            and type(labels) is list and set(labels) == NEUTRAL_LABELS
+            and type(labels) is list
+            and all(type(label) is str for label in labels)
             and len(labels) == len(NEUTRAL_LABELS)
+            and set(labels) == NEUTRAL_LABELS
             and type(trace) is str and bool(_TOKEN_SHAPE_RE.fullmatch(trace)))
 
     def _read_journal(self, session_id):
@@ -1398,9 +1587,14 @@ class ConsentFixture:
             return {"phase": "unreadable"}
         phase = payload.get("phase") or (
             "committed" if payload.get("state") == "committed" else "prepared")
-        if phase not in ("prepared", "derived_swapped", "backup_swapped", "committed"):
+        if type(phase) is not str or phase not in (
+                "prepared", "derived_swapped", "backup_swapped", "committed"):
             return {"phase": "unreadable"}
-        if not self._journal_binding_valid(session_id, payload):
+        try:
+            binding_valid = self._journal_binding_valid(session_id, payload)
+        except (TypeError, ValueError, RecursionError):
+            binding_valid = False
+        if not binding_valid:
             return {"phase": "unreadable"}
         for flag in ("had_prior_derived", "had_prior_backup"):
             if flag in payload and type(payload[flag]) is not bool:
@@ -1420,8 +1614,13 @@ class ConsentFixture:
         failure can never split the active artifact from its binding:
         the leftovers stay inventoried and the next operation retries.
         """
+        # Lock-currency failures are not cleanup failures: they
+        # propagate (fail closed) instead of being folded into
+        # ``clean = False`` and letting a stale holder proceed.
+        self._verify_locks_current("publish cleanup")
         clean = True
         for leftover in self._publish_leftovers(session_id):
+            self._verify_locks_current("publish cleanup")
             try:
                 self._remove_tree(leftover)
             except Exception:
@@ -1430,11 +1629,45 @@ class ConsentFixture:
                 clean = False
         return clean
 
+    def _journal_matches_copies(self, session_id, journal):
+        """True only if a journal binding matches both copies and the session.
+
+        Shape validation alone cannot catch well-formed but wrong
+        digests. Recovery (and binding application) therefore
+        verify: the journal's trace digest equals the session's
+        recorded trace digest (anchored in consent state at trial
+        completion, never the journal's own claim), and both the
+        active artifact and its backup copy hash — from actual
+        file content — to exactly the journal's digests, with
+        production verification and label/trace binding intact on
+        both copies.
+        """
+        inv = self.inventory.get(session_id) or {}
+        session_trace = inv.get("trace_sha256")
+        if not session_trace or journal.get("trace_sha256") != session_trace:
+            return False
+        digests = journal.get("digests")
+        for copy_dir in (self._derived_dir(session_id),
+                         self._derived_backup_dir(session_id)):
+            if self._artifact_files(copy_dir) != digests:
+                return False
+            try:
+                self._verify_staged_artifact(copy_dir, journal["labels"],
+                                             session_trace)
+            except Exception:
+                return False
+        return True
+
     def _apply_binding(self, session_id, journal):
         # Defense in depth: never persist or apply a binding whose
-        # fields fail shape validation, whatever the caller read.
+        # fields fail shape validation, whose trace digest differs
+        # from the session's recorded digest, or whose digests do
+        # not match both copies' actual content.
         if not self._journal_binding_valid(session_id, journal):
             raise ValueError("refusing to apply a malformed journal binding")
+        if not self._journal_matches_copies(session_id, journal):
+            raise ValueError("refusing to apply a journal binding that does "
+                             "not match both copies and the session trace")
         inv = self.inventory[session_id]
         inv["derived_active"] = self._derived_dir(session_id)
         inv["derived_backup"] = self._derived_backup_dir(session_id)
@@ -1465,22 +1698,57 @@ class ConsentFixture:
         had_prior_derived = journal.get("had_prior_derived", old.exists() or derived_active.exists())
         had_prior_backup = journal.get("had_prior_backup", backup_old.exists() or backup.exists())
         if old.exists():
-            self._remove_tree(derived_active)
-            old.rename(derived_active)
+            self._remove_tree_checked(derived_active)
+            self._rename_checked(old, derived_active)
         elif not had_prior_derived and derived_active.exists() and not stage.exists():
-            self._remove_tree(derived_active)  # stage was moved into place
+            self._remove_tree_checked(derived_active)  # stage was moved into place
         if backup_old.exists():
-            self._remove_tree(backup)
-            backup_old.rename(backup)
+            self._remove_tree_checked(backup)
+            self._rename_checked(backup_old, backup)
         elif not had_prior_backup and backup.exists() and not backup_stage.exists():
-            self._remove_tree(backup)
+            self._remove_tree_checked(backup)
         for leftover in (stage, backup_stage, scratch):
-            self._remove_tree(leftover)
+            self._remove_tree_checked(leftover)
+        self._verify_locks_current("journal unlink")
         self._journal_path(session_id).unlink(missing_ok=True)
         self._journal_path(session_id).with_name("derived.publish.tmp").unlink(
             missing_ok=True)
         inv = self.inventory[session_id]
         inv["staging"] = inv["scratch"] = None
+
+    def _undo_committed_publish(self, session_id, journal, prior_binding):
+        """Undo a publish whose commit point a revocation preempted.
+
+        Used when the marker lands after the binding persist —
+        including during post-binding cleanup. While superseded
+        copies still exist, rollback restores them and the prior
+        binding is re-persisted. Once cleanup has already removed
+        the superseded copies they cannot be restored; the new
+        publication is then removed outright and the binding
+        cleared, so nothing from the preempted publish remains
+        releasable (the withdrawal's deletion follows regardless).
+        """
+        inv = self.inventory[session_id]
+        old, backup_old, _scratch = self._publish_leftovers(session_id)
+        if old.exists() or backup_old.exists():
+            self._rollback_publish(session_id, journal)
+            inv.update(prior_binding)
+            self._persist(session_id)
+            return
+        self._remove_tree_checked(self._derived_dir(session_id))
+        self._remove_tree_checked(self._derived_backup_dir(session_id))
+        for leftover in self._publish_leftovers(session_id):
+            self._remove_tree_checked(leftover)
+        self._verify_locks_current("journal unlink")
+        self._journal_path(session_id).unlink(missing_ok=True)
+        self._journal_path(session_id).with_name(
+            "derived.publish.tmp").unlink(missing_ok=True)
+        inv.update({"derived_active": None, "derived_backup": None,
+                    "derived_scope": None, "derived_files": None,
+                    "derived_digests": None, "derived_labels": None,
+                    "derived_trace_sha256": None,
+                    "staging": None, "scratch": None})
+        self._persist(session_id)
 
     def _sweep_unjournaled_leftovers(self, session_id):
         """Clean build leftovers when no usable journal exists.
@@ -1501,13 +1769,13 @@ class ConsentFixture:
         old = session_dir / "derived.old"
         backup_old = backup.with_name("derived.old")
         if old.exists() and not derived_active.exists():
-            old.rename(derived_active)
+            self._rename_checked(old, derived_active)
         if backup_old.exists() and not backup.exists():
-            backup_old.rename(backup)
+            self._rename_checked(backup_old, backup)
         for leftover in (session_dir / "derived.stage", session_dir / "derived.scratch",
                          old, session_dir / "derived.publish.tmp",
                          backup.with_name("derived.stage"), backup_old):
-            self._remove_tree(leftover)
+            self._remove_tree_checked(leftover)
         inv = self.inventory[session_id]
         inv["staging"] = inv["scratch"] = None
 
@@ -1531,11 +1799,22 @@ class ConsentFixture:
             return
         if journal["phase"] == "unreadable":
             self._sweep_unjournaled_leftovers(session_id)
+            self._verify_locks_current("journal unlink")
             self._journal_path(session_id).unlink(missing_ok=True)
             return
         if journal["phase"] == "committed":
+            # A committed journal commits only if its binding
+            # verifies against both copies' actual content and
+            # the session's recorded trace digest. Well-formed
+            # but wrong digests (or a trace digest differing from
+            # the session's) roll back under the prior binding —
+            # the recovered binding never overwrites it.
+            if not self._journal_matches_copies(session_id, journal):
+                self._rollback_publish(session_id, journal)
+                return
             self._apply_binding(session_id, journal)
             if self._cleanup_publish_leftovers(session_id):
+                self._verify_locks_current("journal unlink")
                 self._journal_path(session_id).unlink(missing_ok=True)
                 inv = self.inventory[session_id]
                 inv["staging"] = inv["scratch"] = None
@@ -1603,7 +1882,7 @@ class ConsentFixture:
             backup_stage = backup.with_name("derived.stage")
             backup_old = backup.with_name("derived.old")
             for leftover in (stage, scratch, old, backup_stage, backup_old):
-                self._remove_tree(leftover)
+                self._remove_tree_checked(leftover)
             inv["staging"], inv["scratch"] = stage, scratch
             context = {"session_id": session_id, "sources": sources,
                        "trace_sha256": inv["trace_sha256"],
@@ -1620,7 +1899,7 @@ class ConsentFixture:
                 inv = self.inventory[session_id]
                 gate = self._export_gate_locked(session_id, requested_scope)
                 for leftover in (stage, scratch, backup_stage):
-                    self._remove_tree(leftover)
+                    self._remove_tree_checked(leftover)
                 inv["staging"] = inv["scratch"] = None
                 # A builder that failed because withdrawal swept its
                 # staging reports the revocation, not a build error.
@@ -1639,7 +1918,7 @@ class ConsentFixture:
         gate = self._export_gate_locked(session_id, requested_scope)
         if gate != "export_allowed":
             for leftover in (stage, scratch, backup_stage):
-                self._remove_tree(leftover)
+                self._remove_tree_checked(leftover)
             inv["staging"] = inv["scratch"] = None
             return gate
         session_dir = self.root / session_id
@@ -1659,17 +1938,18 @@ class ConsentFixture:
                 stage, labels, inv["trace_sha256"])
             check_not_revoked()  # withdrawal during verification aborts
             backup.parent.mkdir(parents=True, exist_ok=True)
+            self._verify_locks_current("backup staging copy")
             shutil.copytree(stage, backup_stage)
             if self._artifact_files(backup_stage) != self._artifact_files(stage):
                 raise ValueError("staged backup copy differs from the staged artifact")
         except _RevokedDuringCommit:
             for leftover in (stage, scratch, backup_stage):
-                self._remove_tree(leftover)
+                self._remove_tree_checked(leftover)
             inv["staging"] = inv["scratch"] = None
             return "refused_revoked"
         except Exception:
             for leftover in (stage, scratch, backup_stage):
-                self._remove_tree(leftover)
+                self._remove_tree_checked(leftover)
             inv["staging"] = inv["scratch"] = None
             return "refused_build_failed"
         derived_active = self._derived_dir(session_id)
@@ -1682,14 +1962,14 @@ class ConsentFixture:
             self._write_journal(session_id, journal)
             check_not_revoked()
             if derived_active.exists():
-                derived_active.rename(old)
-            stage.rename(derived_active)
+                self._rename_checked(derived_active, old)
+            self._rename_checked(stage, derived_active)
             journal = {**journal, "phase": "derived_swapped"}
             self._write_journal(session_id, journal)
             check_not_revoked()
             if backup.exists():
-                backup.rename(backup_old)
-            backup_stage.rename(backup)
+                self._rename_checked(backup, backup_old)
+            self._rename_checked(backup_stage, backup)
             journal = {**journal, "phase": "backup_swapped"}
             self._write_journal(session_id, journal)
             check_not_revoked()
@@ -1721,22 +2001,37 @@ class ConsentFixture:
         if self._revocation_recorded(session_id):
             self._rollback_publish(session_id, journal)
             return "refused_revoked"
-        self._apply_binding(session_id, journal)
+        try:
+            self._apply_binding(session_id, journal)
+        except Exception:
+            # Binding verification failed against the swapped
+            # copies/session trace: roll back rather than publish.
+            self._rollback_publish(session_id, journal)
+            return "refused_build_failed"
         if self._revocation_recorded(session_id):
             # Marker landed during the binding persist: undo the
             # binding as well as the swaps, then refuse.
-            self._rollback_publish(session_id, journal)
-            inv.update(prior_binding)
-            self._persist(session_id)
+            self._undo_committed_publish(session_id, journal, prior_binding)
             return "refused_revoked"
         inv["staging"] = None
         if self._cleanup_publish_leftovers(session_id):
+            self._verify_locks_current("journal unlink")
             self._journal_path(session_id).unlink(missing_ok=True)
             inv["scratch"] = None
         else:
-            # Committed, with superseded copies still inventoried;
-            # the next build/release/deletion recovers the cleanup.
+            # Cleanup incomplete, superseded copies still
+            # inventoried; the next build/release/deletion
+            # recovers the cleanup if the commit point passes.
             inv["scratch"] = scratch if scratch.exists() else None
+        # Commit point (round 8): publication commits only if no
+        # revocation marker exists at this final instant — after
+        # cleanup, as the last step before returning derived_built.
+        # A marker durable before this instant wins and the
+        # publish is undone; a marker durable after it applies to
+        # subsequent releases and triggers deletion.
+        if self._revocation_recorded(session_id):
+            self._undo_committed_publish(session_id, journal, prior_binding)
+            return "refused_revoked"
         return "derived_built"
 
     def release(self, session_id, requested_scope, recipients):
@@ -1767,11 +2062,18 @@ class ConsentFixture:
             if not backup.exists() or self._artifact_files(backup) != inv["derived_digests"]:
                 return "refused_incomplete_derived_export"
             # Release always production-verifies the exact four-file
-            # handoff and its trace/label binding; no generic artifact
-            # is releasable on the pilot path.
+            # handoff and its trace/label binding against the
+            # session's recorded trace digest (anchored at trial
+            # completion), never merely the binding's own claim: a
+            # binding whose trace digest differs from the session's
+            # refuses. No generic artifact is releasable here.
+            if inv["derived_trace_sha256"] != inv["trace_sha256"]:
+                return "refused_incomplete_derived_export"
             try:
                 self._verify_staged_artifact(derived_active, inv["derived_labels"],
-                                             inv["derived_trace_sha256"])
+                                             inv["trace_sha256"])
+                self._verify_staged_artifact(backup, inv["derived_labels"],
+                                             inv["trace_sha256"])
             except Exception:
                 return "refused_incomplete_derived_export"
             if inv["derived_scope"] != requested_scope:
@@ -1781,6 +2083,9 @@ class ConsentFixture:
             if self._revocation_recorded(session_id):
                 return "refused_revoked"
             record = self.records[session_id]
+            prior_release_state = (record["released"], record["release_scope"],
+                                   list(record["releases"]),
+                                   list(record["recipients"]))
             record["released"] = True
             record["release_scope"] = requested_scope
             record["releases"].append({"scope": requested_scope,
@@ -1788,6 +2093,25 @@ class ConsentFixture:
             for recipient in recipients:
                 if recipient not in record["recipients"]:
                     record["recipients"].append(recipient)
+            # Commit point (round 8): check-and-persist as one
+            # step under the flock. The marker is rechecked
+            # immediately before the state persistence that commits
+            # the release, and again right after it; a marker
+            # landing in between undoes the release and re-persists
+            # the un-released state, so no window exists between
+            # the final check and the commit. A marker durable
+            # after this commit point applies to subsequent
+            # releases and triggers deletion/notification.
+            if self._revocation_recorded(session_id):
+                (record["released"], record["release_scope"],
+                 record["releases"], record["recipients"]) = prior_release_state
+                return "refused_revoked"
+            self._persist(session_id)
+            if self._revocation_recorded(session_id):
+                (record["released"], record["release_scope"],
+                 record["releases"], record["recipients"]) = prior_release_state
+                self._persist(session_id)
+                return "refused_revoked"
             return "released"
 
     # -- deletion --------------------------------------------------------
@@ -1833,11 +2157,11 @@ class ConsentFixture:
                                        "backup_horizon_day": self.day + BACKUP_HORIZON_DAYS}
             self._persist(session_id)  # write-ahead: horizon durable first
         if scope == "raw":
-            self._remove_tree(self._recording_dir(session_id))
+            self._remove_tree_checked(self._recording_dir(session_id))
         else:
-            self._remove_tree(self._derived_dir(session_id))
+            self._remove_tree_checked(self._derived_dir(session_id))
             for leftover in self._derived_leftovers(session_id):
-                self._remove_tree(leftover)
+                self._remove_tree_checked(leftover)
             inv["staging"] = inv["scratch"] = None
         self._verify_absent(session_id, scope)
         return self._deletion_receipt_locked(session_id, (scope,))
@@ -1976,14 +2300,22 @@ class ConsentFixture:
     def withdraw(self, session_id, role):
         """Revoke write-ahead, then delete; withdrawal preempts builds.
 
-        Phase 0 records the durable revocation marker (created,
-        written, and fsynced, directory fsynced) BEFORE any lock
-        is taken and before any state temp write, so withdrawal
+        Phase 0 validates the role, then records the durable
+        revocation marker (created, written, file fsynced, then
+        directory fsynced — durable only after the directory fsync
+        succeeds; a fsync failure raises and the withdrawal fails
+        closed without deleting anything) BEFORE any lock is
+        taken and before any state temp write, so withdrawal
         intent is durable even while a publisher holds the consent
         flock and even if this process is killed before the state
         temp write, after it but before ``os.replace``, or after
         replacement: every later gate, commit recheck, and release
-        re-reads the marker and refuses. Phase 1 takes only the
+        re-reads the marker and refuses. Commit-point ordering:
+        a withdrawal whose marker is durable before a publication
+        or release commit point wins (the operation refuses); a
+        withdrawal durable after the commit point applies to
+        subsequent releases and triggers deletion and
+        notification of the committed release's recipients. Phase 1 takes only the
         consent flock (free while a builder runs, since the builder
         holds just the build lock) and persists the revocation and
         notifications to disk state BEFORE any file is deleted.
@@ -1992,6 +2324,8 @@ class ConsentFixture:
         phase and aborts) and then the consent flock, in global
         order, and sweeps every copy.
         """
+        if role not in SEATS:
+            raise ValueError(f"withdrawal role must be one of {SEATS}")
         if (session_id not in self.records
                 and not self._state_path(session_id).is_file()):
             raise KeyError(session_id)
@@ -2043,7 +2377,7 @@ class ConsentFixture:
                     # regardless of inventory pointers.
                     backup = (self._raw_backup_dir(session_id) if scope == "raw"
                               else self._derived_backup_dir(session_id))
-                    self._remove_tree(backup)
+                    self._remove_tree_checked(backup)
                     self._delete_scope_locked(session_id, scope)
 
 
@@ -3899,6 +4233,416 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertFalse(stage.exists())
         self.assertTrue((session_dir / "derived").exists())
 
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_fork_inside_nested_routing_sections_exit_stays_system_default(self):
+        # Round 8: exiting inherited nested sections in the child
+        # must be a no-op — it never restores the parent's scratch
+        # target. The child's own section still routes to its own
+        # scratch.
+        system_default = Path(tempfile.gettempdir()).resolve()
+        read_fd, write_fd = os.pipe()
+        with _inventoried_tempdir(self.root / "outer-section"):
+            with _inventoried_tempdir(self.root / "inner-section"):
+                child = os.fork()
+                if child == 0:
+                    try:
+                        os.close(read_fd)
+                        os.write(write_fd, f"initial={_routed_dir()!r}\n".encode())
+                    except BaseException:
+                        os._exit(1)
+            if child == 0:
+                try:
+                    os.write(write_fd, f"after_inner={_routed_dir()!r}\n".encode())
+                    with tempfile.TemporaryDirectory(prefix="child-") as made:
+                        os.write(write_fd,
+                                 f"default_parent={Path(made).parent}\n".encode())
+                except BaseException:
+                    os._exit(1)
+        if child == 0:
+            try:
+                os.write(write_fd, f"after_outer={_routed_dir()!r}\n".encode())
+                with _inventoried_tempdir(self.root / "child-own-section"):
+                    with tempfile.TemporaryDirectory(prefix="child-") as made:
+                        os.write(write_fd,
+                                 f"own_parent={Path(made).parent}\n".encode())
+            finally:
+                os._exit(0)
+        os.close(write_fd)
+        chunks = []
+        while True:
+            chunk = os.read(read_fd, 8192)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        os.close(read_fd)
+        data = b"".join(chunks).decode()
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0)
+        observed = dict(line.split("=", 1) for line in data.splitlines())
+        self.assertEqual(observed["initial"], "None")
+        self.assertEqual(observed["after_inner"], "None")
+        self.assertEqual(Path(observed["default_parent"]).resolve(), system_default)
+        self.assertEqual(observed["after_outer"], "None")
+        self.assertEqual(Path(observed["own_parent"]),
+                         self.root / "child-own-section" / "tmp")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_fork_inside_consent_lock_child_acquires_own_flock(self):
+        # Round 8: a child forked inside _locked() must not persist
+        # at inherited depth. Exiting the inherited section in the
+        # child does not unlock the parent, and the child's own
+        # _locked() blocks until the parent releases the flock.
+        self.complete_trial()
+        lock_path = self.root / "pilot" / ".pilot.lock"
+        read_fd, write_fd = os.pipe()
+        received = b""
+
+        def read_until(marker, timeout):
+            nonlocal received
+            deadline = time.monotonic() + timeout
+            while marker not in received:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                ready, _, _ = select.select([read_fd], [], [], remaining)
+                if not ready:
+                    return False
+                chunk = os.read(read_fd, 4096)
+                if not chunk:
+                    return False
+                received += chunk
+            return True
+
+        with self.fx._locked():
+            child = os.fork()
+            if child == 0:
+                os.close(read_fd)
+                os.write(write_fd, b"inherited\n")
+            if child == 0:
+                try:
+                    os.write(write_fd, b"exited\n")
+                    with self.fx._locked():
+                        os.write(write_fd, b"acquired\n")
+                finally:
+                    os._exit(0)
+            os.close(write_fd)
+            self.assertTrue(read_until(b"exited\n", 15),
+                            "child never exited the inherited section")
+            # The child's inherited-section exit did not release
+            # the parent's flock.
+            probe_fd = os.open(lock_path, os.O_RDWR)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(probe_fd)
+            self.assertFalse(read_until(b"acquired\n", 1.5),
+                             "child persisted without acquiring its own flock")
+        self.assertTrue(read_until(b"acquired\n", 15),
+                        "child never acquired the flock after parent release")
+        os.close(read_fd)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0)
+
+    def test_withdrawal_directory_fsync_failure_fails_closed(self):
+        # Round 8: a directory fsync failure during marker
+        # recording fails the withdrawal closed — it raises, claims
+        # no durability, and deletes nothing. The retry (fsync
+        # healthy) completes.
+        self.complete_trial()
+        self.consent_both_b()
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               real_handoff_builder()), "derived_built")
+        real_fsync = os.fsync
+
+        def failing_dir_fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("injected directory fsync failure")
+            return real_fsync(fd)
+
+        with mock.patch("os.fsync", failing_dir_fsync):
+            with self.assertRaises(OSError):
+                self.fx.withdraw(SESSION_ID, "car")
+        session_dir = self.root / "pilot" / SESSION_ID
+        self.assertTrue((session_dir / "derived").exists(),
+                        "deletion proceeded despite failed directory fsync")
+        self.assertTrue((session_dir / "recording").exists())
+        self.assertEqual(self.fx.withdraw(SESSION_ID, "car")["status"],
+                         "active_deleted")
+
+    def test_withdrawal_invalid_role_creates_no_marker(self):
+        # Round 8: the role is validated before any marker file is
+        # created; an invalid role leaves no marker and no
+        # revocation behind.
+        self.complete_trial()
+        self.consent_both_b()
+        with self.assertRaises(ValueError):
+            self.fx.withdraw(SESSION_ID, "bogus-role")
+        state_dir = self.root / "pilot" / "state"
+        self.assertFalse((state_dir / f"{SESSION_ID}.revoked-bogus-role").exists())
+        self.assertEqual(list(state_dir.glob(f"{SESSION_ID}.revoked-*")), [])
+        self.assertEqual(self.fx.export_gate(SESSION_ID, "named-investigator"),
+                         "export_allowed")
+
+    def test_marker_during_post_binding_cleanup_aborts_publish(self):
+        # Round 8 commit point: a marker landing during
+        # post-binding cleanup still preempts — the publish is
+        # undone and refused_revoked returned, never derived_built.
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one",
+                                               real_handoff_builder()), "derived_built")
+        self.consent_both_b("scope-two")
+        withdrawer = ConsentFixture(self.root / "pilot")
+        real_cleanup = ConsentFixture._cleanup_publish_leftovers
+
+        def marker_cleanup(self_, sid):
+            withdrawer._record_revocation_marker(sid, "car")
+            return real_cleanup(self_, sid)
+
+        with mock.patch.object(ConsentFixture, "_cleanup_publish_leftovers",
+                               marker_cleanup):
+            result = self.fx.build_derived(SESSION_ID, "scope-two",
+                                           real_handoff_builder())
+        self.assertEqual(result, "refused_revoked")
+        session_dir = self.root / "pilot" / SESSION_ID
+        self.assertFalse((session_dir / "derived").exists(),
+                         "preempted publish left a derived artifact")
+        fresh = ConsentFixture(self.root / "pilot")
+        self.assertEqual(fresh.export_gate(SESSION_ID, "scope-two"),
+                         "refused_revoked")
+        self.assertEqual(fresh.release(SESSION_ID, "scope-two",
+                                       ["investigator-1"]), "refused_revoked")
+        self.assertEqual(self.fx.withdraw(SESSION_ID, "car")["status"],
+                         "active_deleted")
+
+    def test_marker_between_release_check_and_persist_refuses(self):
+        # Round 8 commit point: a marker landing between release's
+        # check and its committing persist refuses the release and
+        # leaves no released state on disk.
+        self.complete_trial()
+        self.consent_both_b()
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               real_handoff_builder()), "derived_built")
+        withdrawer = ConsentFixture(self.root / "pilot")
+        real_persist = ConsentFixture._persist
+        injected = []
+
+        def marker_persist(self_, sid):
+            if not injected:
+                injected.append(True)
+                withdrawer._record_revocation_marker(sid, "car")
+            return real_persist(self_, sid)
+
+        with mock.patch.object(ConsentFixture, "_persist", marker_persist):
+            result = self.fx.release(SESSION_ID, "named-investigator",
+                                     ["investigator-1"])
+        self.assertEqual(result, "refused_revoked")
+        self.assertTrue(injected)
+        fresh = ConsentFixture(self.root / "pilot")
+        self.assertFalse(fresh.records[SESSION_ID]["released"])
+        self.assertEqual(fresh.records[SESSION_ID]["releases"], [])
+        self.assertEqual(fresh.records[SESSION_ID]["recipients"], [])
+
+    def test_lock_replaced_before_journal_write_refused(self):
+        # Round 8: replacing the consent lock inode after the
+        # persist check, before the journal write, refuses the
+        # journal write; canonical state and the prior artifact
+        # stand, and recovery under the current lock releases.
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one",
+                                               real_handoff_builder()), "derived_built")
+        state_path = self.root / "pilot" / "state" / f"{SESSION_ID}.json"
+        prior_binding = json.loads(state_path.read_text())["binding"]
+        self.consent_both_b("scope-two")
+        lock_path = self.root / "pilot" / ".pilot.lock"
+        real_write_journal = ConsentFixture._write_journal
+        replaced = []
+
+        def replacing_journal(self_, sid, payload):
+            if payload.get("phase") == "prepared" and not replaced:
+                replaced.append(True)
+                lock_path.unlink()
+                os.close(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600))
+            return real_write_journal(self_, sid, payload)
+
+        with mock.patch.object(ConsentFixture, "_write_journal",
+                               replacing_journal):
+            with self.assertRaises(OSError):
+                self.fx.build_derived(SESSION_ID, "scope-two",
+                                      real_handoff_builder())
+        self.assertTrue(replaced)
+        session_dir = self.root / "pilot" / SESSION_ID
+        self.assertFalse((session_dir / "derived.publish.json").exists(),
+                         "stale holder wrote a journal")
+        self.assertEqual(json.loads(state_path.read_text())["binding"],
+                         prior_binding)
+        self.assertEqual(ConsentFixture._artifact_files(session_dir / "derived"),
+                         prior_binding["digests"])
+        fresh = ConsentFixture(self.root / "pilot")
+        for role in SEATS:
+            fresh.record_consent_b(SESSION_ID, role, True, scope="scope-one")
+        self.assertEqual(fresh.release(SESSION_ID, "scope-one",
+                                       ["investigator-1"]), "released")
+
+    def test_lock_replaced_before_artifact_rename_refused(self):
+        # Round 8: replacing the lock inode after the prepared
+        # journal write, before the artifact rename, refuses the
+        # rename; the prior artifact is never moved aside.
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one",
+                                               real_handoff_builder()), "derived_built")
+        state_path = self.root / "pilot" / "state" / f"{SESSION_ID}.json"
+        prior_binding = json.loads(state_path.read_text())["binding"]
+        self.consent_both_b("scope-two")
+        lock_path = self.root / "pilot" / ".pilot.lock"
+        real_write_journal = ConsentFixture._write_journal
+        replaced = []
+
+        def replacing_journal(self_, sid, payload):
+            result = real_write_journal(self_, sid, payload)
+            if payload.get("phase") == "prepared" and not replaced:
+                replaced.append(True)
+                lock_path.unlink()
+                os.close(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600))
+            return result
+
+        with mock.patch.object(ConsentFixture, "_write_journal",
+                               replacing_journal):
+            with self.assertRaises(OSError):
+                self.fx.build_derived(SESSION_ID, "scope-two",
+                                      real_handoff_builder())
+        self.assertTrue(replaced)
+        session_dir = self.root / "pilot" / SESSION_ID
+        self.assertFalse((session_dir / "derived.old").exists(),
+                         "stale holder renamed the prior artifact aside")
+        self.assertEqual(ConsentFixture._artifact_files(session_dir / "derived"),
+                         prior_binding["digests"])
+        fresh = ConsentFixture(self.root / "pilot")
+        for role in SEATS:
+            fresh.record_consent_b(SESSION_ID, role, True, scope="scope-one")
+        self.assertEqual(fresh.release(SESSION_ID, "scope-one",
+                                       ["investigator-1"]), "released")
+
+    def test_lock_replaced_after_persist_entry_check_refuses_replace(self):
+        # Round 8: a lock replacement landing during the state
+        # staging write (after _persist's entry check) refuses the
+        # replace; the stale holder cannot replace canonical state.
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        state_path = self.root / "pilot" / "state" / f"{SESSION_ID}.json"
+        prior_state = state_path.read_bytes()
+        lock_path = self.root / "pilot" / ".pilot.lock"
+        real_write_json = _write_json
+        replaced = []
+
+        def replacing_write_json(path, obj):
+            result = real_write_json(path, obj)
+            if Path(path).name == f"{SESSION_ID}.tmp" and not replaced:
+                replaced.append(True)
+                lock_path.unlink()
+                os.close(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600))
+            return result
+
+        with mock.patch(f"{__name__}._write_json", replacing_write_json):
+            with self.assertRaises(OSError):
+                self.fx.record_consent_b(SESSION_ID, "car", True, scope="scope-two")
+        self.assertTrue(replaced)
+        self.assertEqual(state_path.read_bytes(), prior_state,
+                         "stale holder replaced canonical state")
+
+    def test_list_valued_label_journal_recovers_without_typeerror(self):
+        # Round 8: a list-valued label is malformed, never a
+        # TypeError that stops recovery; leftovers sweep under the
+        # prior binding and release proceeds.
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one",
+                                               real_handoff_builder()), "derived_built")
+        state_path = self.root / "pilot" / "state" / f"{SESSION_ID}.json"
+        prior_binding = json.loads(state_path.read_text())["binding"]
+        session_dir = self.root / "pilot" / SESSION_ID
+        journal_path = session_dir / "derived.publish.json"
+        _write_json(journal_path, {
+            "phase": "committed", "scope": "scope-one",
+            "digests": prior_binding["digests"],
+            "labels": [["baseline-a"], "candidate-b"],
+            "trace_sha256": prior_binding["trace_sha256"],
+            "had_prior_derived": True, "had_prior_backup": True})
+        stage = session_dir / "derived.stage"
+        stage.mkdir()
+        _write_private(stage / "plan.json", b"{}\n")
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-one",
+                                         ["investigator-1"]), "released")
+        self.assertEqual(json.loads(state_path.read_text())["binding"],
+                         prior_binding)
+        self.assertFalse(journal_path.exists())
+        self.assertFalse(stage.exists())
+
+    def test_committed_journal_wrong_digests_keeps_prior_binding(self):
+        # Round 8: well-formed but wrong digests never overwrite
+        # the binding — recovery verifies both copies against
+        # actual content and the prior binding stands.
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one",
+                                               real_handoff_builder()), "derived_built")
+        state_path = self.root / "pilot" / "state" / f"{SESSION_ID}.json"
+        prior_binding = json.loads(state_path.read_text())["binding"]
+        wrong_digests = {name: hashlib.sha256(f"wrong-{name}".encode()).hexdigest()
+                         for name in HANDOFF_FILES}
+        journal = {"phase": "committed", "scope": "scope-one",
+                   "digests": wrong_digests,
+                   "labels": list(prior_binding["labels"]),
+                   "trace_sha256": prior_binding["trace_sha256"],
+                   "had_prior_derived": True, "had_prior_backup": True}
+        self.assertFalse(self.fx._journal_matches_copies(SESSION_ID, journal))
+        session_dir = self.root / "pilot" / SESSION_ID
+        journal_path = session_dir / "derived.publish.json"
+        _write_json(journal_path, journal)
+        stage = session_dir / "derived.stage"
+        stage.mkdir()
+        _write_private(stage / "plan.json", b"{}\n")
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-one",
+                                         ["investigator-1"]), "released")
+        self.assertEqual(json.loads(state_path.read_text())["binding"],
+                         prior_binding)
+        self.assertEqual(self.fx.inventory[SESSION_ID]["derived_digests"],
+                         prior_binding["digests"])
+        self.assertFalse(journal_path.exists())
+        self.assertFalse(stage.exists())
+        self.assertTrue((session_dir / "derived").exists())
+
+    def test_committed_journal_wrong_trace_digest_refused(self):
+        # Round 8: a journal trace digest differing from the
+        # session's recorded digest is refused even when its file
+        # digests match the copies; the prior binding stands and
+        # release verifies against the session-anchored digest.
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one",
+                                               real_handoff_builder()), "derived_built")
+        state_path = self.root / "pilot" / "state" / f"{SESSION_ID}.json"
+        prior_binding = json.loads(state_path.read_text())["binding"]
+        session_trace = self.fx.inventory[SESSION_ID]["trace_sha256"]
+        wrong_trace = hashlib.sha256(b"wrong-trace").hexdigest()
+        self.assertNotEqual(wrong_trace, session_trace)
+        journal = {"phase": "committed", "scope": "scope-one",
+                   "digests": prior_binding["digests"],
+                   "labels": list(prior_binding["labels"]),
+                   "trace_sha256": wrong_trace,
+                   "had_prior_derived": True, "had_prior_backup": True}
+        self.assertFalse(self.fx._journal_matches_copies(SESSION_ID, journal))
+        session_dir = self.root / "pilot" / SESSION_ID
+        journal_path = session_dir / "derived.publish.json"
+        _write_json(journal_path, journal)
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-one",
+                                         ["investigator-1"]), "released")
+        binding = json.loads(state_path.read_text())["binding"]
+        self.assertEqual(binding, prior_binding)
+        self.assertEqual(binding["trace_sha256"], session_trace)
+        self.assertFalse(journal_path.exists())
+
     def test_consent_record_holds_opaque_per_seat_fields_only(self):
         record = self.fx.records[SESSION_ID]
         self.assertEqual(set(record), {"session_id", "seats", "started", "completed",
@@ -3947,7 +4691,15 @@ class DocumentTieInTest(unittest.TestCase):
                        "revocation marker", "fsynced", "every journal phase",
                        "case-insensitive", "at-fork", "unlink gap",
                        "10,000-level", "prior binding untouched",
-                       "actor ID as a label"):
+                       "actor ID as a label",
+                       "inherited section", "own flock",
+                       "directory fsync", "storage honoring fsync",
+                       "invalid role", "fails the withdrawal closed",
+                       "commit point", "post-binding cleanup",
+                       "check-and-persist", "immediately before every",
+                       "list-valued label", "both copies",
+                       "session's recorded", "never the journal's own claim",
+                       "but wrong digests"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)
         for name in HANDOFF_FILES:
