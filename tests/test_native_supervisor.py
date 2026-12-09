@@ -8800,6 +8800,448 @@ class NativeSupervisorTest(unittest.TestCase):
         with self.assertRaises(QuarantinedError):
             supervisor.acquire_lease(horizon_ticks=4)
 
+    # --- Directory-identity durability regressions (Sol r31) ---
+    #
+    # The record directory is reached through a symlink
+    # (``rec`` -> A). A wrapper flips the symlink to a
+    # second directory B for the duration of every
+    # _fsync_dir call and flips it back afterwards, so a
+    # path-based fsync syncs B while every mutation lands
+    # in A. Durability may be claimed only when the fsync
+    # actually synced A: the directory fsync is pinned to
+    # the mutation's directory descriptor, and every
+    # durable fold requires the fsync box's identity, the
+    # decision's pinned identity, and the inspected
+    # identity to agree. ``synced`` records the identity
+    # of every directory descriptor os.fsync actually
+    # synced, sampled from the descriptor itself.
+
+    def _flip_dirs(self):
+        base = os.path.join(self.tmp.name, "flip")
+        os.mkdir(base)
+        dir_a = os.path.join(base, "A")
+        dir_b = os.path.join(base, "B")
+        os.mkdir(dir_a)
+        os.mkdir(dir_b)
+        link = os.path.join(base, "rec")
+        os.symlink(dir_a, link)
+        return dir_a, dir_b, link
+
+    def _flip_supervisor(self, records_path):
+        return NativeSupervisor(
+            os.path.join(records_path, "sup.lock"),
+            inspect_handles=self.world.inspect_handles,
+            inspect_tick_owners=self.world.inspect_tick_owners,
+            inspect_settings=self.world.inspect_settings,
+            inspect_frame=self.world.inspect_frame,
+            clock=self.clock,
+            state_path=os.path.join(records_path, "state.json"))
+
+    @staticmethod
+    def _identity_of(path):
+        stat = os.stat(path)
+        return (stat.st_dev, stat.st_ino)
+
+    def _flip_stack(self, link, dir_a, dir_b, synced,
+                    fail_first=0):
+        import contextlib
+        import stat as stat_module
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_fsync = os.fsync
+        calls = {"count": 0}
+
+        def flip(target):
+            tmp = link + ".flip"
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            os.symlink(target, tmp)
+            os.replace(tmp, link)
+
+        def recording_fsync(fd):
+            result = real_fsync(fd)
+            stat = os.fstat(fd)
+            if stat_module.S_ISDIR(stat.st_mode):
+                synced.append((stat.st_dev, stat.st_ino))
+            return result
+
+        def flipping_fsync_dir(parent):
+            calls["count"] += 1
+            if calls["count"] <= fail_first:
+                raise SupervisorError(
+                    "directory fsync EIO (injected)")
+            flip(dir_b)
+            try:
+                return real_fsync_dir(parent)
+            finally:
+                flip(dir_a)
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(
+            os, "fsync", recording_fsync))
+        stack.enter_context(mock.patch.object(
+            NativeSupervisor, "_fsync_dir",
+            staticmethod(flipping_fsync_dir)))
+        return stack, calls
+
+    def _fsync_dir_real(self, path):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def test_restore_flip_denial_backed_by_record_dir_sync(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        generation, attempt = supervisor._generation, supervisor._attempt
+        outcome = {
+            "state": "landed", "generation": generation + 1,
+            "attempt": "attX",
+            "committed_generation": generation,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "reset",
+            "record_dir_identity": self._identity_of(dir_a)}
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        restore_box = {"restored": False, "durable_denial": False,
+                       "denial_unknown": False, "completed": False}
+        synced = []
+        stack, _calls = self._flip_stack(link, dir_a, dir_b, synced)
+        try:
+            with stack:
+                restored, durable_denial = supervisor \
+                    ._restore_quarantine_visibility(
+                        "rollback", generation + 1, "attX",
+                        attempt, restore_box)
+        finally:
+            sink_local.box = None
+        self.assertTrue(restored)
+        self.assertTrue(durable_denial)
+        # The durable claim is backed by a fsync of A,
+        # the directory the rollback mutations landed in.
+        self.assertIn(self._identity_of(dir_a), synced)
+        self.assertTrue(
+            NativeSupervisor._denial_fsync_proven(outcome))
+
+    def test_decision_flip_raises_only_on_synced_denial(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        generation, attempt = supervisor._generation, supervisor._attempt
+        outcome = {
+            "state": "landed", "generation": generation + 1,
+            "attempt": "attX",
+            "committed_generation": generation,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "reset"}
+        synced = []
+        stack, _calls = self._flip_stack(link, dir_a, dir_b, synced)
+        with stack:
+            result = supervisor._decide_reset_failure(outcome)
+        self.assertFalse(result)
+        self.assertEqual(outcome.get("decision"), "raise")
+        self.assertIn(self._identity_of(dir_a), synced)
+        fresh = self._flip_supervisor(dir_a)
+        self.assertEqual(fresh.status()["state"], "quarantined")
+
+    def test_reassert_flip_commit_backed_by_record_dir_sync(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        generation, attempt = supervisor._generation, supervisor._attempt
+        supervisor._write_quarantine_marker(
+            "rollback denial", generation=generation + 1,
+            attempt="attX")
+        self._fsync_dir_real(dir_a)
+        outcome = {
+            "state": "landed", "generation": generation + 1,
+            "attempt": "attX",
+            "committed_generation": generation,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "reset",
+            "record_dir_identity": self._identity_of(dir_a),
+            "denial_unknown": True,
+            "denial_unknown_dirs": {self._identity_of(dir_a)}}
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        synced = []
+        stack, _calls = self._flip_stack(link, dir_a, dir_b, synced)
+        try:
+            with stack:
+                result = supervisor._reassert_recorded(
+                    generation, attempt, "idle", "reset",
+                    outcome, denial_unknown=True)
+        finally:
+            sink_local.box = None
+        self.assertTrue(result)
+        self.assertIn(self._identity_of(dir_a), synced)
+        proven = NativeSupervisor._grant_fsync_proven(outcome)
+        self.assertIsNotNone(proven)
+        self.assertEqual(proven.get("fsync_dir_identity"),
+                         self._identity_of(dir_a))
+        self.assertTrue(
+            NativeSupervisor._commit_recorded(outcome))
+
+    def test_fallback_trio_flip_grant_proof_names_record_dir(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        generation, attempt = supervisor._generation, supervisor._attempt
+        supervisor._write_quarantine_marker(
+            "rollback denial", generation=generation + 1,
+            attempt="attX")
+        self._fsync_dir_real(dir_a)
+        outcome = {
+            "state": "landed", "generation": generation + 1,
+            "attempt": "attX",
+            "committed_generation": generation,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "reset",
+            "record_dir_identity": self._identity_of(dir_a),
+            "denial_landed": True, "denial_unknown": True,
+            "denial_unknown_dirs": {self._identity_of(dir_a)}}
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        synced = []
+        # The fallback's own fsyncs fail cleanly; the
+        # trio fsync then runs under the flip.
+        stack, _calls = self._flip_stack(
+            link, dir_a, dir_b, synced, fail_first=5)
+        try:
+            with stack:
+                result = supervisor \
+                    ._fail_closed_after_unproven_commit(
+                        generation, attempt, "idle", "reset",
+                        outcome, denial_unknown=True)
+        finally:
+            sink_local.box = None
+        self.assertTrue(result)
+        self.assertIn(self._identity_of(dir_a), synced)
+        proven = NativeSupervisor._grant_fsync_proven(outcome)
+        self.assertIsNotNone(proven)
+        self.assertEqual(proven.get("fsync_dir_identity"),
+                         self._identity_of(dir_a))
+
+    def test_trio_denial_flip_backed_by_record_dir_sync(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        generation, attempt = supervisor._generation, supervisor._attempt
+        outcome = {
+            "state": "landed", "generation": generation + 1,
+            "attempt": "attX",
+            "committed_generation": generation,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "reset",
+            "record_dir_identity": self._identity_of(dir_a),
+            "denial_landed": False}
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        synced = []
+        stack, calls = self._flip_stack(
+            link, dir_a, dir_b, synced, fail_first=5)
+        real_unlink = os.unlink
+
+        def marker_unlink_rejected(path, *args, **kwargs):
+            if str(path).endswith(".quarantine.json") \
+                    and calls["count"] >= 5:
+                raise PermissionError(
+                    "marker unlink rejected (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        try:
+            with stack, mock.patch.object(
+                    os, "unlink", marker_unlink_rejected):
+                result = supervisor \
+                    ._fail_closed_after_unproven_commit(
+                        generation, attempt, "idle", "reset",
+                        outcome, denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertFalse(result)
+        self.assertTrue(outcome.get("denial_durable"))
+        self.assertFalse(
+            outcome.get("denial_classification_pending"))
+        # The resolved durable denial is backed by a
+        # fsync of A, where the denial mutations landed.
+        self.assertIn(self._identity_of(dir_a), synced)
+
+    def test_quarantine_transition_flip_syncs_record_dir(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        synced = []
+        stack, _calls = self._flip_stack(link, dir_a, dir_b, synced)
+        with stack:
+            supervisor._transition(
+                "quarantined", "flip probe quarantine")
+        self.assertIn(self._identity_of(dir_a), synced)
+        fresh = self._flip_supervisor(dir_a)
+        self.assertEqual(fresh.status()["state"], "quarantined")
+
+    def test_operator_reset_flip_syncs_record_dir(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        supervisor._transition("quarantined", "flip probe")
+        synced = []
+        stack, _calls = self._flip_stack(link, dir_a, dir_b, synced)
+        with stack:
+            status = supervisor.operator_reset("reinspected world")
+        self.assertEqual(status["state"], "idle")
+        self.assertIn(self._identity_of(dir_a), synced)
+        fresh = self._flip_supervisor(dir_a)
+        self.assertEqual(fresh.status()["state"], "idle")
+
+    def test_trio_fsync_of_replaced_dir_is_ambiguous(self):
+        # The trio mutations land in A but the trio fsync
+        # syncs B: neither "durable" nor "denial_durable"
+        # may be claimed from B's completion.
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        generation, attempt = supervisor._generation, supervisor._attempt
+        outcome = {
+            "record_dir_identity": self._identity_of(dir_a),
+            "generation": generation, "attempt": attempt}
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        real_fsync_dir = NativeSupervisor._fsync_dir
+
+        def sync_b(parent):
+            return real_fsync_dir(dir_b)
+
+        try:
+            with mock.patch.object(
+                    NativeSupervisor, "_fsync_dir",
+                    staticmethod(sync_b)):
+                result = supervisor._reassert_trio_durably(
+                    generation, attempt, "idle", "reset")
+            self.assertEqual(result, "ambiguous")
+            self.assertIsNone(
+                NativeSupervisor._grant_fsync_proven(outcome))
+            # Denial branch: the trio cannot land (commit
+            # rewrite rejected), readable denial stands,
+            # and its fsync syncs B instead of A.
+            supervisor._write_quarantine_marker(
+                "denial", generation=generation + 1,
+                attempt="attX")
+            real_write_commit = supervisor._write_commit_record
+
+            def commit_rejected(gen, attempt=None, sealed=False):
+                raise OSError("commit rewrite EIO (injected)")
+
+            with mock.patch.object(
+                    NativeSupervisor, "_fsync_dir",
+                    staticmethod(sync_b)), \
+                    mock.patch.object(
+                        supervisor, "_write_commit_record",
+                        commit_rejected):
+                result = supervisor._reassert_trio_durably(
+                    generation, attempt, "idle", "reset")
+            self.assertNotEqual(result, "denial_durable")
+            self.assertFalse(
+                NativeSupervisor._denial_fsync_proven(outcome))
+        finally:
+            sink_local.box = None
+
+    def test_grant_completion_recording_requires_matching_box(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        identity_a = self._identity_of(dir_a)
+        identity_b = self._identity_of(dir_b)
+        sink = {"record_dir_identity": identity_a,
+                "grant_fsync_box": {
+                    "durable": True,
+                    "fsync_dir_identity": identity_b}}
+        # Boxless recording with a mismatched stored box
+        # records nothing.
+        NativeSupervisor._record_grant_fsync_completion(sink)
+        self.assertFalse(sink.get("grant_fsync_completed"))
+        # An explicit mismatched box records nothing.
+        NativeSupervisor._record_grant_fsync_completion(
+            sink, {"durable": True,
+                   "fsync_dir_identity": identity_b})
+        self.assertFalse(sink.get("grant_fsync_completed"))
+        # A matching box records the completion.
+        NativeSupervisor._record_grant_fsync_completion(
+            sink, {"durable": True,
+                   "fsync_dir_identity": identity_a})
+        self.assertTrue(sink.get("grant_fsync_completed"))
+        self.assertEqual(sink.get("grant_fsync_dir_identity"),
+                         identity_a)
+
+    def test_recorded_proof_shortcuts_require_bound_identity(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        identity_a = self._identity_of(dir_a)
+        identity_b = self._identity_of(dir_b)
+        grant_sink = {
+            "record_dir_identity": identity_a,
+            "grant_mutation_uncertain": False,
+            "grant_fsync_completed": True,
+            "grant_fsync_box": {
+                "durable": True,
+                "fsync_dir_identity": identity_b}}
+        self.assertIsNone(
+            NativeSupervisor._grant_fsync_proven(grant_sink))
+        grant_sink["grant_fsync_box"] = {
+            "durable": True, "fsync_dir_identity": identity_a}
+        self.assertIsNotNone(
+            NativeSupervisor._grant_fsync_proven(grant_sink))
+        denial_sink = {
+            "record_dir_identity": identity_a,
+            "denial_durable": True,
+            "denial_fsync_completed": True,
+            "denial_fsync_covered": ["write:quarantine"],
+            "denial_fsync_dir_identity": identity_b,
+            "grant_mutation_uncertain": False,
+            "grant_fsync_completed": False,
+            "grant_fsync_box": {}}
+        self.assertFalse(
+            NativeSupervisor._denial_fsync_proven(denial_sink))
+        denial_sink["denial_fsync_dir_identity"] = identity_a
+        self.assertTrue(
+            NativeSupervisor._denial_fsync_proven(denial_sink))
+
+    def test_write_rename_into_replaced_dir_fails_closed(self):
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        state_in_a = os.path.join(dir_a, "state.json")
+        with open(state_in_a, "rb") as stream:
+            before = stream.read()
+        real_replace = os.replace
+        real_mkstemp = tempfile.mkstemp
+
+        def flip(target):
+            tmp = link + ".flip"
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            os.symlink(target, tmp)
+            real_replace(tmp, link)
+
+        def flipping_mkstemp(*args, **kwargs):
+            # The write pinned A on entry; flip the path
+            # to B before the temp file is created, so
+            # the temp file and the rename land in B.
+            flip(dir_b)
+            return real_mkstemp(*args, **kwargs)
+
+        def flipping_replace(src, dst, *args, **kwargs):
+            try:
+                return real_replace(src, dst, *args, **kwargs)
+            finally:
+                flip(dir_a)
+
+        with mock.patch.object(
+                tempfile, "mkstemp", flipping_mkstemp), \
+                mock.patch.object(
+                    os, "replace", flipping_replace):
+            with self.assertRaises(SupervisorError):
+                supervisor._write_state_record(
+                    "quarantined", "flip probe")
+        # The rename landed in B; A's record is untouched
+        # and the write reported no landing.
+        with open(state_in_a, "rb") as stream:
+            self.assertEqual(stream.read(), before)
+        self.assertTrue(
+            os.path.exists(os.path.join(dir_b, "state.json")))
+
 
 if __name__ == "__main__":
     unittest.main()

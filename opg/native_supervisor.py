@@ -1521,7 +1521,17 @@ class NativeSupervisor:
                 boxes.append(box)
             sink["denial_fsync_box"] = box
         try:
-            dir_fd = os.open(parent, os.O_RDONLY)
+            # A pinned descriptor (see _pin_dir) is synced
+            # directly: the mutation that pinned it landed
+            # in that directory, so this fsync persists the
+            # mutation's own directory even when the path
+            # has since been replaced. Without a pin the
+            # directory is opened by path as before, and
+            # the identity stamped below records which
+            # directory the open actually reached.
+            pinned_fd = cls._pinned_dir_fd(parent)
+            dir_fd = pinned_fd if pinned_fd is not None \
+                else os.open(parent, os.O_RDONLY)
             try:
                 # Ambiguity in the shared sink is keyed by
                 # directory identity: a completing fsync
@@ -1732,7 +1742,11 @@ class NativeSupervisor:
                             sink, box)
                     raise interrupt
             finally:
-                os.close(dir_fd)
+                # A pinned descriptor belongs to the pin's
+                # owner, which closes it on release; only
+                # a descriptor opened here is closed here.
+                if pinned_fd is None:
+                    os.close(dir_fd)
         except OSError as exc:
             raise SupervisorError(
                 f"directory fsync failed for {parent}: {exc}") from exc
@@ -1826,6 +1840,138 @@ class NativeSupervisor:
     # the fallback classifies by that durable state
     # instead of by fsync completion alone.
     _mutation_side_local = threading.local()
+
+    # While a mutation and the directory fsync that makes it
+    # durable run, the current thread carries a pinned
+    # directory descriptor: the record directory opened once,
+    # before the mutation. _fsync_dir syncs the pinned
+    # descriptor instead of re-opening the directory by path,
+    # and the mutation's landing is verified inside the
+    # pinned directory, so the directory a mutation lands in
+    # and the directory its fsync syncs are the same by
+    # construction — a directory replaced (or a symlink
+    # flipped) between the rename and the fsync can no
+    # longer make the fsync persist a directory the mutation
+    # never touched while the step reports durable. The pin
+    # is a stack because mutations nest (a write inside a
+    # pinned confirming-fsync scope pins again), and the
+    # innermost pin for a path governs its fsyncs.
+    # Thread-local for the same reason as the durability
+    # box above.
+    _pinned_dir_local = threading.local()
+
+    @classmethod
+    def _pin_dir(cls, parent):
+        """Open ``parent`` once and pin it for this thread.
+
+        Returns the pin entry; the caller releases it with
+        _unpin_dir. An open failure propagates: a mutation
+        whose directory cannot even be opened cannot land
+        durably, and failing here fails closed exactly like
+        the temp creation or unlink that would follow.
+        """
+        fd = os.open(parent, os.O_RDONLY)
+        stack = getattr(cls._pinned_dir_local, "stack", None)
+        if stack is None:
+            stack = []
+            cls._pinned_dir_local.stack = stack
+        # The pin is keyed by the path's lexical
+        # absolute form, never its resolved form: the
+        # lookup in _fsync_dir must find this pin even
+        # when the path has been replaced (a flipped
+        # symlink resolves elsewhere), because syncing
+        # the pinned descriptor is exactly what makes
+        # the replacement irrelevant.
+        entry = {"key": os.path.abspath(str(parent)),
+                 "fd": fd}
+        stack.append(entry)
+        return entry
+
+    @classmethod
+    def _unpin_dir(cls, entry):
+        """Release a pin from _pin_dir, closing its descriptor."""
+        stack = getattr(cls._pinned_dir_local, "stack", None)
+        if stack is not None:
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index] is entry:
+                    del stack[index]
+                    break
+        try:
+            os.close(entry["fd"])
+        except BaseException:
+            # The pin's work is already classified by the
+            # fsync and landing records made under it; a
+            # close failure (or an interrupt delivered at
+            # the close) must not replace that outcome.
+            pass
+
+    @classmethod
+    def _pinned_dir_fd(cls, parent):
+        """The innermost pinned descriptor for ``parent``, or None."""
+        stack = getattr(cls._pinned_dir_local, "stack", None)
+        if not stack:
+            return None
+        key = os.path.abspath(str(parent))
+        for entry in reversed(stack):
+            if entry["key"] == key:
+                return entry["fd"]
+        return None
+
+    @classmethod
+    def _dest_identity_in_dir(cls, dir_fd, name):
+        """Identity of ``name`` inside an open directory.
+
+        The _dest_identity contract — ``(st_dev, st_ino)``
+        when present, None when provably absent, ``"unknown"``
+        when observation fails — sampled through the pinned
+        descriptor, so it describes the directory the
+        mutation was pinned to even when the path now
+        resolves elsewhere.
+        """
+        try:
+            fd = os.open(name, os.O_RDONLY, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except BaseException:
+            return "unknown"
+        try:
+            stat = os.fstat(fd)
+            return (stat.st_dev, stat.st_ino)
+        except BaseException:
+            return "unknown"
+        finally:
+            try:
+                os.close(fd)
+            except BaseException:
+                pass
+
+    def _box_sync_proven(self, box, sink):
+        """Whether a box's fsync completion counts durable here.
+
+        A completed fsync proves durability only for the
+        directory it synced: the box's stamped identity must
+        be proven, must equal the identity the decision
+        pinned (when a sink carries one), and must equal the
+        identity of the directory now at the record path —
+        the directory replay follows. A fsync that synced a
+        replaced directory, or whose directory identity is
+        unproven, proves nothing about the pinned directory,
+        however cleanly it completed.
+        """
+        cls = type(self)
+        if not box or not box.get("durable"):
+            return False
+        identity = box.get("fsync_dir_identity")
+        if not cls._identity_proven(identity):
+            return False
+        if sink is not None:
+            pinned = sink.get("record_dir_identity")
+            if pinned is not None:
+                return cls._identity_proven(pinned) \
+                    and identity == pinned \
+                    and self._current_record_dir_identity() \
+                    == pinned
+        return self._current_record_dir_identity() == identity
 
     @classmethod
     def _active_durability_box(cls):
@@ -2169,6 +2315,14 @@ class NativeSupervisor:
             "denial_fsync_covered": covered
             or ["confirmed_visible"],
             "denial_fsync_box": box,
+            # Bind the recorded proof to the directory
+            # this fsync synced (the pinned identity the
+            # gate above just matched): the recorded
+            # flags prove denial only while they still
+            # describe that directory (see
+            # _denial_fsync_proven).
+            "denial_fsync_dir_identity": box.get(
+                "fsync_dir_identity"),
             "denial_durable": True,
             "denial_classification_pending": False,
             "grant_overwrite_verified": False,
@@ -2176,6 +2330,7 @@ class NativeSupervisor:
             "grant_overwrite_landed": False,
             "grant_fsync_completed": False,
             "grant_fsync_box": {},
+            "grant_fsync_dir_identity": None,
             "grant_avenues_complete_seq": 0,
             "grant_verified_box": {},
         })
@@ -2313,7 +2468,26 @@ class NativeSupervisor:
             return None
         grant_box = sink.get("grant_fsync_box") or {}
         if sink.get("grant_fsync_completed"):
-            return grant_box
+            # The recorded completion counts only for
+            # the directory its fsync synced: the
+            # identity bound at recording time (or,
+            # for a recording that predates the
+            # binding, the shared box's stamp) must
+            # match the pinned identity. A completion
+            # recorded for a replaced directory proves
+            # no grant here and falls through to the
+            # box witnesses below, which apply the
+            # same match.
+            recorded = sink.get("grant_fsync_dir_identity")
+            if recorded is not None:
+                if cls._identity_proven(recorded) \
+                        and recorded == sink.get(
+                            "record_dir_identity") \
+                        and grant_box.get(
+                            "fsync_dir_identity") == recorded:
+                    return grant_box
+            elif cls._box_dir_matches(sink, grant_box):
+                return grant_box
         if grant_box.get("durable") \
                 and cls._box_dir_matches(sink, grant_box):
             return grant_box
@@ -2375,16 +2549,37 @@ class NativeSupervisor:
             return False
         if cls._grant_fsync_proven(sink) is not None:
             return False
-        if sink.get("denial_durable"):
-            return True
-        if sink.get("denial_fsync_completed") \
-                and sink.get("denial_fsync_covered"):
-            return True
         boxes = list(sink.get("denial_fsync_boxes") or [])
         latest = sink.get("denial_fsync_box") or {}
         if latest and all(existing is not latest
                           for existing in boxes):
             boxes.append(latest)
+        if sink.get("denial_durable") or (
+                sink.get("denial_fsync_completed")
+                and sink.get("denial_fsync_covered")):
+            # The recorded flags count only for the
+            # directory the recording fsync synced:
+            # the identity bound at recording time
+            # must still match the pinned identity.
+            # Every production recording binds that
+            # identity (see
+            # _record_denial_fsync_completion and the
+            # gated denial_durable recordings), so a
+            # sink whose flags carry no bound identity
+            # was constructed outside the recording
+            # paths; it is trusted only while the
+            # pinned identity itself is proven, and
+            # the grant-supersession check above has
+            # already run.
+            recorded = sink.get("denial_fsync_dir_identity")
+            if recorded is not None:
+                return cls._identity_proven(recorded) \
+                    and recorded == sink.get(
+                        "record_dir_identity") \
+                    and cls._identity_proven(
+                        sink.get("record_dir_identity"))
+            return cls._identity_proven(
+                sink.get("record_dir_identity"))
         return any(
             box.get("durable")
             and cls._box_dir_matches(sink, box) and (
@@ -2419,24 +2614,33 @@ class NativeSupervisor:
         """
         if sink is None:
             return
-        if box is not None \
-                and sink.get("record_dir_identity") is not None \
-                and not cls._box_dir_matches(sink, box):
-            # The supplied box's fsync synced some other
-            # directory: it persisted no grant trio here
-            # and supersedes no denial proof.
+        if box is None:
+            # A boxless recording still needs its fsync
+            # box: the shared grant box carries the
+            # stamp of the directory the fsync synced,
+            # and the recording is refused without a
+            # box whose stamp matches the pinned
+            # identity — completion is never recorded
+            # directory-blind.
+            box = sink.get("grant_fsync_box") or {}
+        if not cls._box_dir_matches(sink, box):
+            # The box's fsync synced some other
+            # directory (or no proven directory): it
+            # persisted no grant trio here and
+            # supersedes no denial proof.
             return
         sink.update({
             "grant_fsync_completed": True,
-            "grant_fsync_box": box if box is not None
-            else sink.get("grant_fsync_box") or {},
-            "grant_verified_box": box if box is not None
-            else sink.get("grant_verified_box") or {},
+            "grant_fsync_box": box,
+            "grant_fsync_dir_identity": box.get(
+                "fsync_dir_identity"),
+            "grant_verified_box": box,
             "denial_durable": False,
             "denial_fsync_completed": False,
             "denial_fsync_covered": [],
             "denial_fsync_box": {},
             "denial_fsync_boxes": [],
+            "denial_fsync_dir_identity": None,
             "denial_classification_pending": False,
         })
 
@@ -2685,116 +2889,173 @@ class NativeSupervisor:
     @classmethod
     def _write_json_atomic(cls, path, payload_dict):
         durability_box = cls._active_durability_box()
+        # Plain persistence (no decision sink, no
+        # caller box) still records its fsync
+        # completion in a box of its own: the box is
+        # stamped at the fsync with the directory it
+        # synced, so the completion's directory is
+        # observable at the fsync boundary instead of
+        # being discarded with a throwaway dict.
+        own_box = durability_box is None \
+            and cls._active_ambiguity_sink() is None
+        if own_box:
+            durability_box = {"landed": False,
+                              "durable": False}
+            cls._durability_box_local.box = durability_box
         mutation_key = cls._mutation_key(
             "write", path, payload_dict.get("attempt"))
         payload = json.dumps(payload_dict, sort_keys=True).encode("ascii")
-        fd, tmp = tempfile.mkstemp(prefix=path.name + ".tmp", dir=path.parent)
+        # Pin the record directory before the rename:
+        # the landing is verified inside the pinned
+        # directory and the directory fsync below syncs
+        # the pinned descriptor, so the rename and its
+        # fsync act on one directory even when the path
+        # is replaced between them (see _pin_dir).
+        pin = None
         try:
-            os.write(fd, payload)
-            os.fsync(fd)
-            # Record the temp file's identity before the
-            # rename, and hold the descriptor open across
-            # it: the identity is part of the positive
-            # landing proof an interrupt around the rename
-            # is classified by, and holding the descriptor
-            # keeps the inode allocated, so no unrelated
-            # file can reuse the number while the proof is
-            # checked.
-            tmp_stat = os.fstat(fd)
-            tmp_identity = (tmp_stat.st_dev, tmp_stat.st_ino)
+            pin = cls._pin_dir(path.parent)
+            fd, tmp = tempfile.mkstemp(
+                prefix=path.name + ".tmp", dir=path.parent)
             try:
-                os.replace(tmp, path)
-            except BaseException:
-                # A failure around the rename — interrupt
-                # or storage error — is classified by
-                # positive filesystem proof, and inode
-                # equality alone is not proof: an unrelated
-                # file can carry the temp file's inode
-                # number (reuse after the temp link was
-                # removed), and a missing temp file proves
-                # nothing — another writer may have removed
-                # it, and a stat failure (EIO) reads as
-                # absence to exists(). The rename counts
-                # landed only when the destination both
-                # carries the temp file's recorded
-                # (device, inode) and reads back with
-                # exactly this payload's bytes — the record
-                # this write sealed. It counts not landed
-                # only when the temp link still carries
-                # that identity: a rename consumes its
-                # source, so a surviving temp link proves
-                # the rename never took effect. Anything
-                # else — destination unreadable, temp link
-                # gone without destination proof — leaves
-                # the landing uncertain: the mutation may
-                # have replaced the visible state, so a
-                # denial-side write invalidates earlier
-                # grant proof instead of leaving it stale
-                # (see _record_uncertain_mutation). There
-                # is no landed-but-unreadable
-                # classification, because identity without
-                # content cannot distinguish the rename
-                # landing from an inode-number coincidence.
-                landed = False
+                os.write(fd, payload)
+                os.fsync(fd)
+                # Record the temp file's identity before the
+                # rename, and hold the descriptor open across
+                # it: the identity is part of the positive
+                # landing proof an interrupt around the rename
+                # is classified by, and holding the descriptor
+                # keeps the inode allocated, so no unrelated
+                # file can reuse the number while the proof is
+                # checked.
+                tmp_stat = os.fstat(fd)
+                tmp_identity = (tmp_stat.st_dev, tmp_stat.st_ino)
                 try:
-                    dest_stat = os.stat(path)
-                except OSError:
-                    dest_stat = None
-                if dest_stat is not None and (
-                        dest_stat.st_dev, dest_stat.st_ino) \
-                        == tmp_identity:
+                    os.replace(tmp, path)
+                except BaseException:
+                    # A failure around the rename — interrupt
+                    # or storage error — is classified by
+                    # positive filesystem proof, and inode
+                    # equality alone is not proof: an unrelated
+                    # file can carry the temp file's inode
+                    # number (reuse after the temp link was
+                    # removed), and a missing temp file proves
+                    # nothing — another writer may have removed
+                    # it, and a stat failure (EIO) reads as
+                    # absence to exists(). The rename counts
+                    # landed only when the destination both
+                    # carries the temp file's recorded
+                    # (device, inode) and reads back with
+                    # exactly this payload's bytes — the record
+                    # this write sealed. It counts not landed
+                    # only when the temp link still carries
+                    # that identity: a rename consumes its
+                    # source, so a surviving temp link proves
+                    # the rename never took effect. Anything
+                    # else — destination unreadable, temp link
+                    # gone without destination proof — leaves
+                    # the landing uncertain: the mutation may
+                    # have replaced the visible state, so a
+                    # denial-side write invalidates earlier
+                    # grant proof instead of leaving it stale
+                    # (see _record_uncertain_mutation). There
+                    # is no landed-but-unreadable
+                    # classification, because identity without
+                    # content cannot distinguish the rename
+                    # landing from an inode-number coincidence.
+                    landed = False
                     try:
-                        with open(path, "rb") as stream:
-                            landed = stream.read() == payload
+                        dest_stat = os.stat(path)
                     except OSError:
-                        landed = False
-                if landed:
-                    cls._record_mutation_classification(
-                        durability_box, mutation_key, "landed")
-                    cls._record_landed_mutation(
-                        cls._grant_avenue_of(payload_dict))
-                else:
-                    try:
-                        tmp_stat_after = os.stat(tmp)
-                        not_landed = (
-                            tmp_stat_after.st_dev,
-                            tmp_stat_after.st_ino) == tmp_identity
-                    except OSError:
-                        not_landed = False
-                    if not_landed:
-                        # Proven not landed, recorded
-                        # against this mutation alone so
-                        # callers re-deriving uncertainty
-                        # from a raised mutation can tell
-                        # this mutation's proven
-                        # non-landing from an interrupt
-                        # that preempted another
-                        # mutation's classification.
+                        dest_stat = None
+                    if dest_stat is not None and (
+                            dest_stat.st_dev, dest_stat.st_ino) \
+                            == tmp_identity:
+                        try:
+                            with open(path, "rb") as stream:
+                                landed = stream.read() == payload
+                        except OSError:
+                            landed = False
+                    if landed:
                         cls._record_mutation_classification(
-                            durability_box, mutation_key,
-                            "not_landed")
+                            durability_box, mutation_key, "landed")
+                        cls._record_landed_mutation(
+                            cls._grant_avenue_of(payload_dict))
                     else:
-                        cls._record_uncertain_mutation(
-                            mutation_key)
-                raise
-            cls._record_mutation_classification(
-                durability_box, mutation_key, "landed")
-            cls._record_landed_mutation(
-                cls._grant_avenue_of(payload_dict))
+                        try:
+                            tmp_stat_after = os.stat(tmp)
+                            not_landed = (
+                                tmp_stat_after.st_dev,
+                                tmp_stat_after.st_ino) == tmp_identity
+                        except OSError:
+                            not_landed = False
+                        if not_landed:
+                            # Proven not landed, recorded
+                            # against this mutation alone so
+                            # callers re-deriving uncertainty
+                            # from a raised mutation can tell
+                            # this mutation's proven
+                            # non-landing from an interrupt
+                            # that preempted another
+                            # mutation's classification.
+                            cls._record_mutation_classification(
+                                durability_box, mutation_key,
+                                "not_landed")
+                        else:
+                            cls._record_uncertain_mutation(
+                                mutation_key)
+                    raise
+                # The rename returned: prove it landed in
+                # the pinned directory before recording
+                # the landing. The destination inside the
+                # pinned directory must carry the temp
+                # file's recorded identity — the
+                # descriptor is still held open, so the
+                # inode cannot have been reused — or the
+                # rename landed in a replacement
+                # directory (or its landing cannot be
+                # observed), and the mutation is
+                # uncertain: it may have replaced a
+                # visible state replay does not follow,
+                # so it invalidates earlier grant proof
+                # and the write fails closed instead of
+                # reporting a landing its fsync would
+                # not persist.
+                in_dir = cls._dest_identity_in_dir(
+                    pin["fd"], path.name)
+                if in_dir != tmp_identity:
+                    cls._record_mutation_classification(
+                        durability_box, mutation_key,
+                        "uncertain")
+                    cls._record_uncertain_mutation(
+                        mutation_key)
+                    raise SupervisorError(
+                        "record directory replaced during "
+                        f"write of {path.name}; landing "
+                        "unproven")
+                cls._record_mutation_classification(
+                    durability_box, mutation_key, "landed")
+                cls._record_landed_mutation(
+                    cls._grant_avenue_of(payload_dict))
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            if not getattr(cls._dir_fsync_deferred, "depth", 0):
+                # _fsync_dir records ``durable`` in the active box
+                # at the fsync itself (see there): a sync
+                # interrupted before it runs leaves the box false,
+                # a completed one leaves it true, and the
+                # exception kind never decides durability.
+                cls._fsync_dir(path.parent)
+
         finally:
-            if fd is not None:
-                os.close(fd)
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-        if not getattr(cls._dir_fsync_deferred, "depth", 0):
-            # _fsync_dir records ``durable`` in the active box
-            # at the fsync itself (see there): a sync
-            # interrupted before it runs leaves the box false,
-            # a completed one leaves it true, and the
-            # exception kind never decides durability.
-            cls._fsync_dir(path.parent)
+            if pin is not None:
+                cls._unpin_dir(pin)
+            if own_box:
+                cls._durability_box_local.box = None
 
     def _persist_state(self, *, clear_quarantine=False, repair_init=False,
                        initialize=False, outcome_box=None):
@@ -2885,64 +3146,113 @@ class NativeSupervisor:
         # _record_landed_mutation).
         avenue = "marker_absent" \
             if path == self._quarantine_marker_path else None
+        # Pin the record directory before the unlink:
+        # the absence is verified inside the pinned
+        # directory and the directory fsync below syncs
+        # the pinned descriptor, so the unlink and its
+        # fsync act on one directory even when the path
+        # is replaced between them (see _pin_dir).
+        pin = type(self)._pin_dir(path.parent)
         try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-        except BaseException as exc:
-            # A failure around the unlink — interrupt or
-            # storage error — counts landed only on
-            # positive proof of absence: a stat that
-            # raises FileNotFoundError. A stat showing
-            # the record still present proves the unlink
-            # did not land. A stat failure (EIO) reads
-            # as absence to exists() but proves nothing
-            # either way: the landing is uncertain, and
-            # a denial-side unlink then invalidates
-            # earlier grant proof instead of leaving it
-            # stale (see _record_uncertain_mutation). A
-            # reported storage error keeps the
-            # (False, False) return; an interrupt
-            # re-raises after recording.
-            landed_proof = False
             try:
-                os.stat(path)
+                os.unlink(path)
             except FileNotFoundError:
-                landed_proof = True
-                type(self)._record_mutation_classification(
-                    durability_box, mutation_key, "landed")
-                type(self)._record_landed_mutation(avenue)
-            except OSError:
-                type(self)._record_uncertain_mutation(
-                    mutation_key)
-            else:
-                # The record is still present: the unlink
-                # provably did not land. Recorded
-                # against this mutation alone so callers
-                # re-deriving uncertainty from a raised
-                # mutation can tell this unlink's proven
-                # non-landing from an interrupt that
-                # preempted another mutation's
-                # classification.
-                type(self)._record_mutation_classification(
-                    durability_box, mutation_key, "not_landed")
-            if isinstance(exc, OSError):
-                return landed_proof, False
-            raise
-        type(self)._record_mutation_classification(
-            durability_box, mutation_key, "landed")
-        type(self)._record_landed_mutation(avenue)
-        try:
-            self._fsync_dir(path.parent)
-        except SupervisorError:
-            # A reported fsync failure leaves durability
-            # unproven — unless the box shows the fsync
-            # itself completed (for example the failure came
-            # from closing the directory descriptor after a
-            # completed fsync).
-            return True, bool(durability_box
-                              and durability_box["durable"])
-        return True, True
+                pass
+            except BaseException as exc:
+                # A failure around the unlink — interrupt or
+                # storage error — counts landed only on
+                # positive proof of absence: a stat that
+                # raises FileNotFoundError. A stat showing
+                # the record still present proves the unlink
+                # did not land. A stat failure (EIO) reads
+                # as absence to exists() but proves nothing
+                # either way: the landing is uncertain, and
+                # a denial-side unlink then invalidates
+                # earlier grant proof instead of leaving it
+                # stale (see _record_uncertain_mutation). A
+                # reported storage error keeps the
+                # (False, False) return; an interrupt
+                # re-raises after recording.
+                landed_proof = False
+                try:
+                    os.stat(path)
+                except FileNotFoundError:
+                    landed_proof = True
+                    type(self)._record_mutation_classification(
+                        durability_box, mutation_key, "landed")
+                    type(self)._record_landed_mutation(avenue)
+                except OSError:
+                    type(self)._record_uncertain_mutation(
+                        mutation_key)
+                else:
+                    # The record is still present: the unlink
+                    # provably did not land. Recorded
+                    # against this mutation alone so callers
+                    # re-deriving uncertainty from a raised
+                    # mutation can tell this unlink's proven
+                    # non-landing from an interrupt that
+                    # preempted another mutation's
+                    # classification.
+                    type(self)._record_mutation_classification(
+                        durability_box, mutation_key, "not_landed")
+                if isinstance(exc, OSError):
+                    return landed_proof, False
+                raise
+            # The unlink returned (or the record was already
+            # absent at the path): prove the absence inside
+            # the pinned directory before recording the
+            # landing. A record still present there means
+            # the unlink landed in a replacement directory,
+            # not in the directory replay follows — proven
+            # not landed here. An unobservable destination
+            # proves nothing either way: the landing is
+            # uncertain, exactly like an unobservable stat
+            # in the failure classification above.
+            in_dir = type(self)._dest_identity_in_dir(
+                pin["fd"], path.name)
+            if in_dir is not None:
+                if in_dir == "unknown":
+                    type(self)._record_mutation_classification(
+                        durability_box, mutation_key, "uncertain")
+                    type(self)._record_uncertain_mutation(
+                        mutation_key)
+                else:
+                    type(self)._record_mutation_classification(
+                        durability_box, mutation_key, "not_landed")
+                return False, False
+            type(self)._record_mutation_classification(
+                durability_box, mutation_key, "landed")
+            type(self)._record_landed_mutation(avenue)
+            pin_identity = type(self)._dir_identity(
+                pin["fd"], path.parent)
+            try:
+                self._fsync_dir(path.parent)
+            except SupervisorError:
+                # A reported fsync failure leaves durability
+                # unproven — unless the box shows the fsync
+                # itself completed for the pinned directory
+                # (for example the failure came from closing
+                # the directory descriptor after a completed
+                # fsync). A completion stamped for some other
+                # directory, or with an unproven identity,
+                # proves nothing here.
+                return True, bool(
+                    durability_box
+                    and durability_box["durable"]
+                    and type(self)._identity_proven(pin_identity)
+                    and durability_box.get("fsync_dir_identity")
+                    == pin_identity)
+            # The fsync synced the pinned descriptor; it
+            # counts durable only when the pinned
+            # directory's identity is proven — an fsync
+            # whose directory identity could not be
+            # established proves no durability (see
+            # _dir_identity).
+            return True, bool(
+                type(self)._identity_proven(pin_identity))
+
+        finally:
+            type(self)._unpin_dir(pin)
 
     def _evidence_record_count(self):
         """How many durable evidence records are currently present."""
@@ -3004,8 +3314,20 @@ class NativeSupervisor:
                 # its file and directory: this denial
                 # avenue survives a crash, and no later
                 # avenue removes the marker or otherwise
-                # undoes it durably.
-                return (True, True, True, False, True)
+                # undoes it durably — provided the fsync
+                # synced the directory the decision
+                # pinned and replay still follows. A
+                # completion stamped for a replaced
+                # directory proves nothing about the
+                # pinned one: the avenue landed, its
+                # durability is unproven, and the
+                # ambiguity reaches the outcome decision
+                # instead of a durable claim.
+                durable = self._box_sync_proven(box, sink)
+                return (True, durable, True,
+                        bool(box.get("unknown"))
+                        or (bool(box.get("durable"))
+                            and not durable), True)
             except SupervisorError:
                 # The write's rename landed and its
                 # directory fsync failed: denial is
@@ -3019,8 +3341,11 @@ class NativeSupervisor:
                 # the box ambiguous: that ambiguity is
                 # sticky and must reach the outcome
                 # decision.
-                return (True, bool(box["durable"]), True,
-                        bool(box.get("unknown")), True)
+                durable = self._box_sync_proven(box, sink)
+                return (True, durable, True,
+                        bool(box.get("unknown"))
+                        or (bool(box.get("durable"))
+                            and not durable), True)
             except BaseException:
                 try:
                     identity_landed = type(self) \
@@ -3031,9 +3356,12 @@ class NativeSupervisor:
                 landed = type(self)._box_landed(box) \
                     or identity_landed is True
                 if landed:
-                    return (True, bool(box["durable"]),
+                    durable = self._box_sync_proven(box, sink)
+                    return (True, durable,
                             True,
-                            bool(box.get("unknown")), True)
+                            bool(box.get("unknown"))
+                            or (bool(box.get("durable"))
+                                and not durable), True)
                 if identity_landed is False:
                     type(self)._restore_grant_proofs(
                         sink, grant_snapshot)
@@ -3047,8 +3375,23 @@ class NativeSupervisor:
             # is preempted, the interrupt propagates to
             # the caller's per-avenue guard.
             if box.get("durable"):
-                return (True, True, True,
-                        bool(box.get("unknown")), attempted)
+                # The completed fsync counts durable
+                # only for the directory it synced:
+                # proven against the pinned identity
+                # replay follows, or the landing is
+                # durable-unproven and the ambiguity
+                # reaches the outcome decision.
+                if self._box_sync_proven(
+                        box,
+                        type(self)._active_ambiguity_sink()):
+                    return (True, True, True,
+                            bool(box.get("unknown")),
+                            attempted)
+                if box.get("landed"):
+                    return (True, False, True, True,
+                            attempted)
+                return (False, False, False, True,
+                        attempted)
             if box.get("landed"):
                 return (True, False, True,
                         bool(box.get("unknown")), attempted)
@@ -3108,10 +3451,13 @@ class NativeSupervisor:
                 identity = type(self)._dest_identity(path)
                 if type(self)._box_landed(box) \
                         or identity is None:
-                    return (True, bool(box["durable"]),
+                    durable = self._box_sync_proven(box, sink)
+                    return (True, durable,
                             True,
-                            bool(box.get("unknown")), True,
-                            bool(box["durable"]))
+                            bool(box.get("unknown"))
+                            or (bool(box.get("durable"))
+                                and not durable), True,
+                            durable)
                 if identity == "unknown":
                     return (False, False, False, True,
                             True, False)
@@ -3129,8 +3475,17 @@ class NativeSupervisor:
             # mutation settles it.
             denial_unknown = bool(box.get("unknown"))
             if landed:
-                return (True, bool(durable), True,
-                        denial_unknown, True, bool(durable))
+                # The unlink's own durable return is
+                # proven against its pinned directory;
+                # the avenue counts it durable only
+                # when that directory is the one the
+                # decision pinned and replay follows.
+                durable = bool(durable) and \
+                    self._box_sync_proven(box, sink)
+                return (True, durable, True,
+                        denial_unknown
+                        or (bool(box.get("durable"))
+                            and not durable), True, durable)
             if isinstance(
                     type(self)._dest_identity(path), tuple):
                 # The record is still present: the
@@ -3143,9 +3498,17 @@ class NativeSupervisor:
                     True, False)
         except BaseException:
             if box.get("durable"):
-                return (True, True, True,
-                        bool(box.get("unknown")), attempted,
-                        True)
+                if self._box_sync_proven(
+                        box,
+                        type(self)._active_ambiguity_sink()):
+                    return (True, True, True,
+                            bool(box.get("unknown")),
+                            attempted, True)
+                if box.get("landed"):
+                    return (True, False, True, True,
+                            attempted, False)
+                return (False, False, False, True,
+                        attempted, False)
             if box.get("landed"):
                 return (True, False, True,
                         bool(box.get("unknown")), attempted,
@@ -3171,13 +3534,30 @@ class NativeSupervisor:
         box = {"landed": False, "durable": False,
                "denial_confirmed_visible": True}
         type(self)._durability_box_local.box = box
+        # Pin the record directory so the confirming
+        # fsync syncs the directory whose denial was
+        # just verified visible, even when the path is
+        # replaced during the fsync; the completion
+        # counts only when the synced directory is
+        # the pinned one replay follows.
+        pin = type(self)._pin_dir(self._state_path.parent)
         try:
-            self._fsync_dir(self._state_path.parent)
-            return (True, False)
-        except BaseException:
-            return (bool(box["durable"]),
-                    bool(box.get("unknown")))
+            try:
+                self._fsync_dir(self._state_path.parent)
+            except BaseException:
+                durable = self._box_sync_proven(
+                    box,
+                    type(self)._active_ambiguity_sink())
+                return (durable,
+                        bool(box.get("unknown"))
+                        or (bool(box.get("durable"))
+                            and not durable))
+            durable = self._box_sync_proven(
+                box, type(self)._active_ambiguity_sink())
+            return (durable,
+                    bool(box.get("durable")) and not durable)
         finally:
+            type(self)._unpin_dir(pin)
             try:
                 type(self)._durability_box_local.box = None
             except BaseException:
@@ -3571,14 +3951,22 @@ class NativeSupervisor:
                 # not durable, exactly like a reported failure.
                 box = {"landed": False, "durable": False}
                 type(self)._durability_box_local.box = box
+                # Pin the record directory so the
+                # confirming fsync syncs the directory
+                # the seal rename landed in; the seal
+                # counts durable only when the synced
+                # directory is the one replay follows.
+                pin = type(self)._pin_dir(
+                    self._state_path.parent)
                 try:
                     self._fsync_dir(self._state_path.parent)
-                    durable = True
+                    durable = self._box_sync_proven(box, None)
                 except SupervisorError:
-                    durable = box["durable"]
+                    durable = self._box_sync_proven(box, None)
                 except BaseException:
-                    durable = box["durable"]
+                    durable = self._box_sync_proven(box, None)
                 finally:
+                    type(self)._unpin_dir(pin)
                     type(self)._durability_box_local.box = None
                 if seal_box is not None:
                     seal_box["durable"] = durable
@@ -3593,10 +3981,15 @@ class NativeSupervisor:
                 error = None if isinstance(
                     exc, (OSError, SupervisorError)) else exc
                 return "landed", durable, error
+            # The seal write fsynced its pinned
+            # directory; it counts durable only when
+            # that fsync's directory identity is proven
+            # and is the directory replay follows.
+            durable = self._box_sync_proven(rename_box, None)
             if seal_box is not None:
                 seal_box["state"] = "landed"
-                seal_box["durable"] = True
-            return "landed", True, None
+                seal_box["durable"] = durable
+            return "landed", durable, None
         finally:
             type(self)._durability_box_local.box = None
 
@@ -3755,16 +4148,24 @@ class NativeSupervisor:
             # Ambiguity is sticky across the attempts (see
             # _fsync_dir); a clean reported failure on every
             # attempt proves this denial was never made
-            # durable by these syncs.
-            for _ in range(3):
-                if denial_box["durable"]:
-                    break
-                try:
-                    self._fsync_dir(self._state_path.parent)
-                    break
-                except BaseException:
+            # durable by these syncs. The record directory
+            # is pinned across the attempts so a confirming
+            # fsync syncs the directory the mutations above
+            # landed in, even when the path is replaced
+            # during the fsync.
+            pin = type(self)._pin_dir(self._state_path.parent)
+            try:
+                for _ in range(3):
                     if denial_box["durable"]:
                         break
+                    try:
+                        self._fsync_dir(self._state_path.parent)
+                        break
+                    except BaseException:
+                        if denial_box["durable"]:
+                            break
+            finally:
+                type(self)._unpin_dir(pin)
         finally:
             # Re-derive this fallback's own mutation
             # outcomes from the destination state before
@@ -4010,6 +4411,8 @@ class NativeSupervisor:
                         outcome_box))
                 if sync_proven and landed:
                     outcome_box["denial_durable"] = True
+                    outcome_box["denial_fsync_dir_identity"] = \
+                        pinned_identity
                 elif sync_proven \
                         and (denial_outstanding or unresolved):
                     # The fsync persisted a state whose
@@ -4047,6 +4450,8 @@ class NativeSupervisor:
                         "denial_classification_pending"] = True
                     outcome_box["denial_unknown"] = True
                     outcome_box["denial_durable"] = False
+                    outcome_box["denial_fsync_dir_identity"] = \
+                        None
                 if not identity_disagrees and type(
                         self)._denial_fsync_proven(
                         outcome_box):
@@ -4066,6 +4471,8 @@ class NativeSupervisor:
                     # pending recording above governs
                     # instead of a resolved denial.
                     outcome_box["denial_durable"] = True
+                    outcome_box["denial_fsync_dir_identity"] = \
+                        pinned_identity
         denial_ambiguous = bool(denial_box.get("unknown")) \
             or denial_unknown or unresolved
         # Verification, with bounded retries for transient
@@ -4132,6 +4539,7 @@ class NativeSupervisor:
                     "denial_classification_pending": True,
                     "denial_unknown": True,
                     "denial_durable": False,
+                    "denial_fsync_dir_identity": None,
                     "grant_overwrite_verified": False,
                     "grant_avenues": set(),
                     "grant_overwrite_landed": False,
@@ -4264,6 +4672,8 @@ class NativeSupervisor:
                     outcome_box["denial_unknown"] = True
                 else:
                     outcome_box["denial_durable"] = True
+                    outcome_box["denial_fsync_dir_identity"] = \
+                        pinned_identity
                     outcome_box[
                         "denial_classification_pending"] = False
             self._state = "quarantined"
@@ -4363,10 +4773,25 @@ class NativeSupervisor:
             # makes their outcome describe a directory
             # the decision never pinned, so none of
             # the trio outcomes below may resolve the
-            # classification. Pending, as above.
+            # classification. The trio's own fsync box
+            # is part of that agreement: a "durable"
+            # trio whose grant fsync proof does not
+            # hold for the pinned identity, or a
+            # "denial_durable" trio whose denial proof
+            # does not, synced a directory replay does
+            # not follow. Pending, as above.
             inspected_identity = \
                 self._current_record_dir_identity()
-            if not cls._identity_proven(
+            trio_box_agrees = True
+            if outcome_box is not None:
+                if trio == "durable":
+                    trio_box_agrees = \
+                        cls._grant_fsync_proven(
+                            outcome_box) is not None
+                elif trio == "denial_durable":
+                    trio_box_agrees = \
+                        cls._denial_fsync_proven(outcome_box)
+            if not trio_box_agrees or not cls._identity_proven(
                     inspected_identity) or (
                     cls._identity_proven(pinned_identity)
                     and inspected_identity
@@ -4377,6 +4802,7 @@ class NativeSupervisor:
                             True,
                         "denial_unknown": True,
                         "denial_durable": False,
+                        "denial_fsync_dir_identity": None,
                         "grant_overwrite_verified": False,
                         "grant_avenues": set(),
                         "grant_overwrite_landed": False,
@@ -4399,6 +4825,8 @@ class NativeSupervisor:
                 # resolved: denial proven durable.
                 if outcome_box is not None:
                     outcome_box["denial_durable"] = True
+                    outcome_box["denial_fsync_dir_identity"] = \
+                        pinned_identity
                     outcome_box[
                         "denial_classification_pending"] = False
                 self._state = "quarantined"
@@ -4409,10 +4837,16 @@ class NativeSupervisor:
             if trio == "durable":
                 # A completing fsync over the verified
                 # trio resolves any pending classification
-                # as a durable grant.
+                # as a durable grant. The completion is
+                # recorded with the very box that proves
+                # it, never directory-blind.
                 if outcome_box is not None:
-                    type(self)._record_grant_fsync_completion(
-                        outcome_box)
+                    proven_box = type(self) \
+                        ._grant_fsync_proven(outcome_box)
+                    if proven_box is not None:
+                        type(self) \
+                            ._record_grant_fsync_completion(
+                                outcome_box, proven_box)
                 return self._record_commit_stands(
                     generation, attempt, target_state,
                     target_detail, outcome_box)
@@ -4575,6 +5009,23 @@ class NativeSupervisor:
         either unresolved flag.
         """
         if outcome_box is not None \
+                and type(self)._identity_proven(
+                    outcome_box.get("record_dir_identity")) \
+                and self._current_record_dir_identity() \
+                != outcome_box.get("record_dir_identity"):
+            # The directory replay follows is no longer
+            # the directory this decision pinned: the
+            # seal and fsync evidence describe the
+            # pinned directory, so no commit may be
+            # recorded from them here. The fallback
+            # classification re-derives the outcome in
+            # the inspected directory and fails closed
+            # while the identities disagree.
+            return self._fail_closed_after_unproven_commit(
+                generation, attempt, target_state,
+                target_detail, outcome_box,
+                denial_unknown=True)
+        if outcome_box is not None \
                 and outcome_box.get(
                     "denial_classification_pending"):
             proven_box = type(self)._grant_fsync_proven(
@@ -4725,11 +5176,33 @@ class NativeSupervisor:
                     except BaseException:
                         pass
             for _ in range(2):
+                # Pin the record directory for the
+                # unlink: the marker-absent avenue is
+                # recorded only when the absence is
+                # proven inside the pinned directory,
+                # so an unlink landing in a replacement
+                # directory never completes the grant
+                # avenue set for the directory replay
+                # follows.
+                pin = type(self)._pin_dir(
+                    self._state_path.parent)
                 try:
                     os.unlink(self._quarantine_marker_path)
-                    type(self)._record_landed_mutation(
-                        "marker_absent")
-                    break
+                    in_dir = type(self) \
+                        ._dest_identity_in_dir(
+                            pin["fd"],
+                            self._quarantine_marker_path.name)
+                    if in_dir is None:
+                        type(self)._record_landed_mutation(
+                            "marker_absent")
+                        break
+                    if in_dir == "unknown":
+                        type(self) \
+                            ._record_uncertain_mutation()
+                    # A marker still present in the
+                    # pinned directory proves the unlink
+                    # did not land there: the retry may
+                    # still remove it.
                 except FileNotFoundError:
                     # The marker is provably absent, but
                     # recording that avenue can itself be
@@ -4739,11 +5212,25 @@ class NativeSupervisor:
                     # guard the recording, and on failure
                     # record the uncertainty and let the
                     # loop retry the unlink and its
-                    # recording instead of escaping.
+                    # recording instead of escaping. The
+                    # absence must also hold inside the
+                    # pinned directory: absence at a
+                    # replaced path proves nothing about
+                    # the pinned directory's marker.
                     try:
-                        type(self)._record_landed_mutation(
-                            "marker_absent")
-                        break
+                        in_dir = type(self) \
+                            ._dest_identity_in_dir(
+                                pin["fd"],
+                                self._quarantine_marker_path
+                                .name)
+                        if in_dir is None:
+                            type(self) \
+                                ._record_landed_mutation(
+                                    "marker_absent")
+                            break
+                        if in_dir == "unknown":
+                            type(self) \
+                                ._record_uncertain_mutation()
                     except BaseException:
                         try:
                             type(self) \
@@ -4771,6 +5258,8 @@ class NativeSupervisor:
                                 ._record_uncertain_mutation()
                         except BaseException:
                             pass
+                finally:
+                    type(self)._unpin_dir(pin)
         finally:
             side_local.side = previous_side
 
@@ -4842,6 +5331,13 @@ class NativeSupervisor:
                 if sink is not None:
                     sink["grant_fsync_box"] = box
                 type(self)._durability_box_local.box = box
+                # Pin the record directory so the trio
+                # fsync syncs the directory the trio
+                # mutations landed in and the re-read
+                # just verified, even when the path is
+                # replaced during the fsync.
+                pin = type(self)._pin_dir(
+                    self._state_path.parent)
                 try:
                     for _ in range(3):
                         try:
@@ -4851,6 +5347,7 @@ class NativeSupervisor:
                             if box["durable"]:
                                 break
                 finally:
+                    type(self)._unpin_dir(pin)
                     if box["durable"] and sink is not None:
                         # The completing fsync persisted the
                         # verified trio: any pending
@@ -4865,9 +5362,19 @@ class NativeSupervisor:
                             ._record_grant_fsync_completion(
                                 sink, box)
                     type(self)._durability_box_local.box = None
-                if box["durable"]:
+                # "durable" requires the fsync to have
+                # synced the pinned directory replay
+                # follows: a completion stamped for a
+                # replaced directory persisted some
+                # other directory's state, so the trio's
+                # durability is unproven — ambiguous,
+                # never a clean failure (these syncs
+                # may have persisted the trio in the
+                # directory they reached) and never
+                # durable.
+                if self._box_sync_proven(box, sink):
                     return "durable"
-                if box.get("unknown"):
+                if box["durable"] or box.get("unknown"):
                     return "ambiguous"
                 return "clean_failure"
             if visible_state == "quarantined" \
@@ -4885,16 +5392,34 @@ class NativeSupervisor:
                 box = {"landed": False, "durable": False,
                        "denial_confirmed_visible": True}
                 type(self)._durability_box_local.box = box
+                # Pin the record directory so the denial
+                # fsync syncs the directory whose denial
+                # was just verified visible; a completion
+                # for a replaced directory proves no
+                # denial here and retries as ambiguous.
+                pin = type(self)._pin_dir(
+                    self._state_path.parent)
                 try:
                     self._fsync_dir(self._state_path.parent)
-                    return "denial_durable"
-                except BaseException:
-                    if box["durable"]:
+                    if self._box_sync_proven(
+                            box,
+                            type(self)
+                            ._active_ambiguity_sink()):
                         return "denial_durable"
-                    if box.get("unknown"):
+                    ambiguous = True
+                    continue
+                except BaseException:
+                    if self._box_sync_proven(
+                            box,
+                            type(self)
+                            ._active_ambiguity_sink()):
+                        return "denial_durable"
+                    if box.get("unknown") \
+                            or box["durable"]:
                         ambiguous = True
                     continue
                 finally:
+                    type(self)._unpin_dir(pin)
                     type(self)._durability_box_local.box = None
             # Reads fail: visibility is unproven either
             # way. Retry the mutations and reads; no fsync
@@ -5036,6 +5561,13 @@ class NativeSupervisor:
                 if outcome_box is not None:
                     outcome_box["grant_fsync_box"] = box
                 type(self)._durability_box_local.box = box
+                # Pin the record directory so the trio
+                # fsync syncs the directory the trio
+                # mutations landed in and the re-read
+                # just verified, even when the path is
+                # replaced during the fsync.
+                pin = type(self)._pin_dir(
+                    self._state_path.parent)
                 try:
                     for _ in range(3):
                         try:
@@ -5045,6 +5577,7 @@ class NativeSupervisor:
                             if box["durable"]:
                                 break
                 finally:
+                    type(self)._unpin_dir(pin)
                     if box["durable"] and outcome_box is not None:
                         # The completing fsync persisted the
                         # verified trio: any pending
@@ -5076,16 +5609,37 @@ class NativeSupervisor:
                     and outcome_box.get("state") == "landed"
                 classification_unresolved = \
                     self._classification_unresolved(outcome_box)
-                if not box["durable"] and (denial_unknown
+                # A completed fsync counts only when it
+                # synced the pinned directory replay
+                # follows: a completion stamped for a
+                # replaced directory persisted some
+                # other directory's state, so the trio's
+                # durability is unproven and the commit
+                # may not stand on it — nor on the seal
+                # alone while the directory at the path
+                # is not the pinned one. Both cases
+                # route to the fallback classification.
+                fsync_proven = self._box_sync_proven(
+                    box, outcome_box)
+                inspected_agrees = outcome_box is None \
+                    or not type(self)._identity_proven(
+                        outcome_box.get(
+                            "record_dir_identity")) \
+                    or self._current_record_dir_identity() \
+                    == outcome_box.get("record_dir_identity")
+                if not fsync_proven and (denial_unknown
                                             or box.get("unknown")
                                             or classification_unresolved
-                                            or not seal_confirmed):
+                                            or not seal_confirmed
+                                            or box["durable"]
+                                            or not inspected_agrees):
                     return self._fail_closed_after_unproven_commit(
                         generation, attempt, target_state,
                         target_detail, outcome_box,
                         denial_unknown=bool(
-                            denial_unknown or box.get("unknown")))
-                if box["durable"] and outcome_box is not None:
+                            denial_unknown or box.get("unknown")
+                            or box["durable"]))
+                if fsync_proven and outcome_box is not None:
                     # The completing fsync persisted the
                     # verified trio: any pending
                     # classification resolves as a durable
@@ -5139,21 +5693,44 @@ class NativeSupervisor:
                 box = {"landed": False, "durable": False,
                        "denial_confirmed_visible": True}
                 type(self)._durability_box_local.box = box
+                # Pin the record directory so the denial
+                # fsync syncs the directory whose denial
+                # was just verified visible; the
+                # completion proves durable denial only
+                # when the synced directory is the
+                # pinned one replay follows — a fsync of
+                # a replaced directory proves nothing
+                # here and retries as ambiguous.
+                pin = type(self)._pin_dir(
+                    self._state_path.parent)
                 try:
                     self._fsync_dir(self._state_path.parent)
-                    if outcome_box is not None:
-                        outcome_box["denial_durable"] = True
-                        outcome_box[
-                            "denial_classification_pending"] = False
-                    return False
-                except SupervisorError:
-                    if box["durable"]:
+                    if self._box_sync_proven(box, outcome_box):
                         if outcome_box is not None:
                             outcome_box["denial_durable"] = True
                             outcome_box[
+                                "denial_fsync_dir_identity"] = \
+                                outcome_box.get(
+                                    "record_dir_identity")
+                            outcome_box[
                                 "denial_classification_pending"] = False
                         return False
-                    if box.get("unknown"):
+                    denial_unknown = True
+                    if outcome_box is not None:
+                        outcome_box["denial_unknown"] = True
+                    continue
+                except SupervisorError:
+                    if self._box_sync_proven(box, outcome_box):
+                        if outcome_box is not None:
+                            outcome_box["denial_durable"] = True
+                            outcome_box[
+                                "denial_fsync_dir_identity"] = \
+                                outcome_box.get(
+                                    "record_dir_identity")
+                            outcome_box[
+                                "denial_classification_pending"] = False
+                        return False
+                    if box.get("unknown") or box["durable"]:
                         # Syncing visible denial was ambiguous:
                         # that fsync may have completed and
                         # made denial the durable state. The
@@ -5169,18 +5746,23 @@ class NativeSupervisor:
                             outcome_box["denial_unknown"] = True
                     continue
                 except BaseException:
-                    if box["durable"]:
+                    if self._box_sync_proven(box, outcome_box):
                         if outcome_box is not None:
                             outcome_box["denial_durable"] = True
                             outcome_box[
+                                "denial_fsync_dir_identity"] = \
+                                outcome_box.get(
+                                    "record_dir_identity")
+                            outcome_box[
                                 "denial_classification_pending"] = False
                         return False
-                    if box.get("unknown"):
+                    if box.get("unknown") or box["durable"]:
                         denial_unknown = True
                         if outcome_box is not None:
                             outcome_box["denial_unknown"] = True
                     continue
                 finally:
+                    type(self)._unpin_dir(pin)
                     type(self)._durability_box_local.box = None
             # Reads fail (or the re-read was interrupted):
             # visibility is unproven either way. Retry the
@@ -5295,6 +5877,25 @@ class NativeSupervisor:
                     generation, attempt, target_state, target_detail,
                     outcome_box, denial_unknown=carried)
                 if result and outcome_box is not None \
+                        and type(self)._identity_proven(
+                            outcome_box.get(
+                                "record_dir_identity")) \
+                        and self._current_record_dir_identity() \
+                        != outcome_box.get(
+                            "record_dir_identity"):
+                    # The directory replay follows is no
+                    # longer the pinned one: the recorded
+                    # commit describes the pinned
+                    # directory, so it cannot stand here.
+                    # Clear the recording and let the
+                    # fallback classification decide in
+                    # the inspected directory.
+                    outcome_box["committed"] = False
+                    return self._fail_closed_after_unproven_commit(
+                        generation, attempt, target_state,
+                        target_detail, outcome_box,
+                        denial_unknown=True)
+                if result and outcome_box is not None \
                         and not self._commit_recorded(outcome_box):
                     # A success return is a commit only
                     # when the commit is recorded with
@@ -5323,6 +5924,28 @@ class NativeSupervisor:
                         return True
                     grant_box = type(self) \
                         ._grant_fsync_proven(outcome_box)
+                    if grant_box is not None \
+                            and type(self)._identity_proven(
+                                outcome_box.get(
+                                    "record_dir_identity")) \
+                            and self._current_record_dir_identity() \
+                            != outcome_box.get(
+                                "record_dir_identity"):
+                        # The grant fsync persisted the
+                        # pinned directory, but replay now
+                        # follows a replacement: the
+                        # commit cannot be recorded from
+                        # the pinned directory's proof.
+                        # The fallback classification
+                        # decides in the inspected
+                        # directory instead.
+                        outcome_box["committed"] = False
+                        return self \
+                            ._fail_closed_after_unproven_commit(
+                                generation, attempt,
+                                target_state, target_detail,
+                                outcome_box,
+                                denial_unknown=True)
                     if grant_box is not None:
                         # A grant fsync completed over the
                         # verified trio — recorded into
@@ -5447,6 +6070,26 @@ class NativeSupervisor:
         if type(self)._denial_fsync_proven(outcome_box):
             durable_denial = True
             outcome_box["denial_durable"] = True
+            outcome_box["denial_fsync_dir_identity"] = \
+                outcome_box.get("record_dir_identity")
+        # Restore's recorded durable_denial is trusted
+        # only while shared proof confirms it for the
+        # directory replay follows: the denial fsync
+        # proof must hold for the pinned identity, and
+        # the directory now at the record path must
+        # still be that directory. A restore fold
+        # claiming durability from a fsync of a
+        # replaced directory — or a replacement
+        # landing after restore — leaves the rollback
+        # unproven, and the post-seal rule below
+        # re-asserts the commit instead of raising
+        # over a record replay may grant.
+        if durable_denial and not (
+                type(self)._denial_fsync_proven(outcome_box)
+                and self._current_record_dir_identity()
+                == outcome_box.get("record_dir_identity")):
+            durable_denial = False
+            outcome_box["denial_unknown"] = True
         if restore_box["denial_unknown"]:
             # Fold restore's ambiguity into shared state:
             # retries of this decision re-read it from the
@@ -5704,12 +6347,31 @@ class NativeSupervisor:
                             or commit_generation != new_generation \
                             or commit_attempt != attempt:
                         raise
-                    self._fsync_dir(self._state_path.parent)
+                    # Pin the record directory so the
+                    # confirming fsync syncs the
+                    # directory the commit record was
+                    # just read from.
+                    pin = type(self)._pin_dir(
+                        self._state_path.parent)
+                    try:
+                        self._fsync_dir(self._state_path.parent)
+                    finally:
+                        type(self)._unpin_dir(pin)
+                # Pin the record directory across the
+                # marker unlink and its fsync, so the
+                # fsync persists the unlink in the
+                # directory it landed in even when the
+                # path is replaced between them.
+                pin = type(self)._pin_dir(
+                    self._state_path.parent)
                 try:
-                    os.unlink(self._quarantine_marker_path)
-                except FileNotFoundError:
-                    pass
-                self._fsync_dir(self._state_path.parent)
+                    try:
+                        os.unlink(self._quarantine_marker_path)
+                    except FileNotFoundError:
+                        pass
+                    self._fsync_dir(self._state_path.parent)
+                finally:
+                    type(self)._unpin_dir(pin)
                 # Pre-seal verification: the attempt trio must be
                 # visible and readable with the marker absent
                 # while the commit is still unsealed (and therefore

@@ -348,7 +348,15 @@ Transitions to quarantine:
   initialization or present without an initialization marker. Deleting
   files is never a path back to idle.
 - **Persistence failure.** Every state transition is fsynced (file
-  and directory). A failed fsync is never treated as durable: the
+  and directory). Each mutation pins the record directory with an
+  open descriptor before it lands, verifies its landing inside that
+  pinned directory, and fsyncs the pinned descriptor, so a
+  directory replaced between the mutation and its fsync can never
+  make the fsync persist a different directory while the step
+  reports durable; durability proofs likewise count only when the
+  fsync's directory identity, the decision's pinned identity, and
+  the inspected directory's identity all agree. A failed fsync is
+  never treated as durable: the
   transition raises, the lock is released, and the persisted record
   still shows an interrupted lease or quarantine, so the next claim
   fails closed. The flock is released on every failure path —
