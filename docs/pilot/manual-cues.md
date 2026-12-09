@@ -147,7 +147,12 @@ said or did before receiving help.
   confirmation, keyed by that room's stop: a later implied
   room's loss neither re-arms nor erases an earlier implied
   room's confirmation, and recovery past each implied room
-  is gated on that room's own evidence.
+  is gated on that room's own evidence. One room keeps one
+  loss record however its stop reports arrive: a delayed
+  same-tick report joining the room re-arms that room's
+  single record rather than splitting it, so recovery past
+  the room still requires a snapshot body received after
+  the confirming loss.
   Further stop reports of that same room do not displace its
   loss confirmation: a room that recovers at tick 2, loses
   its connection, and then also reports a corrected final
