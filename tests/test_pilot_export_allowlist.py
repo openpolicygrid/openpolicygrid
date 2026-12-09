@@ -47,7 +47,28 @@ SESSION_ID = "opg-pilot-0123456789abcdef0123456789abcdef"
 SESSION_ID_RE = re.compile(r"opg-pilot-[0-9a-f]{32}\Z")
 DOC = Path(__file__).resolve().parent.parent / "docs" / "pilot" / "consent-and-retention.md"
 
-METRIC_PATHS = {
+# Allowlist paths are structural tuples of key segments, never flattened
+# dotted strings: a literal key "source.tick" is the one-segment path
+# ("source.tick",) and must not collapse into ("source", "tick").
+_LIST = object()  # path segment marking descent into a JSON list
+
+
+def _t(spec):
+    """Build a structural path tuple from a dotted spec (expected keys only)."""
+    segments = []
+    for part in spec.split("."):
+        if part.endswith("[]"):
+            segments.extend((part[:-2], _LIST))
+        else:
+            segments.append(part)
+    return tuple(segments)
+
+
+def _paths(*specs):
+    return {_t(spec) for spec in specs}
+
+
+METRIC_PATHS = _paths(
     "approximate_overlap_episodes",
     "conflict_zone_center_cooccupancy_ticks",
     "dual_completion",
@@ -61,8 +82,8 @@ METRIC_PATHS = {
     "progress.walker.completion_time_s",
     "progress.walker.goal_reached",
     "progress.walker.timed_out",
-}
-DELTA_PATHS = {
+)
+DELTA_PATHS = _paths(
     "abstentions",
     "approximate_overlap_episodes",
     "conflict_zone_center_cooccupancy_ticks",
@@ -74,43 +95,45 @@ DELTA_PATHS = {
     "progress.walker.axis_progress_fraction",
     "progress.walker.completion_time_s",
     "progress.walker.goal_reached",
-}
-CAPTURE_PATHS = {"frame_sha256", "scenario_sha256", "source_tick", "trace_sha256"}
-LIMIT_PATHS = {"controller_identity", "counterpart", "inference", "privacy", "source", "verification"}
-SCENARIO_PATHS = {
+)
+CAPTURE_PATHS = _paths("frame_sha256", "scenario_sha256", "source_tick", "trace_sha256")
+LIMIT_PATHS = _paths("controller_identity", "counterpart", "inference", "privacy",
+                     "source", "verification")
+SCENARIO_PATHS = _paths(
     "backend", "goals.car_x", "goals.walker_y", "horizon_ticks",
     "initial.car.speed", "initial.car.x", "initial.car.y", "initial.car.yaw",
     "initial.walker.speed", "initial.walker.x", "initial.walker.y", "initial.walker.yaw",
     "road.center_y", "road.crossing_half_width", "road.crossing_x", "road.half_width",
     "schema", "seed", "source.kind", "source.tick", "step_seconds",
-}
-PLAN_PATHS = {
+)
+PLAN_PATHS = _paths(
     "arms.baseline", "arms.candidate", "fixed_opposite_policy", "horizon_ticks",
     "role", "runner", "scenario_sha256", "schema", "seed", "wire_schema",
-}
+)
 SUMMARY_PATHS = (
-    {f"capture.{p}" for p in CAPTURE_PATHS}
-    | {f"limits.{p}" for p in LIMIT_PATHS}
-    | {f"arms.{arm}.metrics.{p}" for arm in ("baseline", "candidate") for p in METRIC_PATHS}
-    | {f"arms.{arm}.{p}" for arm in ("baseline", "candidate")
+    {("capture",) + p for p in CAPTURE_PATHS}
+    | {("limits",) + p for p in LIMIT_PATHS}
+    | {("arms", arm, "metrics") + p for arm in ("baseline", "candidate") for p in METRIC_PATHS}
+    | {("arms", arm, p) for arm in ("baseline", "candidate")
        for p in ("abstentions", "label", "steps")}
-    | {f"candidate_minus_baseline.{p}" for p in DELTA_PATHS}
-    | {"arm_file_sha256.baseline", "arm_file_sha256.candidate", "fixed_opposite_policy",
-       "horizon_ticks", "plan_sha256", "role", "schema", "seed"}
+    | {("candidate_minus_baseline",) + p for p in DELTA_PATHS}
+    | _paths("arm_file_sha256.baseline", "arm_file_sha256.candidate", "fixed_opposite_policy",
+             "horizon_ticks", "plan_sha256", "role", "schema", "seed")
 )
 MANIFEST_PATHS = (
-    {f"capture.{p}" for p in CAPTURE_PATHS}
-    | {f"limits.{p}" for p in LIMIT_PATHS}
-    | {"arm_file_sha256.baseline", "arm_file_sha256.candidate",
-       "files.comparison-summary.json", "files.plan.json", "files.scenario.json",
-       "plan_sha256", "schema"}
+    {("capture",) + p for p in CAPTURE_PATHS}
+    | {("limits",) + p for p in LIMIT_PATHS}
+    # File names are single key segments even though they contain dots.
+    | {("files", name) for name in ("comparison-summary.json", "plan.json", "scenario.json")}
+    | _paths("arm_file_sha256.baseline", "arm_file_sha256.candidate", "plan_sha256", "schema")
 )
-SUPPORT_PATHS = {"capture", "case", "recorded_ticks", "recording", "schema", "status", "termination"}
+SUPPORT_PATHS = _paths("capture", "case", "recorded_ticks", "recording", "schema",
+                       "status", "termination")
 HANDOFF_FILES = {"captured-policy-handoff.json", "comparison-summary.json", "plan.json", "scenario.json"}
-RECEIPT_PATHS = {"session_id", "scope", "deletion_day", "backup_horizon_day", "status",
-                 "verification", "released_copies_not_recalled",
-                 "notifications[].recipient", "notifications[].day",
-                 "notifications[].scope", "notifications[].method"}
+RECEIPT_PATHS = _paths("session_id", "scope", "deletion_day", "backup_horizon_day", "status",
+                       "verification", "released_copies_not_recalled",
+                       "notifications[].recipient", "notifications[].day",
+                       "notifications[].scope", "notifications[].method")
 
 
 def _type_name(value):
@@ -131,27 +154,38 @@ def _type_name(value):
     return type(value).__name__
 
 
-def typed_leaf_paths(obj, prefix=""):
-    """Map every leaf path (including empty containers) to its JSON types."""
+def typed_leaf_paths(obj, prefix=()):
+    """Map every structural leaf path (including empty containers) to JSON types.
+
+    Paths are tuples of dict-key segments (``_LIST`` marks a list step), so a
+    literal dotted key such as ``"source.tick"`` stays distinct from the
+    nested path ``source -> tick``.
+    """
     if type(obj) is dict:
         if not obj:
             return {prefix: {"dict"}} if prefix else {}
         out = {}
         for key in sorted(obj):
-            out.update(typed_leaf_paths(obj[key], f"{prefix}.{key}" if prefix else key))
+            out.update(typed_leaf_paths(obj[key], prefix + (key,)))
         return out
     if type(obj) is list:
         if not obj:
             return {prefix: {"list"}}
         out = {}
         for value in obj:
-            for path, types in typed_leaf_paths(value, f"{prefix}[]").items():
+            for path, types in typed_leaf_paths(value, prefix + (_LIST,)).items():
                 out.setdefault(path, set()).update(types)
         return out
     return {prefix: {_type_name(obj)}}
 
 
 def _allowed_types(path):
+    # Type rules key off a dotted rendering; path identity stays structural,
+    # so a literal dotted key already failed the set comparison before here.
+    rendered = ""
+    for segment in path:
+        rendered += "[]" if segment is _LIST else ("." if rendered else "") + segment
+    path = rendered
     if "sha256" in path or path.startswith("limits.") or path.startswith("files."):
         return {"str"}
     if path in {"schema", "backend", "source.kind", "fixed_opposite_policy", "role",
@@ -216,6 +250,24 @@ def pilot_label_gate(labels):
     if len(set(labels)) != len(labels) or any(label not in NEUTRAL_LABELS for label in labels):
         raise ValueError("pilot export labels must use the fixed neutral vocabulary")
     return labels
+
+
+def forbidden_values(actors, recording_id, root):
+    """Every seeded/private value that must never reach an emitted artifact.
+
+    One shared set for handoff files, support summaries, and deletion
+    receipts (filenames and bytes): the seven seeded fakes, the real
+    pseudonymous actor IDs and seat tokens, the recording ID, private
+    field names, and the operator's local root path.
+    """
+    values = list(SEEDED_FAKES) + [recording_id, str(root),
+                                   "participant_name", "participant_label",
+                                   "voice_transcript", "account_id", "seat_invite_token",
+                                   "operator_notes", "actor_ids", "seat_tokens",
+                                   "recording_id", "issued_observation"]
+    for joined in actors.values():
+        values += [joined["actor"], joined["token"]]
+    return values
 
 
 def build_production_artifacts(root, *, baseline_label="baseline-a", candidate_label="candidate-b"):
@@ -318,17 +370,19 @@ class ConsentFixture:
     # -- consent records -------------------------------------------------
     def create_session(self, session_id):
         assert SESSION_ID_RE.fullmatch(session_id), "session id must be opaque"
+        assert session_id not in self.records, "session id already exists; never recycle an ID"
         self.records[session_id] = {
             "session_id": session_id,
             "seats": {role: {"consent_a": False, "consent_b": False, "scope": None,
                              "revoked": False} for role in SEATS},
-            "completed": False, "released": False, "release_scope": None,
-            "recipients": [], "session_day": self.day,
+            "started": False, "completed": False, "released": False, "release_scope": None,
+            "recipients": [], "releases": [], "session_day": self.day,
             "raw_deadline_day": self.day + RAW_TTL_DAYS,
             "derived_deadline_day": self.day + DERIVED_TTL_DAYS,
         }
         self.inventory[session_id] = {"raw_active": None, "derived_active": None,
                                       "raw_backup": None, "derived_backup": None,
+                                      "derived_scope": None,
                                       "deletions": {}, "notifications": []}
         return self.records[session_id]
 
@@ -345,8 +399,13 @@ class ConsentFixture:
     # -- trial and export ------------------------------------------------
     def start_trial(self, session_id, runner):
         record = self.records[session_id]
+        if any(record["seats"][role]["revoked"] for role in SEATS):
+            return "refused_revoked"
+        if record["started"]:
+            return "refused_already_started"
         if any(not record["seats"][role]["consent_a"] for role in SEATS):
             return "refused_missing_consent_a"
+        record["started"] = True
         inv = self.inventory[session_id]
         raw_active = self.root / session_id / "recording"
         raw_active.parent.mkdir(parents=True, exist_ok=True)
@@ -374,14 +433,30 @@ class ConsentFixture:
             return "refused_missing_scope"
         if any(record["seats"][role]["scope"] != requested_scope for role in SEATS):
             return "refused_scope_mismatch"
+        if self.day >= record["derived_deadline_day"]:
+            return "refused_derived_expired"
         return "export_allowed"
 
-    def build_derived(self, session_id, requested_scope, builder):
+    def build_derived(self, session_id, requested_scope, builder,
+                      *, baseline_label="baseline-a", candidate_label="candidate-b"):
+        """One consent-and-label gate governs every derived build.
+
+        The consent gate runs first, then the fixed neutral label
+        vocabulary; only then may ``builder`` run (the real handoff
+        builder in the positive dry-run). The built artifact is bound
+        to ``requested_scope``; rebuilding replaces it and rebinds.
+        """
         gate = self.export_gate(session_id, requested_scope)
         if gate != "export_allowed":
             return gate
+        try:
+            pilot_label_gate((baseline_label, candidate_label))
+        except ValueError:
+            return "refused_label_vocabulary"
         inv = self.inventory[session_id]
         derived_active = self.root / session_id / "derived"
+        if derived_active.exists():
+            shutil.rmtree(derived_active)
         builder(derived_active)
         backup = self.root / "backups" / session_id / "derived"
         backup.parent.mkdir(parents=True, exist_ok=True)
@@ -389,18 +464,28 @@ class ConsentFixture:
             shutil.rmtree(backup)
         shutil.copytree(derived_active, backup)
         inv["derived_active"], inv["derived_backup"] = derived_active, backup
+        inv["derived_scope"] = requested_scope
         return "derived_built"
 
     def release(self, session_id, requested_scope, recipients):
         gate = self.export_gate(session_id, requested_scope)
         if gate != "export_allowed":
             return gate
-        if self.inventory[session_id]["derived_active"] is None:
+        inv = self.inventory[session_id]
+        derived_active = inv["derived_active"]
+        if (derived_active is None or not Path(derived_active).is_dir()
+                or not any(Path(derived_active).iterdir())):
             return "refused_no_derived_export"
+        if inv["derived_scope"] != requested_scope:
+            return "refused_artifact_scope_mismatch"
         record = self.records[session_id]
         record["released"] = True
         record["release_scope"] = requested_scope
-        record["recipients"] = list(recipients)
+        record["releases"].append({"scope": requested_scope,
+                                   "recipients": list(recipients), "day": self.day})
+        for recipient in recipients:
+            if recipient not in record["recipients"]:
+                record["recipients"].append(recipient)
         return "released"
 
     # -- deletion --------------------------------------------------------
@@ -430,19 +515,40 @@ class ConsentFixture:
             self.delete_scope(session_id, scope)
         return self.deletion_receipt(session_id, scopes)
 
+    _SCOPE_MARKERS = {"raw": {"trace.jsonl", "capture-ticket.json"},
+                      "derived": {"captured-policy-handoff.json", "derived-export.json"}}
+
+    def _scope_absent(self, session_id, scope):
+        """Verified absence: active and backup paths gone, no marker files left."""
+        inv = self.inventory[session_id]
+        for key in (f"{scope}_active", f"{scope}_backup"):
+            if inv[key] is not None and Path(inv[key]).exists():
+                return False
+        session_dir = self.root / session_id
+        if session_dir.exists():
+            markers = self._SCOPE_MARKERS[scope]
+            if any(item.name in markers for item in session_dir.rglob("*")):
+                return False
+        return True
+
     def deletion_status(self, session_id, scopes=("raw", "derived")):
         inv = self.inventory[session_id]
         if any(inv[f"{scope}_active"] is not None and Path(inv[f"{scope}_active"]).exists()
                for scope in scopes):
             return "retained"
-        if not any(scope in inv["deletions"] for scope in scopes):
+        deleted = [scope for scope in scopes if scope in inv["deletions"]]
+        if not deleted:
             return "not_created"
-        if any(inv[f"{scope}_backup"] is not None and Path(inv[f"{scope}_backup"]).exists()
-               for scope in scopes):
-            deletion_day = max(inv["deletions"][scope]["deletion_day"] for scope in scopes
-                               if scope in inv["deletions"])
-            return "active_deleted" if self.day <= deletion_day else "backup_pending"
-        return "fully_expired"
+        # fully_expired needs every scope's horizon reached AND absence
+        # verified; an empty backup inventory before the horizon is not
+        # expiry.
+        if (len(deleted) == len(scopes)
+                and all(self.day >= inv["deletions"][scope]["backup_horizon_day"]
+                        for scope in scopes)
+                and all(self._scope_absent(session_id, scope) for scope in scopes)):
+            return "fully_expired"
+        deletion_day = max(inv["deletions"][scope]["deletion_day"] for scope in deleted)
+        return "active_deleted" if self.day <= deletion_day else "backup_pending"
 
     def deletion_receipt(self, session_id, scopes=("raw", "derived")):
         inv = self.inventory[session_id]
@@ -467,13 +573,18 @@ class ConsentFixture:
         record = self.records[session_id]
         record["seats"][role]["revoked"] = True
         inv = self.inventory[session_id]
-        if record["released"]:
-            for recipient in record["recipients"]:
-                note = {"recipient": recipient, "day": self.day,
-                        "scope": record["release_scope"],
-                        "method": "operator_notification_recorded"}
-                if note not in inv["notifications"]:
-                    inv["notifications"].append(note)
+        # Notify every recipient of every release, under that release's
+        # scope; earlier releases are never overwritten by later ones.
+        notified = {(note["recipient"], note["scope"]) for note in inv["notifications"]}
+        for release in record["releases"]:
+            for recipient in release["recipients"]:
+                if (recipient, release["scope"]) in notified:
+                    continue
+                inv["notifications"].append(
+                    {"recipient": recipient, "day": self.day,
+                     "scope": release["scope"],
+                     "method": "operator_notification_recorded"})
+                notified.add((recipient, release["scope"]))
         return self.delete(session_id)
 
     def advance(self, days):
@@ -504,6 +615,17 @@ def _derived_builder(path):
     _write_private(path / "derived-export.json", b'{"derived": "synthetic"}\n')
 
 
+def real_handoff_builder(work_root, *, baseline_label="baseline-a", candidate_label="candidate-b"):
+    """Builder that runs the actual production handoff into the derived slot."""
+    def build(path):
+        artifacts = build_production_artifacts(work_root, baseline_label=baseline_label,
+                                               candidate_label=candidate_label)
+        shutil.copytree(artifacts["handoff_dir"], path)
+        build.artifacts = artifacts
+    build.artifacts = None
+    return build
+
+
 @unittest.skipUnless(os.name == "posix", "requires POSIX owner-private artifact handling")
 class ExportAllowlistTest(unittest.TestCase):
     def setUp(self):
@@ -530,7 +652,7 @@ class ExportAllowlistTest(unittest.TestCase):
         assert_typed_allowlist(self, plan, PLAN_PATHS)
         assert_typed_allowlist(self, summary, SUMMARY_PATHS)
         assert_typed_allowlist(self, manifest, MANIFEST_PATHS)
-        self.assertEqual(set(_LIMITS), LIMIT_PATHS)
+        self.assertEqual(set(_LIMITS), {path[0] for path in LIMIT_PATHS})
         labels = {plan["arms"]["baseline"], plan["arms"]["candidate"],
                   summary["arms"]["baseline"]["label"], summary["arms"]["candidate"]["label"]}
         self.assertEqual(labels, NEUTRAL_LABELS)
@@ -543,13 +665,8 @@ class ExportAllowlistTest(unittest.TestCase):
         assert_typed_allowlist(self, support, SUPPORT_PATHS)
 
     def test_seeded_identifiers_absent_from_actual_outputs(self):
-        forbidden = list(SEEDED_FAKES) + [self.artifacts["recording_id"], str(self.root),
-                                          "participant_name", "participant_label",
-                                          "voice_transcript", "account_id", "seat_invite_token",
-                                          "operator_notes", "actor_ids", "seat_tokens",
-                                          "recording_id", "issued_observation"]
-        for joined in self.artifacts["actors"].values():
-            forbidden += [joined["actor"], joined["token"]]
+        forbidden = forbidden_values(self.artifacts["actors"],
+                                     self.artifacts["recording_id"], self.root)
         for item in self.artifacts["handoff_dir"].iterdir():
             for needle in forbidden:
                 self.assertNotIn(needle, item.name)
@@ -583,7 +700,23 @@ class ExportAllowlistTest(unittest.TestCase):
 
     def test_typed_paths_include_empty_containers(self):
         self.assertEqual(typed_leaf_paths({"a": {}, "b": [], "c": [1, "x"], "d": None}),
-                         {"a": {"dict"}, "b": {"list"}, "c[]": {"int", "str"}, "d": {"null"}})
+                         {("a",): {"dict"}, ("b",): {"list"},
+                          ("c", _LIST): {"int", "str"}, ("d",): {"null"}})
+
+    def test_literal_dotted_key_does_not_collapse_into_nested_path(self):
+        scenario = json.loads((self.artifacts["handoff_dir"] / "scenario.json").read_text())
+        mutated = dict(scenario)
+        mutated["source.tick"] = scenario["source"]["tick"]  # literal dotted key
+        self.assertIn(("source.tick",), typed_leaf_paths(mutated))
+        self.assertIn(("source", "tick"), typed_leaf_paths(mutated))
+        with self.assertRaises(AssertionError):
+            assert_typed_allowlist(self, mutated, SCENARIO_PATHS)
+        # Replacing the nested object with the dotted key fails too.
+        replaced = {key: value for key, value in scenario.items() if key != "source"}
+        replaced["source.tick"] = scenario["source"]["tick"]
+        replaced["source.kind"] = scenario["source"]["kind"]
+        with self.assertRaises(AssertionError):
+            assert_typed_allowlist(self, replaced, SCENARIO_PATHS)
 
 
 @unittest.skipUnless(os.name == "posix", "requires POSIX owner-private artifact handling")
@@ -605,7 +738,17 @@ class ConsentDryRunTest(unittest.TestCase):
 
     def complete_trial(self):
         self.consent_both_a()
-        self.assertEqual(self.fx.start_trial(SESSION_ID, _trial_runner), "trial_completed")
+        captured = {}
+
+        def runner(path):
+            sources, actors = capture_inputs(path)
+            captured["actors"] = actors
+            captured["recording_id"] = json.loads(sources[1].read_text())["recording_id"]
+            return sources
+
+        self.assertEqual(self.fx.start_trial(SESSION_ID, runner), "trial_completed")
+        self.trial_actors = captured["actors"]
+        self.trial_recording_id = captured["recording_id"]
         termination = json.loads(
             (self.root / "pilot" / SESSION_ID / "recording" / "termination.json").read_text())
         self.assertEqual(termination["last_tick"], 2)  # real short synthetic trial
@@ -672,9 +815,9 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertFalse((session_dir / "derived").exists())
         self.assertEqual(receipt["status"], "active_deleted")
         self.assertEqual(receipt["backup_horizon_day"], BACKUP_HORIZON_DAYS)
-        assert_typed_allowlist(self, receipt, (RECEIPT_PATHS - {
+        assert_typed_allowlist(self, receipt, (RECEIPT_PATHS - _paths(
             "notifications[].recipient", "notifications[].day",
-            "notifications[].scope", "notifications[].method"}) | {"notifications"})
+            "notifications[].scope", "notifications[].method")) | {("notifications",)})
         self.fx.advance(1)
         self.assertEqual(self.fx.deletion_status(SESSION_ID), "backup_pending")
         retry = self.fx.withdraw(SESSION_ID, "walker")  # retry must not move the horizon
@@ -684,10 +827,14 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertEqual(self.fx.deletion_status(SESSION_ID), "fully_expired")
         self.assertFalse((self.root / "pilot" / "backups" / SESSION_ID / "raw").exists())
         self.assertFalse((self.root / "pilot" / "backups" / SESSION_ID / "derived").exists())
-        receipt_bytes = (self.root / "pilot" / "receipts"
-                         / f"{SESSION_ID}-raw+derived.json").read_bytes()
-        for needle in SEEDED_FAKES:
-            self.assertNotIn(needle.encode(), receipt_bytes)
+        receipt_path = (self.root / "pilot" / "receipts"
+                        / f"{SESSION_ID}-raw+derived.json")
+        receipt_bytes = receipt_path.read_bytes()
+        # Same forbidden set as the handoff/support scan, filenames included.
+        for needle in forbidden_values(self.trial_actors, self.trial_recording_id, self.root):
+            self.assertNotIn(needle, receipt_path.name)
+            self.assertNotIn(needle.encode(), receipt_bytes,
+                             f"{needle} leaked into deletion receipt")
 
     def test_raw_ttl_deletes_raw_only_derived_kept_until_derived_deadline(self):
         self.complete_trial()
@@ -721,11 +868,145 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertEqual(self.fx.release(SESSION_ID, "named-investigator", ["investigator-1"]),
                          "refused_revoked")
 
+    def test_start_trial_refuses_revoked_and_already_started_ids(self):
+        calls = []
+        self.fx.withdraw(SESSION_ID, "walker")  # revoke before any start
+        self.consent_both_a()
+        self.assertEqual(self.fx.start_trial(SESSION_ID, lambda path: calls.append(path)),
+                         "refused_revoked")
+        self.assertEqual(calls, [])
+        self.assertFalse(self.fx.records[SESSION_ID]["started"])
+
+        other = "opg-pilot-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        self.fx.create_session(other)
+        for role in SEATS:
+            self.fx.record_consent_a(other, role, True)
+        self.assertEqual(self.fx.start_trial(other, _trial_runner), "trial_completed")
+        calls.clear()
+        self.assertEqual(self.fx.start_trial(other, lambda path: calls.append(path)),
+                         "refused_already_started")
+        self.assertEqual(calls, [])
+
+    def test_release_binds_artifact_to_approved_scope(self):
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one", _derived_builder),
+                         "derived_built")
+        # Explicit one-seat refusal blocks release.
+        self.fx.record_consent_b(SESSION_ID, "walker", False)
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-one", ["investigator-1"]),
+                         "refused_no_share_consent")
+        # One-seat re-consent to a new scope still blocks release.
+        self.fx.record_consent_b(SESSION_ID, "walker", True, scope="scope-two")
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-two", ["investigator-1"]),
+                         "refused_scope_mismatch")
+        # Both seats re-consent, but the artifact was built for scope-one.
+        self.fx.record_consent_b(SESSION_ID, "car", True, scope="scope-two")
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-two", ["investigator-1"]),
+                         "refused_artifact_scope_mismatch")
+        self.assertFalse(self.fx.records[SESSION_ID]["released"])
+        # Rebuilding under the new scope rebinds the artifact; release allowed.
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-two", _derived_builder),
+                         "derived_built")
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-two", ["investigator-1"]),
+                         "released")
+
+    def test_real_handoff_runs_through_consent_and_label_gate(self):
+        self.complete_trial()
+        # Consent denied: the real builder never runs, no handoff exists.
+        denied_builder = real_handoff_builder(self.root / "denied-prod")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               denied_builder),
+                         "refused_no_share_consent")
+        self.assertIsNone(denied_builder.artifacts)
+        self.assertFalse((self.root / "denied-prod" / "handoff").exists())
+        # Label denied: consent passes but the vocabulary gate stops the build.
+        self.consent_both_b()
+        labelled_builder = real_handoff_builder(self.root / "labelled-prod",
+                                                baseline_label=FAKE_LABEL)
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               labelled_builder, baseline_label=FAKE_LABEL),
+                         "refused_label_vocabulary")
+        self.assertIsNone(labelled_builder.artifacts)
+        self.assertFalse((self.root / "labelled-prod" / "handoff").exists())
+        # Approved: the actual production handoff lands in the derived slot.
+        approved_builder = real_handoff_builder(self.root / "approved-prod")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               approved_builder),
+                         "derived_built")
+        derived_dir = self.root / "pilot" / SESSION_ID / "derived"
+        self.assertEqual({item.name for item in derived_dir.iterdir()}, HANDOFF_FILES)
+        self.assertEqual(verify_captured_policy_handoff(derived_dir)["status"],
+                         "verified_derived_consistency")
+        plan = json.loads((derived_dir / "plan.json").read_text())
+        assert_typed_allowlist(self, plan, PLAN_PATHS)
+        artifacts = approved_builder.artifacts
+        for item in derived_dir.iterdir():
+            for needle in forbidden_values(artifacts["actors"], artifacts["recording_id"],
+                                           self.root):
+                self.assertNotIn(needle, item.name)
+                self.assertNotIn(needle.encode(), item.read_bytes(),
+                                 f"{needle} leaked into gated handoff {item.name}")
+        self.assertEqual(self.fx.release(SESSION_ID, "named-investigator", ["investigator-1"]),
+                         "released")
+
+    def test_empty_inventory_is_not_fully_expired_before_horizon(self):
+        receipt = self.fx.withdraw(SESSION_ID, "car")  # no trial, nothing inventoried
+        self.assertEqual(receipt["status"], "active_deleted")
+        self.assertEqual(receipt["deletion_day"], 0)
+        self.assertEqual(receipt["backup_horizon_day"], BACKUP_HORIZON_DAYS)
+        self.fx.advance(1)
+        self.assertEqual(self.fx.deletion_status(SESSION_ID), "backup_pending")
+        self.fx.advance(BACKUP_HORIZON_DAYS - 2)
+        self.assertEqual(self.fx.deletion_status(SESSION_ID), "backup_pending")
+        self.fx.advance(1)
+        self.assertEqual(self.fx.deletion_status(SESSION_ID), "fully_expired")
+
+    def test_derived_build_and_release_refused_after_derived_deadline(self):
+        self.complete_trial()
+        self.consent_both_b()
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               _derived_builder),
+                         "derived_built")
+        # Stale inventory pointer: artifact gone, release must refuse.
+        shutil.rmtree(self.root / "pilot" / SESSION_ID / "derived")
+        self.assertEqual(self.fx.release(SESSION_ID, "named-investigator", ["investigator-1"]),
+                         "refused_no_derived_export")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               _derived_builder),
+                         "derived_built")
+        self.fx.advance(DERIVED_TTL_DAYS + 1)
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               _derived_builder),
+                         "refused_derived_expired")
+        self.assertEqual(self.fx.release(SESSION_ID, "named-investigator", ["investigator-1"]),
+                         "refused_derived_expired")
+
+    def test_double_release_retains_every_recipient_and_scope(self):
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        self.fx.build_derived(SESSION_ID, "scope-one", _derived_builder)
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-one", ["investigator-1"]),
+                         "released")
+        self.consent_both_b("scope-two")
+        self.fx.build_derived(SESSION_ID, "scope-two", _derived_builder)
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-two", ["investigator-2"]),
+                         "released")
+        record = self.fx.records[SESSION_ID]
+        self.assertEqual(record["recipients"], ["investigator-1", "investigator-2"])
+        self.assertEqual([(r["scope"], r["recipients"]) for r in record["releases"]],
+                         [("scope-one", ["investigator-1"]), ("scope-two", ["investigator-2"])])
+        receipt = self.fx.withdraw(SESSION_ID, "walker")
+        self.assertEqual({(n["recipient"], n["scope"]) for n in receipt["notifications"]},
+                         {("investigator-1", "scope-one"), ("investigator-2", "scope-two")})
+        assert_typed_allowlist(self, receipt, RECEIPT_PATHS)
+
     def test_consent_record_holds_opaque_per_seat_fields_only(self):
         record = self.fx.records[SESSION_ID]
-        self.assertEqual(set(record), {"session_id", "seats", "completed", "released",
-                                       "release_scope", "recipients", "session_day",
-                                       "raw_deadline_day", "derived_deadline_day"})
+        self.assertEqual(set(record), {"session_id", "seats", "started", "completed",
+                                       "released", "release_scope", "recipients", "releases",
+                                       "session_day", "raw_deadline_day",
+                                       "derived_deadline_day"})
         self.assertEqual(set(record["seats"]), set(SEATS))
         for seat in record["seats"].values():
             self.assertEqual(set(seat), {"consent_a", "consent_b", "scope", "revoked"})
@@ -744,7 +1025,11 @@ class DocumentTieInTest(unittest.TestCase):
                        "opg-pilot-", "No recruitment", "/world", "Leave to spectate",
                        "baseline-a", "candidate-b", "Fake-Participant-Name",
                        "active_deleted", "backup_pending", "fully_expired",
-                       "umask 077", ".seat-invites.json"):
+                       "umask 077", ".seat-invites.json", "503", "Simulation stopped",
+                       "bound to its approved scope", "artifact scope",
+                       "already started", "revoked session ID",
+                       "stale inventory pointer", "every release",
+                       "literal", '"source.tick"'):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)
         for name in HANDOFF_FILES:

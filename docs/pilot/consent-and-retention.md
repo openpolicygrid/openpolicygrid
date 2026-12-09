@@ -64,16 +64,23 @@ missing or still a placeholder.
    seat token. The spectator view is not controller input, and the
    operator must not feed it to a study controller. The participant is
    told both facts, and that the recording contains both roles' poses
-   and applied inputs for the whole trial.
+   and applied inputs for the whole trial. Spectating is only possible
+   while the room is running: once the room stops, `/world` answers
+   `503` ("Simulation stopped") for as long as the stopped handler
+   remains reachable, and no live view is available.
 4. **How to leave.** The browser's **Leave to spectate** control releases
    the seat; closing the seat client or letting the 5-second lease
    expire has the same effect. During staging, a departure or detected
    lease expiry clears both seats' ready actions and the trial does not
-   start. After tick 1 in a strict paired trial, a departure or detected
-   lease expiry interrupts the trial: the room stops, the recording is
-   marked interrupted, and no capture or case is produced. After leaving,
-   a browser participant may continue watching as a spectator via
-   `/world` (§2 item 3). Leaving needs no reason and has no penalty.
+   start; the room itself keeps running, so a browser participant who
+   leaves during staging may continue watching as a spectator via
+   `/world` (§2 item 3). After tick 1 in a strict paired trial, a
+   departure or detected lease expiry interrupts the trial: the room
+   stops, the recording is marked interrupted, no capture or case is
+   produced, and spectating ends with the room — `/world` returns `503`
+   while the stopped handler remains reachable, so a participant who
+   leaves after the start cannot keep watching the stopped trial.
+   Leaving needs no reason and has no penalty.
 5. **Retention deadline.** The exact deadlines in §7, stated as dates
    computed from the session date, including the backup horizon.
 6. **Contact channel.** A working channel the participant can use to ask
@@ -115,9 +122,14 @@ Consent records are operator-private, stored separately from session
 data, and referenced by opaque session ID (§4) only. A consent record
 contains: opaque session ID; per-seat Consent A (yes/no, timestamp),
 Consent B (yes/no, timestamp, sharing scope if yes), and revocation
-state (§7); completion and release state with the release scope and
-recipient IDs; and the retention deadlines (§7). It contains no
-participant name in any artifact that leaves the operator workstation.
+state (§7); started/completion state; **every** release ever made for
+the session (each release's scope, recipient IDs, and date — a later
+release never overwrites an earlier one, §7.1); and the retention
+deadlines (§7). It contains no participant name in any artifact that
+leaves the operator workstation. A session ID is single-use: a trial
+start is refused for a revoked session ID and for an ID whose trial
+already started, and a revoked or started ID is never recycled for a
+new session.
 
 ## 4. Opaque session IDs and artifact naming
 
@@ -148,12 +160,24 @@ A derived export may be created **only** when all of the following hold:
 the session completed a trial; neither seat has revoked (§7); both
 seats gave Consent A; both seats gave Consent B for the exact named
 sharing scope being requested; arm labels pass the fixed neutral
-vocabulary gate (§4); and the export is built by allowlist projection
-through the production handoff builder, never by copying session files
-and scrubbing names afterwards. The gate refuses, with distinct reasons,
-an incomplete session, a revocation, missing participation consent, a
-missing scope, missing share consent from either seat, and a scope
-mismatch.
+vocabulary gate (§4); the derived retention deadline (§7) has not
+passed; and the export is built by allowlist projection through the
+production handoff builder, never by copying session files and
+scrubbing names afterwards. Consent and label checks are one gate in
+front of the production builder: a build that fails either check never
+reaches the builder and produces no artifact. The gate refuses, with
+distinct reasons, an incomplete session, a revocation, missing
+participation consent, a missing scope, missing share consent from
+either seat, a scope mismatch, a label outside the neutral vocabulary,
+and a passed derived deadline.
+
+**Each built artifact is bound to its approved scope.** Release
+requires an existing, unexpired artifact (a stale inventory pointer to
+a deleted artifact refuses) whose bound scope equals the requested
+scope. After both seats re-consent to a new scope, releasing an
+artifact built for the old scope refuses as an artifact scope
+mismatch; the export must be rebuilt under the new scope (replacing
+and rebinding the artifact) before release is allowed.
 
 The only exportable artifact is the private derived-only handoff already
 implemented by `opg/captured_policy_handoff.py`, containing exactly
@@ -171,10 +195,16 @@ summary through the actual production paths from a synthetic strict-room
 trial, enumerates every leaf field path **and JSON type** of the emitted
 files (including empty containers), and asserts the sets match exactly;
 any new field or type change in the real handoff code fails the test
-until this allowlist is deliberately updated and re-reviewed. Values
-are constrained as well as keys: labels must be the fixed neutral
-vocabulary (§4), digests must be SHA-256 hex, counts must be integers,
-and the seeded-identifier scan covers emitted filenames and bytes.
+until this allowlist is deliberately updated and re-reviewed. Field
+paths are compared **structurally** (tuples of key segments), never as
+flattened dotted strings: a literal key such as `"source.tick"` is a
+different path from the nested `source → tick` and fails the allowlist
+even when its value matches. Values are constrained as well as keys:
+labels must be the fixed neutral vocabulary (§4), digests must be
+SHA-256 hex, counts must be integers, and one shared
+seeded-identifier set (seeded fakes, real actor IDs, seat tokens,
+recording ID) is scanned against emitted filenames and bytes for the
+handoff, the support summary, and deletion receipts alike.
 
 **Never exportable:** the raw trace (`trace.jsonl`), capture ticket,
 receipt, termination file, case source files, seat-invite files or
@@ -242,8 +272,8 @@ deletion status.
 | Data class | Retention rule |
 | --- | --- |
 | Raw session data (trace, ticket, receipt, termination, case sources and case directory) | Delete no later than **30 days** after the session date (`RAW_TTL_DAYS = 30`), or immediately on withdrawal, whichever is earlier. Raw expiry deletes raw copies only; it does not by itself delete a Consent B derived export |
-| Operator-held derived export (private handoff, Consent B = yes from both seats) | Retained only for the named sharing scope and no later than **180 days** after the session date (`DERIVED_TTL_DAYS = 180`), or immediately on withdrawal, whichever is earlier. If Consent B = no, no shareable export is created; any locally built handoff is treated as raw data and deleted on the raw deadline |
-| Recipient-held derived copies (after release) | Governed by the named scope agreement with each recipient. Operator deletion cannot recall them (§7.1); the operator records recipients by neutral recipient ID and notifies them on revocation |
+| Operator-held derived export (private handoff, Consent B = yes from both seats) | Retained only for the named sharing scope and no later than **180 days** after the session date (`DERIVED_TTL_DAYS = 180`), or immediately on withdrawal, whichever is earlier. **After the derived deadline, derived builds and releases refuse**; release additionally requires an existing unexpired artifact bound to the requested scope (§5), never a stale inventory pointer. If Consent B = no, no shareable export is created; any locally built handoff is treated as raw data and deleted on the raw deadline |
+| Recipient-held derived copies (after release) | Governed by the named scope agreement with each recipient. Operator deletion cannot recall them (§7.1); the operator records **every release's** recipients by neutral recipient ID together with that release's scope, and notifies all of them on revocation |
 | Consent record | Retained while any session data exists, plus until the backup horizon passes; then reduced to the deletion receipt (§7.2) |
 | Backups / snapshots / synced copies | Every inventoried backup copy expires no later than **35 days** after its scope's deletion date (`BACKUP_HORIZON_DAYS = 35`). The horizon is fixed by the first deletion of that scope; repeating a deletion or withdrawal never moves it. A deletion is not "complete" until this horizon passes and absence is verified |
 | Support summaries already shared | Treated as released derived data (§7.1); the operator records what was shared, with whom, and when, by opaque ID |
@@ -260,10 +290,12 @@ deletion status.
 - **After release:** revocation stops all future distribution and
   triggers deletion of operator-held copies under §7.2. Copies already
   shared with named recipients cannot be recalled by the operator; the
-  operator notifies every named recipient of the revocation and records
-  each notification (recipient ID, date, scope) in the deletion
-  receipt. This limit is stated to the participant before Consent B is
-  asked. No stronger promise is made.
+  operator notifies every recipient of **every** release the session
+  ever made (a second release under a new scope never erases the first
+  release's recipients) and records each notification (recipient ID,
+  date, that release's scope) in the deletion receipt. This limit is
+  stated to the participant before Consent B is asked. No stronger
+  promise is made.
 - Revocation state is checked at export time, at sharing time, and
   before any report is generated. A revoked session contributes no data
   to any later analysis or report.
@@ -292,10 +324,14 @@ storage owner:
    copies verified absent at deletion; inventoried backup copies still
    exist), `backup_pending` (a later status check confirms active
    copies remain absent while backup copies await the horizon date),
-   and `fully_expired` (horizon passed, backup copies removed, and
-   absence verified in every inventoried location). "Deleted" without
-   a state is not a confirmation, and `fully_expired` must never be
-   reported from the calendar alone without the absence check.
+   and `fully_expired` (**the applicable backup horizon has been
+   reached**, backup copies removed, and absence verified in every
+   inventoried location). "Deleted" without a state is not a
+   confirmation, and `fully_expired` must never be reported from the
+   calendar alone without the absence check — nor from absence alone
+   before the horizon: a session deleted with an empty backup
+   inventory still reports `active_deleted`/`backup_pending` until its
+   horizon date arrives.
 5. On request, confirms the status and horizon date to the participant
    through the contact channel.
 
@@ -312,37 +348,56 @@ synthetic strict-room trial (two seats, two ticks) through the
 production room machinery. No human data is involved.
 
 1. **One-seat decline.** Consent A from one seat only: no trial starts,
-   no session directory is created, no export is possible.
+   no session directory is created, no export is possible. A start is
+   likewise refused for a revoked session ID and for an ID whose trial
+   already started; the trial runner is never invoked in any refusal.
 2. **Opt-in without export.** Consent A from both seats, Consent B from
    neither: the synthetic trial completes and local recording exists,
    and the export gate refuses to build or release a shareable export.
    This is the "complete a trial without agreeing to public data" path.
 3. **Consent B after the trial.** Consent B from both seats for a named
    scope, recorded after completion, allows building and releasing the
-   derived export for exactly that scope. One seat's Consent B alone
-   refuses; a missing scope refuses; a changed scope refuses until both
-   seats re-consent to the new scope.
+   derived export for exactly that scope, through the one
+   consent-and-label gate into the real production handoff: consent
+   refusal and a non-vocabulary label each stop the build before any
+   handoff exists, and the approved build's files verify against the
+   §5 allowlist. Release is exercised directly: an explicit one-seat
+   refusal refuses; one seat re-consenting to a new scope refuses; both
+   seats re-consenting to the new scope still refuse while the
+   artifact is bound to the old scope; rebuilding under the new scope
+   allows release. A missing scope refuses throughout.
 4. **Withdrawal before release.** Either seat withdraws: the session is
    revoked, the export gate refuses, raw + derived active copies are
    deleted with status `active_deleted`, a later check reports
    `backup_pending`, a repeated withdrawal keeps the original horizon,
    and at the horizon the status becomes `fully_expired` with backup
-   copies verified absent.
+   copies verified absent. A withdrawal with an empty inventory (no
+   trial ever ran) reports `active_deleted` on day 0 and reaches
+   `fully_expired` only when the horizon arrives.
 5. **Scoped TTL deletion.** At day 30 the raw scope is deleted while a
    Consent B derived export remains for its named scope; at day 180
-   (`DERIVED_TTL_DAYS = 180`) the operator-held derived copy is deleted.
+   (`DERIVED_TTL_DAYS = 180`) the operator-held derived copy is
+   deleted. After the derived deadline, fresh derived builds and
+   releases refuse, and release refuses a stale inventory pointer
+   whose artifact no longer exists.
 6. **Withdrawal after release.** Operator-held raw + derived copies are
    deleted, the receipt records that released copies cannot be
-   recalled, and a notification is recorded for every named recipient.
+   recalled, and a notification is recorded for every named recipient
+   of every release — including after two releases under different
+   scopes to different recipients.
 
 The test also seeds a fake secret and identifying strings (participant
 name and label, voice transcript, location, account ID, seat token)
 into the synthetic source session — including an operator-private
 record and a seat-invite sidecar beside the real recording artifacts —
 builds the export and support summary through the actual production
-paths, and asserts none of the seeded values, actor IDs, seat tokens, or
-the recording ID appear in any emitted file name or byte stream, the
-support summary, or the deletion receipt.
+paths, and asserts that one shared forbidden set (the seeded values,
+the real actor IDs and seat tokens, and the recording ID) appears in
+no emitted file name or byte stream: handoff files, support summary,
+and deletion receipts (filename and bytes) are all scanned against the
+same set. A structural-path regression additionally proves an added
+literal `"source.tick"` key fails the allowlist instead of collapsing
+into the nested `source → tick` path.
 
 ## 9. Gates that remain closed
 
