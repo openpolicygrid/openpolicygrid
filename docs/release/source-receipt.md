@@ -133,7 +133,7 @@ Git blob bytes at the pin; this current receipt binds the working
 tree after intentional pinned-file changes. It is not a release, a
 merge, or authorization to push, publish, or deploy.
 
-- Source commit: `24d6fd2` (integration candidate: T11 human UI
+- Source commit: `0d1d6bc` (integration candidate: T11 human UI
   `e41c707` + T11 fix `695f084` + T11 fix2 replay anchors
   `4814908` + T11 fix3 clean playback/ended states `9d0e22b` +
   T11 fix4 fresh-room latch `7003b76` +
@@ -165,13 +165,13 @@ merge, or authorization to push, publish, or deploy.
   `tests/browser_controls_harness.cjs`. All other 345 pinned paths
   are byte-identical to the pin.
 - Current source inventory: 347 files, SHA-256
-  `583b3a0b10e5be114be488115278189d65c67adfe482a3c1bbe995795633d79f`.
+  `d1159a87962e70f28cbfa96d63fdbc86f8e371ec5361f63eafaba0c805bfcb52`.
 - Historical inventory (pin blobs): SHA-256
   `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4`.
 - Current archive: SHA-256
-  `5db0cdb39c6245a25c090c7dd87960c8a3be61eda9fad1def521a8487203b819`,
-  476332 bytes, 54 members, member-inventory SHA-256
-  `897247247a76f09ffb0bd5391193c4c411bbf1cde4750d0fed9b9b591ffd3c74`.
+  `3505d03a506487e4fe20e22f4c40359da9f8aa022e7e778a7c0e74e4ef1eca21`,
+  477536 bytes, 54 members, member-inventory SHA-256
+  `fe7fbc3856e94eacb7fcd6d1caf69a2f8efd01fbac14e19a3a7c1f2b27297c2d`.
   Two clean builds byte-identical (`cmp` clean).
 - Historical archive (rebuilt from a `git archive` export of the
   pin with the pinned builder): SHA-256
