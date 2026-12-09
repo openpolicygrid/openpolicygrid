@@ -12,6 +12,11 @@ Ownership model, stated plainly:
   prevents cooperating rivals from running concurrently; it proves nothing
   about external or non-cooperating clients. Sole tick ownership is never
   inferred from the lock, from a token, or from a port number.
+- A lease is granted only against a validated episode plan (or its
+  horizon): the expected native tick count — plan horizon plus the one
+  priming tick the gated episode executes first — is bound at grant
+  time, never declared by the caller at run time. A run cannot certify
+  a short or zero-tick execution against a count it chose itself.
 - Before a lease is granted, injected read-only inspections must show a
   dedicated world under operator control: no TrafficManager or
   ScenarioRunner auto-ticker, no unowned clients, settings compatible with
@@ -28,9 +33,14 @@ Ownership model, stated plainly:
   file after initialization — or after quarantine — fails closed into
   quarantine; it never returns the world to idle. Quarantine evidence is
   cleared only by an explicit operator reset backed by fresh
-  inspections. A supervisor that starts and finds a previous lease
-  interrupted mid-flight (leased/running/cleaned) likewise quarantines
-  the world instead of assuming it was restored.
+  inspections, and that reset also repairs corrupt markers so a
+  completed reset actually re-enables claims. A persistence step whose
+  fsync fails is never treated as durable: the transition fails closed
+  into quarantine. A supervisor that starts and finds a previous lease
+  interrupted mid-flight (leased/running/cleaned) re-reads the state
+  under the host lock before recovering, so it cannot overwrite a
+  rival's completed cleanup, and quarantines only a lease that is
+  still interrupted under the lock.
 - The supervisor never retries a failed run automatically, never steals a
   live lock, and never destroys foreign actors. Refusal and quarantine are
   the only responses to foreign ownership.
@@ -59,6 +69,10 @@ SCHEMA = "opg.native-supervisor-state.v1"
 INIT_SCHEMA = "opg.native-supervisor-init.v1"
 QUARANTINE_SCHEMA = "opg.native-supervisor-quarantine.v1"
 FIXED_DELTA_SECONDS = 0.05
+# The gated episode (opg.carla_episode.run_carla_episode) executes one
+# priming native step before its horizon steps, so a plan with horizon H
+# executes H + 1 native ticks. The lease binds that total at grant time.
+PRIMING_TICKS = 1
 STATES = ("idle", "leased", "running", "cleaned", "quarantined")
 _INTERRUPTED_STATES = ("leased", "running", "cleaned")
 _AUTO_TICKER_KINDS = ("traffic_manager", "scenario_runner")
@@ -193,12 +207,20 @@ def _foreign_tick_owners(raw):
 class FrameGuard:
     """Per-tick frame continuity checker the runner must call each tick.
 
-    Seeded with the frame observed at lease time. Each observation must be
-    exactly one frame later than the previous and must agree with the tick
-    snapshot frame; anything else means another ticker advanced the world.
-    The supervisor requires one successful observation per declared native
-    tick: a guard that was never called, or called fewer times than the
-    declared tick count, proves nothing and quarantines the world.
+    Seeded with the frame observed at lease time. Each observation is
+    the native tick/snapshot frame pair observed at the runner boundary:
+    the tick frame must be exactly one frame later than the previous
+    observation and must agree with the snapshot frame; anything else
+    means another ticker advanced the world. The supervisor requires
+    one successful observation per grant-bound native tick: a guard
+    that was never called, or called fewer times than the bound tick
+    count, proves nothing and quarantines the world.
+
+    Failures latch. The first mismatched, duplicate, non-unit, or
+    malformed observation records a permanent failure on the guard;
+    later observations keep raising and post-run verification cannot
+    clear the latch. A runner that catches the guard's exception and
+    returns normally therefore still quarantines the world.
     """
 
     def __init__(self, initial_frame):
@@ -207,6 +229,7 @@ class FrameGuard:
         self._initial_frame = initial_frame
         self._last_frame = initial_frame
         self._observations = 0
+        self._failure = None
 
     @property
     def last_frame(self):
@@ -217,13 +240,29 @@ class FrameGuard:
         """Successful per-tick observations recorded so far."""
         return self._observations
 
+    @property
+    def failure(self):
+        """The latched frame-evidence failure, or None if none occurred."""
+        return self._failure
+
+    def _latch(self, message):
+        self._failure = message
+        raise ForeignFrameError(message)
+
     def observe(self, tick_frame, snapshot_frame):
-        tick_frame, snapshot_frame = _normalize_frame_pair((tick_frame, snapshot_frame))
-        if tick_frame != snapshot_frame:
+        if self._failure is not None:
             raise ForeignFrameError(
+                f"frame guard failure already latched: {self._failure}")
+        try:
+            tick_frame, snapshot_frame = _normalize_frame_pair(
+                (tick_frame, snapshot_frame))
+        except ValueError as exc:
+            self._latch(f"malformed frame observation: {exc}")
+        if tick_frame != snapshot_frame:
+            self._latch(
                 f"tick/snapshot frame mismatch: {tick_frame} != {snapshot_frame}")
         if tick_frame != self._last_frame + 1:
-            raise ForeignFrameError(
+            self._latch(
                 f"non-unit frame increment: {self._last_frame} -> {tick_frame}")
         self._last_frame = tick_frame
         self._observations += 1
@@ -326,20 +365,34 @@ class NativeSupervisor:
         self._inspect_frame = inspect_frame
         self._clock = clock
         self._mutex = threading.RLock()
+        self._binding = None
         self._state, self._detail = self._initialize_or_load()
         if self._state in _INTERRUPTED_STATES:
             # Distinguish a live rival mid-lease from a holder that died or
             # was hard-killed: only quarantine when the host lock is free.
-            # A timeout or crash cannot prove the world was restored.
+            # A timeout or crash cannot prove the world was restored. The
+            # pre-lock read above may be stale — a rival may have finished
+            # a verified cleanup and released the lock between that read
+            # and this acquisition — so the state is re-read under the
+            # flock and recovery acts only on what the re-read shows.
             try:
                 self._lock.acquire()
             except LeaseUnavailable:
                 self._detail = "a cooperating lease is in progress on this host"
             else:
-                self._state = "quarantined"
-                self._detail = "recovered interrupted lease; world restoration unproven"
-                self._persist_state()
-                self._lock.release()
+                try:
+                    state, detail = self._load_state()
+                    if state in _INTERRUPTED_STATES:
+                        self._transition(
+                            "quarantined",
+                            "recovered interrupted lease; world "
+                            "restoration unproven")
+                    else:
+                        # A rival completed cleanup (or quarantined)
+                        # under the lock; adopt its persisted truth.
+                        self._state, self._detail = state, detail
+                finally:
+                    self._lock.release()
 
     # -- state persistence -------------------------------------------------
     #
@@ -446,14 +499,18 @@ class NativeSupervisor:
 
     @staticmethod
     def _fsync_dir(parent):
+        # A directory fsync failure means the rename/unlink it was meant
+        # to make durable may not survive a crash. Propagate it: the
+        # persistence step must fail closed, never report durable.
         try:
             dir_fd = os.open(parent, os.O_RDONLY)
             try:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
-        except OSError:
-            pass
+        except OSError as exc:
+            raise SupervisorError(
+                f"directory fsync failed for {parent}: {exc}") from exc
 
     @classmethod
     def _write_json_atomic(cls, path, payload_dict):
@@ -474,10 +531,25 @@ class NativeSupervisor:
                 pass
         cls._fsync_dir(path.parent)
 
-    def _persist_state(self, *, clear_quarantine=False):
+    def _persist_state(self, *, clear_quarantine=False, repair_init=False):
+        try:
+            self._persist_state_inner(clear_quarantine=clear_quarantine,
+                                      repair_init=repair_init)
+        except SupervisorError:
+            raise
+        except OSError as exc:
+            raise SupervisorError(
+                f"supervisor state could not be persisted: {exc}") from exc
+
+    def _persist_state_inner(self, *, clear_quarantine=False,
+                             repair_init=False):
         # Markers first: a crash between writes must leave the more
-        # restrictive record behind, never a clean slate.
-        if not self._init_marker_path.exists():
+        # restrictive record behind, never a clean slate. Every write is
+        # fsynced (file and directory); any failure propagates so the
+        # caller fails closed instead of treating the step as durable.
+        if repair_init or not self._init_marker_path.exists():
+            # repair_init is operator-reset only: a corrupt init marker
+            # otherwise reports quarantined forever with no repair path.
             self._write_json_atomic(
                 self._init_marker_path,
                 {"schema": INIT_SCHEMA, "initialized": True,
@@ -487,24 +559,51 @@ class NativeSupervisor:
                 self._quarantine_marker_path,
                 {"schema": QUARANTINE_SCHEMA, "detail": self._detail,
                  "pid": os.getpid()})
-        self._write_json_atomic(
-            self._state_path,
-            {"schema": SCHEMA, "state": self._state, "detail": self._detail,
-             "pid": os.getpid()})
+        record = {"schema": SCHEMA, "state": self._state,
+                  "detail": self._detail, "pid": os.getpid()}
+        if self._binding is not None:
+            record["expected_ticks"] = self._binding["expected_ticks"]
+            record["plan_sha256"] = self._binding["plan_sha256"]
+        self._write_json_atomic(self._state_path, record)
         if clear_quarantine:
             # Only operator reset may clear quarantine evidence, and only
             # after fresh inspections pass. Clearing after the state write
-            # keeps every crash interleaving fail-closed.
+            # keeps every crash interleaving fail-closed. If the clear
+            # cannot be made durable, restore the quarantine marker and
+            # fail: a reset that did not durably clear evidence must not
+            # report success.
             try:
                 os.unlink(self._quarantine_marker_path)
             except FileNotFoundError:
                 pass
-            self._fsync_dir(self._state_path.parent)
+            try:
+                self._fsync_dir(self._state_path.parent)
+            except SupervisorError:
+                self._state = "quarantined"
+                self._detail = (
+                    "operator reset could not durably clear quarantine "
+                    "evidence; world remains quarantined")
+                try:
+                    self._write_json_atomic(
+                        self._quarantine_marker_path,
+                        {"schema": QUARANTINE_SCHEMA,
+                         "detail": self._detail, "pid": os.getpid()})
+                except SupervisorError:
+                    pass  # the original failure is the one reported
+                raise
 
-    def _transition(self, state, detail, *, clear_quarantine=False):
+    def _transition(self, state, detail, *, clear_quarantine=False,
+                    repair_init=False):
         self._state = state
         self._detail = detail
-        self._persist_state(clear_quarantine=clear_quarantine)
+        try:
+            self._persist_state(clear_quarantine=clear_quarantine,
+                                repair_init=repair_init)
+        except SupervisorError:
+            raise
+        except OSError as exc:
+            raise SupervisorError(
+                f"supervisor state could not be persisted: {exc}") from exc
 
     def status(self):
         with self._mutex:
@@ -554,8 +653,53 @@ class NativeSupervisor:
 
     # -- lease lifecycle -----------------------------------------------------
 
-    def acquire_lease(self):
-        """Acquire the host lock and grant a lease, or raise without mutating."""
+    @staticmethod
+    def _bind_plan(plan, horizon_ticks):
+        """Validate the grant plan and bind its native tick count.
+
+        Returns the binding recorded on the lease and persisted with the
+        leased state: the expected native tick count (plan horizon plus
+        the gated episode's priming tick), the plan digest when a full
+        plan was supplied, and the plan timeout when available. The
+        count is fixed here, at grant time; no run-time declaration can
+        shrink it, so a short or zero-tick execution cannot certify
+        itself.
+        """
+        from .carla_plan import MAX_TICKS, plan_digest, validate_plan
+
+        if plan is not None and horizon_ticks is not None:
+            raise ValueError("supply a plan or horizon_ticks, not both")
+        if plan is not None:
+            validated = validate_plan(plan)
+            horizon = validated["horizon_ticks"]
+            return {
+                "expected_ticks": horizon + PRIMING_TICKS,
+                "plan_sha256": plan_digest(validated),
+                "timeout_seconds": float(validated["timeout_seconds"]),
+            }
+        if horizon_ticks is None:
+            raise ValueError(
+                "acquire_lease requires a validated plan or horizon_ticks: "
+                "the expected native tick count is bound at grant time")
+        if type(horizon_ticks) is not int or not 1 <= horizon_ticks <= MAX_TICKS:
+            raise ValueError(
+                f"horizon_ticks must be an integer in 1..{MAX_TICKS}")
+        return {
+            "expected_ticks": horizon_ticks + PRIMING_TICKS,
+            "plan_sha256": None,
+            "timeout_seconds": None,
+        }
+
+    def acquire_lease(self, *, plan=None, horizon_ticks=None):
+        """Acquire the host lock and grant a lease, or raise without mutating.
+
+        ``plan`` is a CARLA episode plan (validated with
+        ``opg.carla_plan.validate_plan``); ``horizon_ticks`` binds the
+        same horizon without a full plan. Either way the expected
+        native tick count (horizon + priming tick) is bound to the
+        lease here and persisted with the leased state.
+        """
+        binding = self._bind_plan(plan, horizon_ticks)
         with self._mutex:
             if self._lock.held:
                 raise LeaseUnavailable("this supervisor already holds a lease")
@@ -575,12 +719,16 @@ class NativeSupervisor:
                 if state != "idle":
                     # A previous holder died mid-lease: the lock is free
                     # but restoration was never verified.
-                    self._state = "quarantined"
-                    self._detail = f"interrupted lease state {state!r} found under lock"
-                    self._persist_state()
+                    self._transition(
+                        "quarantined",
+                        f"interrupted lease state {state!r} found under lock")
                     raise QuarantinedError(
                         "interrupted lease state found; world restoration unproven")
-                self._transition("leased", "host lock held; inspecting world")
+                self._binding = binding
+                self._transition(
+                    "leased",
+                    "host lock held; inspecting world "
+                    f"(grant-bound native ticks: {binding['expected_ticks']})")
                 try:
                     inspection = self._inspect_world()
                     self._require_dedicated(inspection)
@@ -594,7 +742,7 @@ class NativeSupervisor:
             except BaseException:
                 self._lock.release()
                 raise
-            return Lease(self, inspection)
+            return Lease(self, inspection, binding)
 
     def operator_reset(self, note):
         """Clear quarantine after operator reinspection of the world.
@@ -619,64 +767,113 @@ class NativeSupervisor:
                         f"operator reset applies only to a quarantined world, not {state}")
                 inspection = self._inspect_world()
                 self._require_dedicated(inspection)
+                # Repair, not just clear: a corrupt init marker left in
+                # place would report quarantined forever. The reset
+                # rewrites the init marker, writes idle state, and
+                # clears the quarantine marker, so a completed reset
+                # actually re-enables claims.
+                self._transition(
+                    "idle", f"operator reset after reinspection: {note.strip()}",
+                    clear_quarantine=True, repair_init=True)
             except BaseException:
                 self._lock.release()
                 raise
-            self._transition(
-                "idle", f"operator reset after reinspection: {note.strip()}",
-                clear_quarantine=True)
             self._lock.release()
             return self.status()
 
     # -- run execution (called by Lease) --------------------------------------
+
+    @staticmethod
+    def _is_teardown_error(failure):
+        """True when the runner reported that teardown is unconfirmed.
+
+        The gated episode raises ``EpisodeCleanupError``
+        (``opg.carla_episode``) when actor destruction or engine close
+        cannot be confirmed; any runner failure exposing a
+        ``cleanup_error`` is the same signal. Such a failure quarantines
+        the world regardless of supervisor inspections: settings,
+        handles, and frames matching cannot prove owned actors were
+        destroyed.
+        """
+        if failure is None:
+            return False
+        return type(failure).__name__ == "EpisodeCleanupError" \
+            or getattr(failure, "cleanup_error", None) is not None
+
+    def _refuse_run(self, lease, detail):
+        """Return an unused lease to idle and release the lock.
+
+        Used for every pre-mutation run refusal so no argument error —
+        including a TypeError from a malformed call — can strand the
+        persisted leased state or the flock.
+        """
+        lease._consumed = True
+        try:
+            self._transition("idle", detail)
+        finally:
+            self._lock.release()
 
     def _execute(self, lease, run_episode, *, timeout_seconds, expected_ticks,
                  expected_frame_advance):
         with self._mutex:
             if lease._consumed:
                 raise SupervisorError("this lease has already been used")
-            lease._consumed = True
             if self._state != "leased" or not self._lock.held:
+                lease._consumed = True
                 raise SupervisorError("lease is no longer active")
-            # Lease parameters are validated before any mutation; a bad
-            # declaration refuses the run and returns the world to idle.
+            # Run parameters resolve against the grant binding before
+            # any mutation. Omitted values fall back to the binding; a
+            # supplied count that differs from the grant-bound count —
+            # zero, short, or long — refuses the run. Every refusal
+            # returns the world to idle and releases the lock.
+            bound_ticks = lease._binding["expected_ticks"]
+            if not callable(run_episode):
+                self._refuse_run(lease, "run refused: run_episode not callable")
+                raise TypeError("run_episode must be callable")
+            if timeout_seconds is None:
+                timeout_seconds = lease._binding["timeout_seconds"]
+            if expected_ticks is None:
+                expected_ticks = bound_ticks
             try:
                 if type(timeout_seconds) not in (int, float) \
                         or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-                    raise ValueError("timeout_seconds must be a positive finite number")
-                if type(expected_ticks) is not int or expected_ticks < 0:
                     raise ValueError(
-                        "expected_ticks must be a nonnegative integer: the "
-                        "native tick count (including any priming tick) the "
-                        "runner is declared to execute")
+                        "timeout_seconds must be a positive finite number "
+                        "(supply it, or bind a plan with a timeout)")
+                if type(expected_ticks) is not int or expected_ticks != bound_ticks:
+                    raise ValueError(
+                        f"expected_ticks {expected_ticks!r} does not match "
+                        f"the grant-bound native tick count {bound_ticks}: "
+                        "the count is fixed by the lease grant, not "
+                        "declared at run time")
                 if expected_frame_advance is not None and (
                         type(expected_frame_advance) is not int
-                        or expected_frame_advance < 0):
+                        or expected_frame_advance != bound_ticks):
                     raise ValueError(
-                        "expected_frame_advance must be a nonnegative integer or None")
+                        "expected_frame_advance must equal the grant-bound "
+                        f"native tick count {bound_ticks} or be None: each "
+                        "bound tick advances the frame by exactly one")
             except ValueError:
-                self._transition("idle", "run refused: invalid lease parameters")
-                self._lock.release()
+                self._refuse_run(lease, "run refused: invalid lease parameters")
                 raise
+            lease._consumed = True
             # Handles must not have drifted between lease inspection and run.
             try:
                 current = self._inspect_world()
                 self._require_dedicated(current)
             except LeaseRefused:
-                self._transition("idle", "world changed before run; refused before mutation")
-                self._lock.release()
+                self._refuse_run(
+                    lease, "world changed before run; refused before mutation")
                 raise
             except Exception as exc:
-                self._transition("idle", "pre-run inspection failed before mutation")
-                self._lock.release()
+                self._refuse_run(
+                    lease, "pre-run inspection failed before mutation")
                 raise LeaseRefused(f"pre-run inspection failed: {exc}") from exc
             if current["handles"] != lease._inspection["handles"]:
-                self._transition("idle", "inspected handles changed before run")
-                self._lock.release()
+                self._refuse_run(lease, "inspected handles changed before run")
                 raise LeaseRefused("inspected handles changed between lease and run")
             if not _settings_equal(current["settings"], lease._inspection["settings"]):
-                self._transition("idle", "world settings changed before run")
-                self._lock.release()
+                self._refuse_run(lease, "world settings changed before run")
                 raise LeaseRefused("world settings changed between lease and run")
             baseline = current
             guard = FrameGuard(baseline["frame"])
@@ -704,38 +901,66 @@ class NativeSupervisor:
                 failure = TimeoutError(
                     "gated run exceeded its deadline; world restoration unproven")
         with self._mutex:
-            if timed_out:
-                self._transition(
-                    "quarantined",
-                    "run timed out; a hard timeout cannot prove the world was restored")
-                self._lock.release()
-                raise failure
-            problems = self._verify_cleanup(
-                baseline, guard, result, expected_ticks, expected_frame_advance)
-            if problems:
-                self._transition(
-                    "quarantined",
-                    "cleanup unverified: " + "; ".join(problems))
-                self._lock.release()
-                if failure is not None:
+            try:
+                if timed_out:
+                    self._transition(
+                        "quarantined",
+                        "run timed out; a hard timeout cannot prove the world was restored")
                     raise failure
-                raise VerificationError(
-                    "post-run verification failed; world quarantined: "
-                    + "; ".join(problems))
-            self._transition("cleaned", "cleanup verified against pre-run snapshot")
-            self._transition("idle", "lease released after verified cleanup")
-            self._lock.release()
+                problems = self._verify_cleanup(
+                    baseline, guard, result, failure, expected_ticks)
+                if problems:
+                    self._transition(
+                        "quarantined",
+                        "cleanup unverified: " + "; ".join(problems))
+                    if failure is not None:
+                        raise failure
+                    raise VerificationError(
+                        "post-run verification failed; world quarantined: "
+                        + "; ".join(problems))
+                self._transition("cleaned", "cleanup verified against pre-run snapshot")
+                self._transition("idle", "lease released after verified cleanup")
+            finally:
+                # The lock is released even when a persistence step
+                # fails; the persisted state then still shows an
+                # interrupted lease, which the next claim quarantines.
+                self._lock.release()
             if failure is not None:
                 raise failure
             return result
 
-    def _verify_cleanup(self, baseline, guard, result, expected_ticks,
-                        expected_frame_advance):
+    def _verify_cleanup(self, baseline, guard, result, failure,
+                        expected_ticks):
         problems = []
+        # A runner-reported teardown failure quarantines regardless of
+        # inspections: matching settings, handles, and frames cannot
+        # prove owned actors were destroyed. Idle requires verified
+        # cleanup AND no teardown error reported.
+        if self._is_teardown_error(failure):
+            problems.append(
+                "runner reported teardown failure (cleanup unconfirmed); "
+                "world restoration is not independently verified")
+        if failure is None:
+            # The success path must carry the runner's own cleanup
+            # confirmation; an absent or non-complete status means
+            # teardown was not confirmed by the only party that can
+            # confirm actor destruction.
+            status = result.get("cleanup_status") \
+                if isinstance(result, dict) else None
+            if status != "complete":
+                problems.append(
+                    "runner result does not confirm cleanup "
+                    f"(cleanup_status={status!r})")
+        # A latched guard failure is permanent frame evidence: even a
+        # runner that caught the guard's exception and returned a
+        # clean-looking result quarantines.
+        if guard.failure is not None:
+            problems.append(
+                f"frame guard latched failure: {guard.failure}")
         try:
             after = self._inspect_world()
         except Exception as exc:
-            return [f"post-run inspection failed: {exc}"]
+            return problems + [f"post-run inspection failed: {exc}"]
         if after["foreign_tick_owners"]:
             kinds = sorted({entry["kind"] for entry in after["foreign_tick_owners"]})
             problems.append("foreign tick owners present after run: " + ", ".join(kinds))
@@ -752,24 +977,24 @@ class NativeSupervisor:
         advance = after["frame"] - baseline["frame"]
         if advance < 0:
             problems.append("world frame moved backwards during run")
-        # The expected count comes from the lease declaration, never from
-        # the runner's own result: runner-supplied evidence cannot certify
-        # itself. Each declared native tick must advance the frame by one
-        # and must have been observed by the guard.
-        expected = expected_ticks if expected_frame_advance is None \
-            else expected_frame_advance
-        if advance != expected:
+        # The expected count is the grant-bound native tick count, never
+        # a run-time declaration and never the runner's own result:
+        # runner-supplied evidence cannot certify itself. Each bound
+        # native tick must advance the frame by one and must have been
+        # observed by the guard.
+        if advance != expected_ticks:
             problems.append(
-                f"frame advance {advance} does not match expected {expected}; "
-                "a foreign tick may have advanced the world")
-        if guard.observations == 0 and expected_ticks > 0:
+                f"frame advance {advance} does not match grant-bound "
+                f"native ticks {expected_ticks}; a foreign tick may have "
+                "advanced the world")
+        if guard.observations == 0:
             problems.append(
                 "frame guard recorded no observations; per-tick frame "
                 "continuity is unproven")
         elif guard.observations != expected_ticks:
             problems.append(
                 f"frame guard observations {guard.observations} do not match "
-                f"declared native ticks {expected_ticks}")
+                f"grant-bound native ticks {expected_ticks}")
         if guard.last_frame != after["frame"]:
             problems.append("per-tick frame guard disagrees with post-run frame")
         return problems
@@ -781,16 +1006,19 @@ class NativeSupervisor:
             lease._consumed = True
             if self._state == "leased" and self._lock.held:
                 # No run started, so this supervisor mutated nothing.
-                self._transition("idle", "lease released without running")
-                self._lock.release()
+                try:
+                    self._transition("idle", "lease released without running")
+                finally:
+                    self._lock.release()
 
 
 class Lease:
     """One granted lease. Runs the gated episode exactly once."""
 
-    def __init__(self, supervisor, inspection):
+    def __init__(self, supervisor, inspection, binding):
         self._supervisor = supervisor
         self._inspection = inspection
+        self._binding = binding
         self._consumed = False
         self._guard = None
 
@@ -802,26 +1030,44 @@ class Lease:
     def settings_snapshot(self):
         return self._inspection["settings"]
 
-    def run(self, run_episode, *, timeout_seconds, expected_ticks,
-            expected_frame_advance=None):
+    @property
+    def expected_ticks(self):
+        """The grant-bound native tick count (horizon + priming tick)."""
+        return self._binding["expected_ticks"]
+
+    @property
+    def plan_sha256(self):
+        """Digest of the validated grant plan, or None for horizon grants."""
+        return self._binding["plan_sha256"]
+
+    def run(self, run_episode=None, *, timeout_seconds=None,
+            expected_ticks=None, expected_frame_advance=None):
         """Execute ``run_episode(guard)`` once under this lease.
 
-        ``expected_ticks`` is the caller's independent declaration of how
-        many native ticks the run will execute, including any priming
-        tick. The callable receives a ``FrameGuard`` it must call once
-        per native tick; the supervisor requires the guard's observation
-        count to equal ``expected_ticks`` and the total frame advance to
-        match it (or ``expected_frame_advance`` when given). A runner
-        that never calls the guard, calls it fewer times than the
-        declared ticks, or advances the frame by a different count
-        quarantines the world: per-tick continuity cannot be certified
-        from the runner's result alone. The callable must perform the
-        existing gated run and return its result mapping. The supervisor
-        never retries: any failure propagates after the world is either
-        verified cleaned (back to idle) or quarantined.
+        The expected native tick count was bound at grant time from the
+        validated plan horizon plus the priming tick; it is not
+        declared here. ``expected_ticks`` may be omitted (the bound
+        count applies) or repeated exactly; any other value — zero,
+        short, or long — refuses the run before mutation.
+        ``expected_frame_advance`` likewise must equal the bound count
+        or be omitted. ``timeout_seconds`` defaults to the grant
+        plan's timeout when a plan was bound.
+
+        The callable receives a ``FrameGuard`` it must call once per
+        native tick with the tick/snapshot frame pair; the supervisor
+        requires the guard's observation count and the total frame
+        advance to equal the bound count, and a latched guard failure
+        quarantines even when the runner catches the guard's exception.
+        The callable must perform the existing gated run and return its
+        result mapping with ``cleanup_status == "complete"``; a runner
+        that cannot confirm teardown must raise ``EpisodeCleanupError``
+        (``opg.carla_episode``), which quarantines regardless of
+        inspections. The supervisor never retries: any failure
+        propagates after the world is either verified cleaned (back to
+        idle) or quarantined. Argument errors refuse cleanly — the
+        lease returns to idle and the lock is released — so a malformed
+        call can never strand the lease.
         """
-        if not callable(run_episode):
-            raise TypeError("run_episode must be callable")
         return self._supervisor._execute(
             self, run_episode, timeout_seconds=timeout_seconds,
             expected_ticks=expected_ticks,
@@ -829,6 +1075,9 @@ class Lease:
 
     def release(self):
         self._supervisor._release_unused_lease(self)
+
+    def close(self):
+        self.release()
 
     def __enter__(self):
         return self
