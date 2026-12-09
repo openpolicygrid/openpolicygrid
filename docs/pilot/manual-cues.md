@@ -138,7 +138,12 @@ said or did before receiving help.
   tickless 503 requested after an implied room's stop but
   before a later room's stop confirms the implied room, never
   the later room, so the later room stays Ended until its own
-  confirmation whichever response is delivered first. A
+  confirmation whichever response is delivered first. Once
+  that implied room is confirmed — including by a loss whose
+  record migrated with its boundary when a delayed report
+  joined it — a tickless 503 requested after the later
+  room's stop instead confirms the later room, and the next
+  snapshot recovers. A
   connection loss likewise confirms only the room whose poll
   failed: when later implied rooms' stops intervene, a
   snapshot below their final tick stays Ended until the last

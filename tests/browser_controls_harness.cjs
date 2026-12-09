@@ -3965,6 +3965,170 @@ async function assertLatchRaces(script) {
     assert.match(r.roomElements.status.textContent, /^Live/);
     assert.ok(rolesEnabled(r.roomElements));
   }
+
+  // Sol r23 defect: tickless 503 attribution after a boundary
+  // migration. The base room latches on a tick-10 503; a
+  // termination request is held while a second settles at
+  // tick 6, implying room X; a latched loss confirms X under
+  // its boundary key. The held report then settles with the
+  // same tick-6 termination: X's boundary migrates to the
+  // held sequence and its set becomes {term:held, term:settled},
+  // while the record stays under the old boundary — the
+  // tick-3 candidate recovers through the unambiguous
+  // fallback. That candidate's room then ends on a tick-6
+  // termination and a tickless 503 settles. Pre-fix, endRoom
+  // assigned the predecessor key/set before computing
+  // confirmation, so the fallback listed X among its own
+  // competitors, rejected its migrated record, and spent the
+  // 503 on X: the tick-2 candidate stayed Ended. Post-fix
+  // confirmation resolves against the pre-transition rooms,
+  // the migrated loss confirms X, the 503 confirms the
+  // candidate room, and the tick-2 candidate recovers.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const heldTerm = r.issue('held-term');
+    const heldSeq = vm.runInContext('requestSeq', r.ctx);
+    await r.issue('X-term').answer(term(6)); // implied X ends at tick 6
+    const xSeq = stopSeqAtTick(r, 6);
+    await r.issue('X-loss').lose(); // X confirmed by loss under i:xSeq
+    let records = lossRecords(r);
+    assert.deepEqual(records.map(rec => rec.key), ['i:' + xSeq]);
+    await heldTerm.answer(term(6)); // boundary migrates to heldSeq
+    records = lossRecords(r);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].key, 'i:' + xSeq); // record keeps old boundary
+    const c1 = r.world();
+    const c1Seq = vm.runInContext('requestSeq', r.ctx);
+    await c1.answer(3); // recovers past X through the fallback
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.issue('C-term').answer(term(6)); // candidate room ends at 6
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('C-503').answer(s503()); // tickless 503 for that room
+    const receiptSeq = vm.runInContext(
+      'episode.stops.find(s => s.is503 && s.tick === null).receiptSeq',
+      r.ctx);
+    assert.equal(vm.runInContext('adjudicate(episode).RKey', r.ctx),
+      'c:' + c1Seq);
+    await r.world().answer(2); // recovers past the candidate room
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      receiptSeq); // 503 confirms the candidate room, not spent on X
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    // A room listed among its own competitors must not veto
+    // its migrated record: the fallback excludes the queried
+    // room itself from the rival set.
+    assert.equal(vm.runInContext(
+      `lossConfirmsRoom(episode, 'i:' + ${heldSeq},` +
+      ` new Set(['term:' + ${heldSeq}, 'term:' + ${xSeq}]), 999,` +
+      ` [{key: 'i:' + ${heldSeq},` +
+      ` set: new Set(['term:' + ${heldSeq}, 'term:' + ${xSeq}])}])`,
+      r.ctx), true);
+  }
+
+  // Sol r23 guard (identity record): the predecessor is
+  // confirmed by its own identity record — no boundary
+  // migration — so the tickless 503 binds the candidate room
+  // exactly as in the migrated case. Identity resolution
+  // short-circuits the fallback, so this passed pre-fix too;
+  // it guards the reorder against breaking the identity path.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(6)); // implied X ends at tick 6
+    await r.issue('X-loss').lose(); // X confirmed by identity record
+    await r.world().answer(3); // recovers past X
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.issue('C-term').answer(term(6)); // candidate room ends at 6
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('C-503').answer(s503()); // tickless 503 for that room
+    const receiptSeq = vm.runInContext(
+      'episode.stops.find(s => s.is503 && s.tick === null).receiptSeq',
+      r.ctx);
+    await r.world().answer(2); // recovers past the candidate room
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      receiptSeq);
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r23 control (predecessor genuinely unconfirmed): X
+  // has no loss and no 503, so the tickless 503 binds
+  // predecessor-first and is spent on X; the candidate room
+  // it was requested after stays unconfirmed and the tick-2
+  // candidate stays Ended until that room's own latched
+  // loss confirms it.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(6)); // implied X, unconfirmed
+    const c1 = r.world();
+    const c1Seq = vm.runInContext('requestSeq', r.ctx);
+    await c1.answer(3); // predecessor unconfirmed: held Ended
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('C-term').answer(term(6)); // candidate room ends at 6
+    await r.issue('C-503').answer(s503()); // spent on X, predecessor-first
+    await r.world().answer(2); // candidate room unconfirmed: held Ended
+    assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
+      Infinity);
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext(
+      '(() => { const o = adjudicate(episode);' +
+      ' return lossConfirmsRoom(episode, o.live.predKey,' +
+      ' o.live.predStopSet, 999,' +
+      ' [{key: o.RPredKey, set: o.RPredStopSet}]); })()',
+      r.ctx), false);
+    await r.issue('C-loss').lose(); // candidate room confirmed by loss
+    const records = lossRecords(r);
+    assert.ok(records.some(rec => rec.key === 'c:' + c1Seq));
+    await r.world().answer(2); // recovers past the candidate room
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r23 guard (migration-plus-split orphan): a loss
+  // record captured against the unsplit room intersects both
+  // replayed rooms and confirms neither. A tickless 503
+  // settling afterward binds predecessor-first — the ending
+  // room is a rival for the predecessor's confirmation, so
+  // the ambiguous record cannot free the receipt to confirm
+  // the ending room — and recovery waits for the ending
+  // room's own fresh loss.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const earlier = r.issue('earlier'); // held termination
+    await r.issue('old-boundary').answer(term(6));
+    const middle = r.world(); // held snapshot
+    await r.issue('second-room-stop').answer(term(6));
+    await r.issue('loss').lose(); // captures the unsplit room
+    await earlier.answer(term(6)); // boundary migrates; split forms
+    await middle.answer(3);
+    await r.world().answer(2); // ambiguous record confirms neither
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext(
+      '(() => { const o = adjudicate(episode);' +
+      ' return +lossConfirmsRoom(episode, o.RKey, o.RStopSet, 999,' +
+      ' [{key: o.RPredKey, set: o.RPredStopSet}])' +
+      ' + +lossConfirmsRoom(episode, o.RPredKey, o.RPredStopSet, 999,' +
+      ' [{key: o.RKey, set: o.RStopSet}]); })()',
+      r.ctx), 0);
+    await r.issue('tickless').answer(s503()); // binds predecessor-first
+    await r.world().answer(2); // ending room still unconfirmed
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.issue('fresh').lose(); // ending room's own loss
+    await r.world().answer(2); // recovers past the ending room
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
 }
 
 (async () => {
