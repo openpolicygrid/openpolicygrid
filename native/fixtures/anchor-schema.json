@@ -1,1 +1,341 @@
-{"$defs":{"location":{"additionalProperties":false,"properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"],"type":"object"},"spawn":{"additionalProperties":false,"properties":{"blueprint":{"description":"Exact blueprint id (vehicle.* for the car, walker.pedestrian.* for the walker).","type":"string"},"clearance":{"additionalProperties":false,"properties":{"ground_confirmed":{"description":"Actor remained supported at the recorded transform after settling ticks (ground evidence, separate from metadata).","type":"boolean"},"settled_transform":{"additionalProperties":false,"properties":{"location":{"$ref":"#/$defs/location"},"rotation":{"additionalProperties":false,"properties":{"pitch":{"type":"number"},"roll":{"type":"number"},"yaw":{"type":"number"}},"required":["pitch","roll","yaw"],"type":"object"}},"required":["location","rotation"],"type":"object"},"spawn_clear":{"description":"try_spawn_actor returned an actor at this transform (occupancy evidence, separate from metadata).","type":"boolean"}},"required":["spawn_clear","ground_confirmed"],"type":"object"},"lane_id":{"type":"integer"},"road_id":{"type":"integer"},"transform":{"additionalProperties":false,"properties":{"location":{"$ref":"#/$defs/location"},"rotation":{"additionalProperties":false,"properties":{"pitch":{"type":"number"},"roll":{"type":"number"},"yaw":{"type":"number"}},"required":["pitch","roll","yaw"],"type":"object"}},"required":["location","rotation"],"type":"object"}},"required":["blueprint","transform","clearance"],"type":"object"}},"$id":"urn:opg:native:anchor-schema:v1","$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"description":"Schema for one surveyed native-map crossing anchor. A sidecar instance references the compiled CARLA episode plan by its plan_digest (opg.carla_plan.plan_digest: SHA-256 of the canonical plan JSON) and records the map/build/anchor fingerprint, both spawn transforms, and the spawn-clearance evidence gathered on the host. Coordinates are CARLA world metres; the v1 OPG projection translates the origin only (car approaches along +x, walker approaches from -y across the road along +y), so a crossing whose road axis is not +x-aligned is excluded, never silently rotated. This schema redistributes no map or mesh data.","properties":{"build":{"additionalProperties":false,"properties":{"client_version":{"type":"string"},"client_wheel_sha256":{"pattern":"^[0-9a-f]{64}$","type":"string"},"server_package_sha256":{"description":"SHA-256 of the obtained server package (CARLA_0.9.16.tar.gz) or image digest; never a tag alone.","pattern":"^[0-9a-f]{64}$","type":"string"},"server_version":{"type":"string"}},"required":["server_version","client_version","server_package_sha256"],"type":"object"},"car_spawn":{"$ref":"#/$defs/spawn"},"crossing_frame":{"additionalProperties":false,"properties":{"origin":{"$ref":"#/$defs/location"},"tolerance_m":{"description":"Maximum allowed round-trip error (metres) between hand-surveyed local points and their native transforms.","exclusiveMinimum":0,"type":"number"},"x_axis":{"const":"car approach direction, aligned with the driving-lane direction at the crossing","type":"string"},"y_axis":{"const":"walker crossing direction, from the negative-y approach side toward positive y","type":"string"}},"required":["origin","x_axis","y_axis","tolerance_m"],"type":"object"},"map":{"additionalProperties":false,"properties":{"name":{"description":"Short loaded-map name as reported by the server (e.g. Town01_Opt).","type":"string"},"opendrive_sha256":{"description":"SHA-256 of the OpenDRIVE XML returned by carla.Map.to_opendrive() for the loaded map.","pattern":"^[0-9a-f]{64}$","type":"string"}},"required":["name","opendrive_sha256"],"type":"object"},"plan_reference":{"additionalProperties":false,"properties":{"crosswalk_config_sha256":{"description":"SHA-256 of the canonical crosswalk.json the plan was compiled from.","pattern":"^[0-9a-f]{64}$","type":"string"},"plan_digest":{"description":"opg.carla_plan.plan_digest of the compiled episode plan this anchor was surveyed for.","pattern":"^[0-9a-f]{64}$","type":"string"}},"required":["plan_digest"],"type":"object"},"review":{"additionalProperties":false,"properties":{"host_boundary":{"description":"What the survey host was and was not (e.g. ephemeral Modal container vs authorized dedicated host), so the anchor is never read as stronger evidence than it is.","type":"string"},"reviewer_role":{"description":"Role that reviewed native placements (e.g. 'native map lead'); never an account name.","type":"string"},"surveyed_utc":{"format":"date-time","type":"string"}},"required":["reviewer_role","host_boundary"],"type":"object"},"road":{"additionalProperties":false,"properties":{"center_y":{"type":"number"},"crossing_half_width":{"exclusiveMinimum":0,"type":"number"},"crossing_x":{"type":"number"},"half_width":{"exclusiveMinimum":0,"type":"number"}},"required":["crossing_x","center_y","crossing_half_width","half_width"],"type":"object"},"schema_version":{"const":"anchor/v1"},"walker_spawn":{"$ref":"#/$defs/spawn"}},"required":["schema_version","map","build","crossing_frame","road","car_spawn","walker_spawn","plan_reference","review"],"title":"Native crossing anchor sidecar","type":"object"}
+{
+ "$defs": {
+  "location": {
+   "additionalProperties": false,
+   "properties": {
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "z": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "x",
+    "y",
+    "z"
+   ],
+   "type": "object"
+  },
+  "spawn": {
+   "additionalProperties": false,
+   "properties": {
+    "blueprint": {
+     "description": "Exact blueprint id (vehicle.* for the car, walker.pedestrian.* for the walker).",
+     "type": "string"
+    },
+    "clearance": {
+     "additionalProperties": false,
+     "properties": {
+      "attempted_transform": {
+       "additionalProperties": false,
+       "description": "The exact planned transform passed to try_spawn_actor; clearance claims bind to this transform, never to a different spawn attempt.",
+       "properties": {
+        "location": {
+         "$ref": "#/$defs/location"
+        },
+        "rotation": {
+         "additionalProperties": false,
+         "properties": {
+          "pitch": {
+           "type": "number"
+          },
+          "roll": {
+           "type": "number"
+          },
+          "yaw": {
+           "type": "number"
+          }
+         },
+         "required": [
+          "pitch",
+          "roll",
+          "yaw"
+         ],
+         "type": "object"
+        }
+       },
+       "required": [
+        "location",
+        "rotation"
+       ],
+       "type": "object"
+      },
+      "ground_confirmed": {
+       "description": "Actor remained supported at the recorded transform after settling ticks (ground evidence, separate from metadata).",
+       "type": "boolean"
+      },
+      "settled_transform": {
+       "additionalProperties": false,
+       "properties": {
+        "location": {
+         "$ref": "#/$defs/location"
+        },
+        "rotation": {
+         "additionalProperties": false,
+         "properties": {
+          "pitch": {
+           "type": "number"
+          },
+          "roll": {
+           "type": "number"
+          },
+          "yaw": {
+           "type": "number"
+          }
+         },
+         "required": [
+          "pitch",
+          "roll",
+          "yaw"
+         ],
+         "type": "object"
+        }
+       },
+       "required": [
+        "location",
+        "rotation"
+       ],
+       "type": "object"
+      },
+      "spawn_clear": {
+       "description": "try_spawn_actor returned an actor at this transform (occupancy evidence, separate from metadata).",
+       "type": "boolean"
+      },
+      "sustained_ticks": {
+       "description": "Number of synchronous ticks the actor was sampled at the attempted transform for ground-support evidence.",
+       "minimum": 0,
+       "type": "integer"
+      },
+      "z_range_m": {
+       "description": "Max minus min actor origin z across the sustained-support samples (metres).",
+       "minimum": 0,
+       "type": "number"
+      }
+     },
+     "required": [
+      "spawn_clear",
+      "ground_confirmed"
+     ],
+     "type": "object"
+    },
+    "lane_id": {
+     "type": "integer"
+    },
+    "road_id": {
+     "type": "integer"
+    },
+    "transform": {
+     "additionalProperties": false,
+     "properties": {
+      "location": {
+       "$ref": "#/$defs/location"
+      },
+      "rotation": {
+       "additionalProperties": false,
+       "properties": {
+        "pitch": {
+         "type": "number"
+        },
+        "roll": {
+         "type": "number"
+        },
+        "yaw": {
+         "type": "number"
+        }
+       },
+       "required": [
+        "pitch",
+        "roll",
+        "yaw"
+       ],
+       "type": "object"
+      }
+     },
+     "required": [
+      "location",
+      "rotation"
+     ],
+     "type": "object"
+    }
+   },
+   "required": [
+    "blueprint",
+    "transform",
+    "clearance"
+   ],
+   "type": "object"
+  }
+ },
+ "$id": "urn:opg:native:anchor-schema:v1",
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "additionalProperties": false,
+ "description": "Schema for one surveyed native-map crossing anchor. A sidecar instance references the compiled CARLA episode plan by its plan_digest (opg.carla_plan.plan_digest: SHA-256 of the canonical plan JSON) and records the map/build/anchor fingerprint, both spawn transforms, and the spawn-clearance evidence gathered on the host. Coordinates are CARLA world metres; the v1 OPG projection translates the origin only (car approaches along +x, walker approaches from -y across the road along +y), so a crossing whose road axis is not +x-aligned is excluded, never silently rotated. This schema redistributes no map or mesh data.",
+ "properties": {
+  "build": {
+   "additionalProperties": false,
+   "properties": {
+    "client_version": {
+     "type": "string"
+    },
+    "client_wheel_sha256": {
+     "pattern": "^[0-9a-f]{64}$",
+     "type": "string"
+    },
+    "server_package_sha256": {
+     "description": "SHA-256 of the obtained server package (CARLA_0.9.16.tar.gz) or image digest; never a tag alone.",
+     "pattern": "^[0-9a-f]{64}$",
+     "type": "string"
+    },
+    "server_version": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "server_version",
+    "client_version",
+    "server_package_sha256"
+   ],
+   "type": "object"
+  },
+  "car_spawn": {
+   "$ref": "#/$defs/spawn"
+  },
+  "crossing_frame": {
+   "additionalProperties": false,
+   "properties": {
+    "origin": {
+     "$ref": "#/$defs/location"
+    },
+    "tolerance_m": {
+     "description": "Maximum allowed round-trip error (metres) between hand-surveyed local points and their native transforms.",
+     "exclusiveMinimum": 0,
+     "type": "number"
+    },
+    "x_axis": {
+     "const": "car approach direction, aligned with the driving-lane direction at the crossing",
+     "type": "string"
+    },
+    "y_axis": {
+     "const": "walker crossing direction, from the negative-y approach side toward positive y",
+     "type": "string"
+    }
+   },
+   "required": [
+    "origin",
+    "x_axis",
+    "y_axis",
+    "tolerance_m"
+   ],
+   "type": "object"
+  },
+  "map": {
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "description": "Short loaded-map name as reported by the server (e.g. Town01_Opt).",
+     "type": "string"
+    },
+    "opendrive_sha256": {
+     "description": "SHA-256 of the OpenDRIVE XML returned by carla.Map.to_opendrive() for the loaded map.",
+     "pattern": "^[0-9a-f]{64}$",
+     "type": "string"
+    }
+   },
+   "required": [
+    "name",
+    "opendrive_sha256"
+   ],
+   "type": "object"
+  },
+  "plan_reference": {
+   "additionalProperties": false,
+   "properties": {
+    "crosswalk_config_sha256": {
+     "description": "SHA-256 of the canonical crosswalk.json the plan was compiled from.",
+     "pattern": "^[0-9a-f]{64}$",
+     "type": "string"
+    },
+    "plan_digest": {
+     "description": "opg.carla_plan.plan_digest of the compiled episode plan this anchor was surveyed for.",
+     "pattern": "^[0-9a-f]{64}$",
+     "type": "string"
+    }
+   },
+   "required": [
+    "plan_digest"
+   ],
+   "type": "object"
+  },
+  "review": {
+   "additionalProperties": false,
+   "properties": {
+    "host_boundary": {
+     "description": "What the survey host was and was not (e.g. ephemeral Modal container vs authorized dedicated host), so the anchor is never read as stronger evidence than it is.",
+     "type": "string"
+    },
+    "reviewer_role": {
+     "description": "Role that reviewed native placements (e.g. 'native map lead'); never an account name.",
+     "type": "string"
+    },
+    "surveyed_utc": {
+     "format": "date-time",
+     "type": "string"
+    }
+   },
+   "required": [
+    "reviewer_role",
+    "host_boundary"
+   ],
+   "type": "object"
+  },
+  "road": {
+   "additionalProperties": false,
+   "properties": {
+    "center_y": {
+     "type": "number"
+    },
+    "crossing_half_width": {
+     "exclusiveMinimum": 0,
+     "type": "number"
+    },
+    "crossing_x": {
+     "type": "number"
+    },
+    "half_width": {
+     "exclusiveMinimum": 0,
+     "type": "number"
+    }
+   },
+   "required": [
+    "crossing_x",
+    "center_y",
+    "crossing_half_width",
+    "half_width"
+   ],
+   "type": "object"
+  },
+  "schema_version": {
+   "const": "anchor/v1"
+  },
+  "walker_spawn": {
+   "$ref": "#/$defs/spawn"
+  }
+ },
+ "required": [
+  "schema_version",
+  "map",
+  "build",
+  "crossing_frame",
+  "road",
+  "car_spawn",
+  "walker_spawn",
+  "plan_reference",
+  "review"
+ ],
+ "title": "Native crossing anchor sidecar",
+ "type": "object"
+}

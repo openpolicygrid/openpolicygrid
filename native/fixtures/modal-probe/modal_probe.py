@@ -24,6 +24,12 @@ CARLA_URL = "https://carla-releases.s3.us-east-005.backblazeb2.com/Linux/CARLA_0
 VOL = "/vol"
 TARBALL = f"{VOL}/CARLA_0.9.16.tar.gz"
 CARLA_DIR = f"{VOL}/carla-0.9.16"
+# Pinned artifact fingerprints (T21 fix round, Sol r1 fix 3): replay must
+# verify these before use and fail on mismatch; no size-trust, no fallback.
+EXPECTED_TARBALL_SHA256 = "09e3ebb28df17962f0c997e66f4b914ad5ea6f1d6a6dbbf13c9f87eb38346d57"
+EXPECTED_TARBALL_SIZE = 8346095504
+EXPECTED_WHEEL_SHA256 = "ace4724791470bf8f8d8a504043acea33c00ba80f209b4cd552a7cdd1f22322c"
+WHEEL_NAME = "carla-0.9.16-cp311-cp311-manylinux_2_31_x86_64.whl"
 
 app = modal.App("opg-t21-carla-probe")
 volume = modal.Volume.from_name("opg-carla-0916", create_if_missing=True)
@@ -76,9 +82,16 @@ def stage0():
 
     R = {"stage": 0, "steps": {}}
     R["steps"]["env"] = _run("uname -srm; python3 --version; df -h /vol | tail -1")
-    if os.path.exists(TARBALL) and os.path.getsize(TARBALL) > 8_000_000_000:
+    if os.path.exists(TARBALL):
+        _h = _run(f"sha256sum {TARBALL}", timeout=600)
+        _ok = EXPECTED_TARBALL_SHA256 in _h["stdout"]
         R["steps"]["download"] = {"skipped": "tarball already on volume",
-                                  "bytes": os.path.getsize(TARBALL)}
+                                  "bytes": os.path.getsize(TARBALL),
+                                  "sha256_verified": _ok, "hash_step": _h}
+        if not _ok:
+            R["fatal"] = "cached tarball sha256 mismatch; refusing to use it"
+            print(json.dumps(R, indent=2))
+            return R
     else:
         # Append-resume the persisted partial (7.0 GB survived the first
         # attempt's timeout); commit immediately so a later timeout cannot
@@ -90,6 +103,11 @@ def stage0():
         volume.commit()
         R["steps"]["download"]["volume_committed"] = True
     R["steps"]["sha256"] = _run(f"sha256sum {TARBALL}", timeout=600)
+    if EXPECTED_TARBALL_SHA256 not in R["steps"]["sha256"]["stdout"]:
+        R["fatal"] = "tarball sha256 mismatch after download; refusing to extract"
+        volume.commit()
+        print(json.dumps(R, indent=2))
+        return R
     volume.commit()
     if not os.path.exists(f"{CARLA_DIR}/CarlaUE4.sh"):
         R["steps"]["extract"] = _run(
@@ -152,12 +170,14 @@ def stage1():
     R["steps"]["carla_tree"] = _run(
         f"ls {CARLA_DIR} | head; test -x {CARLA_DIR}/CarlaUE4.sh && echo server_script_ok")
 
-    # Install pinned client from the tarball wheel (provenance), PyPI fallback.
+    # Install pinned client from the tarball wheel only; verify the exact
+    # expected hash first and fail on mismatch or missing wheel (no fallback).
     inst = _run(
-        f"WHL=$(ls {CARLA_DIR}/PythonAPI/carla/dist/carla-0.9.16-cp311-*.whl 2>/dev/null | head -1); "
-        f"if [ -n \"$WHL\" ]; then echo \"wheel=$WHL\"; sha256sum \"$WHL\"; "
-        f"python3 -m pip install -q \"$WHL\"; else echo no_cp311_wheel; "
-        f"python3 -m pip install -q carla==0.9.16; fi; "
+        f"WHL={CARLA_DIR}/PythonAPI/carla/dist/{WHEEL_NAME}; "
+        f"test -f \"$WHL\" || {{ echo missing_wheel; exit 3; }}; "
+        f"echo \"wheel=$WHL\"; sha256sum \"$WHL\"; "
+        f"echo \"{EXPECTED_WHEEL_SHA256}  $WHL\" | sha256sum -c - || {{ echo wheel_hash_mismatch; exit 4; }}; "
+        f"python3 -m pip install -q \"$WHL\"; "
         f"python3 -c \"import carla; print('carla import ok')\"",
         timeout=600)
     R["steps"]["client_install"] = inst
@@ -230,12 +250,13 @@ def stage1():
 
     try:
         proc.send_signal(_signal.SIGINT)
-        proc.wait(timeout=30)
-        R["shutdown"] = "sigint_clean"
+        _rc = proc.wait(timeout=30)
+        R["shutdown_returncode"] = _rc
+        R["shutdown"] = "sigint_clean" if _rc == 0 else f"sigint_exit_{_rc}"
     except Exception:
         try:
             proc.terminate()
-            proc.wait(timeout=30)
+            R["shutdown_returncode"] = proc.wait(timeout=30)
             R["shutdown"] = "terminate_after_sigint_timeout"
         except Exception:
             try:
@@ -768,3 +789,2711 @@ def _survey_junction(world, cmap, bps, map_short):
                    "yaw": 90.0},
     }
     return S
+
+
+# ---------------------------------------------------------------------------
+# T21 fix round (Sol r1 ACCEPT-WITH-FIXES): exact planned-transform spawn
+# clearance, sustained ground support, stripe/corridor ground survey,
+# role traversals, signal + blueprint-attribute review, carla.command
+# import-path check, off-container reachability (Q5), exit-status shutdown.
+# ---------------------------------------------------------------------------
+
+coord = modal.Dict.from_name("opg-t21-fix-coord", create_if_missing=True)
+
+# Exact planned transforms from the surveyed anchor (config a4e724c0…).
+CAR_PLANNED = {"x": 132.9597930908203, "y": 1.9531891345977783, "z": 0.0,
+               "yaw": 0.0061187744140625}
+WALKER_PLANNED = {"x": 148.4597930908203, "y": -5.545530200004578,
+                  "z": 1.05713951587677, "yaw": 90.0}
+ORIGIN = {"x": 148.4597930908203, "y": 0.20446979999542236}
+CAR_GOAL_X = 159.9598
+WALKER_GOAL_Y = 8.9545
+STRIPE_HALF = 1.5
+
+
+@app.function(image=image, timeout=300, cpu=1.0, memory=2048)
+def off_container_probe():
+    """Q5: from a separate container, try to reach the server container."""
+    import socket as _sock
+
+    ready = coord.get("ready") or {}
+    out = {"ready_seen": ready, "attempts": []}
+    for ip in ready.get("ips", []):
+        for port in (2000, 2001):
+            t0 = time.time()
+            try:
+                with _sock.create_connection((ip, port), timeout=5):
+                    res = "connected"
+            except OSError as e:
+                res = f"{type(e).__name__}: {e}"
+            out["attempts"].append({"ip": ip, "port": port, "result": res,
+                                    "seconds": round(time.time() - t0, 2)})
+    coord["off_container"] = out
+    print(json.dumps(out, indent=2))
+    return out
+
+
+@app.function(image=image, volumes={VOL: volume}, timeout=1200, gpu="T4",
+              cpu=4.0, memory=16384)
+def fix_round():
+    import os
+    import socket
+    import subprocess
+
+    R = {"stage": "fix_round", "steps": {}, "timings": {}}
+    t_all = time.time()
+
+    R["steps"]["env"] = _run(
+        "uname -srm; python3 --version; nvidia-smi | head -20")
+    _run("mkdir -p /tmp/vkicd && printf '%s' "
+         "'{\"file_format_version\":\"1.0.0\",\"ICD\":"
+         "{\"library_path\":\"libGLX_nvidia.so.0\",\"api_version\":\"1.3.0\"}}' "
+         "> /tmp/vkicd/nvidia_icd.json")
+    icd = "/tmp/vkicd/nvidia_icd.json"
+    R["steps"]["vulkan"] = _run(
+        f"VK_ICD_FILENAMES={icd} vulkaninfo --summary 2>&1 | "
+        "grep -E 'deviceName|driverName|apiVersion|deviceType|GPU[0-9]' | head -20")
+
+    # Fix 3: verify tarball hash before any use; fail hard on mismatch.
+    R["steps"]["tarball_hash"] = _run(f"sha256sum {TARBALL}", timeout=600)
+    if EXPECTED_TARBALL_SHA256 not in R["steps"]["tarball_hash"]["stdout"]:
+        R["fatal"] = "tarball sha256 mismatch; refusing to extract"
+        print(json.dumps(R, indent=2))
+        return R
+
+    local_dir = "/tmp/carla-local"
+    R["steps"]["local_copy"] = _run(
+        f"mkdir -p {local_dir} && tar -xzf {TARBALL} -C {local_dir} "
+        "CarlaUE4 Engine CarlaUE4.sh VERSION PythonAPI && "
+        f"ls {local_dir} && du -sh {local_dir}",
+        timeout=1000)
+    # Fix 3: verify exact wheel hash; missing wheel is fatal (no fallback).
+    R["steps"]["wheel_hash"] = _run(
+        f"WHL={local_dir}/PythonAPI/carla/dist/{WHEEL_NAME}; "
+        "test -f \"$WHL\" || { echo missing_wheel; exit 3; }; "
+        f"echo \"{EXPECTED_WHEEL_SHA256}  $WHL\" | sha256sum -c -",
+        timeout=300)
+    if R["steps"]["wheel_hash"]["exit"] != 0:
+        R["fatal"] = "wheel missing or hash mismatch; refusing to install"
+        print(json.dumps(R, indent=2))
+        return R
+    R["steps"]["client_install"] = _run(
+        f"python3 -m pip install -q {local_dir}/PythonAPI/carla/dist/{WHEEL_NAME} && "
+        "python3 -c \"import carla; print('carla import ok')\"",
+        timeout=600)
+    R["steps"]["nonroot_setup"] = _run(
+        "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
+        f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
+        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
+        "chmod 700 /tmp/xdg; id carla",
+        timeout=900)
+
+    log_path = "/tmp/carla_server_fix.log"
+    log_f = open(log_path, "w")
+    os.chmod(log_path, 0o666)
+    env = dict(os.environ, HOME="/home/carla", XDG_RUNTIME_DIR="/tmp/xdg",
+               VK_ICD_FILENAMES=icd)
+    t0 = time.time()
+    proc = subprocess.Popen(
+        ["runuser", "-u", "carla", "--", "./CarlaUE4.sh", "-RenderOffScreen",
+         "-nosound", "-carla-rpc-port=2000", "-quality-level=Low"],
+        cwd=local_dir, stdout=log_f, stderr=subprocess.STDOUT, env=env)
+    R["server_pid"] = proc.pid
+    port_open = False
+    while time.time() - t0 < 300:
+        if proc.poll() is not None:
+            break
+        try:
+            with socket.create_connection(("127.0.0.1", 2000), timeout=2):
+                port_open = True
+                break
+        except OSError:
+            time.sleep(5)
+    R["timings"]["server_port_wait_s"] = round(time.time() - t0, 1)
+    R["server_port_open"] = port_open
+    R["server_alive"] = proc.poll() is None
+    R["steps"]["ports"] = _run(
+        "grep -E ':(07D0|07D1) ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; "
+        "hostname -I")
+
+    if port_open:
+        # Q5: publish this container's addresses for the off-container probe.
+        ips = []
+        try:
+            ips.append(socket.gethostbyname(socket.gethostname()))
+        except OSError:
+            pass
+        hi = _run("hostname -I")["stdout"].split()
+        for ip in hi:
+            if ip not in ips:
+                ips.append(ip)
+        coord["ready"] = {"ips": ips, "ports": [2000, 2001]}
+        R["published_ips"] = ips
+        try:
+            R["probe"] = _fix_probe_client(R)
+        except Exception as e:
+            import traceback
+
+            R["probe_error"] = f"{type(e).__name__}: {e}"
+            R["probe_traceback"] = traceback.format_exc()[-4000:]
+        # Collect the off-container result (prober runs concurrently).
+        for _ in range(24):
+            oc = coord.get("off_container")
+            if oc:
+                R["off_container"] = oc
+                break
+            time.sleep(5)
+        else:
+            R["off_container"] = "not_received_within_120s"
+
+    import signal as _signal
+
+    try:
+        proc.send_signal(_signal.SIGINT)
+        _rc = proc.wait(timeout=30)
+        R["shutdown_returncode"] = _rc
+        R["shutdown"] = "sigint_clean" if _rc == 0 else f"sigint_exit_{_rc}"
+    except Exception:
+        try:
+            proc.terminate()
+            R["shutdown_returncode"] = proc.wait(timeout=30)
+            R["shutdown"] = "terminate_after_sigint_timeout"
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            R["shutdown"] = "kill_after_terminate_timeout"
+    log_f.close()
+    R["steps"]["server_log_tail"] = _run(f"tail -40 {log_path}")
+    R["timings"]["total_s"] = round(time.time() - t_all, 1)
+    print(json.dumps(R, indent=2, default=str))
+    return R
+
+
+def _fix_probe_client(R):
+    import math
+
+    import carla
+
+    P = {}
+    R["probe"] = P
+    client = carla.Client("127.0.0.1", 2000)
+    client.set_timeout(60.0)
+    P["client_version"] = client.get_client_version()
+    P["server_version"] = client.get_server_version()
+
+    # Q7 completion: carla.command import path (presence only; batch
+    # execution remains T24 scope).
+    cmd = {}
+    try:
+        import carla.command as _cc
+
+        cmd["import_ok"] = True
+        cmd["module_file"] = getattr(_cc, "__file__", None)
+        for name in ("ApplyVehicleControl", "ApplyWalkerControl",
+                     "DestroyActor", "SpawnActor"):
+            cmd[name] = hasattr(_cc, name)
+        cmd["apply_batch_sync"] = hasattr(client, "apply_batch_sync")
+    except Exception as e:
+        cmd["import_ok"] = False
+        cmd["error"] = f"{type(e).__name__}: {e}"
+    P["carla_command_import"] = cmd
+
+    t0 = time.time()
+    world = client.load_world("Town01")
+    P["load_world_s"] = round(time.time() - t0, 2)
+    cmap = world.get_map()
+    P["map"] = cmap.name
+    bps = world.get_blueprint_library()
+
+    # Signal status at the crossing (Fix 2).
+    tls = world.get_actors().filter("traffic.traffic_light*")
+    tl_info = []
+    for a in tls:
+        loc = a.get_transform().location
+        d = math.hypot(loc.x - ORIGIN["x"], loc.y - ORIGIN["y"])
+        tl_info.append({"id": a.type_id, "x": loc.x, "y": loc.y,
+                        "dist_to_origin_m": round(d, 2)})
+    tl_info.sort(key=lambda r: r["dist_to_origin_m"])
+    P["traffic_lights"] = {"count": len(tl_info), "nearest": tl_info[:5],
+                           "within_30m": [r for r in tl_info
+                                          if r["dist_to_origin_m"] <= 30.0]}
+
+    # Blueprint attributes (Fix 2: record allowed attributes).
+    bp_info = {}
+    for bid in ("vehicle.audi.a2", "walker.pedestrian.0022",
+                "sensor.other.collision"):
+        found = bps.find(bid)
+        if found is None:
+            bp_info[bid] = {"present": False}
+            continue
+        attrs = {}
+        for a in found:
+            attrs[a.id] = {"modifiable": bool(a.is_modifiable),
+                           "recommended": list(a.recommended_values)[:6]}
+        bp_info[bid] = {"present": True, "attributes": attrs}
+    P["blueprints"] = bp_info
+
+    # Synchronous session at OPG cadence.
+    settings = world.get_settings()
+    settings.synchronous_mode = True
+    settings.fixed_delta_seconds = 0.05
+    world.apply_settings(settings)
+
+    def tf(d):
+        return carla.Transform(
+            carla.Location(d["x"], d["y"], d["z"]),
+            carla.Rotation(pitch=0.0, roll=0.0, yaw=d["yaw"]))
+
+    def snap(actor):
+        t = actor.get_transform()
+        v = actor.get_velocity()
+        return {"x": t.location.x, "y": t.location.y, "z": t.location.z,
+                "pitch": t.rotation.pitch, "roll": t.rotation.roll,
+                "yaw": t.rotation.yaw,
+                "speed": math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)}
+
+    # Fix 1: spawn at the EXACT planned transforms; record attempted and
+    # settled transforms separately; sustained support over >=100 ticks.
+    spawn = {"attempted": {"car": CAR_PLANNED, "walker": WALKER_PLANNED}}
+    car = world.try_spawn_actor(bps.find("vehicle.audi.a2"), tf(CAR_PLANNED))
+    spawn["car_spawn_clear_exact"] = car is not None
+    walker = world.try_spawn_actor(bps.find("walker.pedestrian.0022"),
+                                   tf(WALKER_PLANNED))
+    spawn["walker_spawn_clear_exact"] = walker is not None
+    samples = {"car": [], "walker": []}
+    if car is not None and walker is not None:
+        for tick in range(0, 121):
+            world.tick()
+            if tick % 10 == 0:
+                samples["car"].append({"tick": tick, **snap(car)})
+                samples["walker"].append({"tick": tick, **snap(walker)})
+
+        def summarize(rows):
+            zs = [r["z"] for r in rows]
+            return {"samples": rows, "z_min": min(zs), "z_max": max(zs),
+                    "z_range": round(max(zs) - min(zs), 4),
+                    "max_abs_pitch": max(abs(r["pitch"]) for r in rows),
+                    "max_abs_roll": max(abs(r["roll"]) for r in rows),
+                    "max_speed": max(r["speed"] for r in rows),
+                    "settled_tick120": rows[-1]}
+
+        spawn["sustained_120_ticks"] = {"car": summarize(samples["car"]),
+                                        "walker": summarize(samples["walker"])}
+    P["exact_spawn"] = spawn
+
+    # Ground survey by downward raycast (direct observation, not metadata):
+    # stripe centreline + edges, both goal corridors, curb/sidewalk labels.
+    def ground_at(x, y):
+        try:
+            hits = world.cast_ray(carla.Location(x, y, 5.0),
+                                  carla.Location(x, y, -5.0))
+        except Exception as e:
+            return {"x": x, "y": y, "error": f"{type(e).__name__}: {e}"}
+        if not hits:
+            return {"x": x, "y": y, "hit": None}
+        h = hits[0]
+        return {"x": x, "y": y, "z": round(h.location.z, 4),
+                "label": str(h.label), "hits": len(hits)}
+
+    ground = {"centreline": [], "stripe_edges": [], "car_corridor": []}
+    y = WALKER_PLANNED["y"]
+    while y <= WALKER_GOAL_Y + 1e-9:
+        ground["centreline"].append(ground_at(ORIGIN["x"], round(y, 4)))
+        y += 0.5
+    for dx in (-STRIPE_HALF, STRIPE_HALF):
+        yy = WALKER_PLANNED["y"]
+        while yy <= WALKER_GOAL_Y + 1e-9:
+            ground["stripe_edges"].append(
+                ground_at(ORIGIN["x"] + dx, round(yy, 4)))
+            yy += 1.0
+    xx = CAR_PLANNED["x"]
+    while xx <= CAR_GOAL_X + 1e-9:
+        ground["car_corridor"].append(ground_at(round(xx, 4), CAR_PLANNED["y"]))
+        xx += 2.0
+    P["ground_raycast"] = ground
+
+    # Walker settle probes at key points (independent of raycast):
+    # teleport a probe walker, settle 10 ticks, record resting z.
+    settle_pts = [
+        ("walker_spawn", ORIGIN["x"], WALKER_PLANNED["y"]),
+        ("south_sidewalk", ORIGIN["x"], -4.5),
+        ("south_road_edge", ORIGIN["x"], -3.5455),
+        ("stripe_centre", ORIGIN["x"], ORIGIN["y"]),
+        ("north_road_edge", ORIGIN["x"], 3.9545),
+        ("north_sidewalk", ORIGIN["x"], 5.5),
+        ("walker_goal", ORIGIN["x"], WALKER_GOAL_Y),
+        ("stripe_west_edge_mid", ORIGIN["x"] - STRIPE_HALF, ORIGIN["y"]),
+        ("stripe_east_edge_mid", ORIGIN["x"] + STRIPE_HALF, ORIGIN["y"]),
+    ]
+    probe_walker = world.try_spawn_actor(
+        bps.find("walker.pedestrian.0022"),
+        carla.Transform(carla.Location(ORIGIN["x"], WALKER_PLANNED["y"], 1.0),
+                        carla.Rotation(yaw=90.0)))
+    settles = []
+    if probe_walker is not None:
+        for name, px, py in settle_pts:
+            probe_walker.set_transform(carla.Transform(
+                carla.Location(px, py, 1.0), carla.Rotation(yaw=90.0)))
+            for _ in range(10):
+                world.tick()
+            s = snap(probe_walker)
+            settles.append({"point": name, "x": px, "y": py, **s})
+        probe_walker.destroy()
+    P["walker_settle_probes"] = settles
+
+    # Role traversals (placement review by role): walker crosses the full
+    # stripe to its goal; car drives its corridor to its goal.
+    traversal = {}
+    if walker is not None:
+        ctrl = carla.WalkerControl(carla.Vector3D(0.0, 1.0, 0.0), 1.4)
+        zs, reached, ticks = [], False, 0
+        for ticks in range(1, 401):
+            walker.apply_control(ctrl)
+            world.tick()
+            loc = walker.get_transform().location
+            zs.append(loc.z)
+            if loc.y >= WALKER_GOAL_Y:
+                reached = True
+                break
+        end = snap(walker)
+        traversal["walker"] = {"reached_goal": reached, "ticks": ticks,
+                               "z_min": min(zs), "z_max": max(zs),
+                               "end": end}
+    if car is not None:
+        ctrl = carla.VehicleControl(throttle=0.35, steer=0.0, brake=0.0)
+        zs, reached, ticks = [], False, 0
+        for ticks in range(1, 601):
+            car.apply_control(ctrl)
+            world.tick()
+            loc = car.get_transform().location
+            zs.append(loc.z)
+            if loc.x >= CAR_GOAL_X:
+                reached = True
+                break
+        car.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0))
+        end = snap(car)
+        traversal["car"] = {"reached_goal": reached, "ticks": ticks,
+                            "z_min": min(zs), "z_max": max(zs), "end": end}
+    P["traversals"] = traversal
+
+    if walker is not None:
+        walker.destroy()
+    if car is not None:
+        car.destroy()
+
+    # Restore settings and verify.
+    settings = world.get_settings()
+    settings.synchronous_mode = False
+    settings.fixed_delta_seconds = None
+    world.apply_settings(settings)
+    back = world.get_settings()
+    P["settings_restored"] = {
+        "synchronous_mode": back.synchronous_mode,
+        "fixed_delta_seconds": back.fixed_delta_seconds}
+    return P
+
+
+@app.local_entrypoint()
+def fix_main():
+    coord["ready"] = None
+    coord["off_container"] = None
+    handle = fix_round.spawn()
+    # Wait for the server container to publish its addresses, then probe
+    # from a separate container while the server is live.
+    for _ in range(120):
+        if coord.get("ready"):
+            break
+        time.sleep(5)
+    print("off-container probe:", json.dumps(off_container_probe.remote(),
+                                              indent=2))
+    result = handle.get()
+    print(json.dumps(result, indent=2, default=str))
+
+
+# ---------------------------------------------------------------------------
+# T21 fix round, run 2: signal-status-driven crossing selection. Run 1
+# found a traffic light 7.06 m from the junction-54 stripe centre, so this
+# run enumerates every +x junction approach with its nearest traffic
+# light and stop-waypoint evidence, selects a genuinely unsignalized
+# approach if one exists, and redoes the full survey there (exact
+# planned-transform spawns, sustained support, raycast ground survey
+# before any actor exists, settle probes, calibrated walker traversal,
+# car traversal, config + preflight/plan/prepare chain). If no
+# unsignalized approach exists, it records that and completes the
+# calibrated traversal evidence at junction 54 instead.
+# ---------------------------------------------------------------------------
+
+WALKER_ORIGIN_OFFSET = 0.9515  # measured run 1: origin z minus ground z
+
+
+@app.function(image=image, volumes={VOL: volume}, timeout=1200, gpu="T4",
+              cpu=4.0, memory=16384)
+def survey2():
+    import os
+    import socket
+    import subprocess
+
+    R = {"stage": "survey2", "steps": {}, "timings": {}}
+    t_all = time.time()
+    R["steps"]["env"] = _run("uname -srm; python3 --version; nvidia-smi | head -20")
+    _run("mkdir -p /tmp/vkicd && printf '%s' "
+         "'{\"file_format_version\":\"1.0.0\",\"ICD\":"
+         "{\"library_path\":\"libGLX_nvidia.so.0\",\"api_version\":\"1.3.0\"}}' "
+         "> /tmp/vkicd/nvidia_icd.json")
+    icd = "/tmp/vkicd/nvidia_icd.json"
+    R["steps"]["tarball_hash"] = _run(f"sha256sum {TARBALL}", timeout=600)
+    if EXPECTED_TARBALL_SHA256 not in R["steps"]["tarball_hash"]["stdout"]:
+        R["fatal"] = "tarball sha256 mismatch; refusing to extract"
+        print(json.dumps(R, indent=2))
+        return R
+    local_dir = "/tmp/carla-local"
+    R["steps"]["local_copy"] = _run(
+        f"mkdir -p {local_dir} && tar -xzf {TARBALL} -C {local_dir} "
+        "CarlaUE4 Engine CarlaUE4.sh VERSION PythonAPI && ls " + local_dir,
+        timeout=1000)
+    R["steps"]["wheel_hash"] = _run(
+        f"WHL={local_dir}/PythonAPI/carla/dist/{WHEEL_NAME}; "
+        "test -f \"$WHL\" || { echo missing_wheel; exit 3; }; "
+        f"echo \"{EXPECTED_WHEEL_SHA256}  $WHL\" | sha256sum -c -",
+        timeout=300)
+    if R["steps"]["wheel_hash"]["exit"] != 0:
+        R["fatal"] = "wheel missing or hash mismatch; refusing to install"
+        print(json.dumps(R, indent=2))
+        return R
+    R["steps"]["client_install"] = _run(
+        f"python3 -m pip install -q {local_dir}/PythonAPI/carla/dist/{WHEEL_NAME} && "
+        "python3 -c \"import carla; print('carla import ok')\"",
+        timeout=600)
+    R["steps"]["nonroot_setup"] = _run(
+        "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
+        f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
+        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
+        "chmod 700 /tmp/xdg; id carla",
+        timeout=900)
+    log_path = "/tmp/carla_server_survey2.log"
+    log_f = open(log_path, "w")
+    os.chmod(log_path, 0o666)
+    env = dict(os.environ, HOME="/home/carla", XDG_RUNTIME_DIR="/tmp/xdg",
+               VK_ICD_FILENAMES=icd)
+    t0 = time.time()
+    proc = subprocess.Popen(
+        ["runuser", "-u", "carla", "--", "./CarlaUE4.sh", "-RenderOffScreen",
+         "-nosound", "-carla-rpc-port=2000", "-quality-level=Low"],
+        cwd=local_dir, stdout=log_f, stderr=subprocess.STDOUT, env=env)
+    port_open = False
+    while time.time() - t0 < 300:
+        if proc.poll() is not None:
+            break
+        try:
+            with socket.create_connection(("127.0.0.1", 2000), timeout=2):
+                port_open = True
+                break
+        except OSError:
+            time.sleep(5)
+    R["timings"]["server_port_wait_s"] = round(time.time() - t0, 1)
+    R["server_port_open"] = port_open
+    if port_open:
+        try:
+            R["probe"] = _survey2_client(R)
+        except Exception as e:
+            import traceback
+
+            R["probe_error"] = f"{type(e).__name__}: {e}"
+            R["probe_traceback"] = traceback.format_exc()[-4000:]
+    import signal as _signal
+
+    try:
+        proc.send_signal(_signal.SIGINT)
+        _rc = proc.wait(timeout=30)
+        R["shutdown_returncode"] = _rc
+        R["shutdown"] = "sigint_clean" if _rc == 0 else f"sigint_exit_{_rc}"
+    except Exception:
+        try:
+            proc.terminate()
+            R["shutdown_returncode"] = proc.wait(timeout=30)
+            R["shutdown"] = "terminate_after_sigint_timeout"
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            R["shutdown"] = "kill_after_terminate_timeout"
+    log_f.close()
+    R["steps"]["server_log_tail"] = _run(f"tail -40 {log_path}")
+    R["timings"]["total_s"] = round(time.time() - t_all, 1)
+    print(json.dumps(R, indent=2, default=str))
+    return R
+
+
+def _survey2_client(R):
+    import hashlib
+    import math
+    import os
+    import subprocess
+
+    import carla
+
+    P = {"steps": {}}
+    R["probe"] = P
+    client = carla.Client("127.0.0.1", 2000)
+    client.set_timeout(60.0)
+    P["client_version"] = client.get_client_version()
+    P["server_version"] = client.get_server_version()
+    t0 = time.time()
+    world = client.load_world("Town01")
+    P["load_world_s"] = round(time.time() - t0, 2)
+    cmap = world.get_map()
+    P["map"] = cmap.name
+    bps = world.get_blueprint_library()
+
+    def yaw_close(yaw, target=0.0, tol=20.0):
+        return abs((yaw - target + 180.0) % 360.0 - 180.0) <= tol
+
+    # Traffic lights with stop waypoints (signal-status evidence).
+    tls = []
+    for a in world.get_actors().filter("traffic.traffic_light*"):
+        loc = a.get_transform().location
+        stops = []
+        try:
+            for w in a.get_stop_waypoints():
+                stops.append({"x": w.transform.location.x,
+                              "y": w.transform.location.y,
+                              "road_id": w.road_id, "lane_id": w.lane_id})
+        except Exception as e:
+            stops = [{"error": f"{type(e).__name__}: {e}"}]
+        tls.append({"x": loc.x, "y": loc.y, "stop_waypoints": stops})
+    P["traffic_light_count"] = len(tls)
+
+    def nearest_tl(x, y):
+        best = None
+        for tl in tls:
+            d = math.hypot(tl["x"] - x, tl["y"] - y)
+            if best is None or d < best[0]:
+                best = (d, tl)
+        return best
+
+    def nearest_stop_wp(x, y):
+        best = None
+        for tl in tls:
+            for s in tl["stop_waypoints"]:
+                if "x" not in s:
+                    continue
+                d = math.hypot(s["x"] - x, s["y"] - y)
+                if best is None or d < best:
+                    best = d
+        return best
+
+    # Enumerate +x junction approaches with signal evidence.
+    wps = cmap.generate_waypoints(2.0)
+    candidates = []
+    for wp in wps:
+        if wp.is_junction or not yaw_close(wp.transform.rotation.yaw):
+            continue
+        nxt = wp.next(2.0)
+        if not (nxt and nxt[0].is_junction):
+            continue
+        prev = wp.previous(12.0)
+        if not prev:
+            continue
+        car_wp = prev[0]
+        if car_wp.is_junction or not yaw_close(car_wp.transform.rotation.yaw):
+            continue
+        entry = nxt[0]
+        crossing_x = entry.transform.location.x + 1.5
+        yc = wp.transform.location.y
+        ys = []
+        y = yc - 20.0
+        while y <= yc + 20.0:
+            hit = cmap.get_waypoint(
+                carla.Location(x=crossing_x, y=y, z=wp.transform.location.z),
+                project_to_road=False, lane_type=carla.LaneType.Driving)
+            if hit is not None:
+                ys.append(y)
+            y += 0.5
+        if not ys:
+            continue
+        y_min, y_max = min(ys), max(ys)
+        walker_y = y_min - 2.0
+        walker_loc = carla.Location(x=crossing_x, y=walker_y,
+                                    z=wp.transform.location.z + 0.5)
+        if cmap.get_waypoint(walker_loc, project_to_road=False,
+                             lane_type=carla.LaneType.Driving) is not None:
+            continue
+        center_y = (y_min + y_max) / 2.0
+        ntl = nearest_tl(crossing_x, center_y)
+        nstop = nearest_stop_wp(crossing_x, center_y)
+        candidates.append({
+            "junction_id": entry.junction_id,
+            "road_id": wp.road_id, "lane_id": wp.lane_id,
+            "lane_width": wp.lane_width,
+            "approach_yaw": wp.transform.rotation.yaw,
+            "crossing_x": crossing_x, "center_y": center_y,
+            "road_y_range": [y_min, y_max],
+            "half_width": (y_max - y_min) / 2.0,
+            "car_waypoint": {"x": car_wp.transform.location.x,
+                             "y": car_wp.transform.location.y,
+                             "z": car_wp.transform.location.z,
+                             "yaw": car_wp.transform.rotation.yaw,
+                             "road_id": car_wp.road_id,
+                             "lane_id": car_wp.lane_id},
+            "walker_y": walker_y,
+            "nearest_tl_m": round(ntl[0], 2) if ntl else None,
+            "nearest_stop_wp_m": round(nstop, 2) if nstop is not None else None,
+            "unsignalized": bool(ntl and ntl[0] > 30.0
+                                 and (nstop is None or nstop > 25.0)),
+        })
+    P["candidates"] = candidates
+    chosen = next((c for c in candidates if c["unsignalized"]), None)
+    P["unsignalized_found"] = chosen is not None
+    if chosen is None:
+        # Fall back to junction 54 for calibrated traversal evidence only.
+        chosen = next((c for c in candidates if c["junction_id"] == 54),
+                      candidates[0] if candidates else None)
+        P["fallback_note"] = ("no unsignalized +x approach on Town01; "
+                              "evidence completed at junction 54, which is "
+                              "signal-controlled")
+    if chosen is None:
+        P["fatal"] = "no +x junction approach satisfied geometry checks"
+        return P
+    P["chosen"] = chosen
+    cx, cy = chosen["crossing_x"], chosen["center_y"]
+    y_min, y_max = chosen["road_y_range"]
+    walker_y = chosen["walker_y"]
+    car_goal_x = cx + 1.5 + 10.0
+    walker_goal_y = cy + chosen["half_width"] + 5.0
+
+    # Raycast ground survey BEFORE any actor exists (no actor hits):
+    # ground = lowest hit; overhead hits recorded separately.
+    def ground_at(x, y):
+        try:
+            hits = world.cast_ray(carla.Location(x, y, 5.0),
+                                  carla.Location(x, y, -5.0))
+        except Exception as e:
+            return {"x": x, "y": y, "error": f"{type(e).__name__}: {e}"}
+        if not hits:
+            return {"x": x, "y": y, "ground": None}
+        pts = [{"z": round(h.location.z, 4), "label": str(h.label)}
+               for h in hits]
+        ground = min(pts, key=lambda p: p["z"])
+        overhead = [p for p in pts if p["z"] > ground["z"] + 0.3]
+        return {"x": x, "y": y, "ground": ground, "overhead": overhead}
+
+    ground = {"centreline": [], "stripe_edges": [], "car_corridor": []}
+    y = walker_y
+    while y <= walker_goal_y + 1e-9:
+        ground["centreline"].append(ground_at(cx, round(y, 4)))
+        y += 0.5
+    for dx in (-1.5, 1.5):
+        yy = walker_y
+        while yy <= walker_goal_y + 1e-9:
+            ground["stripe_edges"].append(ground_at(cx + dx, round(yy, 4)))
+            yy += 1.0
+    xx = chosen["car_waypoint"]["x"]
+    while xx <= car_goal_x + 1e-9:
+        ground["car_corridor"].append(
+            ground_at(round(xx, 4), chosen["car_waypoint"]["y"]))
+        xx += 2.0
+    P["ground_raycast"] = ground
+    spawn_ground = ground_at(cx, walker_y)
+    gz = (spawn_ground.get("ground") or {}).get("z", 0.0)
+
+    car_planned = {"x": chosen["car_waypoint"]["x"],
+                   "y": chosen["car_waypoint"]["y"],
+                   "z": chosen["car_waypoint"]["z"],
+                   "yaw": chosen["car_waypoint"]["yaw"]}
+    walker_planned = {"x": cx, "y": walker_y,
+                      "z": round(gz + WALKER_ORIGIN_OFFSET, 10), "yaw": 90.0}
+    P["planned"] = {"car": car_planned, "walker": walker_planned,
+                    "walker_ground_z": gz,
+                    "car_goal_x": car_goal_x, "walker_goal_y": walker_goal_y}
+
+    settings = world.get_settings()
+    settings.synchronous_mode = True
+    settings.fixed_delta_seconds = 0.05
+    world.apply_settings(settings)
+
+    def tf(d):
+        return carla.Transform(carla.Location(d["x"], d["y"], d["z"]),
+                               carla.Rotation(pitch=0.0, roll=0.0,
+                                              yaw=d["yaw"]))
+
+    def snap(actor):
+        t = actor.get_transform()
+        v = actor.get_velocity()
+        return {"x": t.location.x, "y": t.location.y, "z": t.location.z,
+                "pitch": t.rotation.pitch, "roll": t.rotation.roll,
+                "yaw": t.rotation.yaw,
+                "speed": math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)}
+
+    spawn = {"attempted": {"car": car_planned, "walker": walker_planned}}
+    car = world.try_spawn_actor(bps.find("vehicle.audi.a2"), tf(car_planned))
+    spawn["car_spawn_clear_exact"] = car is not None
+    walker = world.try_spawn_actor(bps.find("walker.pedestrian.0022"),
+                                   tf(walker_planned))
+    spawn["walker_spawn_clear_exact"] = walker is not None
+    if car is not None and walker is not None:
+        samples = {"car": [], "walker": []}
+        for tick in range(0, 121):
+            world.tick()
+            if tick % 10 == 0:
+                samples["car"].append({"tick": tick, **snap(car)})
+                samples["walker"].append({"tick": tick, **snap(walker)})
+
+        def summarize(rows):
+            zs = [r["z"] for r in rows]
+            return {"samples": rows, "z_min": min(zs), "z_max": max(zs),
+                    "z_range": round(max(zs) - min(zs), 4),
+                    "max_abs_pitch": max(abs(r["pitch"]) for r in rows),
+                    "max_abs_roll": max(abs(r["roll"]) for r in rows),
+                    "max_speed": max(r["speed"] for r in rows),
+                    "settled_tick120": rows[-1]}
+
+        spawn["sustained_120_ticks"] = {"car": summarize(samples["car"]),
+                                        "walker": summarize(samples["walker"])}
+    P["exact_spawn"] = spawn
+
+    # Settle probes at key points.
+    settle_pts = [
+        ("walker_spawn", cx, walker_y),
+        ("south_sidewalk", cx, y_min - 1.0),
+        ("south_road_edge", cx, y_min),
+        ("stripe_centre", cx, cy),
+        ("north_road_edge", cx, y_max),
+        ("north_sidewalk", cx, y_max + 1.5),
+        ("walker_goal", cx, walker_goal_y),
+        ("stripe_west_edge_mid", cx - 1.5, cy),
+        ("stripe_east_edge_mid", cx + 1.5, cy),
+    ]
+    probe_walker = world.try_spawn_actor(
+        bps.find("walker.pedestrian.0022"),
+        carla.Transform(carla.Location(cx, walker_y, gz + 1.0),
+                        carla.Rotation(yaw=90.0)))
+    settles = []
+    if probe_walker is not None:
+        for name, px, py in settle_pts:
+            probe_walker.set_transform(carla.Transform(
+                carla.Location(px, py, gz + 1.0), carla.Rotation(yaw=90.0)))
+            for _ in range(10):
+                world.tick()
+            settles.append({"point": name, "x": px, "y": py,
+                            **snap(probe_walker)})
+        probe_walker.destroy()
+    P["walker_settle_probes"] = settles
+
+    # Walker control calibration: measure displacement for two input
+    # directions, solve for the input that yields world +y motion.
+    traversal = {}
+    if walker is not None:
+        def calibrate(dx, dy):
+            walker.set_transform(tf(walker_planned))
+            for _ in range(5):
+                world.tick()
+            start = snap(walker)
+            ctrl = carla.WalkerControl(carla.Vector3D(dx, dy, 0.0), 1.0)
+            for _ in range(10):
+                walker.apply_control(ctrl)
+                world.tick()
+            end = snap(walker)
+            return {"input": [dx, dy],
+                    "disp": [round(end["x"] - start["x"], 4),
+                             round(end["y"] - start["y"], 4)]}
+
+        c1 = calibrate(1.0, 0.0)
+        c2 = calibrate(0.0, 1.0)
+        # displacement = M . input (per 10 ticks at speed 1.0)
+        m00, m10 = c1["disp"][0], c1["disp"][1]
+        m01, m11 = c2["disp"][0], c2["disp"][1]
+        det = m00 * m11 - m01 * m10
+        calib = {"probes": [c1, c2], "det": det}
+        if abs(det) > 1e-9:
+            # input yielding world +y unit displacement direction
+            ix = (-m01) / det
+            iy = (m00) / det
+            norm = math.hypot(ix, iy)
+            ix, iy = ix / norm, iy / norm
+            step = math.hypot(m00 * ix + m01 * iy, m10 * ix + m11 * iy) / 10.0
+            speed_param = round(0.07 / step, 4) if step > 0 else 1.4
+            calib.update({"dir_for_plus_y": [round(ix, 4), round(iy, 4)],
+                          "step_per_tick_at_speed1": round(step, 4),
+                          "speed_param_for_1p4ms": speed_param})
+            walker.set_transform(tf(walker_planned))
+            for _ in range(5):
+                world.tick()
+            ctrl = carla.WalkerControl(carla.Vector3D(ix, iy, 0.0),
+                                       speed_param)
+            zs, max_dev, reached, ticks = [], 0.0, False, 0
+            for ticks in range(1, 601):
+                walker.apply_control(ctrl)
+                world.tick()
+                loc = walker.get_transform().location
+                zs.append(loc.z)
+                max_dev = max(max_dev, abs(loc.x - cx))
+                if loc.y >= walker_goal_y:
+                    reached = True
+                    break
+            traversal["walker"] = {
+                "reached_goal": reached, "ticks": ticks,
+                "z_min": min(zs), "z_max": max(zs),
+                "max_x_deviation_m": round(max_dev, 3),
+                "within_stripe": bool(max_dev <= 1.5),
+                "end": snap(walker)}
+        P["walker_calibration"] = calib
+    if car is not None:
+        ctrl = carla.VehicleControl(throttle=0.35, steer=0.0, brake=0.0)
+        zs, reached, ticks = [], False, 0
+        for ticks in range(1, 601):
+            car.apply_control(ctrl)
+            world.tick()
+            loc = car.get_transform().location
+            zs.append(loc.z)
+            if loc.x >= car_goal_x:
+                reached = True
+                break
+        car.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0))
+        traversal["car"] = {"reached_goal": reached, "ticks": ticks,
+                            "z_min": min(zs), "z_max": max(zs),
+                            "end": snap(car)}
+    P["traversals"] = traversal
+    if walker is not None:
+        walker.destroy()
+    if car is not None:
+        car.destroy()
+
+    # Config + OPG chain (same invocations as stage 1).
+    cfg = {
+        "map": "Town01",
+        "road": {"crossing_x": cx, "center_y": cy,
+                 "crossing_half_width": 1.5,
+                 "half_width": chosen["half_width"]},
+        "car": {"blueprint": "vehicle.audi.a2",
+                "location": {"x": car_planned["x"], "y": car_planned["y"],
+                             "z": car_planned["z"]},
+                "yaw": car_planned["yaw"]},
+        "walker": {"blueprint": "walker.pedestrian.0022",
+                   "location": {"x": walker_planned["x"],
+                                "y": walker_planned["y"],
+                                "z": walker_planned["z"]},
+                   "yaw": 90.0},
+    }
+    P["crosswalk_config"] = cfg
+    P["crosswalk_sha256"] = hashlib.sha256(
+        json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    with open("/tmp/crosswalk.json", "w") as f:
+        json.dump(cfg, f, indent=2)
+    env = dict(os.environ, PYTHONPATH="/root")
+    for name, cmd in [
+        ("preflight_offline", "python3 -m opg.carla_preflight /tmp/crosswalk.json"),
+        ("preflight_live", "python3 -m opg.carla_preflight /tmp/crosswalk.json --host 127.0.0.1 --port 2000 --timeout 3"),
+    ]:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                           timeout=120, env=env)
+        P["steps"][name] = {"exit": p.returncode, "stdout": p.stdout[-4000:],
+                            "stderr": p.stderr[-1500:]}
+    p = subprocess.run(
+        f"python3 -m opg carla-plan /tmp/crosswalk.json --car-goal-x {car_goal_x} "
+        f"--walker-goal-y {walker_goal_y} --ticks 120 --timeout 30",
+        shell=True, capture_output=True, text=True, timeout=120, env=env)
+    P["steps"]["carla_plan"] = {"exit": p.returncode,
+                                "stdout": p.stdout[-4000:],
+                                "stderr": p.stderr[-1500:]}
+    if p.returncode == 0:
+        try:
+            plan = json.loads(p.stdout)
+            P["plan"] = plan
+            P["plan_digest"] = hashlib.sha256(
+                json.dumps(plan, sort_keys=True).encode()).hexdigest()
+            with open("/tmp/episode-plan.json", "w") as f:
+                json.dump(plan, f)
+            p2 = subprocess.run(
+                "python3 -m opg carla-prepare /tmp/episode-plan.json "
+                "--inspect-local --port 2000 --timeout 3",
+                shell=True, capture_output=True, text=True, timeout=120,
+                env=env)
+            P["steps"]["carla_prepare"] = {"exit": p2.returncode,
+                                           "stdout": p2.stdout[-4000:],
+                                           "stderr": p2.stderr[-1500:]}
+        except Exception as e:
+            P["plan_error"] = f"{type(e).__name__}: {e}"
+
+    settings = world.get_settings()
+    settings.synchronous_mode = False
+    settings.fixed_delta_seconds = None
+    world.apply_settings(settings)
+    back = world.get_settings()
+    P["settings_restored"] = {"synchronous_mode": back.synchronous_mode,
+                              "fixed_delta_seconds": back.fixed_delta_seconds}
+    return P
+
+
+@app.local_entrypoint()
+def survey2_main():
+    print(json.dumps(survey2.remote(), indent=2, default=str))
+
+
+# ---------------------------------------------------------------------------
+# T21 fix round, run 3. Run 2 established every +x junction approach on
+# Town01 is signal-controlled (nearest traffic light 5.7-8.6 m, stop
+# waypoints 10.8-15.7 m), and its lowest-hit ground rule was wrong
+# (cast_ray also reports sub-surface geometry; the walkable surface is
+# the HIGHEST hit). Run 3: (A) fresh server + Town02 signal survey; if an
+# unsignalized +x approach exists, full survey there. (B) otherwise
+# restart the server, load Town01, and complete junction-54 evidence
+# with corrected ground logic, per-point settle teleports, a guardrail
+# obstruction grid, and grounded walker calibration + traversal.
+# ---------------------------------------------------------------------------
+
+
+@app.function(image=image, volumes={VOL: volume}, timeout=1500, gpu="T4",
+              cpu=4.0, memory=16384)
+def survey3():
+    import os
+    import socket
+    import subprocess
+
+    R = {"stage": "survey3", "steps": {}, "timings": {}}
+    t_all = time.time()
+    R["steps"]["env"] = _run("uname -srm; python3 --version; nvidia-smi | head -20")
+    _run("mkdir -p /tmp/vkicd && printf '%s' "
+         "'{\"file_format_version\":\"1.0.0\",\"ICD\":"
+         "{\"library_path\":\"libGLX_nvidia.so.0\",\"api_version\":\"1.3.0\"}}' "
+         "> /tmp/vkicd/nvidia_icd.json")
+    icd = "/tmp/vkicd/nvidia_icd.json"
+    R["steps"]["tarball_hash"] = _run(f"sha256sum {TARBALL}", timeout=600)
+    if EXPECTED_TARBALL_SHA256 not in R["steps"]["tarball_hash"]["stdout"]:
+        R["fatal"] = "tarball sha256 mismatch; refusing to extract"
+        print(json.dumps(R, indent=2))
+        return R
+    local_dir = "/tmp/carla-local"
+    R["steps"]["local_copy"] = _run(
+        f"mkdir -p {local_dir} && tar -xzf {TARBALL} -C {local_dir} "
+        "CarlaUE4 Engine CarlaUE4.sh VERSION PythonAPI && ls " + local_dir,
+        timeout=1000)
+    R["steps"]["wheel_hash"] = _run(
+        f"WHL={local_dir}/PythonAPI/carla/dist/{WHEEL_NAME}; "
+        "test -f \"$WHL\" || { echo missing_wheel; exit 3; }; "
+        f"echo \"{EXPECTED_WHEEL_SHA256}  $WHL\" | sha256sum -c -",
+        timeout=300)
+    if R["steps"]["wheel_hash"]["exit"] != 0:
+        R["fatal"] = "wheel missing or hash mismatch; refusing to install"
+        print(json.dumps(R, indent=2))
+        return R
+    R["steps"]["client_install"] = _run(
+        f"python3 -m pip install -q {local_dir}/PythonAPI/carla/dist/{WHEEL_NAME} && "
+        "python3 -c \"import carla; print('carla import ok')\"",
+        timeout=600)
+    R["steps"]["nonroot_setup"] = _run(
+        "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
+        f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
+        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
+        "chmod 700 /tmp/xdg; id carla",
+        timeout=900)
+
+    env = dict(os.environ, HOME="/home/carla", XDG_RUNTIME_DIR="/tmp/xdg",
+               VK_ICD_FILENAMES=icd)
+    log_path = "/tmp/carla_server_survey3.log"
+    log_f = open(log_path, "w")
+    os.chmod(log_path, 0o666)
+
+    def start_server():
+        t0 = time.time()
+        proc = subprocess.Popen(
+            ["runuser", "-u", "carla", "--", "./CarlaUE4.sh", "-RenderOffScreen",
+             "-nosound", "-carla-rpc-port=2000", "-quality-level=Low"],
+            cwd=local_dir, stdout=log_f, stderr=subprocess.STDOUT, env=env)
+        ok = False
+        while time.time() - t0 < 300:
+            if proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", 2000), timeout=2):
+                    ok = True
+                    break
+            except OSError:
+                time.sleep(5)
+        return proc, ok, round(time.time() - t0, 1)
+
+    def stop_server(proc):
+        import signal as _signal
+
+        try:
+            proc.send_signal(_signal.SIGINT)
+            rc = proc.wait(timeout=30)
+            return ("sigint_clean" if rc == 0 else f"sigint_exit_{rc}"), rc
+        except Exception:
+            try:
+                proc.terminate()
+                return "terminate_after_sigint_timeout", proc.wait(timeout=30)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return "kill_after_terminate_timeout", None
+
+    proc, ok, wait_s = start_server()
+    R["town02_server"] = {"port_open": ok, "wait_s": wait_s}
+    if ok:
+        try:
+            R["town02"] = _survey3_map("Town02", full_if_unsignalized=True)
+        except Exception as e:
+            import traceback
+
+            R["town02_error"] = f"{type(e).__name__}: {e}"
+            R["town02_traceback"] = traceback.format_exc()[-4000:]
+    R["town02_shutdown"] = stop_server(proc)
+    time.sleep(5)
+
+    if not (R.get("town02") or {}).get("surveyed_crossing"):
+        proc, ok, wait_s = start_server()
+        R["town01_server"] = {"port_open": ok, "wait_s": wait_s}
+        if ok:
+            try:
+                R["town01_j54"] = _survey3_map("Town01", full_if_unsignalized=False,
+                                               force_junction=54)
+            except Exception as e:
+                import traceback
+
+                R["town01_error"] = f"{type(e).__name__}: {e}"
+                R["town01_traceback"] = traceback.format_exc()[-4000:]
+        R["town01_shutdown"] = stop_server(proc)
+    log_f.close()
+    R["steps"]["server_log_tail"] = _run(f"tail -40 {log_path}")
+    R["timings"]["total_s"] = round(time.time() - t_all, 1)
+    print(json.dumps(R, indent=2, default=str))
+    return R
+
+
+def _survey3_map(map_name, full_if_unsignalized, force_junction=None):
+    import hashlib
+    import math
+    import os
+    import subprocess
+
+    import carla
+
+    P = {"steps": {}, "map_requested": map_name}
+    client = carla.Client("127.0.0.1", 2000)
+    client.set_timeout(60.0)
+    P["client_version"] = client.get_client_version()
+    P["server_version"] = client.get_server_version()
+    t0 = time.time()
+    world = client.load_world(map_name)
+    P["load_world_s"] = round(time.time() - t0, 2)
+    cmap = world.get_map()
+    P["map"] = cmap.name
+    try:
+        P["opendrive_sha256"] = hashlib.sha256(
+            cmap.to_opendrive().encode()).hexdigest()
+        P["crosswalk_polygon_count"] = len(cmap.get_crosswalks())
+    except Exception as e:
+        P["map_meta_error"] = f"{type(e).__name__}: {e}"
+    bps = world.get_blueprint_library()
+
+    def yaw_close(yaw, target=0.0, tol=20.0):
+        return abs((yaw - target + 180.0) % 360.0 - 180.0) <= tol
+
+    tls = []
+    for a in world.get_actors().filter("traffic.traffic_light*"):
+        loc = a.get_transform().location
+        stops = []
+        try:
+            for w in a.get_stop_waypoints():
+                stops.append({"x": w.transform.location.x,
+                              "y": w.transform.location.y,
+                              "road_id": w.road_id, "lane_id": w.lane_id})
+        except Exception as e:
+            stops = [{"error": f"{type(e).__name__}: {e}"}]
+        tls.append({"x": loc.x, "y": loc.y, "stop_waypoints": stops})
+    P["traffic_light_count"] = len(tls)
+
+    def nearest_tl(x, y):
+        best = None
+        for tl in tls:
+            d = math.hypot(tl["x"] - x, tl["y"] - y)
+            if best is None or d < best:
+                best = d
+        return best
+
+    def nearest_stop_wp(x, y):
+        best = None
+        for tl in tls:
+            for s in tl["stop_waypoints"]:
+                if "x" not in s:
+                    continue
+                d = math.hypot(s["x"] - x, s["y"] - y)
+                if best is None or d < best:
+                    best = d
+        return best
+
+    wps = cmap.generate_waypoints(2.0)
+    candidates = []
+    for wp in wps:
+        if wp.is_junction or not yaw_close(wp.transform.rotation.yaw):
+            continue
+        nxt = wp.next(2.0)
+        if not (nxt and nxt[0].is_junction):
+            continue
+        prev = wp.previous(12.0)
+        if not prev:
+            continue
+        car_wp = prev[0]
+        if car_wp.is_junction or not yaw_close(car_wp.transform.rotation.yaw):
+            continue
+        entry = nxt[0]
+        crossing_x = entry.transform.location.x + 1.5
+        yc = wp.transform.location.y
+        ys = []
+        y = yc - 20.0
+        while y <= yc + 20.0:
+            hit = cmap.get_waypoint(
+                carla.Location(x=crossing_x, y=y, z=wp.transform.location.z),
+                project_to_road=False, lane_type=carla.LaneType.Driving)
+            if hit is not None:
+                ys.append(y)
+            y += 0.5
+        if not ys:
+            continue
+        y_min, y_max = min(ys), max(ys)
+        walker_y = y_min - 2.0
+        walker_loc = carla.Location(x=crossing_x, y=walker_y,
+                                    z=wp.transform.location.z + 0.5)
+        if cmap.get_waypoint(walker_loc, project_to_road=False,
+                             lane_type=carla.LaneType.Driving) is not None:
+            continue
+        center_y = (y_min + y_max) / 2.0
+        ntl = nearest_tl(crossing_x, center_y)
+        nstop = nearest_stop_wp(crossing_x, center_y)
+        candidates.append({
+            "junction_id": entry.junction_id,
+            "road_id": wp.road_id, "lane_id": wp.lane_id,
+            "lane_width": wp.lane_width,
+            "approach_yaw": wp.transform.rotation.yaw,
+            "crossing_x": crossing_x, "center_y": center_y,
+            "road_y_range": [y_min, y_max],
+            "half_width": (y_max - y_min) / 2.0,
+            "car_waypoint": {"x": car_wp.transform.location.x,
+                             "y": car_wp.transform.location.y,
+                             "z": car_wp.transform.location.z,
+                             "yaw": car_wp.transform.rotation.yaw,
+                             "road_id": car_wp.road_id,
+                             "lane_id": car_wp.lane_id},
+            "walker_y": walker_y,
+            "nearest_tl_m": round(ntl, 2) if ntl is not None else None,
+            "nearest_stop_wp_m": round(nstop, 2) if nstop is not None else None,
+            "unsignalized": bool((ntl is None or ntl > 30.0)
+                                 and (nstop is None or nstop > 25.0)),
+        })
+    P["candidates"] = candidates
+    if force_junction is not None:
+        chosen = next((c for c in candidates
+                       if c["junction_id"] == force_junction), None)
+    elif full_if_unsignalized:
+        chosen = next((c for c in candidates if c["unsignalized"]), None)
+    else:
+        chosen = None
+    if chosen is None:
+        P["surveyed_crossing"] = False
+        P["note"] = "no unsignalized +x approach on this map"
+        return P
+    P["chosen"] = chosen
+    cx, cy = chosen["crossing_x"], chosen["center_y"]
+    y_min, y_max = chosen["road_y_range"]
+    walker_y = chosen["walker_y"]
+    car_goal_x = cx + 1.5 + 10.0
+    walker_goal_y = cy + chosen["half_width"] + 5.0
+
+    # Ground = HIGHEST cast_ray hit (walkable surface); lower hits are
+    # sub-surface geometry and are recorded but never used as ground.
+    def ground_at(x, y):
+        try:
+            hits = world.cast_ray(carla.Location(x, y, 5.0),
+                                  carla.Location(x, y, -5.0))
+        except Exception as e:
+            return {"x": x, "y": y, "error": f"{type(e).__name__}: {e}"}
+        if not hits:
+            return {"x": x, "y": y, "ground": None}
+        pts = [{"z": round(h.location.z, 4), "label": str(h.label)}
+               for h in hits]
+        ground = max(pts, key=lambda p: p["z"])
+        return {"x": x, "y": y, "ground": ground,
+                "subsurface": [p for p in pts if p["z"] < ground["z"] - 0.3]}
+
+    ground = {"centreline": [], "stripe_edges": [], "car_corridor": [],
+              "guardrail_grid": []}
+    y = walker_y
+    while y <= walker_goal_y + 1e-9:
+        ground["centreline"].append(ground_at(cx, round(y, 4)))
+        y += 0.5
+    for dx in (-1.5, 1.5):
+        yy = walker_y
+        while yy <= walker_goal_y + 1e-9:
+            ground["stripe_edges"].append(ground_at(cx + dx, round(yy, 4)))
+            yy += 1.0
+    xx = chosen["car_waypoint"]["x"]
+    while xx <= car_goal_x + 1e-9:
+        ground["car_corridor"].append(
+            ground_at(round(xx, 4), chosen["car_waypoint"]["y"]))
+        xx += 2.0
+    # Guardrail/obstruction grid across the south approach band.
+    gx = cx - 1.5
+    while gx <= cx + 1.5 + 1e-9:
+        gy = y_min - 2.5
+        while gy <= y_min + 0.5 + 1e-9:
+            g = ground_at(round(gx, 4), round(gy, 4))
+            if (g.get("ground") or {}).get("label") == "GuardRail":
+                ground["guardrail_grid"].append(g)
+            gy += 0.25
+        gx += 0.5
+    P["ground_raycast"] = ground
+    spawn_ground = ground_at(cx, walker_y)
+    gz = (spawn_ground.get("ground") or {}).get("z", 0.0)
+
+    car_planned = {"x": chosen["car_waypoint"]["x"],
+                   "y": chosen["car_waypoint"]["y"],
+                   "z": chosen["car_waypoint"]["z"],
+                   "yaw": chosen["car_waypoint"]["yaw"]}
+    walker_planned = {"x": cx, "y": walker_y,
+                      "z": round(gz + WALKER_ORIGIN_OFFSET, 10), "yaw": 90.0}
+    P["planned"] = {"car": car_planned, "walker": walker_planned,
+                    "walker_ground_z": gz,
+                    "car_goal_x": car_goal_x, "walker_goal_y": walker_goal_y}
+
+    settings = world.get_settings()
+    settings.synchronous_mode = True
+    settings.fixed_delta_seconds = 0.05
+    world.apply_settings(settings)
+
+    def tf(d):
+        return carla.Transform(carla.Location(d["x"], d["y"], d["z"]),
+                               carla.Rotation(pitch=0.0, roll=0.0,
+                                              yaw=d["yaw"]))
+
+    def snap(actor):
+        t = actor.get_transform()
+        v = actor.get_velocity()
+        return {"x": t.location.x, "y": t.location.y, "z": t.location.z,
+                "pitch": t.rotation.pitch, "roll": t.rotation.roll,
+                "yaw": t.rotation.yaw,
+                "speed": math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)}
+
+    spawn = {"attempted": {"car": car_planned, "walker": walker_planned}}
+    car = world.try_spawn_actor(bps.find("vehicle.audi.a2"), tf(car_planned))
+    spawn["car_spawn_clear_exact"] = car is not None
+    walker = world.try_spawn_actor(bps.find("walker.pedestrian.0022"),
+                                   tf(walker_planned))
+    spawn["walker_spawn_clear_exact"] = walker is not None
+    if car is not None and walker is not None:
+        samples = {"car": [], "walker": []}
+        for tick in range(0, 121):
+            world.tick()
+            if tick % 10 == 0:
+                samples["car"].append({"tick": tick, **snap(car)})
+                samples["walker"].append({"tick": tick, **snap(walker)})
+
+        def summarize(rows):
+            zs = [r["z"] for r in rows]
+            return {"samples": rows, "z_min": min(zs), "z_max": max(zs),
+                    "z_range": round(max(zs) - min(zs), 4),
+                    "max_abs_pitch": max(abs(r["pitch"]) for r in rows),
+                    "max_abs_roll": max(abs(r["roll"]) for r in rows),
+                    "max_speed": max(r["speed"] for r in rows),
+                    "settled_tick120": rows[-1]}
+
+        spawn["sustained_120_ticks"] = {"car": summarize(samples["car"]),
+                                        "walker": summarize(samples["walker"])}
+    P["exact_spawn"] = spawn
+
+    settle_pts = [
+        ("walker_spawn", cx, walker_y),
+        ("south_sidewalk", cx, y_min - 1.0),
+        ("south_road_edge", cx, y_min),
+        ("stripe_centre", cx, cy),
+        ("north_road_edge", cx, y_max),
+        ("north_sidewalk", cx, y_max + 1.5),
+        ("walker_goal", cx, walker_goal_y),
+        ("stripe_west_edge_mid", cx - 1.5, cy),
+        ("stripe_east_edge_mid", cx + 1.5, cy),
+    ]
+    probe_walker = world.try_spawn_actor(
+        bps.find("walker.pedestrian.0022"),
+        carla.Transform(carla.Location(cx, walker_y, gz + 1.0),
+                        carla.Rotation(yaw=90.0)))
+    settles = []
+    if probe_walker is not None:
+        for name, px, py in settle_pts:
+            pg = ground_at(px, py)
+            pz = (pg.get("ground") or {}).get("z", 0.0)
+            probe_walker.set_transform(carla.Transform(
+                carla.Location(px, py, pz + 1.0), carla.Rotation(yaw=90.0)))
+            for _ in range(10):
+                world.tick()
+            settles.append({"point": name, "x": px, "y": py,
+                            "raycast_ground_z": pz, **snap(probe_walker)})
+        probe_walker.destroy()
+    P["walker_settle_probes"] = settles
+
+    traversal = {}
+    if walker is not None:
+        def grounded():
+            s = snap(walker)
+            return abs(s["z"] - walker_planned["z"]) < 0.5 and s["speed"] < 1.0
+
+        def calibrate(dx, dy):
+            walker.set_transform(tf(walker_planned))
+            for _ in range(10):
+                world.tick()
+            start = snap(walker)
+            ctrl = carla.WalkerControl(carla.Vector3D(dx, dy, 0.0), 1.0)
+            for _ in range(10):
+                walker.apply_control(ctrl)
+                world.tick()
+            end = snap(walker)
+            return {"input": [dx, dy], "start_z": start["z"],
+                    "disp": [round(end["x"] - start["x"], 4),
+                             round(end["y"] - start["y"], 4)]}
+
+        calib = {"grounded_before": grounded()}
+        if calib["grounded_before"]:
+            c1 = calibrate(1.0, 0.0)
+            c2 = calibrate(0.0, 1.0)
+            m00, m10 = c1["disp"][0], c1["disp"][1]
+            m01, m11 = c2["disp"][0], c2["disp"][1]
+            det = m00 * m11 - m01 * m10
+            calib.update({"probes": [c1, c2], "det": det})
+            if abs(det) > 1e-6:
+                ix = (-m01) / det
+                iy = (m00) / det
+                norm = math.hypot(ix, iy)
+                ix, iy = ix / norm, iy / norm
+                step = math.hypot(m00 * ix + m01 * iy,
+                                  m10 * ix + m11 * iy) / 10.0
+                speed_param = round(0.07 / step, 4) if step > 0 else 1.4
+                calib.update({"dir_for_plus_y": [round(ix, 4), round(iy, 4)],
+                              "step_per_tick_at_speed1": round(step, 4),
+                              "speed_param_for_1p4ms": speed_param})
+                walker.set_transform(tf(walker_planned))
+                for _ in range(10):
+                    world.tick()
+                ctrl = carla.WalkerControl(carla.Vector3D(ix, iy, 0.0),
+                                           speed_param)
+                zs, max_dev, reached, ticks = [], 0.0, False, 0
+                for ticks in range(1, 601):
+                    walker.apply_control(ctrl)
+                    world.tick()
+                    loc = walker.get_transform().location
+                    zs.append(loc.z)
+                    max_dev = max(max_dev, abs(loc.x - cx))
+                    if loc.y >= walker_goal_y:
+                        reached = True
+                        break
+                traversal["walker"] = {
+                    "reached_goal": reached, "ticks": ticks,
+                    "z_min": min(zs), "z_max": max(zs),
+                    "max_x_deviation_m": round(max_dev, 3),
+                    "within_stripe": bool(max_dev <= 1.5),
+                    "end": snap(walker)}
+        P["walker_calibration"] = calib
+    if car is not None:
+        ctrl = carla.VehicleControl(throttle=0.35, steer=0.0, brake=0.0)
+        zs, reached, ticks = [], False, 0
+        for ticks in range(1, 601):
+            car.apply_control(ctrl)
+            world.tick()
+            loc = car.get_transform().location
+            zs.append(loc.z)
+            if loc.x >= car_goal_x:
+                reached = True
+                break
+        car.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0))
+        traversal["car"] = {"reached_goal": reached, "ticks": ticks,
+                            "z_min": min(zs), "z_max": max(zs),
+                            "end": snap(car)}
+    P["traversals"] = traversal
+    if walker is not None:
+        walker.destroy()
+    if car is not None:
+        car.destroy()
+
+    cfg = {
+        "map": map_name,
+        "road": {"crossing_x": cx, "center_y": cy,
+                 "crossing_half_width": 1.5,
+                 "half_width": chosen["half_width"]},
+        "car": {"blueprint": "vehicle.audi.a2",
+                "location": {"x": car_planned["x"], "y": car_planned["y"],
+                             "z": car_planned["z"]},
+                "yaw": car_planned["yaw"]},
+        "walker": {"blueprint": "walker.pedestrian.0022",
+                   "location": {"x": walker_planned["x"],
+                                "y": walker_planned["y"],
+                                "z": walker_planned["z"]},
+                   "yaw": 90.0},
+    }
+    P["crosswalk_config"] = cfg
+    P["crosswalk_sha256"] = hashlib.sha256(
+        json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    with open("/tmp/crosswalk.json", "w") as f:
+        json.dump(cfg, f, indent=2)
+    env = dict(os.environ, PYTHONPATH="/root")
+    for name, cmd in [
+        ("preflight_offline", "python3 -m opg.carla_preflight /tmp/crosswalk.json"),
+        ("preflight_live", "python3 -m opg.carla_preflight /tmp/crosswalk.json --host 127.0.0.1 --port 2000 --timeout 3"),
+    ]:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                           timeout=120, env=env)
+        P["steps"][name] = {"exit": p.returncode, "stdout": p.stdout[-4000:],
+                            "stderr": p.stderr[-1500:]}
+    p = subprocess.run(
+        f"python3 -m opg carla-plan /tmp/crosswalk.json --car-goal-x {car_goal_x} "
+        f"--walker-goal-y {walker_goal_y} --ticks 120 --timeout 30",
+        shell=True, capture_output=True, text=True, timeout=120, env=env)
+    P["steps"]["carla_plan"] = {"exit": p.returncode,
+                                "stdout": p.stdout[-4000:],
+                                "stderr": p.stderr[-1500:]}
+    if p.returncode == 0:
+        try:
+            plan = json.loads(p.stdout)
+            P["plan"] = plan
+            P["plan_digest"] = hashlib.sha256(
+                json.dumps(plan, sort_keys=True).encode()).hexdigest()
+            with open("/tmp/episode-plan.json", "w") as f:
+                json.dump(plan, f)
+            p2 = subprocess.run(
+                "python3 -m opg carla-prepare /tmp/episode-plan.json "
+                "--inspect-local --port 2000 --timeout 3",
+                shell=True, capture_output=True, text=True, timeout=120,
+                env=env)
+            P["steps"]["carla_prepare"] = {"exit": p2.returncode,
+                                           "stdout": p2.stdout[-4000:],
+                                           "stderr": p2.stderr[-1500:]}
+        except Exception as e:
+            P["plan_error"] = f"{type(e).__name__}: {e}"
+
+    settings = world.get_settings()
+    settings.synchronous_mode = False
+    settings.fixed_delta_seconds = None
+    world.apply_settings(settings)
+    back = world.get_settings()
+    P["settings_restored"] = {"synchronous_mode": back.synchronous_mode,
+                              "fixed_delta_seconds": back.fixed_delta_seconds}
+    P["surveyed_crossing"] = True
+    return P
+
+
+@app.local_entrypoint()
+def survey3_main():
+    print(json.dumps(survey3.remote(), indent=2, default=str))
+
+# ---------------------------------------------------------------------------
+# T21 fix round, run 4. Runs 2-3 established every +x JUNCTION approach
+# on Town01 and Town02 is signal-controlled. Run 4 scans Town01 for a
+# genuinely unsignalized MID-BLOCK +x crossing (straight non-junction
+# lane, no traffic light within 30 m, no stop waypoint within 25 m,
+# sidewalk ground on both sides); if none qualifies, it completes the
+# junction-54 evidence with corrected ground logic and grounded walker
+# calibration. Single fresh server (run 3's restart raced teardown).
+# ---------------------------------------------------------------------------
+
+
+@app.function(image=image, volumes={VOL: volume}, timeout=1500, gpu="T4",
+              cpu=4.0, memory=16384)
+def survey4():
+    import os
+    import socket
+    import subprocess
+
+    R = {"stage": "survey4", "steps": {}, "timings": {}}
+    t_all = time.time()
+    R["steps"]["env"] = _run("uname -srm; python3 --version; nvidia-smi | head -20")
+    _run("mkdir -p /tmp/vkicd && printf '%s' "
+         "'{\"file_format_version\":\"1.0.0\",\"ICD\":"
+         "{\"library_path\":\"libGLX_nvidia.so.0\",\"api_version\":\"1.3.0\"}}' "
+         "> /tmp/vkicd/nvidia_icd.json")
+    icd = "/tmp/vkicd/nvidia_icd.json"
+    R["steps"]["tarball_hash"] = _run(f"sha256sum {TARBALL}", timeout=600)
+    if EXPECTED_TARBALL_SHA256 not in R["steps"]["tarball_hash"]["stdout"]:
+        R["fatal"] = "tarball sha256 mismatch; refusing to extract"
+        print(json.dumps(R, indent=2))
+        return R
+    local_dir = "/tmp/carla-local"
+    R["steps"]["local_copy"] = _run(
+        f"mkdir -p {local_dir} && tar -xzf {TARBALL} -C {local_dir} "
+        "CarlaUE4 Engine CarlaUE4.sh VERSION PythonAPI && ls " + local_dir,
+        timeout=1000)
+    R["steps"]["wheel_hash"] = _run(
+        f"WHL={local_dir}/PythonAPI/carla/dist/{WHEEL_NAME}; "
+        "test -f \"$WHL\" || { echo missing_wheel; exit 3; }; "
+        f"echo \"{EXPECTED_WHEEL_SHA256}  $WHL\" | sha256sum -c -",
+        timeout=300)
+    if R["steps"]["wheel_hash"]["exit"] != 0:
+        R["fatal"] = "wheel missing or hash mismatch; refusing to install"
+        print(json.dumps(R, indent=2))
+        return R
+    R["steps"]["client_install"] = _run(
+        f"python3 -m pip install -q {local_dir}/PythonAPI/carla/dist/{WHEEL_NAME} && "
+        "python3 -c \"import carla; print('carla import ok')\"",
+        timeout=600)
+    R["steps"]["nonroot_setup"] = _run(
+        "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
+        f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
+        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
+        "chmod 700 /tmp/xdg; id carla",
+        timeout=900)
+    log_path = "/tmp/carla_server_survey4.log"
+    log_f = open(log_path, "w")
+    os.chmod(log_path, 0o666)
+    env = dict(os.environ, HOME="/home/carla", XDG_RUNTIME_DIR="/tmp/xdg",
+               VK_ICD_FILENAMES=icd)
+    t0 = time.time()
+    proc = subprocess.Popen(
+        ["runuser", "-u", "carla", "--", "./CarlaUE4.sh", "-RenderOffScreen",
+         "-nosound", "-carla-rpc-port=2000", "-quality-level=Low"],
+        cwd=local_dir, stdout=log_f, stderr=subprocess.STDOUT, env=env)
+    port_open = False
+    while time.time() - t0 < 300:
+        if proc.poll() is not None:
+            break
+        try:
+            with socket.create_connection(("127.0.0.1", 2000), timeout=2):
+                port_open = True
+                break
+        except OSError:
+            time.sleep(5)
+    R["timings"]["server_port_wait_s"] = round(time.time() - t0, 1)
+    R["server_port_open"] = port_open
+    if port_open:
+        try:
+            R["probe"] = _survey4_client(R)
+        except Exception as e:
+            import traceback
+
+            R["probe_error"] = f"{type(e).__name__}: {e}"
+            R["probe_traceback"] = traceback.format_exc()[-4000:]
+    import signal as _signal
+
+    try:
+        proc.send_signal(_signal.SIGINT)
+        _rc = proc.wait(timeout=30)
+        R["shutdown_returncode"] = _rc
+        R["shutdown"] = "sigint_clean" if _rc == 0 else f"sigint_exit_{_rc}"
+    except Exception:
+        try:
+            proc.terminate()
+            R["shutdown_returncode"] = proc.wait(timeout=30)
+            R["shutdown"] = "terminate_after_sigint_timeout"
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            R["shutdown"] = "kill_after_terminate_timeout"
+    log_f.close()
+    R["steps"]["server_log_tail"] = _run(f"tail -40 {log_path}")
+    R["timings"]["total_s"] = round(time.time() - t_all, 1)
+    print(json.dumps(R, indent=2, default=str))
+    return R
+
+
+def _survey4_client(R):
+    import hashlib
+    import math
+    import os
+    import subprocess
+
+    import carla
+
+    P = {"steps": {}}
+    R["probe"] = P
+    client = carla.Client("127.0.0.1", 2000)
+    client.set_timeout(60.0)
+    P["client_version"] = client.get_client_version()
+    P["server_version"] = client.get_server_version()
+    t0 = time.time()
+    world = client.load_world("Town01")
+    P["load_world_s"] = round(time.time() - t0, 2)
+    cmap = world.get_map()
+    P["map"] = cmap.name
+    P["opendrive_sha256"] = hashlib.sha256(cmap.to_opendrive().encode()).hexdigest()
+    P["crosswalk_polygon_count"] = len(cmap.get_crosswalks())
+    bps = world.get_blueprint_library()
+
+    def yaw_close(yaw, target=0.0, tol=20.0):
+        return abs((yaw - target + 180.0) % 360.0 - 180.0) <= tol
+
+    tls = []
+    for a in world.get_actors().filter("traffic.traffic_light*"):
+        loc = a.get_transform().location
+        stops = []
+        try:
+            for w in a.get_stop_waypoints():
+                stops.append({"x": w.transform.location.x,
+                              "y": w.transform.location.y,
+                              "road_id": w.road_id, "lane_id": w.lane_id})
+        except Exception as e:
+            stops = [{"error": f"{type(e).__name__}: {e}"}]
+        tls.append({"x": loc.x, "y": loc.y, "stop_waypoints": stops})
+    P["traffic_light_count"] = len(tls)
+
+    def nearest_tl(x, y):
+        best = None
+        for tl in tls:
+            d = math.hypot(tl["x"] - x, tl["y"] - y)
+            if best is None or d < best:
+                best = d
+        return best
+
+    def nearest_stop_wp(x, y):
+        best = None
+        for tl in tls:
+            for s in tl["stop_waypoints"]:
+                if "x" not in s:
+                    continue
+                d = math.hypot(s["x"] - x, s["y"] - y)
+                if best is None or d < best:
+                    best = d
+        return best
+
+    def ground_label(x, y):
+        try:
+            hits = world.cast_ray(carla.Location(x, y, 5.0),
+                                  carla.Location(x, y, -5.0))
+        except Exception:
+            return None, None
+        if not hits:
+            return None, None
+        h = max(hits, key=lambda p: p.location.z)
+        return round(h.location.z, 4), str(h.label)
+
+    # Mid-block scan: straight +x non-junction lane stretches far from
+    # any signal, with sidewalk ground on both sides of the road.
+    wps = cmap.generate_waypoints(2.0)
+    midblock = []
+    seen = set()
+    for wp in wps:
+        if wp.is_junction or not yaw_close(wp.transform.rotation.yaw):
+            continue
+        key = (wp.road_id, wp.lane_id)
+        if key in seen:
+            continue
+        nxt = wp.next(25.0)
+        prv = wp.previous(20.0)
+        if not nxt or not prv:
+            continue
+        if nxt[0].is_junction or prv[0].is_junction:
+            continue
+        if nxt[0].road_id != wp.road_id or prv[0].road_id != wp.road_id:
+            continue
+        crossing_x = wp.transform.location.x
+        yc = wp.transform.location.y
+        ntl = nearest_tl(crossing_x, yc)
+        nstop = nearest_stop_wp(crossing_x, yc)
+        if ntl is not None and ntl <= 30.0:
+            continue
+        if nstop is not None and nstop <= 25.0:
+            continue
+        ys = []
+        y = yc - 20.0
+        while y <= yc + 20.0:
+            hit = cmap.get_waypoint(
+                carla.Location(x=crossing_x, y=y, z=wp.transform.location.z),
+                project_to_road=False, lane_type=carla.LaneType.Driving)
+            if hit is not None:
+                ys.append(y)
+            y += 0.5
+        if not ys:
+            continue
+        y_min, y_max = min(ys), max(ys)
+        walker_y = y_min - 2.0
+        walker_loc = carla.Location(x=crossing_x, y=walker_y,
+                                    z=wp.transform.location.z + 0.5)
+        if cmap.get_waypoint(walker_loc, project_to_road=False,
+                             lane_type=carla.LaneType.Driving) is not None:
+            continue
+        gz_s, lab_s = ground_label(crossing_x, walker_y)
+        gz_n, lab_n = ground_label(crossing_x, y_max + 2.0)
+        seen.add(key)
+        midblock.append({
+            "kind": "midblock", "junction_id": None,
+            "road_id": wp.road_id, "lane_id": wp.lane_id,
+            "lane_width": wp.lane_width,
+            "approach_yaw": wp.transform.rotation.yaw,
+            "crossing_x": crossing_x, "center_y": (y_min + y_max) / 2.0,
+            "road_y_range": [y_min, y_max],
+            "half_width": (y_max - y_min) / 2.0,
+            "car_waypoint": {"x": prv[0].transform.location.x,
+                             "y": prv[0].transform.location.y,
+                             "z": prv[0].transform.location.z,
+                             "yaw": prv[0].transform.rotation.yaw,
+                             "road_id": prv[0].road_id,
+                             "lane_id": prv[0].lane_id},
+            "walker_y": walker_y,
+            "nearest_tl_m": round(ntl, 2) if ntl is not None else None,
+            "nearest_stop_wp_m": round(nstop, 2) if nstop is not None else None,
+            "unsignalized": True,
+            "south_ground": {"z": gz_s, "label": lab_s},
+            "north_ground": {"z": gz_n, "label": lab_n},
+            "sidewalks_both_sides": bool(lab_s == "Sidewalks" and lab_n == "Sidewalks"),
+        })
+    P["midblock_candidates"] = midblock
+    chosen = next((c for c in midblock if c["sidewalks_both_sides"]), None)
+    if chosen is None:
+        chosen = midblock[0] if midblock else None
+    if chosen is None:
+        # Fallback: junction 54 (signal-controlled; recorded as such).
+        for wp in wps:
+            if wp.is_junction or not yaw_close(wp.transform.rotation.yaw):
+                continue
+            nxt = wp.next(2.0)
+            if not (nxt and nxt[0].is_junction and nxt[0].junction_id == 54):
+                continue
+            prv = wp.previous(12.0)
+            if not prv:
+                continue
+            entry = nxt[0]
+            crossing_x = entry.transform.location.x + 1.5
+            yc = wp.transform.location.y
+            ys = []
+            y = yc - 20.0
+            while y <= yc + 20.0:
+                hit = cmap.get_waypoint(
+                    carla.Location(x=crossing_x, y=y, z=wp.transform.location.z),
+                    project_to_road=False, lane_type=carla.LaneType.Driving)
+                if hit is not None:
+                    ys.append(y)
+                y += 0.5
+            y_min, y_max = min(ys), max(ys)
+            chosen = {
+                "kind": "junction54_fallback", "junction_id": 54,
+                "road_id": wp.road_id, "lane_id": wp.lane_id,
+                "lane_width": wp.lane_width,
+                "approach_yaw": wp.transform.rotation.yaw,
+                "crossing_x": crossing_x, "center_y": (y_min + y_max) / 2.0,
+                "road_y_range": [y_min, y_max],
+                "half_width": (y_max - y_min) / 2.0,
+                "car_waypoint": {"x": prv[0].transform.location.x,
+                                 "y": prv[0].transform.location.y,
+                                 "z": prv[0].transform.location.z,
+                                 "yaw": prv[0].transform.rotation.yaw,
+                                 "road_id": prv[0].road_id,
+                                 "lane_id": prv[0].lane_id},
+                "walker_y": y_min - 2.0,
+                "nearest_tl_m": round(nearest_tl(crossing_x, (y_min + y_max) / 2.0), 2),
+                "nearest_stop_wp_m": round(nearest_stop_wp(crossing_x, (y_min + y_max) / 2.0), 2),
+                "unsignalized": False,
+            }
+            break
+    P["chosen"] = chosen
+    map_name = "Town01"
+    cx, cy = chosen["crossing_x"], chosen["center_y"]
+    y_min, y_max = chosen["road_y_range"]
+    walker_y = chosen["walker_y"]
+    car_goal_x = cx + 1.5 + 10.0
+    walker_goal_y = cy + chosen["half_width"] + 5.0
+
+    # Ground = HIGHEST cast_ray hit (walkable surface); lower hits are
+    # sub-surface geometry and are recorded but never used as ground.
+    def ground_at(x, y):
+        try:
+            hits = world.cast_ray(carla.Location(x, y, 5.0),
+                                  carla.Location(x, y, -5.0))
+        except Exception as e:
+            return {"x": x, "y": y, "error": f"{type(e).__name__}: {e}"}
+        if not hits:
+            return {"x": x, "y": y, "ground": None}
+        pts = [{"z": round(h.location.z, 4), "label": str(h.label)}
+               for h in hits]
+        ground = max(pts, key=lambda p: p["z"])
+        return {"x": x, "y": y, "ground": ground,
+                "subsurface": [p for p in pts if p["z"] < ground["z"] - 0.3]}
+
+    ground = {"centreline": [], "stripe_edges": [], "car_corridor": [],
+              "guardrail_grid": []}
+    y = walker_y
+    while y <= walker_goal_y + 1e-9:
+        ground["centreline"].append(ground_at(cx, round(y, 4)))
+        y += 0.5
+    for dx in (-1.5, 1.5):
+        yy = walker_y
+        while yy <= walker_goal_y + 1e-9:
+            ground["stripe_edges"].append(ground_at(cx + dx, round(yy, 4)))
+            yy += 1.0
+    xx = chosen["car_waypoint"]["x"]
+    while xx <= car_goal_x + 1e-9:
+        ground["car_corridor"].append(
+            ground_at(round(xx, 4), chosen["car_waypoint"]["y"]))
+        xx += 2.0
+    # Guardrail/obstruction grid across the south approach band.
+    gx = cx - 1.5
+    while gx <= cx + 1.5 + 1e-9:
+        gy = y_min - 2.5
+        while gy <= y_min + 0.5 + 1e-9:
+            g = ground_at(round(gx, 4), round(gy, 4))
+            if (g.get("ground") or {}).get("label") == "GuardRail":
+                ground["guardrail_grid"].append(g)
+            gy += 0.25
+        gx += 0.5
+    P["ground_raycast"] = ground
+    spawn_ground = ground_at(cx, walker_y)
+    gz = (spawn_ground.get("ground") or {}).get("z", 0.0)
+
+    car_planned = {"x": chosen["car_waypoint"]["x"],
+                   "y": chosen["car_waypoint"]["y"],
+                   "z": chosen["car_waypoint"]["z"],
+                   "yaw": chosen["car_waypoint"]["yaw"]}
+    walker_planned = {"x": cx, "y": walker_y,
+                      "z": round(gz + WALKER_ORIGIN_OFFSET, 10), "yaw": 90.0}
+    P["planned"] = {"car": car_planned, "walker": walker_planned,
+                    "walker_ground_z": gz,
+                    "car_goal_x": car_goal_x, "walker_goal_y": walker_goal_y}
+
+    settings = world.get_settings()
+    settings.synchronous_mode = True
+    settings.fixed_delta_seconds = 0.05
+    world.apply_settings(settings)
+
+    def tf(d):
+        return carla.Transform(carla.Location(d["x"], d["y"], d["z"]),
+                               carla.Rotation(pitch=0.0, roll=0.0,
+                                              yaw=d["yaw"]))
+
+    def snap(actor):
+        t = actor.get_transform()
+        v = actor.get_velocity()
+        return {"x": t.location.x, "y": t.location.y, "z": t.location.z,
+                "pitch": t.rotation.pitch, "roll": t.rotation.roll,
+                "yaw": t.rotation.yaw,
+                "speed": math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)}
+
+    spawn = {"attempted": {"car": car_planned, "walker": walker_planned}}
+    car = world.try_spawn_actor(bps.find("vehicle.audi.a2"), tf(car_planned))
+    spawn["car_spawn_clear_exact"] = car is not None
+    walker = world.try_spawn_actor(bps.find("walker.pedestrian.0022"),
+                                   tf(walker_planned))
+    spawn["walker_spawn_clear_exact"] = walker is not None
+    if car is not None and walker is not None:
+        samples = {"car": [], "walker": []}
+        for tick in range(0, 121):
+            world.tick()
+            if tick % 10 == 0:
+                samples["car"].append({"tick": tick, **snap(car)})
+                samples["walker"].append({"tick": tick, **snap(walker)})
+
+        def summarize(rows):
+            zs = [r["z"] for r in rows]
+            return {"samples": rows, "z_min": min(zs), "z_max": max(zs),
+                    "z_range": round(max(zs) - min(zs), 4),
+                    "max_abs_pitch": max(abs(r["pitch"]) for r in rows),
+                    "max_abs_roll": max(abs(r["roll"]) for r in rows),
+                    "max_speed": max(r["speed"] for r in rows),
+                    "settled_tick120": rows[-1]}
+
+        spawn["sustained_120_ticks"] = {"car": summarize(samples["car"]),
+                                        "walker": summarize(samples["walker"])}
+    P["exact_spawn"] = spawn
+
+    settle_pts = [
+        ("walker_spawn", cx, walker_y),
+        ("south_sidewalk", cx, y_min - 1.0),
+        ("south_road_edge", cx, y_min),
+        ("stripe_centre", cx, cy),
+        ("north_road_edge", cx, y_max),
+        ("north_sidewalk", cx, y_max + 1.5),
+        ("walker_goal", cx, walker_goal_y),
+        ("stripe_west_edge_mid", cx - 1.5, cy),
+        ("stripe_east_edge_mid", cx + 1.5, cy),
+    ]
+    probe_walker = world.try_spawn_actor(
+        bps.find("walker.pedestrian.0022"),
+        carla.Transform(carla.Location(cx, walker_y, gz + 1.0),
+                        carla.Rotation(yaw=90.0)))
+    settles = []
+    if probe_walker is not None:
+        for name, px, py in settle_pts:
+            pg = ground_at(px, py)
+            pz = (pg.get("ground") or {}).get("z", 0.0)
+            probe_walker.set_transform(carla.Transform(
+                carla.Location(px, py, pz + 1.0), carla.Rotation(yaw=90.0)))
+            for _ in range(10):
+                world.tick()
+            settles.append({"point": name, "x": px, "y": py,
+                            "raycast_ground_z": pz, **snap(probe_walker)})
+        probe_walker.destroy()
+    P["walker_settle_probes"] = settles
+
+    traversal = {}
+    if walker is not None:
+        def grounded():
+            s = snap(walker)
+            return abs(s["z"] - walker_planned["z"]) < 0.5 and s["speed"] < 1.0
+
+        def calibrate(dx, dy):
+            walker.set_transform(tf(walker_planned))
+            for _ in range(10):
+                world.tick()
+            start = snap(walker)
+            ctrl = carla.WalkerControl(carla.Vector3D(dx, dy, 0.0), 1.0)
+            for _ in range(10):
+                walker.apply_control(ctrl)
+                world.tick()
+            end = snap(walker)
+            return {"input": [dx, dy], "start_z": start["z"],
+                    "disp": [round(end["x"] - start["x"], 4),
+                             round(end["y"] - start["y"], 4)]}
+
+        calib = {"grounded_before": grounded()}
+        if calib["grounded_before"]:
+            c1 = calibrate(1.0, 0.0)
+            c2 = calibrate(0.0, 1.0)
+            m00, m10 = c1["disp"][0], c1["disp"][1]
+            m01, m11 = c2["disp"][0], c2["disp"][1]
+            det = m00 * m11 - m01 * m10
+            calib.update({"probes": [c1, c2], "det": det})
+            if abs(det) > 1e-6:
+                ix = (-m01) / det
+                iy = (m00) / det
+                norm = math.hypot(ix, iy)
+                ix, iy = ix / norm, iy / norm
+                step = math.hypot(m00 * ix + m01 * iy,
+                                  m10 * ix + m11 * iy) / 10.0
+                speed_param = round(0.07 / step, 4) if step > 0 else 1.4
+                calib.update({"dir_for_plus_y": [round(ix, 4), round(iy, 4)],
+                              "step_per_tick_at_speed1": round(step, 4),
+                              "speed_param_for_1p4ms": speed_param})
+                walker.set_transform(tf(walker_planned))
+                for _ in range(10):
+                    world.tick()
+                ctrl = carla.WalkerControl(carla.Vector3D(ix, iy, 0.0),
+                                           speed_param)
+                zs, max_dev, reached, ticks = [], 0.0, False, 0
+                for ticks in range(1, 601):
+                    walker.apply_control(ctrl)
+                    world.tick()
+                    loc = walker.get_transform().location
+                    zs.append(loc.z)
+                    max_dev = max(max_dev, abs(loc.x - cx))
+                    if loc.y >= walker_goal_y:
+                        reached = True
+                        break
+                traversal["walker"] = {
+                    "reached_goal": reached, "ticks": ticks,
+                    "z_min": min(zs), "z_max": max(zs),
+                    "max_x_deviation_m": round(max_dev, 3),
+                    "within_stripe": bool(max_dev <= 1.5),
+                    "end": snap(walker)}
+        P["walker_calibration"] = calib
+    if car is not None:
+        ctrl = carla.VehicleControl(throttle=0.35, steer=0.0, brake=0.0)
+        zs, reached, ticks = [], False, 0
+        for ticks in range(1, 601):
+            car.apply_control(ctrl)
+            world.tick()
+            loc = car.get_transform().location
+            zs.append(loc.z)
+            if loc.x >= car_goal_x:
+                reached = True
+                break
+        car.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0))
+        traversal["car"] = {"reached_goal": reached, "ticks": ticks,
+                            "z_min": min(zs), "z_max": max(zs),
+                            "end": snap(car)}
+    P["traversals"] = traversal
+    if walker is not None:
+        walker.destroy()
+    if car is not None:
+        car.destroy()
+
+    cfg = {
+        "map": map_name,
+        "road": {"crossing_x": cx, "center_y": cy,
+                 "crossing_half_width": 1.5,
+                 "half_width": chosen["half_width"]},
+        "car": {"blueprint": "vehicle.audi.a2",
+                "location": {"x": car_planned["x"], "y": car_planned["y"],
+                             "z": car_planned["z"]},
+                "yaw": car_planned["yaw"]},
+        "walker": {"blueprint": "walker.pedestrian.0022",
+                   "location": {"x": walker_planned["x"],
+                                "y": walker_planned["y"],
+                                "z": walker_planned["z"]},
+                   "yaw": 90.0},
+    }
+    P["crosswalk_config"] = cfg
+    P["crosswalk_sha256"] = hashlib.sha256(
+        json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    with open("/tmp/crosswalk.json", "w") as f:
+        json.dump(cfg, f, indent=2)
+    env = dict(os.environ, PYTHONPATH="/root")
+    for name, cmd in [
+        ("preflight_offline", "python3 -m opg.carla_preflight /tmp/crosswalk.json"),
+        ("preflight_live", "python3 -m opg.carla_preflight /tmp/crosswalk.json --host 127.0.0.1 --port 2000 --timeout 3"),
+    ]:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                           timeout=120, env=env)
+        P["steps"][name] = {"exit": p.returncode, "stdout": p.stdout[-4000:],
+                            "stderr": p.stderr[-1500:]}
+    p = subprocess.run(
+        f"python3 -m opg carla-plan /tmp/crosswalk.json --car-goal-x {car_goal_x} "
+        f"--walker-goal-y {walker_goal_y} --ticks 120 --timeout 30",
+        shell=True, capture_output=True, text=True, timeout=120, env=env)
+    P["steps"]["carla_plan"] = {"exit": p.returncode,
+                                "stdout": p.stdout[-4000:],
+                                "stderr": p.stderr[-1500:]}
+    if p.returncode == 0:
+        try:
+            plan = json.loads(p.stdout)
+            P["plan"] = plan
+            P["plan_digest"] = hashlib.sha256(
+                json.dumps(plan, sort_keys=True).encode()).hexdigest()
+            with open("/tmp/episode-plan.json", "w") as f:
+                json.dump(plan, f)
+            p2 = subprocess.run(
+                "python3 -m opg carla-prepare /tmp/episode-plan.json "
+                "--inspect-local --port 2000 --timeout 3",
+                shell=True, capture_output=True, text=True, timeout=120,
+                env=env)
+            P["steps"]["carla_prepare"] = {"exit": p2.returncode,
+                                           "stdout": p2.stdout[-4000:],
+                                           "stderr": p2.stderr[-1500:]}
+        except Exception as e:
+            P["plan_error"] = f"{type(e).__name__}: {e}"
+
+    settings = world.get_settings()
+    settings.synchronous_mode = False
+    settings.fixed_delta_seconds = None
+    world.apply_settings(settings)
+    back = world.get_settings()
+    P["settings_restored"] = {"synchronous_mode": back.synchronous_mode,
+                              "fixed_delta_seconds": back.fixed_delta_seconds}
+    P["surveyed_crossing"] = True
+    return P
+
+
+
+
+@app.local_entrypoint()
+def survey4_main():
+    print(json.dumps(survey4.remote(), indent=2, default=str))
+
+# ---------------------------------------------------------------------------
+# T21 fix round, run 4. Runs 2-3 established every +x JUNCTION approach
+# on Town01 and Town02 is signal-controlled. Run 4 scans Town01 for a
+# genuinely unsignalized MID-BLOCK +x crossing (straight non-junction
+# lane, no traffic light within 30 m, no stop waypoint within 25 m,
+# sidewalk ground on both sides); if none qualifies, it completes the
+# junction-54 evidence with corrected ground logic and grounded walker
+# calibration. Single fresh server (run 3's restart raced teardown).
+# ---------------------------------------------------------------------------
+
+
+@app.function(image=image, volumes={VOL: volume}, timeout=1500, gpu="T4",
+              cpu=4.0, memory=16384)
+def survey5():
+    import os
+    import socket
+    import subprocess
+
+    R = {"stage": "survey5", "steps": {}, "timings": {}}
+    t_all = time.time()
+    R["steps"]["env"] = _run("uname -srm; python3 --version; nvidia-smi | head -20")
+    _run("mkdir -p /tmp/vkicd && printf '%s' "
+         "'{\"file_format_version\":\"1.0.0\",\"ICD\":"
+         "{\"library_path\":\"libGLX_nvidia.so.0\",\"api_version\":\"1.3.0\"}}' "
+         "> /tmp/vkicd/nvidia_icd.json")
+    icd = "/tmp/vkicd/nvidia_icd.json"
+    R["steps"]["tarball_hash"] = _run(f"sha256sum {TARBALL}", timeout=600)
+    if EXPECTED_TARBALL_SHA256 not in R["steps"]["tarball_hash"]["stdout"]:
+        R["fatal"] = "tarball sha256 mismatch; refusing to extract"
+        print(json.dumps(R, indent=2))
+        return R
+    local_dir = "/tmp/carla-local"
+    R["steps"]["local_copy"] = _run(
+        f"mkdir -p {local_dir} && tar -xzf {TARBALL} -C {local_dir} "
+        "CarlaUE4 Engine CarlaUE4.sh VERSION PythonAPI && ls " + local_dir,
+        timeout=1000)
+    R["steps"]["wheel_hash"] = _run(
+        f"WHL={local_dir}/PythonAPI/carla/dist/{WHEEL_NAME}; "
+        "test -f \"$WHL\" || { echo missing_wheel; exit 3; }; "
+        f"echo \"{EXPECTED_WHEEL_SHA256}  $WHL\" | sha256sum -c -",
+        timeout=300)
+    if R["steps"]["wheel_hash"]["exit"] != 0:
+        R["fatal"] = "wheel missing or hash mismatch; refusing to install"
+        print(json.dumps(R, indent=2))
+        return R
+    R["steps"]["client_install"] = _run(
+        f"python3 -m pip install -q {local_dir}/PythonAPI/carla/dist/{WHEEL_NAME} && "
+        "python3 -c \"import carla; print('carla import ok')\"",
+        timeout=600)
+    R["steps"]["nonroot_setup"] = _run(
+        "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
+        f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
+        f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
+        "chmod 700 /tmp/xdg; id carla",
+        timeout=900)
+    log_path = "/tmp/carla_server_survey5.log"
+    log_f = open(log_path, "w")
+    os.chmod(log_path, 0o666)
+    env = dict(os.environ, HOME="/home/carla", XDG_RUNTIME_DIR="/tmp/xdg",
+               VK_ICD_FILENAMES=icd)
+    t0 = time.time()
+    proc = subprocess.Popen(
+        ["runuser", "-u", "carla", "--", "./CarlaUE4.sh", "-RenderOffScreen",
+         "-nosound", "-carla-rpc-port=2000", "-quality-level=Low"],
+        cwd=local_dir, stdout=log_f, stderr=subprocess.STDOUT, env=env)
+    port_open = False
+    while time.time() - t0 < 300:
+        if proc.poll() is not None:
+            break
+        try:
+            with socket.create_connection(("127.0.0.1", 2000), timeout=2):
+                port_open = True
+                break
+        except OSError:
+            time.sleep(5)
+    R["timings"]["server_port_wait_s"] = round(time.time() - t0, 1)
+    R["server_port_open"] = port_open
+    if port_open:
+        try:
+            R["probe"] = _survey5_client(R)
+        except Exception as e:
+            import traceback
+
+            R["probe_error"] = f"{type(e).__name__}: {e}"
+            R["probe_traceback"] = traceback.format_exc()[-4000:]
+    import signal as _signal
+
+    try:
+        proc.send_signal(_signal.SIGINT)
+        _rc = proc.wait(timeout=30)
+        R["shutdown_returncode"] = _rc
+        R["shutdown"] = "sigint_clean" if _rc == 0 else f"sigint_exit_{_rc}"
+    except Exception:
+        try:
+            proc.terminate()
+            R["shutdown_returncode"] = proc.wait(timeout=30)
+            R["shutdown"] = "terminate_after_sigint_timeout"
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            R["shutdown"] = "kill_after_terminate_timeout"
+    log_f.close()
+    R["steps"]["server_log_tail"] = _run(f"tail -40 {log_path}")
+    R["timings"]["total_s"] = round(time.time() - t_all, 1)
+    print(json.dumps(R, indent=2, default=str))
+    return R
+
+
+def _survey5_client(R):
+    import hashlib
+    import math
+    import os
+    import subprocess
+
+    import carla
+
+    P = {"steps": {}}
+    R["probe"] = P
+    client = carla.Client("127.0.0.1", 2000)
+    client.set_timeout(60.0)
+    P["client_version"] = client.get_client_version()
+    P["server_version"] = client.get_server_version()
+    t0 = time.time()
+    world = client.load_world("Town01")
+    P["load_world_s"] = round(time.time() - t0, 2)
+    cmap = world.get_map()
+    P["map"] = cmap.name
+    P["opendrive_sha256"] = hashlib.sha256(cmap.to_opendrive().encode()).hexdigest()
+    P["crosswalk_polygon_count"] = len(cmap.get_crosswalks())
+    bps = world.get_blueprint_library()
+
+    def yaw_close(yaw, target=0.0, tol=20.0):
+        return abs((yaw - target + 180.0) % 360.0 - 180.0) <= tol
+
+    tls = []
+    for a in world.get_actors().filter("traffic.traffic_light*"):
+        loc = a.get_transform().location
+        stops = []
+        try:
+            for w in a.get_stop_waypoints():
+                stops.append({"x": w.transform.location.x,
+                              "y": w.transform.location.y,
+                              "road_id": w.road_id, "lane_id": w.lane_id})
+        except Exception as e:
+            stops = [{"error": f"{type(e).__name__}: {e}"}]
+        tls.append({"x": loc.x, "y": loc.y, "stop_waypoints": stops})
+    P["traffic_light_count"] = len(tls)
+
+    def nearest_tl(x, y):
+        best = None
+        for tl in tls:
+            d = math.hypot(tl["x"] - x, tl["y"] - y)
+            if best is None or d < best:
+                best = d
+        return best
+
+    def nearest_stop_wp(x, y):
+        best = None
+        for tl in tls:
+            for s in tl["stop_waypoints"]:
+                if "x" not in s:
+                    continue
+                d = math.hypot(s["x"] - x, s["y"] - y)
+                if best is None or d < best:
+                    best = d
+        return best
+
+    def ground_label(x, y):
+        try:
+            hits = world.cast_ray(carla.Location(x, y, 5.0),
+                                  carla.Location(x, y, -5.0))
+        except Exception:
+            return None, None
+        if not hits:
+            return None, None
+        h = max(hits, key=lambda p: p.location.z)
+        return round(h.location.z, 4), str(h.label)
+
+    # Mid-block scan: straight +x non-junction lane stretches far from
+    # any signal, with sidewalk ground on both sides of the road.
+    wps = cmap.generate_waypoints(2.0)
+    midblock = []
+    seen = set()
+    for wp in wps:
+        if wp.is_junction or not yaw_close(wp.transform.rotation.yaw):
+            continue
+        key = (wp.road_id, wp.lane_id)
+        if key in seen:
+            continue
+        nxt = wp.next(25.0)
+        prv = wp.previous(20.0)
+        if not nxt or not prv:
+            continue
+        if nxt[0].is_junction or prv[0].is_junction:
+            continue
+        if nxt[0].road_id != wp.road_id or prv[0].road_id != wp.road_id:
+            continue
+        crossing_x = wp.transform.location.x
+        yc = wp.transform.location.y
+        ntl = nearest_tl(crossing_x, yc)
+        nstop = nearest_stop_wp(crossing_x, yc)
+        if ntl is not None and ntl <= 30.0:
+            continue
+        if nstop is not None and nstop <= 25.0:
+            continue
+        ys = []
+        y = yc - 20.0
+        while y <= yc + 20.0:
+            hit = cmap.get_waypoint(
+                carla.Location(x=crossing_x, y=y, z=wp.transform.location.z),
+                project_to_road=False, lane_type=carla.LaneType.Driving)
+            if hit is not None:
+                ys.append(y)
+            y += 0.5
+        if not ys:
+            continue
+        y_min, y_max = min(ys), max(ys)
+        walker_y = y_min - 2.0
+        walker_loc = carla.Location(x=crossing_x, y=walker_y,
+                                    z=wp.transform.location.z + 0.5)
+        if cmap.get_waypoint(walker_loc, project_to_road=False,
+                             lane_type=carla.LaneType.Driving) is not None:
+            continue
+        gz_s, lab_s = ground_label(crossing_x, walker_y)
+        gz_n, lab_n = ground_label(crossing_x, y_max + 2.0)
+        seen.add(key)
+        midblock.append({
+            "kind": "midblock", "junction_id": None,
+            "road_id": wp.road_id, "lane_id": wp.lane_id,
+            "lane_width": wp.lane_width,
+            "approach_yaw": wp.transform.rotation.yaw,
+            "crossing_x": crossing_x, "center_y": (y_min + y_max) / 2.0,
+            "road_y_range": [y_min, y_max],
+            "half_width": (y_max - y_min) / 2.0,
+            "car_waypoint": {"x": prv[0].transform.location.x,
+                             "y": prv[0].transform.location.y,
+                             "z": prv[0].transform.location.z,
+                             "yaw": prv[0].transform.rotation.yaw,
+                             "road_id": prv[0].road_id,
+                             "lane_id": prv[0].lane_id},
+            "walker_y": walker_y,
+            "nearest_tl_m": round(ntl, 2) if ntl is not None else None,
+            "nearest_stop_wp_m": round(nstop, 2) if nstop is not None else None,
+            "unsignalized": True,
+            "south_ground": {"z": gz_s, "label": lab_s},
+            "north_ground": {"z": gz_n, "label": lab_n},
+            "sidewalks_both_sides": bool(lab_s == "Sidewalks" and lab_n == "Sidewalks"),
+        })
+    P["midblock_candidates"] = midblock
+    chosen = next((c for c in midblock if c["sidewalks_both_sides"]), None)
+    if chosen is None:
+        chosen = midblock[0] if midblock else None
+    if chosen is None:
+        # Fallback: junction 54 (signal-controlled; recorded as such).
+        for wp in wps:
+            if wp.is_junction or not yaw_close(wp.transform.rotation.yaw):
+                continue
+            nxt = wp.next(2.0)
+            if not (nxt and nxt[0].is_junction and nxt[0].junction_id == 54):
+                continue
+            prv = wp.previous(12.0)
+            if not prv:
+                continue
+            entry = nxt[0]
+            crossing_x = entry.transform.location.x + 1.5
+            yc = wp.transform.location.y
+            ys = []
+            y = yc - 20.0
+            while y <= yc + 20.0:
+                hit = cmap.get_waypoint(
+                    carla.Location(x=crossing_x, y=y, z=wp.transform.location.z),
+                    project_to_road=False, lane_type=carla.LaneType.Driving)
+                if hit is not None:
+                    ys.append(y)
+                y += 0.5
+            y_min, y_max = min(ys), max(ys)
+            chosen = {
+                "kind": "junction54_fallback", "junction_id": 54,
+                "road_id": wp.road_id, "lane_id": wp.lane_id,
+                "lane_width": wp.lane_width,
+                "approach_yaw": wp.transform.rotation.yaw,
+                "crossing_x": crossing_x, "center_y": (y_min + y_max) / 2.0,
+                "road_y_range": [y_min, y_max],
+                "half_width": (y_max - y_min) / 2.0,
+                "car_waypoint": {"x": prv[0].transform.location.x,
+                                 "y": prv[0].transform.location.y,
+                                 "z": prv[0].transform.location.z,
+                                 "yaw": prv[0].transform.rotation.yaw,
+                                 "road_id": prv[0].road_id,
+                                 "lane_id": prv[0].lane_id},
+                "walker_y": y_min - 2.0,
+                "nearest_tl_m": round(nearest_tl(crossing_x, (y_min + y_max) / 2.0), 2),
+                "nearest_stop_wp_m": round(nearest_stop_wp(crossing_x, (y_min + y_max) / 2.0), 2),
+                "unsignalized": False,
+            }
+            break
+    P["chosen"] = chosen
+    map_name = "Town01"
+    cx, cy = chosen["crossing_x"], chosen["center_y"]
+    y_min, y_max = chosen["road_y_range"]
+    walker_y = chosen["walker_y"]
+    car_goal_x = cx + 1.5 + 10.0
+    walker_goal_y = cy + chosen["half_width"] + 5.0
+
+    # Ground = HIGHEST cast_ray hit (walkable surface); lower hits are
+    # sub-surface geometry and are recorded but never used as ground.
+    def ground_at(x, y):
+        try:
+            hits = world.cast_ray(carla.Location(x, y, 5.0),
+                                  carla.Location(x, y, -5.0))
+        except Exception as e:
+            return {"x": x, "y": y, "error": f"{type(e).__name__}: {e}"}
+        if not hits:
+            return {"x": x, "y": y, "ground": None}
+        pts = [{"z": round(h.location.z, 4), "label": str(h.label)}
+               for h in hits]
+        walkable = [p for p in pts if p["label"] in ("Roads", "Sidewalks")]
+        ground = (max(walkable, key=lambda p: p["z"]) if walkable
+                  else max(pts, key=lambda p: p["z"]))
+        return {"x": x, "y": y, "ground": ground,
+                "overhead": [p for p in pts if p["z"] > ground["z"] + 0.3],
+                "subsurface": [p for p in pts if p["z"] < ground["z"] - 0.3]}
+
+    ground = {"centreline": [], "stripe_edges": [], "car_corridor": [],
+              "guardrail_grid": []}
+    y = walker_y
+    while y <= walker_goal_y + 1e-9:
+        ground["centreline"].append(ground_at(cx, round(y, 4)))
+        y += 0.5
+    for dx in (-1.5, 1.5):
+        yy = walker_y
+        while yy <= walker_goal_y + 1e-9:
+            ground["stripe_edges"].append(ground_at(cx + dx, round(yy, 4)))
+            yy += 1.0
+    xx = chosen["car_waypoint"]["x"]
+    while xx <= car_goal_x + 1e-9:
+        ground["car_corridor"].append(
+            ground_at(round(xx, 4), chosen["car_waypoint"]["y"]))
+        xx += 2.0
+    # Guardrail/obstruction grid across the south approach band.
+    gx = cx - 1.5
+    while gx <= cx + 1.5 + 1e-9:
+        gy = y_min - 2.5
+        while gy <= y_min + 0.5 + 1e-9:
+            g = ground_at(round(gx, 4), round(gy, 4))
+            if (g.get("ground") or {}).get("label") == "GuardRail":
+                ground["guardrail_grid"].append(g)
+            gy += 0.25
+        gx += 0.5
+    P["ground_raycast"] = ground
+    spawn_ground = ground_at(cx, walker_y)
+    gz = (spawn_ground.get("ground") or {}).get("z", 0.0)
+
+    car_planned = {"x": chosen["car_waypoint"]["x"],
+                   "y": chosen["car_waypoint"]["y"],
+                   "z": chosen["car_waypoint"]["z"],
+                   "yaw": chosen["car_waypoint"]["yaw"]}
+    walker_planned = {"x": cx, "y": walker_y,
+                      "z": round(gz + WALKER_ORIGIN_OFFSET, 10), "yaw": 90.0}
+    P["planned"] = {"car": car_planned, "walker": walker_planned,
+                    "walker_ground_z": gz,
+                    "car_goal_x": car_goal_x, "walker_goal_y": walker_goal_y}
+
+    settings = world.get_settings()
+    settings.synchronous_mode = True
+    settings.fixed_delta_seconds = 0.05
+    world.apply_settings(settings)
+
+    def tf(d):
+        return carla.Transform(carla.Location(d["x"], d["y"], d["z"]),
+                               carla.Rotation(pitch=0.0, roll=0.0,
+                                              yaw=d["yaw"]))
+
+    def snap(actor):
+        t = actor.get_transform()
+        v = actor.get_velocity()
+        return {"x": t.location.x, "y": t.location.y, "z": t.location.z,
+                "pitch": t.rotation.pitch, "roll": t.rotation.roll,
+                "yaw": t.rotation.yaw,
+                "speed": math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)}
+
+    spawn = {"attempted": {"car": car_planned, "walker": walker_planned}}
+    car = world.try_spawn_actor(bps.find("vehicle.audi.a2"), tf(car_planned))
+    spawn["car_spawn_clear_exact"] = car is not None
+    walker = world.try_spawn_actor(bps.find("walker.pedestrian.0022"),
+                                   tf(walker_planned))
+    spawn["walker_spawn_clear_exact"] = walker is not None
+    if car is not None and walker is not None:
+        samples = {"car": [], "walker": []}
+        for tick in range(0, 121):
+            world.tick()
+            if tick % 10 == 0:
+                samples["car"].append({"tick": tick, **snap(car)})
+                samples["walker"].append({"tick": tick, **snap(walker)})
+
+        def summarize(rows):
+            zs = [r["z"] for r in rows]
+            return {"samples": rows, "z_min": min(zs), "z_max": max(zs),
+                    "z_range": round(max(zs) - min(zs), 4),
+                    "max_abs_pitch": max(abs(r["pitch"]) for r in rows),
+                    "max_abs_roll": max(abs(r["roll"]) for r in rows),
+                    "max_speed": max(r["speed"] for r in rows),
+                    "settled_tick120": rows[-1]}
+
+        spawn["sustained_120_ticks"] = {"car": summarize(samples["car"]),
+                                        "walker": summarize(samples["walker"])}
+    P["exact_spawn"] = spawn
+
+    settle_pts = [
+        ("walker_spawn", cx, walker_y),
+        ("south_sidewalk", cx, y_min - 1.0),
+        ("south_road_edge", cx, y_min),
+        ("stripe_centre", cx, cy),
+        ("north_road_edge", cx, y_max),
+        ("north_sidewalk", cx, y_max + 1.5),
+        ("walker_goal", cx, walker_goal_y),
+        ("stripe_west_edge_mid", cx - 1.5, cy),
+        ("stripe_east_edge_mid", cx + 1.5, cy),
+    ]
+    probe_walker = world.try_spawn_actor(
+        bps.find("walker.pedestrian.0022"),
+        carla.Transform(carla.Location(cx, walker_y, gz + 1.0),
+                        carla.Rotation(yaw=90.0)))
+    # Settle ground comes from the PRE-ACTOR raycast table (raycasts with
+    # actors present can hit the actors themselves); teleport straight to
+    # ground+origin-offset so no drop is involved.
+    def table_ground(px, py):
+        best = None
+        for row in ground["centreline"] + ground["stripe_edges"]:
+            if abs(row["x"] - px) < 1e-6 and abs(row["y"] - py) < 0.26:
+                if best is None or abs(row["y"] - py) < abs(best["y"] - py):
+                    best = row
+        if best is not None:
+            return (best.get("ground") or {}).get("z", 0.0)
+        pg = ground_at(px, py)
+        return (pg.get("ground") or {}).get("z", 0.0)
+
+    settles = []
+    if probe_walker is not None:
+        for name, px, py in settle_pts:
+            pz = table_ground(px, py)
+            probe_walker.set_transform(carla.Transform(
+                carla.Location(px, py, pz + WALKER_ORIGIN_OFFSET),
+                carla.Rotation(yaw=90.0)))
+            for _ in range(20):
+                world.tick()
+            s = snap(probe_walker)
+            settles.append({"point": name, "x": px, "y": py,
+                            "raycast_ground_z": pz,
+                            "expected_origin_z": round(pz + WALKER_ORIGIN_OFFSET, 4),
+                            "supported": bool(abs(s["z"] - (pz + WALKER_ORIGIN_OFFSET)) < 0.05
+                                              and s["speed"] < 0.1),
+                            **s})
+        probe_walker.destroy()
+    P["walker_settle_probes"] = settles
+
+    traversal = {}
+    if walker is not None:
+        def grounded():
+            s = snap(walker)
+            return abs(s["z"] - walker_planned["z"]) < 0.5 and s["speed"] < 1.0
+
+        def calibrate(dx, dy):
+            walker.set_transform(tf(walker_planned))
+            for _ in range(10):
+                world.tick()
+            start = snap(walker)
+            ctrl = carla.WalkerControl(carla.Vector3D(dx, dy, 0.0), 1.0)
+            for _ in range(10):
+                walker.apply_control(ctrl)
+                world.tick()
+            end = snap(walker)
+            return {"input": [dx, dy], "start_z": start["z"],
+                    "disp": [round(end["x"] - start["x"], 4),
+                             round(end["y"] - start["y"], 4)]}
+
+        calib = {"grounded_before": grounded()}
+        if calib["grounded_before"]:
+            c1 = calibrate(1.0, 0.0)
+            c2 = calibrate(0.0, 1.0)
+            m00, m10 = c1["disp"][0], c1["disp"][1]
+            m01, m11 = c2["disp"][0], c2["disp"][1]
+            det = m00 * m11 - m01 * m10
+            calib.update({"probes": [c1, c2], "det": det})
+            if abs(det) > 1e-6:
+                ix = (-m01) / det
+                iy = (m00) / det
+                norm = math.hypot(ix, iy)
+                ix, iy = ix / norm, iy / norm
+                step = math.hypot(m00 * ix + m01 * iy,
+                                  m10 * ix + m11 * iy) / 10.0
+                speed_param = round(0.07 / step, 4) if step > 0 else 1.4
+                calib.update({"dir_for_plus_y": [round(ix, 4), round(iy, 4)],
+                              "step_per_tick_at_speed1": round(step, 4),
+                              "speed_param_for_1p4ms": speed_param})
+                walker.set_transform(tf(walker_planned))
+                for _ in range(10):
+                    world.tick()
+                # Closed-loop: each tick, aim at (cx, walker_goal_y) and
+                # map the desired world direction through the calibrated
+                # inverse, so heading drift cannot accumulate.
+                zs, max_dev, reached, ticks = [], 0.0, False, 0
+                for ticks in range(1, 601):
+                    loc = walker.get_transform().location
+                    dxw, dyw = cx - loc.x, walker_goal_y - loc.y
+                    n = math.hypot(dxw, dyw) or 1.0
+                    dxw, dyw = dxw / n, dyw / n
+                    jx = (m11 * dxw - m01 * dyw) / det
+                    jy = (-m10 * dxw + m00 * dyw) / det
+                    jn = math.hypot(jx, jy) or 1.0
+                    ctrl = carla.WalkerControl(
+                        carla.Vector3D(jx / jn, jy / jn, 0.0), speed_param)
+                    walker.apply_control(ctrl)
+                    world.tick()
+                    loc = walker.get_transform().location
+                    zs.append(loc.z)
+                    max_dev = max(max_dev, abs(loc.x - cx))
+                    if loc.y >= walker_goal_y:
+                        reached = True
+                        break
+                traversal["walker"] = {
+                    "reached_goal": reached, "ticks": ticks,
+                    "z_min": min(zs), "z_max": max(zs),
+                    "max_x_deviation_m": round(max_dev, 3),
+                    "within_stripe": bool(max_dev <= 1.5),
+                    "end": snap(walker)}
+        P["walker_calibration"] = calib
+    if car is not None:
+        ctrl = carla.VehicleControl(throttle=0.6, steer=0.0, brake=0.0)
+        zs, reached, ticks = [], False, 0
+        for ticks in range(1, 901):
+            car.apply_control(ctrl)
+            world.tick()
+            loc = car.get_transform().location
+            zs.append(loc.z)
+            if loc.x >= car_goal_x:
+                reached = True
+                break
+        car.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0))
+        traversal["car"] = {"reached_goal": reached, "ticks": ticks,
+                            "z_min": min(zs), "z_max": max(zs),
+                            "end": snap(car)}
+    P["traversals"] = traversal
+    if walker is not None:
+        walker.destroy()
+    if car is not None:
+        car.destroy()
+
+    cfg = {
+        "map": map_name,
+        "road": {"crossing_x": cx, "center_y": cy,
+                 "crossing_half_width": 1.5,
+                 "half_width": chosen["half_width"]},
+        "car": {"blueprint": "vehicle.audi.a2",
+                "location": {"x": car_planned["x"], "y": car_planned["y"],
+                             "z": car_planned["z"]},
+                "yaw": car_planned["yaw"]},
+        "walker": {"blueprint": "walker.pedestrian.0022",
+                   "location": {"x": walker_planned["x"],
+                                "y": walker_planned["y"],
+                                "z": walker_planned["z"]},
+                   "yaw": 90.0},
+    }
+    P["crosswalk_config"] = cfg
+    P["crosswalk_sha256"] = hashlib.sha256(
+        json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    with open("/tmp/crosswalk.json", "w") as f:
+        json.dump(cfg, f, indent=2)
+    env = dict(os.environ, PYTHONPATH="/root")
+    for name, cmd in [
+        ("preflight_offline", "python3 -m opg.carla_preflight /tmp/crosswalk.json"),
+        ("preflight_live", "python3 -m opg.carla_preflight /tmp/crosswalk.json --host 127.0.0.1 --port 2000 --timeout 3"),
+    ]:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                           timeout=120, env=env)
+        P["steps"][name] = {"exit": p.returncode, "stdout": p.stdout[-4000:],
+                            "stderr": p.stderr[-1500:]}
+    p = subprocess.run(
+        f"python3 -m opg carla-plan /tmp/crosswalk.json --car-goal-x {car_goal_x} "
+        f"--walker-goal-y {walker_goal_y} --ticks 120 --timeout 30",
+        shell=True, capture_output=True, text=True, timeout=120, env=env)
+    P["steps"]["carla_plan"] = {"exit": p.returncode,
+                                "stdout": p.stdout[-4000:],
+                                "stderr": p.stderr[-1500:]}
+    if p.returncode == 0:
+        try:
+            plan = json.loads(p.stdout)
+            P["plan"] = plan
+            P["plan_digest"] = hashlib.sha256(
+                json.dumps(plan, sort_keys=True).encode()).hexdigest()
+            with open("/tmp/episode-plan.json", "w") as f:
+                json.dump(plan, f)
+            p2 = subprocess.run(
+                "python3 -m opg carla-prepare /tmp/episode-plan.json "
+                "--inspect-local --port 2000 --timeout 3",
+                shell=True, capture_output=True, text=True, timeout=120,
+                env=env)
+            P["steps"]["carla_prepare"] = {"exit": p2.returncode,
+                                           "stdout": p2.stdout[-4000:],
+                                           "stderr": p2.stderr[-1500:]}
+        except Exception as e:
+            P["plan_error"] = f"{type(e).__name__}: {e}"
+
+    settings = world.get_settings()
+    settings.synchronous_mode = False
+    settings.fixed_delta_seconds = None
+    world.apply_settings(settings)
+    back = world.get_settings()
+    P["settings_restored"] = {"synchronous_mode": back.synchronous_mode,
+                              "fixed_delta_seconds": back.fixed_delta_seconds}
+    P["surveyed_crossing"] = True
+    return P
+
+
+
+
+@app.local_entrypoint()
+def survey5_main():
+    print(json.dumps(survey5.remote(), indent=2, default=str))
