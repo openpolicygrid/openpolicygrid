@@ -236,7 +236,10 @@ by a thread that does not exist in the child. The handler also
 clears the inherited section nesting (each section carries a token
 and fork generation), so exiting an inherited section in the child
 is a no-op that never restores the parent's scratch target, while
-the child's own sections route normally. The same handler resets
+the child's own sections route normally. The handler also clears
+the revocation commit guard: a child forked while the parent is
+inside a marker commit section does not inherit the guard, so its
+first fresh marker write is never refused as reentrant. The same handler resets
 every live fixture's consent-lock state (depth and lock reset, and
 the inherited flock duplicate closed in the child), so a child
 forked inside the consent flock must acquire its own flock before
@@ -264,7 +267,9 @@ fork reset sweeps its fd table and closes every fd referencing
 a pending lock inode, so a fork after the kernel opens the fd
 but before Python registers it inherits a duplicate the reset
 still closes. The sweep closes matching descriptors at every
-number, including descriptors 0-2: with stdin closed the lock
+number, including descriptors 0-2 and descriptors at 1024 and
+above (without `/proc/self/fd`, the fallback probes every number
+below the `RLIMIT_NOFILE` hard limit): with stdin closed the lock
 open returns fd 0, and skipping the standard descriptors
 would strand the lock exactly like an untracked duplicate
 (only fds referencing a pending lock inode are closed, so a
@@ -322,10 +327,21 @@ after that directory fsync succeeds is a durability witness
 written and fsynced the same way, and only after the witness
 fsync succeeds is a sync receipt written to a temporary file,
 fsynced, and renamed into place only after its content sync
-succeeded, followed by a directory fsync for the rename — so
-a receipt whose sync failed never becomes visible to any
-reader, and no reader can classify an unsynced receipt as
-durable. The witness is itself a complete record carrying the
+succeeded, followed by a directory fsync for the rename inside
+the same guarded commit section — so a receipt whose content
+sync failed never becomes visible to any reader. Visibility
+still precedes directory-sync durability, so a receipt whose
+rename directory sync failed is visible but unconfirmed: the
+writer re-validates it and retries the directory sync once,
+never unlinks a renamed receipt (unlinking would race readers
+and could undo a retry that already synced the evidence), and
+fails closed leaving the receipt in place if the sync still
+fails. No destructive action runs on visibility alone: the
+acting reader confirms durability with its own syncs — fsync
+the marker, witness, and receipt in place and the state
+directory, then re-validate — and only a successful
+confirmation authorizes destruction, so a sync failure leaves
+copies intact. The witness is itself a complete record carrying the
 session, role, and day plus the SHA-256 of the exact marker
 bytes it attests and a checksum over all of them; the receipt
 carries the session, role, and day plus the SHA-256 of the
@@ -339,7 +355,8 @@ overlapping cooperating retries: the retry decision and write
 serialize under the revocation flock and re-validate the
 evidence state after acquiring it, before any truncation, so a
 retry never truncates evidence another writer just made
-durable. Each truncation and the receipt rename runs in a
+durable. Each truncation and the receipt rename with its
+directory sync runs in a
 guarded commit section whose re-validation immediately
 precedes the destructive step and which refuses reentrant
 same-thread retries: a nested retry that completed before
@@ -376,8 +393,15 @@ into place only after the witness fsync and the receipt's
 own content fsync succeeded — an empty, torn, or mismatched
 witness or receipt is pending at most, never durable, a
 complete witness whose fsync failed (no receipt) stays
-pending until a retry re-syncs it, and a receipt whose sync
-failed never became visible at all. A validated
+pending until a retry re-syncs it, and a receipt whose content
+sync failed never became visible at all. *Durable* in this
+reader contract is the visibility classification gates refuse
+on; destructive actions require the stronger sync-confirmed
+form — the acting reader fsyncs the evidence and its directory
+itself and re-validates — because a renamed receipt is visible
+before its directory entry is durable, and a writer whose
+rename directory sync failed leaves the receipt in place
+unconfirmed rather than unlinking it. A validated
 witness and receipt alone (marker file deleted afterwards) are
 durable, because the witness carries the full record and is
 created only after the marker entry is durable, so marker
@@ -392,7 +416,7 @@ the writer completed the fsync sequence only against
 crash/tear failures among cooperating processes;
 fabrication of the witness alone (or of all files) is
 excluded from the bound, which is the modeled threat. Destructive actions require a
-durable marker re-read under the consent flock. Withdrawal
+sync-confirmed durable marker re-read under the consent flock. Withdrawal
 then publishes durability under the consent flock: it
 re-validates marker, witness, and receipt, allocates the revocation
 sequence durably before use (the counter is persisted first, so
@@ -723,8 +747,12 @@ deletion status.
   fsync for the rename (durable only after the marker's
   directory fsync succeeds, the witness validates, and the
   synced receipt is in place; a fsync failure at any step —
-  including the receipt's, whose unsynced bytes never become
-  visible — fails the withdrawal closed for retry, and the
+  including the receipt's content sync, whose unsynced bytes
+  never become visible, and the rename's directory sync, which
+  leaves the renamed receipt in place unconfirmed and is never
+  unlinked by the writer — fails the withdrawal closed for
+  retry, destructive readers confirm durability with their own
+  syncs before acting, and the
   guarantee is bounded by storage honoring fsync and by the
   crash/tear, cooperating-process threat model in §5) —
   before the consent
