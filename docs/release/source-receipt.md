@@ -133,7 +133,7 @@ Git blob bytes at the pin; this current receipt binds the working
 tree after intentional pinned-file changes. It is not a release, a
 merge, or authorization to push, publish, or deploy.
 
-- Source commit: `bddf2c1` (integration candidate: T11 human UI
+- Source commit: `e3d1a49` (integration candidate: T11 human UI
   `e41c707` + T11 fix `695f084` + T11 fix2 replay anchors
   `4814908` + T11 fix3 clean playback/ended states `9d0e22b` +
   T11 fix4 fresh-room latch `7003b76` +
@@ -158,7 +158,7 @@ merge, or authorization to push, publish, or deploy.
   T11 fix22 stop-set room identity `0d1d6bc` +
   T11 fix23 typed stop tokens `939f89f` +
   T11 fix23 harness room-identity invariant `bddf2c1`;
-  receipt renewed after the T11 fix23 harness invariant per the renewal rule below; receipt commit is the
+  receipt renewed after T11 fix24; receipt commit is the
   commit carrying this renewal). The receipt commit
   itself changes only `tests/test_release_inventory.py` and release
   docs, none of which are in the inventory selector or the archive,
@@ -168,13 +168,13 @@ merge, or authorization to push, publish, or deploy.
   `tests/browser_controls_harness.cjs`. All other 345 pinned paths
   are byte-identical to the pin.
 - Current source inventory: 347 files, SHA-256
-  `3cc96ae3404133a982f1243b543143f020be31f5ee5c38090ebdefbb210891ad`.
+  `79bfe795fc3ae51234384c27b6146c6dd6ac532c89172e6f8f7805bd07758e53`.
 - Historical inventory (pin blobs): SHA-256
   `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4`.
 - Current archive: SHA-256
-  `2fc8ade9c54cf4dca0be56545ef94b708e54243040c0ef87373c7c263d0e888e`,
-  480100 bytes, 54 members, member-inventory SHA-256
-  `9448741f35a6047eefc22d7a9b11687de22dabb6eb5d4a969dd487cff2b2b9b9`.
+  `675eaa75df2c3fe13e7f831b484fe8e54b82aafbb201fe2c0c1ce0bd9fc557da`,
+  483735 bytes, 54 members, member-inventory SHA-256
+  `87b7ec26d77a15e8aad21420200842bb405435f172ce95565b758e7e3fc11388`.
   Two clean builds byte-identical (`cmp` clean).
 - Historical archive (rebuilt from a `git archive` export of the
   pin with the pinned builder): SHA-256

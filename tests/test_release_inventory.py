@@ -36,16 +36,16 @@ T01_ARCHIVE_SHA256 = (
 # Current receipt (T11, 2026-12-08): intentional pinned-file changes
 # opg/index.html and tests/browser_controls_harness.cjs. Renewal rule:
 # docs/release/source-receipt.md, "Receipt renewal".
-CURRENT_SOURCE_COMMIT = "bddf2c1"
+CURRENT_SOURCE_COMMIT = "e3d1a49"
 CURRENT_INVENTORY_SHA256 = (
-    "3cc96ae3404133a982f1243b543143f020be31f5ee5c38090ebdefbb210891ad"
+    "79bfe795fc3ae51234384c27b6146c6dd6ac532c89172e6f8f7805bd07758e53"
 )
 CURRENT_ARCHIVE_SHA256 = (
-    "2fc8ade9c54cf4dca0be56545ef94b708e54243040c0ef87373c7c263d0e888e"
+    "675eaa75df2c3fe13e7f831b484fe8e54b82aafbb201fe2c0c1ce0bd9fc557da"
 )
-CURRENT_ARCHIVE_SIZE = 480100
+CURRENT_ARCHIVE_SIZE = 483735
 CURRENT_MEMBER_SHA256 = (
-    "9448741f35a6047eefc22d7a9b11687de22dabb6eb5d4a969dd487cff2b2b9b9"
+    "87b7ec26d77a15e8aad21420200842bb405435f172ce95565b758e7e3fc11388"
 )
 CURRENT_CHANGED_PINNED_PATHS = (
     "opg/index.html",
