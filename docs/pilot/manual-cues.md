@@ -1,9 +1,10 @@
 # Crosswalk keyboard and screen-reader checklist
 
-**T15 gate pending.** Human comprehension remains untested. Passing the
-scripted harness checks controller behavior only. Record these observations
-in a two-person rehearsal with a driver and a pedestrian in the local
-paired-start room.
+**T15 gate pending.** Record keyboard and screen-reader observations in a
+two-person rehearsal with a driver and a pedestrian in the local paired-start
+room. The scripted harness covers controller behavior, generated playback,
+and ended-state logic, including HTTP 503, listener loss after clean evidence,
+and listener loss with no evidence. The human observations below are pending.
 
 Record the date, build revision, browser, and screen reader. For each role,
 mark each item as observed, missed, or untested and note what the participant
@@ -34,19 +35,29 @@ said or did before receiving help.
   the started trial and its `actor_left` reason separately.
 - [ ] **Live keys and timing.** Try steering, accelerating, and braking as
   the car and the four map directions as the pedestrian. Release one of two
-  held arrows and check that the remaining input is still shown. Ask the
-  participant to explain the current input, “Last live submission target,”
-  “Last live queue acknowledgment,” and map tick. A staging acknowledgment
-  means the room is holding the first action for tick 1. A live queue
-  acknowledgment means the room queued a live command. Use the trace to
-  check which action was applied.
+  held arrows and check that the remaining input is still shown. Record
+  whether the participant can find and explain the current input, “Last
+  live submission target,” “Last live queue acknowledgment,” and map tick.
+  Ask how they would tell that the room applied an action. Record whether
+  they distinguish their intended input, the submitted target, the room's
+  acknowledgment, and the action applied in the trace. Check one actual
+  applied tick for each role.
 - [ ] **Focus loss and disconnect.** While moving, switch focus away and
-  return without making a new keypress. Check for neutral input. In a
-  separate run, interrupt the connection or expire the seat. Record the
-  status and whether the participant understands that control was lost.
-  Rejoin where the room permits it and check the role and fresh command
-  fields. A staged action can survive focus loss while its seat remains
-  valid.
+  return without making a new keypress. Check for neutral input. A staged
+  action can survive focus loss while its seat remains valid. In separate
+  runs, drop the connection and invalidate the controller's seat. Record
+  the visible status, the screen reader's announcement and timing, and
+  whether the participant understands that control was lost and the
+  trial outcome is unconfirmed. Rejoin where the room permits it, and
+  record the restored role and fresh command fields.
+- [ ] **Ended states.** Record exactly what each participant sees and hears
+  for a stopped response, a listener that closes without termination
+  evidence, and an end accompanied by clean or interrupted termination
+  evidence when available. Ask whether the room ended, whether the trial
+  outcome is known, and what evidence supports their answer. Mark any
+  unavailable case untested. The current server writes termination
+  reasons to a local sidecar after shutdown. The harness supplies that
+  evidence to the page with scripted responses.
 
 The default paired browser test uses a non-strict room. For the scripted strict
 exit check, start a fresh server with `--paired-start --strict-paired-continuity`

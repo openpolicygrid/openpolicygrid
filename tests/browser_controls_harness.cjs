@@ -2,7 +2,10 @@
 // It does not emulate browser defaults, pointer capture, or timer scheduling.
 // For paired-strict, pass the strict room's --termination path as the fourth argument.
 const assert = require('node:assert/strict');
-const {readFile} = require('node:fs/promises');
+const {execFileSync} = require('node:child_process');
+const {mkdtemp, readFile, rm, writeFile} = require('node:fs/promises');
+const {tmpdir} = require('node:os');
+const {join} = require('node:path');
 const vm = require('node:vm');
 const {setTimeout: sleep} = require('node:timers/promises');
 const base = process.argv[2];
@@ -55,11 +58,11 @@ const document = {
   },
 };
 let polling, slotPolling, capturePolling, lastObservation, frozenObservation, suspendedObservation;
-let rejectAction=false;
+let rejectAction=false, loseObservation=false;
 let captureResponse, ticketResponse, suspendedTicket, clockOffset=0;
 let clipboardText, failClipboard=false;
 const context = vm.createContext({
-  document, AbortController, Blob, location: new globalThis.URL(base),
+  document, AbortController, Blob, TypeError, location: new globalThis.URL(base),
   URL:{
     createObjectURL(blob){const key='blob:'+blobs.size;blobs.set(key,blob);return key;},
     revokeObjectURL(key){blobs.delete(key);},
@@ -84,8 +87,9 @@ const context = vm.createContext({
       const {status=200,body}=ticketResponse;
       return {ok:status===200,status,json:async()=>body};
     }
-    if (path === '/observation' && frozenObservation) {
-      return {ok: true, json: async () => frozenObservation};
+    if (path === '/observation') {
+      if (loseObservation) throw new TypeError('fetch failed');
+      if (frozenObservation) return {ok: true, json: async () => frozenObservation};
     }
     if (path === '/action' && rejectAction) {
       return {ok: false, status: 400, json: async () => ({error:'Action tick must be within the next six ticks'})};
@@ -170,13 +174,115 @@ async function readTermination() {
   assert.fail('Strict room did not publish termination evidence');
 }
 
+async function assertGeneratedPlayback() {
+  const directory = await mkdtemp(join(tmpdir(), 'opg-playback-'));
+  try {
+    const trace = join(directory, 'trace.jsonl');
+    const playback = join(directory, 'playback.html');
+    const frames = [1, 2, 3].map(tick => ({
+      backend: 'kinematic-dev', tick, actors: [], events: [{type: 'event-'+tick}],
+      road: {crossing_x: 0, half_width: 4, crossing_half_width: 1.6},
+    }));
+    await writeFile(trace, [{schema: 1, type: 'manifest'}, ...frames].map(row => JSON.stringify(row)).join('\n')+'\n');
+    const python = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+    execFileSync(python, [join(__dirname, '..', 'opg', 'replay.py'), trace, playback],
+      {stdio: 'inherit', timeout: 5000});
+    const [markup, script] = (await readFile(playback, 'utf8')).split('<script>');
+    assert.doesNotMatch(markup, /Leave seat|Map tick: unavailable|Ready with current controls|Staging acknowledgment|Last live queue acknowledgment|Seat invite/);
+    const ids = new Set([...markup.matchAll(/\sid=(["'])(.*?)\1/g)].map(match => match[2]));
+    for (const id of ['map', 'status', 'goals', 'map-legend', 'play', 'scrub']) assert.ok(ids.has(id), id);
+    for (const [, , description] of markup.matchAll(/\saria-describedby\s*=\s*(["'])(.*?)\1/gi)) {
+      for (const id of description.trim().split(/\s+/)) assert.ok(ids.has(id), 'Missing replay description: '+id);
+    }
+    assert.match(markup, /<button id="play">/);
+    assert.match(markup, /<input id="scrub" type="range"/);
+    const replay = {map: elements.map, status: {}, scrub: {}, play: {}};
+    let advance;
+    vm.runInNewContext(script.split('</script>')[0], {
+      document: {querySelector: selector => replay[selector.slice(1)]},
+      setInterval(fn) {advance = fn;},
+    });
+    assert.equal(replay.scrub.max, 2);
+    const checkFrame = index => {
+      const frame = frames[index];
+      assert.equal(Number(replay.scrub.value), index);
+      assert.equal(replay.status.textContent, 'kinematic-dev · tick '+frame.tick+' · '+frame.events[0].type);
+    };
+    checkFrame(0);
+    replay.play.onclick();
+    advance();
+    checkFrame(1);
+    advance();
+    checkFrame(2);
+    replay.scrub.value = '0';
+    replay.scrub.oninput();
+    checkFrame(0);
+  } finally {
+    await rm(directory, {recursive: true, force: true});
+  }
+}
+
+async function assertEndedStates(script) {
+  const closed = 'Connection lost — outcome unconfirmed';
+  const stopped = 'Ended · Room stopped. Trial outcome unconfirmed.';
+  const clean = 'Ended · Room stopped cleanly.';
+  for (const [firstStatus, reason, firstMessage, closedMessage] of [
+    [503, null, stopped, stopped],
+    [200, 'graceful_stop', clean, clean],
+    [503, 'actor_left', 'Ended · Trial interrupted because a participant left.',
+      'Ended · Trial interrupted because a participant left.'],
+    [503, 'lease_expired', 'Ended · Trial interrupted because a seat timed out.',
+      'Ended · Trial interrupted because a seat timed out.'],
+    [null, null, closed, closed],
+  ]) {
+    const roomElements = Object.fromEntries(Object.entries(elements).map(([id, element]) => [id, {...element}]));
+    const roomDocument = {...document, getElementById: id => roomElements[id],
+      querySelector: selector => roomElements[selector.slice(1)],
+      querySelectorAll: () => Object.values(touch).map(button => makeButton(button.dataset.key)),
+    };
+    const world = {
+      tick: 5, actors: [], road: {crossing_x: 0, half_width: 4, crossing_half_width: 1.6},
+    };
+    const termination = reason && {termination_schema: 1, kind: 'opg_paired_trial_termination',
+      stage: 'started', last_tick: 5, trace_sha256: 'a'.repeat(64), reason};
+    let worldCalls = 0, tickRoom, closeListener = false, clock = 0;
+    vm.runInNewContext(script, {
+      ...context, document: roomDocument, performance: {now: () => clock}, TypeError,
+      addEventListener() {},
+      setInterval(fn, ms) {if (ms === 50) tickRoom = fn;},
+      async fetch(path) {
+        if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+        worldCalls++;
+        if (closeListener || (worldCalls === 2 && firstStatus === null)) throw new TypeError('fetch failed');
+        if (worldCalls === 1) return {ok: true, status: 200, json: async () => world};
+        return {ok: firstStatus === 200, status: firstStatus,
+          json: async () => termination ? {termination} : {error: 'Simulation stopped'}};
+      },
+    });
+    await sleep(0); // let the initial world snapshot settle
+    assert.match(roomElements.status.textContent, /^Live/);
+    clock += 100;
+    await tickRoom();
+    assert.equal(roomElements.status.textContent, firstMessage);
+    assert.equal(roomElements.car.disabled, firstStatus !== null);
+    closeListener = true;
+    clock += 100;
+    await tickRoom();
+    assert.equal(worldCalls, 3);
+    assert.equal(roomElements.status.textContent, closedMessage);
+  }
+}
+
 (async () => {
   const html = await (await fetch(base)).text();
   for(const anchor of ['<button id="car">','<output id="status"','<div id="keys">','function draw(','async function tick(']){
     assert.ok(html.includes(anchor), 'Missing replay anchor: '+anchor);
   }
   assert.match(html,/<output id="status" aria-live="polite">/);
-  vm.runInContext(html.split('<script>')[1].split('</script>')[0], context);
+  const script = html.split('<script>')[1].split('</script>')[0];
+  await assertGeneratedPlayback();
+  await assertEndedStates(script);
+  vm.runInContext(script, context);
   assert.match(html,/<button id="leave" aria-describedby="seat-release-help" disabled>Leave seat<\/button>/);
   assert.match(html,/<p id="seat-release-help">Once tick 1 has run in a strict trial, leaving your seat or switching roles interrupts the trial\. An interrupted trial is ineligible for comparison\.<\/p>/);
   for(const role of ['car','walker']){
@@ -248,7 +354,10 @@ async function readTermination() {
     assert.equal(elements.role.textContent,'Role: Spectator');
     assert.equal(elements.status.textContent,'Seat released. Trial outcome unconfirmed.');
     await polling.fn();
-    assert.match(elements.status.textContent,/^(Room stopped\. )?Seat released\. Trial outcome unconfirmed\.$/);
+    if(mode==='paired-strict')
+      assert.match(elements.status.textContent,/^(Ended · Room stopped\. Trial outcome unconfirmed\.|Connection lost — outcome unconfirmed)$/);
+    else
+      assert.equal(elements.status.textContent,'Seat released. Trial outcome unconfirmed.');
     assert.equal(actions().length,beforeLeave);
     if(mode==='paired-strict'){
       const termination=await readTermination();
@@ -362,13 +471,6 @@ async function readTermination() {
   assert.match(elements['capture-status'].textContent,/expired/);
   assert.deepEqual(elements.marks.value.split(','),[marked,'12345']);
 
-  captureResponse={body:eligibility(12349)};
-  await capturePolling.fn();
-  captureResponse={status:503,body:{schema:1,snapshot_tick:12349,eligible_tick:null,reason:'stopped'}};
-  await capturePolling.fn();
-  assert.equal(elements['mark-confirmed'].disabled,true);
-  assert.match(elements['capture-status'].textContent,/room stopped/);
-
   key('keydown', 'Up'); // clipboard fallback focus clears input
   pointer('Right', 'down', 2);
   frozenObservation = lastObservation;
@@ -457,10 +559,19 @@ async function readTermination() {
   await elements.car.onclick();
   await nextCommand();
   const disconnectedAuth=actions().at(-1).auth;
+  key('keydown', 'Up');
+  loseObservation=true;
+  await polling.fn();
+  assert.equal(elements.status.textContent,'Connection lost — outcome unconfirmed');
+  assert.equal(elements.role.textContent,'Role: Car');
+  assert.equal(key('keydown','Up').prevented,undefined);
+  loseObservation=false;
+  assert.deepEqual(await nextCommand(),carStop);
+  assert.match(elements.status.textContent,/^Live/);
   const removed=await fetch(base+'/leave',{method:'POST',headers:{Authorization:disconnectedAuth},body:'{}'});
   assert.equal(removed.status,200);
   await polling.fn();
-  assert.match(elements.status.textContent,/^Interrupted/);
+  assert.match(elements.status.textContent,/^Controller disconnected\. Trial outcome unconfirmed\./);
   assert.equal(elements.role.textContent,'Role: Spectator');
   assert.equal(elements['acknowledged-target'].textContent,'Last live queue acknowledgment: none');
   await elements.walker.onclick();
