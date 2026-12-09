@@ -1312,15 +1312,20 @@ def _launcher_ok(path, tree_root):
             # would swallow the command name itself —
             # `xargs -n readlink -f` fails in the shell — so
             # anything outside the argument-free set leaves
-            # the substitution unresolved.
+            # the substitution unresolved. The NUL-delimiter
+            # flags (-0/--null) are excluded too (fix round
+            # 14, Sol r14 defect 2): plain `echo` terminates
+            # its output with a newline, which -0 passes as
+            # part of the filename, so readlink sees a name
+            # with a trailing newline and yields no path.
             index = 0
             while index < len(rest):
                 option = rest[index][0]
                 if option == "--":
                     index += 1
                     break
-                if re.match(r"^-[0rtx]+$", option) or option in (
-                        "--null", "--no-run-if-empty", "--verbose",
+                if re.match(r"^-[rtx]+$", option) or option in (
+                        "--no-run-if-empty", "--verbose",
                         "--exit"):
                     index += 1
                     continue
@@ -1499,6 +1504,20 @@ def _launcher_ok(path, tree_root):
         # 2). Without the join, an assignment on the next
         # line loses its conditional/pipeline scope and
         # records a value the shell never keeps.
+        #
+        # Continuations join BEFORE comment stripping (fix
+        # round 14, Sol r14 defect 1): a `#` at the start of
+        # a backslash-continued line is literal text joined
+        # to the previous token (`...Shipping\` + `#suffix`
+        # seeks `...Shipping#suffix`), not a comment. And a
+        # backslash continues only as the final character
+        # before the newline: `\` followed by spaces escapes
+        # the first space and the command ends at the
+        # newline, so trailing whitespace after the
+        # backslash defeats the continuation. A backslash
+        # inside single quotes is literal and never
+        # continues; inside double quotes backslash-newline
+        # is removed, so it does.
         pending = None
         joiner = " "
         for line in lines[1:]:
@@ -1509,14 +1528,14 @@ def _launcher_ok(path, tree_root):
                     yield pending
                     pending = None
                 continue
-            code = _strip_comment(text)
             if pending is not None:
-                code = pending + joiner + code
+                text = pending + joiner + text
                 pending = None
-            stripped = code.rstrip(" \t")
-            trailing = len(stripped) - len(stripped.rstrip("\\"))
-            if trailing % 2 == 1:
-                pending = stripped[:-1]
+            code = _strip_comment(text)
+            trailing = len(code) - len(code.rstrip("\\"))
+            if trailing % 2 == 1 and not _ends_in_single_quote(
+                    code):
+                pending = code[:-1]
                 joiner = ""
                 continue
             segments = _split_ops(code)
@@ -1529,6 +1548,24 @@ def _launcher_ok(path, tree_root):
             yield code
         if pending is not None:
             yield pending
+
+    def _ends_in_single_quote(code):
+        # True when the final character of `code` sits
+        # inside a single-quoted span, where a backslash is
+        # literal text and cannot continue the line.
+        quote = None
+        index = 0
+        while index < len(code):
+            char = code[index]
+            if quote is not None:
+                if char == "\\" and quote == '"':
+                    index += 1
+                elif char == quote:
+                    quote = None
+            elif char in "\"'":
+                quote = char
+            index += 1
+        return quote == "'"
 
     for code in _logical_lines():
         for segment, op_before, op_after in _split_ops(code):
@@ -6404,11 +6441,26 @@ def _offline_checks():
                                       b"\"$@\"\n")),
                               _chmod(os.path.join(
                                   r, "CarlaUE4.sh"), 0o755))))
+        # The split-variable fixture keeps its quotes
+        # matched (fix round 14, Sol r14 non-blocking): the
+        # earlier form ended the exec line with an unmatched
+        # quote, so the line was skipped without ever
+        # exercising the "$RO" + literal OT boundary. With
+        # matched quotes the word expands RO (unset, or
+        # /missing in the variant) and must fail on the
+        # expansion itself.
         check("inventory: split variable name launcher fails",
               _launcher_tree("split-var-launcher-tree",
                              b"#!/bin/sh\nROOT=$(dirname \"$0\")\n"
                              b"exec \"$RO\"OT/CarlaUE4/Binaries/"
-                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             b"Linux/CarlaUE4-Linux-Shipping\n"
+                             + b"#" * 64))
+        check("inventory: split variable with RO set fails",
+              _launcher_tree("split-var-set-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\")\n"
+                             b"RO=/missing\n"
+                             b"exec \"$RO\"OT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\n"
                              + b"#" * 64))
         check("inventory: quoted variable piece launcher passes",
               mutate_tree("quoted-piece-launcher-tree",
@@ -6442,6 +6494,43 @@ def _offline_checks():
                                b"Linux/CarlaUE4-Linux-Shipping\" "
                                b"\"$@\"\n")),
                   _chmod(os.path.join(r, "CarlaUE4.sh"), 0o755))))
+
+        # Fix round 14 (Sol r14 defects 1-2): logical-line
+        # joining must not invent an invocation (backslash
+        # plus trailing spaces is an escaped space, not a
+        # continuation; a `#` opening a continued line is
+        # literal text), and the xargs NUL-delimiter flags
+        # are incompatible with a plain echo producer.
+        check("inventory: backslash-space line end fails",
+              _launcher_tree("backslash-space-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\")\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/\\  \n"
+                             b"CarlaUE4-Linux-Shipping\" \"$@\"\n"
+                             + b"#" * 64))
+        check("inventory: continued hash suffix fails",
+              _launcher_tree("continued-hash-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\")\n"
+                             b"exec \"$ROOT\"/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\\\n"
+                             b"#suffix \"$@\"\n"
+                             + b"#" * 64))
+        check("inventory: xargs -0 readlink launcher fails",
+              _launcher_tree("xargs-zero-launcher-tree",
+                             b"#!/bin/sh\nNAME=$(echo \"$0\" | "
+                             b"xargs -0 readlink -f)\n"
+                             b"ROOT=$(dirname \"$NAME\")\nexec "
+                             b"\"$ROOT/CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: xargs --null readlink fails",
+              _launcher_tree("xargs-null-launcher-tree",
+                             b"#!/bin/sh\nNAME=$(echo \"$0\" | "
+                             b"xargs --null readlink -f)\n"
+                             b"ROOT=$(dirname \"$NAME\")\nexec "
+                             b"\"$ROOT/CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
 
         def _pwdp_tree(root, data):
             os.makedirs(os.path.join(root, "nested", "deeper"))
