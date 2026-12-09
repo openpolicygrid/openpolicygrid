@@ -39,7 +39,18 @@ or not a local wrapper exists; T21 fix round 3, Sol r3):
 import json
 import time
 
-import modal
+# The Modal SDK is required for live stages only. Guard the import
+# (T21 fix round 5, Sol r5) so `--offline-check` runs in a bare
+# sandbox without the SDK installed; when the SDK is absent, the
+# app/volume/image/coord objects below become inert stubs and the
+# decorators degrade to identity, so the module still imports and
+# the offline mock checks can exercise the pure helpers. Live
+# entry points remain unusable without the SDK (stage0 fails
+# closed on that state).
+try:
+    import modal
+except ModuleNotFoundError:
+    modal = None
 
 CARLA_URL = "https://carla-releases.s3.us-east-005.backblazeb2.com/Linux/CARLA_0.9.16.tar.gz"
 VOL = "/vol"
@@ -52,21 +63,36 @@ EXPECTED_TARBALL_SIZE = 8346095504
 EXPECTED_WHEEL_SHA256 = "ace4724791470bf8f8d8a504043acea33c00ba80f209b4cd552a7cdd1f22322c"
 WHEEL_NAME = "carla-0.9.16-cp311-cp311-manylinux_2_31_x86_64.whl"
 
-app = modal.App("opg-t21-carla-probe")
-volume = modal.Volume.from_name("opg-carla-0916", create_if_missing=True)
+if modal is not None:
+    app = modal.App("opg-t21-carla-probe")
+    volume = modal.Volume.from_name("opg-carla-0916", create_if_missing=True)
 
-image = (
-    modal.Image.from_registry("ubuntu:22.04", add_python="3.11")
-    .apt_install(
-        "curl", "ca-certificates", "tar", "gzip", "aria2",
-        "libvulkan1", "vulkan-tools", "mesa-vulkan-drivers",
-        "libgl1", "libegl1", "libx11-6", "libxext6", "libxi6",
-        "libxrandr2", "libxcursor1", "libxinerama1",
-        "libpng16-16", "libjpeg-turbo8", "libtiff5",
-        "libsdl2-2.0-0", "libomp5", "iproute2", "procps",
+    image = (
+        modal.Image.from_registry("ubuntu:22.04", add_python="3.11")
+        .apt_install(
+            "curl", "ca-certificates", "tar", "gzip", "aria2",
+            "libvulkan1", "vulkan-tools", "mesa-vulkan-drivers",
+            "libgl1", "libegl1", "libx11-6", "libxext6", "libxi6",
+            "libxrandr2", "libxcursor1", "libxinerama1",
+            "libpng16-16", "libjpeg-turbo8", "libtiff5",
+            "libsdl2-2.0-0", "libomp5", "iproute2", "procps",
+        )
+        .add_local_dir("../../../opg", "/root/opg")
     )
-    .add_local_dir("../../../opg", "/root/opg")
-)
+else:
+    # Offline stub (fix round 5): identity decorators so the module
+    # imports without the Modal SDK for `--offline-check`. Nothing
+    # here can reach Modal; live stages require the real SDK.
+    class _OfflineApp:
+        def function(self, *args, **kwargs):
+            return lambda f: f
+
+        def local_entrypoint(self, *args, **kwargs):
+            return lambda f: f
+
+    app = _OfflineApp()
+    volume = None
+    image = None
 
 
 def _run(cmd, timeout=600, cwd=None):
@@ -118,16 +144,48 @@ def _nonroot_setup_cmd(local_dir):
 # the pinned tarball SHA-256. A tree without a matching marker is
 # incomplete: stage0 deletes it and re-extracts from the verified
 # tarball instead of trusting it.
+#
+# Defect (r5): the r4 flow could retain or renew that marker for an
+# incomplete cached tree. With a current-hash marker and CarlaUE4.sh
+# present, stage0 skipped extraction; if inventory then failed it
+# returned fatal but left the marker in place, and the inventory
+# itself never checked the server binary and let an empty Maps
+# directory pass `ls`, so the marker could be rewritten for a tree
+# missing the binary or every map. Fix round 5 therefore:
+#   (1) invalidates (deletes) any pre-existing marker BEFORE
+#       inventory on every path, so a failed inventory leaves NO
+#       marker behind;
+#   (2) strengthens the inventory to check the launcher, the
+#       server binary (present and non-empty), the pinned wheel
+#       SHA-256, and a non-empty Maps directory containing the
+#       expected Town01/Town02 .umap files;
+#   (3) treats the marker+launcher predicate below only as a
+#       skip-extraction hint: stage0 re-runs the full inventory on
+#       every invocation and writes the marker only after that
+#       inventory passes, so a marker left by an earlier run never
+#       certifies a later one by itself.
+# Scope of the completeness claim: the marker certifies that the
+# inventory passed within the stage0 invocation that wrote it.
+# stage0 has no writer isolation across invocations, and Modal
+# Volumes resolve concurrent writes per-file last-write-wins, so a
+# competing concurrent stage0 could invalidate a certified tree;
+# stage0 must be run by a single writer at a time.
 EXTRACTION_MARKER = f"{CARLA_DIR}/.opg-extraction-complete"
+SERVER_BINARY_REL = "CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping"
+MAPS_REL = "CarlaUE4/Content/Carla/Maps"
+EXPECTED_MAP_FILES = ("Town01.umap", "Town02.umap")
 
 
 def _extraction_complete(marker_path=EXTRACTION_MARKER,
                          launcher_path=f"{CARLA_DIR}/CarlaUE4.sh",
                          expected_sha256=EXPECTED_TARBALL_SHA256):
-    """True only if the completion marker exists, records the pinned
-    tarball hash, and the launcher is present. Any other state
-    (markerless partial tree, stale/mismatched marker, missing
-    launcher) is incomplete."""
+    """Skip-extraction hint only (fix round 5): True only if the
+    completion marker exists, records the pinned tarball hash, and
+    the launcher is present. Any other state (markerless partial
+    tree, stale/mismatched marker, missing launcher) is treated as
+    incomplete and re-extracted. A True result does NOT by itself
+    certify the tree: stage0 invalidates the marker and re-runs
+    _inventory_tree before writing a fresh marker."""
     import os
 
     if not os.path.isfile(launcher_path):
@@ -137,6 +195,124 @@ def _extraction_complete(marker_path=EXTRACTION_MARKER,
             return f.read().strip() == expected_sha256
     except OSError:
         return False
+
+
+def _invalidate_marker(marker_path=EXTRACTION_MARKER):
+    """Delete the completion marker and any torn tmp marker.
+    Returns True only if neither file remains afterwards. Called
+    before inventory on every stage0 path (fix round 5) so that a
+    failed inventory can never leave a marker certifying an
+    incomplete tree."""
+    import os
+
+    ok = True
+    for path in (marker_path, marker_path + ".tmp"):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            ok = False
+    return ok and not os.path.exists(marker_path)
+
+
+def _inventory_tree(carla_dir=CARLA_DIR,
+                    expected_wheel_sha256=EXPECTED_WHEEL_SHA256,
+                    expected_map_files=EXPECTED_MAP_FILES):
+    """Inventory an extracted CARLA tree (fix round 5). Checks, in
+    one pass: the CarlaUE4.sh launcher; the server binary present
+    and non-empty; the pinned PythonAPI wheel present with a
+    matching SHA-256; and the Maps directory present, non-empty,
+    and containing every expected .umap file. Returns a details
+    dict with per-check results; "ok" is True only if every check
+    passes. Pure filesystem reads, so the offline checks exercise
+    this directly against fake trees."""
+    import hashlib
+    import os
+
+    checks = {}
+
+    launcher = os.path.join(carla_dir, "CarlaUE4.sh")
+    checks["launcher"] = os.path.isfile(launcher)
+
+    binary = os.path.join(carla_dir, SERVER_BINARY_REL)
+    checks["server_binary"] = (os.path.isfile(binary)
+                               and os.path.getsize(binary) > 0)
+
+    wheel = os.path.join(carla_dir, "PythonAPI", "carla", "dist",
+                         WHEEL_NAME)
+    wheel_sha256 = None
+    if os.path.isfile(wheel):
+        h = hashlib.sha256()
+        with open(wheel, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        wheel_sha256 = h.hexdigest()
+    checks["wheel_sha256"] = wheel_sha256 == expected_wheel_sha256
+
+    maps_dir = os.path.join(carla_dir, MAPS_REL)
+    map_files = []
+    if os.path.isdir(maps_dir):
+        map_files = sorted(n for n in os.listdir(maps_dir)
+                           if n.endswith(".umap")
+                           and os.path.isfile(os.path.join(maps_dir, n)))
+    checks["maps_nonempty"] = len(map_files) > 0
+    checks["expected_maps"] = all(m in map_files
+                                  for m in expected_map_files)
+
+    return {
+        "ok": all(checks.values()),
+        "checks": checks,
+        "wheel_sha256": wheel_sha256,
+        "map_files": map_files,
+        "expected_map_files": list(expected_map_files),
+    }
+
+
+def _validate_and_mark_tree(carla_dir=CARLA_DIR,
+                            marker_path=EXTRACTION_MARKER,
+                            expected_tarball_sha256=EXPECTED_TARBALL_SHA256,
+                            expected_wheel_sha256=EXPECTED_WHEEL_SHA256):
+    """Certify an extracted tree (fix round 5): invalidate any
+    pre-existing marker FIRST, run the full inventory, and write a
+    fresh marker (tmp + rename, carrying the pinned tarball hash)
+    only if the inventory passes. Returns (ok, details). On any
+    failure no marker remains: a failed inventory leaves the tree
+    markerless, so the next stage0 run deletes and re-extracts it
+    instead of trusting it."""
+    import os
+
+    details = {"marker_invalidated": _invalidate_marker(marker_path)}
+    if not details["marker_invalidated"]:
+        details["fatal"] = "could not invalidate pre-existing marker"
+        return False, details
+
+    details["inventory"] = _inventory_tree(
+        carla_dir, expected_wheel_sha256=expected_wheel_sha256)
+    if not details["inventory"]["ok"]:
+        details["fatal"] = ("extraction inventory failed; marker "
+                            "invalidated, no completion marker remains")
+        return False, details
+
+    tmp_path = marker_path + ".tmp"
+    try:
+        with open(tmp_path, "w") as f:
+            f.write(expected_tarball_sha256 + "\n")
+        os.replace(tmp_path, marker_path)
+    except OSError as e:
+        _invalidate_marker(marker_path)
+        details["fatal"] = f"completion marker write failed: {e}"
+        return False, details
+
+    launcher = os.path.join(carla_dir, "CarlaUE4.sh")
+    if not _extraction_complete(marker_path, launcher,
+                                expected_tarball_sha256):
+        _invalidate_marker(marker_path)
+        details["fatal"] = "completion marker verify failed after write"
+        return False, details
+
+    details["marker"] = "written after inventory passed"
+    return True, details
 
 @app.function(image=image, volumes={VOL: volume}, timeout=300, cpu=1.0, memory=2048)
 def vol_ls():
@@ -156,6 +332,12 @@ def vol_ls():
 @app.function(image=image, volumes={VOL: volume}, timeout=1200, cpu=2.0, memory=4096)
 def stage0():
     import os
+
+    if modal is None or volume is None:
+        R = {"stage": 0, "steps": {},
+             "fatal": "Modal SDK unavailable; stage0 requires the live SDK"}
+        print(json.dumps(R, indent=2))
+        return R
 
     R = {"stage": 0, "steps": {}}
     R["steps"]["env"] = _run("uname -srm; python3 --version; df -h /vol | tail -1")
@@ -187,8 +369,13 @@ def stage0():
         return R
     volume.commit()
     if _extraction_complete():
+        # Marker + launcher only skip the extraction (fix round 5);
+        # the tree is still re-inventoried below after the marker
+        # is invalidated, and the marker is renewed only if that
+        # inventory passes.
         R["steps"]["extract"] = {
-            "skipped": "extraction marker present with pinned tarball sha256"}
+            "skipped": "extraction marker present with pinned tarball "
+                       "sha256; inventory re-run before marker renewal"}
     else:
         # Incomplete or unproven tree (fix round 4, Sol r4): a
         # markerless tree may be a partial extraction persisted by
@@ -204,29 +391,26 @@ def stage0():
         # inventory, no marker. A partial tree may still reach the
         # Volume via background commits, but without the marker the
         # next run treats it as incomplete and re-extracts (r4).
+        # Invalidate explicitly (fix round 5) so even a failed
+        # `rm -rf` cannot leave a stale marker behind.
+        R["steps"]["marker_invalidated"] = _invalidate_marker()
         R["fatal"] = "tarball extraction failed; refusing to use a partial tree"
         print(json.dumps(R, indent=2))
         return R
-    # Inventory is part of the completeness proof (fix round 4): a
-    # single && chain, and the pinned wheel hash must appear. Only
-    # after extraction and inventory both succeed is the marker
-    # written (tmp + rename, so a torn write cannot fake it).
-    R["steps"]["inventory"] = _run(
-        f"ls -l {CARLA_DIR}/PythonAPI/carla/dist/{WHEEL_NAME} && "
-        f"sha256sum {CARLA_DIR}/PythonAPI/carla/dist/{WHEEL_NAME} && "
-        f"ls {CARLA_DIR}/CarlaUE4/Content/Carla/Maps/ && du -sh {CARLA_DIR}",
-        timeout=600)
-    if (R["steps"]["inventory"].get("exit", 0) != 0
-            or EXPECTED_WHEEL_SHA256 not in R["steps"]["inventory"]["stdout"]):
-        R["fatal"] = "extraction inventory failed; no completion marker written"
-        print(json.dumps(R, indent=2))
-        return R
-    R["steps"]["marker"] = _run(
-        f"printf '%s\n' {EXPECTED_TARBALL_SHA256} > {EXTRACTION_MARKER}.tmp && "
-        f"mv {EXTRACTION_MARKER}.tmp {EXTRACTION_MARKER} && cat {EXTRACTION_MARKER}",
-        timeout=60)
-    if R["steps"]["marker"].get("exit", 0) != 0 or not _extraction_complete():
-        R["fatal"] = "completion marker write failed; tree remains unproven"
+    # Completeness proof (fix rounds 4-5): invalidate any
+    # pre-existing marker BEFORE inventory on every path (cached
+    # tree included), run the strengthened inventory (launcher,
+    # non-empty server binary, pinned wheel SHA-256, non-empty
+    # Maps containing the expected .umap files), and write the
+    # marker only after that inventory passes. A failed inventory
+    # is fatal and leaves NO marker, so the next run deletes and
+    # re-extracts the tree instead of trusting it.
+    _ok, _details = _validate_and_mark_tree()
+    R["steps"]["inventory"] = _details.get("inventory")
+    R["steps"]["marker"] = _details
+    if not _ok:
+        R["fatal"] = _details.get(
+            "fatal", "extraction inventory failed; no marker remains")
         print(json.dumps(R, indent=2))
         return R
     volume.commit()
@@ -926,7 +1110,8 @@ def _survey_junction(world, cmap, bps, map_short):
 # import-path check, off-container reachability (Q5), exit-status shutdown.
 # ---------------------------------------------------------------------------
 
-coord = modal.Dict.from_name("opg-t21-fix-coord", create_if_missing=True)
+coord = (modal.Dict.from_name("opg-t21-fix-coord", create_if_missing=True)
+         if modal is not None else None)
 
 # Exact planned transforms from the surveyed anchor (config a4e724c0…).
 CAR_PLANNED = {"x": 132.9597930908203, "y": 1.9531891345977783, "z": 0.0,
@@ -3694,19 +3879,27 @@ def survey5_main():
     print(json.dumps(survey5.remote(), indent=2, default=str))
 
 
-# --- Offline mock checks (T21 fix round 4, Sol r4) ---
+# --- Offline mock checks (T21 fix rounds 4-5, Sol r4-r5) ---
 #
-# Run locally, no Modal calls, no network:
+# Run locally, no Modal calls, no network, no Modal SDK required
+# (the SDK import is guarded, fix round 5):
 #   python3 modal_probe.py --offline-check
-# Proves both r4 fixes without spending: (1) the non-root setup
+# Proves the r4 fixes without spending: (1) the non-root setup
 # command exits nonzero when any of mkdir/chown/chmod/useradd fails
 # (PATH-shimmed stubs), so the runners' exit gate blocks Popen;
 # (2) _extraction_complete trusts only a marker carrying the pinned
 # tarball hash plus the launcher -- a markerless partial tree (the
 # background-commit case), a mismatched marker, and a marker without
-# the launcher are all incomplete. Also scans this file's source so
-# the semicolon setup form and the CarlaUE4.sh-only trust cannot
-# creep back into a runner.
+# the launcher are all incomplete. Proves the r5 fix: (3) the
+# strengthened inventory fails on an empty Maps directory, a
+# missing expected map file, a missing server binary, and a wheel
+# hash mismatch, and passes a complete tree; (4)
+# _validate_and_mark_tree invalidates a pre-existing marker before
+# inventory, so marker+launcher with a failing inventory leaves NO
+# marker, while a complete tree gets a fresh marker carrying the
+# pinned tarball hash. Also scans this file's source so the
+# semicolon setup form, the CarlaUE4.sh-only trust, and the
+# marker-retention path cannot creep back into a runner.
 def _offline_checks():
     import os
     import subprocess
@@ -3780,8 +3973,106 @@ def _offline_checks():
         check("marker: pinned hash without launcher incomplete",
               not _extraction_complete(marker, launcher))
 
+        # Strengthened inventory + marker invalidation (fix
+        # round 5, Sol r5) against fake extracted trees.
+        import hashlib
+
+        def make_tree(root, wheel_bytes=b"fake wheel bytes",
+                      maps=("Town01.umap", "Town02.umap"),
+                      binary=True, launcher=True):
+            os.makedirs(os.path.join(
+                root, "PythonAPI", "carla", "dist"), exist_ok=True)
+            with open(os.path.join(root, "PythonAPI", "carla",
+                                   "dist", WHEEL_NAME), "wb") as f:
+                f.write(wheel_bytes)
+            if binary:
+                os.makedirs(os.path.join(
+                    root, "CarlaUE4", "Binaries", "Linux"),
+                    exist_ok=True)
+                with open(os.path.join(root, SERVER_BINARY_REL),
+                          "wb") as f:
+                    f.write(b"\x7fELF fake server binary")
+            maps_dir = os.path.join(root, MAPS_REL)
+            os.makedirs(maps_dir, exist_ok=True)
+            for name in maps:
+                with open(os.path.join(maps_dir, name), "wb") as f:
+                    f.write(b"fake map")
+            if launcher:
+                with open(os.path.join(root, "CarlaUE4.sh"), "w") as f:
+                    f.write("#!/bin/sh\n")
+            return hashlib.sha256(wheel_bytes).hexdigest()
+
+        good = os.path.join(td, "good-tree")
+        good_wheel_sha = make_tree(good)
+        check("inventory: complete tree passes",
+              _inventory_tree(good, good_wheel_sha)["ok"])
+
+        empty_maps = os.path.join(td, "empty-maps-tree")
+        sha = make_tree(empty_maps, maps=())
+        check("inventory: empty Maps directory fails",
+              not _inventory_tree(empty_maps, sha)["ok"])
+
+        missing_map = os.path.join(td, "missing-map-tree")
+        sha = make_tree(missing_map, maps=("Town01.umap",))
+        check("inventory: missing expected map file fails",
+              not _inventory_tree(missing_map, sha)["ok"])
+
+        no_binary = os.path.join(td, "no-binary-tree")
+        sha = make_tree(no_binary, binary=False)
+        check("inventory: missing server binary fails",
+              not _inventory_tree(no_binary, sha)["ok"])
+
+        check("inventory: wheel hash mismatch fails",
+              not _inventory_tree(good, "0" * 64)["ok"])
+
+        # The r5 defect path: current-hash marker + launcher on an
+        # incomplete tree. Validation must fail AND leave no
+        # marker (or tmp marker) behind.
+        bad = os.path.join(td, "bad-tree")
+        os.mkdir(bad)
+        bad_marker = os.path.join(bad, ".opg-extraction-complete")
+        with open(os.path.join(bad, "CarlaUE4.sh"), "w") as f:
+            f.write("#!/bin/sh\n")
+        with open(bad_marker, "w") as f:
+            f.write(EXPECTED_TARBALL_SHA256 + "\n")
+        ok, _details = _validate_and_mark_tree(
+            bad, bad_marker, expected_wheel_sha256=good_wheel_sha)
+        check("validate: marker+launcher with failing inventory "
+              "leaves NO marker",
+              not ok and not os.path.exists(bad_marker)
+              and not os.path.exists(bad_marker + ".tmp"))
+
+        # Complete tree: marker written after inventory, carrying
+        # the pinned tarball hash.
+        good_marker = os.path.join(good, ".opg-extraction-complete")
+        ok, _details = _validate_and_mark_tree(
+            good, good_marker, expected_wheel_sha256=good_wheel_sha)
+        marker_ok = False
+        if os.path.isfile(good_marker):
+            with open(good_marker) as f:
+                marker_ok = f.read().strip() == EXPECTED_TARBALL_SHA256
+        check("validate: complete tree gets marker with pinned hash",
+              ok and marker_ok)
+
+        # Re-validation of a certified tree renews the marker only
+        # after the inventory passes again.
+        ok, _details = _validate_and_mark_tree(
+            good, good_marker, expected_wheel_sha256=good_wheel_sha)
+        check("validate: certified tree re-validates and renews marker",
+              ok and os.path.isfile(good_marker))
+
+        # Damage a certified tree (delete the server binary): the
+        # next validation must fail and strip the marker.
+        os.remove(os.path.join(good, SERVER_BINARY_REL))
+        ok, _details = _validate_and_mark_tree(
+            good, good_marker, expected_wheel_sha256=good_wheel_sha)
+        check("validate: damaged certified tree loses its marker",
+              not ok and not os.path.exists(good_marker))
+
     # Source scan: every runner uses the fail-closed builder, the
-    # semicolon form is gone, stage0 gates on the marker.
+    # semicolon form is gone, stage0 gates on the marker, and the
+    # r5 invalidation ordering holds (invalidate -> inventory ->
+    # marker write) with a guarded Modal import.
     src = open(__file__).read()
     check("source: >=6 runners use _nonroot_setup_cmd",
           src.count("_nonroot_setup_cmd(local_dir)") >= 6)
@@ -3791,9 +4082,18 @@ def _offline_checks():
           "if _extraction_complete():" in src)
     check("source: stage0 no longer trusts CarlaUE4.sh alone",
           ("os.path.exists(f\"{CARLA_DIR}" + '/CarlaUE4.sh\")') not in src)
-    check("source: marker written via tmp+rename after inventory",
-          "EXTRACTION_MARKER}.tmp" in src
-          and src.index('"inventory"') < src.index('"marker"'))
+    check("source: stage0 certifies via _validate_and_mark_tree",
+          "_validate_and_mark_tree()" in src)
+    _helper = src[src.index("def _validate_and_mark_tree"):]
+    check("source: marker invalidated before inventory, written after",
+          _helper.index("_invalidate_marker(marker_path)")
+          < _helper.index("_inventory_tree(")
+          < _helper.index('marker_path + ".tmp"'))
+    check("source: inventory checks server binary and expected maps",
+          "SERVER_BINARY_REL" in src and "EXPECTED_MAP_FILES" in src
+          and '"server_binary"' in src and '"expected_maps"' in src)
+    check("source: Modal SDK import guarded for offline runs",
+          "except ModuleNotFoundError:" in src)
 
     failed = [n for n, ok in checks if not ok]
     print(f"offline checks: {len(checks) - len(failed)}/{len(checks)} pass")
