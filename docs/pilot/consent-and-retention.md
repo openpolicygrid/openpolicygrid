@@ -237,12 +237,20 @@ clears the inherited section nesting (each section carries a token
 and fork generation), so exiting an inherited section in the child
 is a no-op that never restores the parent's scratch target, while
 the child's own sections route normally. The same handler resets
-every live fixture's consent-lock state (depth, lock, and held fd
-dropped without closing it), so a child forked inside the consent
-flock must acquire its own flock before persisting and never
-persists lock-free at inherited depth; exiting an inherited lock
-section in the child neither persists nor releases the parent's
-hold. Fork safety does not depend on hook ordering: every entry
+every live fixture's consent-lock state (depth and lock reset, and
+the inherited flock duplicate closed in the child), so a child
+forked inside the consent flock must acquire its own flock before
+persisting and never persists lock-free at inherited depth;
+exiting an inherited lock section in the child neither persists
+nor releases the parent's hold. Closing the child's duplicate is
+the correct fork semantics: a flock rides the open file
+description shared across fork, so closing the duplicate
+preserves a live parent's hold (the child blocks until the parent
+releases) while ensuring the child cannot keep the lock alive —
+and block on its own acquisition — after the parent dies holding
+it. An explicit unlock through the duplicate is never used, since
+unlocking the shared description would release the parent's hold.
+The same close-the-duplicate reset applies to the build lock. Fork safety does not depend on hook ordering: every entry
 point (temp routing, build lock, consent lock, state load) checks
 the pid first and self-resets if the process forked since state
 was initialized — a lazy pid-check reset at entry, in addition to
@@ -282,25 +290,45 @@ The role is validated first (an invalid role creates no marker);
 then a complete marker record (session, role, day, checksum) is
 created and written, the marker file is fsynced, and its
 directory is fsynced; only after that directory fsync succeeds
-is a durability witness written and fsynced the same way. A
+is a durability witness written and fsynced the same way. The
+witness is itself a complete record carrying the session, role,
+and day plus the SHA-256 of the exact marker bytes it attests
+and a checksum over all of them. A
 directory fsync failure fails the withdrawal closed (it raises,
 deletes nothing, and must be retried) instead of proceeding as
 if durable. The durability guarantee is bounded by storage
 honoring fsync. Reader contract: a visible marker is not yet
-durability. A marker whose writer's directory fsync is pending
-or failed (no witness) is *pending* — every gate, commit
+durability, and a witness file's mere existence is not
+durability either — the witness is read and validated. A marker
+whose writer's directory fsync is pending or failed (no
+validated witness) is *pending* — every gate, commit
 recheck, and release refuses on it (the safe direction), but no
 reader may take destructive or irreversible action on it: no
 publish undo destroying copies, no deletion, no persisted
 revocation, no notifications, because a storage crash can
-still lose the marker entry. *Durable* means a complete
-checksummed marker plus its witness (created strictly after
-the marker's directory fsync completed, so witness visibility
-proves marker durability); destructive actions require a
-durable marker re-read under the consent flock. Only after the
-marker is durable does withdrawal persist its revocation and
-notifications to disk state write-ahead, before deleting
-anything (§7.1).
+still lose the marker entry. *Durable* means a validated
+witness: a complete witness record whose checksum binds the
+marker content it attests, with a present marker's actual bytes
+hashing to the attested digest — an empty, torn, or mismatched
+witness is pending at most, never durable. A validated witness
+alone (marker file deleted afterwards) is durable, because the
+witness carries the full record and is created only after the
+marker entry is durable, so marker deletion cannot un-revoke
+the seat. Threat-model bound, stated honestly: the public
+checksum detects corruption and tearing, and the witness proves
+the writer completed the fsync sequence only against crash/tear
+failures among cooperating processes; it cannot stop a
+malicious writer fabricating both files consistently, which is
+outside the modeled threat. Destructive actions require a
+durable marker re-read under the consent flock. Withdrawal
+then publishes durability under the consent flock: it
+re-validates marker and witness, allocates the revocation
+sequence durably before use (the counter is persisted first, so
+a crash can burn a number but never reuse a published one),
+and persists the revocation and notifications to disk state
+write-ahead, before deleting anything (§7.1). That flock-held
+publication — not the lock-free witness write — is what orders
+revocation against release confirmation.
 Because the marker needs no flock, it lands while the builder is
 still running and also while a commit holds the flock; the commit
 re-reads consent from disk and **rechecks consent at commit**,
@@ -325,19 +353,42 @@ one — including exactly one — the publication is removed and
 the binding cleared instead of reapplying the prior binding
 over mixed copies. Release likewise re-reads consent and the
 marker from disk under the flock. Its commit point is a
-confirmation persist ordered by a flock-held monotonic
-sequence: the release entry is first persisted unconfirmed
-with its sequence, the marker and copy snapshot are rechecked
-under the flock, and a second persist confirms it. A marker
-durable before confirmation voids the release; a releaser
-killed before confirmation leaves an unconfirmed entry that
-the next load voids, and withdrawal records preemption for it
-rather than release notifications. Commit-point ordering: a
-withdrawal whose marker is durable before a publication or
-release commit point wins and the operation refuses; a
-withdrawal durable after the commit point applies to
-subsequent releases and triggers deletion and notification of
-the committed release's recipients.
+confirmation persist ordered against withdrawal's flock-held
+durability publication by the consent flock itself, with a
+monotonic sequence allocated durably before use: the counter
+is persisted before the number is assigned, so a crash after
+allocation burns the number and no published sequence is ever
+reused. The release entry is first persisted unconfirmed with
+its sequence; the copy snapshot is rechecked; and as the last
+step immediately before the confirmation persist the
+revocation state (marker plus validated witness, pending
+counting as preemption) is re-read under the flock — a marker
+or witness landing anywhere before that read voids the
+release. The one remaining gap (a witness file landing
+between that read and the persist) is ordered by the flock:
+withdrawal publishes durability only under the flock, which
+the release holds throughout, so a confirmation persist that
+lands first commits strictly before durable revocation. After
+the confirmation persist, release re-verifies the copy
+snapshot token before reporting success: a canonical copy
+swapped by a writer bypassing the advisory flock after the
+last pre-confirmation snapshot voids the release (un-confirms
+it and restores the prior released/recipients state) so the
+swapped bytes never qualify for recipient notifications. A
+non-cooperating writer is outside the advisory-lock model;
+the post-confirmation check detects the swap before the
+release is reported, and a swap after that check is
+post-commit tampering caught at the next verification like
+any later change. A releaser killed before confirmation
+leaves an unconfirmed entry that the next load voids, and
+withdrawal records preemption for it rather than release
+notifications. Commit-point ordering: a withdrawal whose
+durability publishes before a publication or release commit
+point wins and the operation refuses; a withdrawal publishing
+after the commit point applies to subsequent releases and
+triggers deletion and notification of the committed release's
+recipients, who are notified as recipients of a release that
+committed before the revocation.
 The flock rides directory fds, never lock files: the consent
 flock is the pilot root directory itself and the build flock is
 a dedicated lock directory. External unlink-and-recreate of a
@@ -413,7 +464,18 @@ recovery undo works from disk alone. Well-formed but wrong
 digests, or a trace digest differing from the session's, roll
 back under the prior binding; release likewise verifies
 against the session's recorded trace digest, not the recovered
-binding's.
+binding's. Recovery and undo ordering is fixed everywhere:
+restore the copies first, then restore the journal's recorded
+prior binding (or the cleared binding, when undo removes the
+publication) and persist it, and only then unlink the journal
+— the journal unlink is the last step, because the journal is
+the only on-disk record of the prior binding. A binding
+application killed after its persist with the copies then
+mismatched is therefore repaired as copies plus prior binding
+together, never copies restored under the stale persisted
+binding; and a crash during durable-marker undo at the journal
+unlink leaves the binding already repaired, never stale, with
+the journal still present for the next recovery to finish.
 Deeply nested journal JSON (a 10,000-level array, which exhausts
 the decoder) is treated as malformed, never a crash before
 cleanup. The active
@@ -546,20 +608,28 @@ deletion status.
   Withdrawal needs no reason. The revocation marker is recorded
   write-ahead — role validated, complete marker record created
   and written, file fsynced, directory fsynced, then the
-  durability witness written and fsynced the same way (durable
-  only after the marker's directory fsync succeeds; a fsync
-  failure fails the withdrawal closed for retry, and the
-  guarantee is bounded by storage honoring fsync) — before the
-  consent state replacement and before any file is deleted, so
+  durability witness (a complete record binding the exact
+  marker bytes by digest and checksum) written and fsynced the
+  same way (durable only after the marker's directory fsync
+  succeeds and the witness validates; a fsync failure fails
+  the withdrawal closed for retry, and the guarantee is
+  bounded by storage honoring fsync and by the crash/tear,
+  cooperating-process threat model in §5) — before the consent
+  state replacement and before any file is deleted, so
   a crash before the state temp write, after it but before
   replacement, or after replacement all leave the durable
   marker, and every later gate, build commit, and release
   re-reads it: a withdrawal that began never leaves releasable
-  consent behind, even if its deletions were interrupted. A
-  marker still pending durability refuses releases and
-  publishes but triggers no deletion or persisted revocation
-  until its witness lands (§5 reader contract). Withdrawal
-  preempts an in-flight build the same way (§5).
+  consent behind, even if its deletions were interrupted.
+  Withdrawal then publishes durability under the consent flock
+  (re-validated marker and witness, sequence allocated durably
+  before use, revocation persisted), which orders it against
+  release confirmation (§5). A marker still pending durability
+  — including an empty, torn, or mismatched witness — refuses
+  releases and publishes but triggers no deletion or persisted
+  revocation until a validated witness lands (§5 reader
+  contract). Withdrawal preempts an in-flight build the same
+  way (§5).
 - **After release:** revocation stops all future distribution and
   triggers deletion of operator-held copies under §7.2. Copies already
   shared with named recipients cannot be recalled by the operator; the
@@ -567,9 +637,14 @@ deletion status.
   session ever made (a second release under a new scope never erases
   the first release's recipients) and records each notification
   (recipient ID, date, that release's scope) in the deletion receipt.
-  A release preempted by a durable marker before its confirmation
-  commit point (§5) never reached recipients: it is voided and
-  recorded as a preemption notice, not a release notification. This
+  A release preempted before its confirmation commit point (§5)
+  — a pending or durable marker at its final revocation re-read,
+  or a copy swap caught by its post-confirmation verification —
+  never reached recipients: it is voided and recorded as a
+  preemption notice, not a release notification. A release that
+  confirmed before withdrawal's flock-held durability
+  publication stands and its recipients are notified as
+  recipients of a committed release. This
   limit is stated to the participant before Consent B is asked. No
   stronger promise is made.
 - Revocation state is checked at export time, at sharing time, and
@@ -748,7 +823,12 @@ production room machinery. No human data is involved.
    the install lock completes its first routing section without
    hanging, and a child forked inside the consent flock blocks
    until it acquires its own flock instead of persisting at
-   inherited depth. Fork safety does not depend on hook ordering:
+   inherited depth. The child's inherited flock duplicate is
+   closed at fork: while the parent lives the child blocks
+   (closing the duplicate preserves the parent's hold), and
+   when a parent dies holding the flock the child acquires
+   instead of keeping the lock alive and blocking on itself.
+   Fork safety does not depend on hook ordering:
    a child entering routing, the build lock, the consent lock, or
    state load before this module's at-fork handler runs (stale
    pid, parent scratch routed, a locked inherited registry mutex)
@@ -791,11 +871,36 @@ production room machinery. No human data is involved.
     releaser killed after its unconfirmed persist but before
     confirmation leaves a release the next load voids;
     withdrawal records preemption for it, never release
-    notifications. Publish undo after cleanup destroyed exactly
+    notifications. Witness validation is exercised directly:
+    a complete marker with an empty witness, a fabricated
+    standalone witness, a wrong-checksum witness, and a witness
+    attesting a different marker record are all pending, never
+    durable (release refuses, nothing is destroyed or
+    persisted as revoked), while a validated witness alone
+    after marker deletion is durable and cannot be un-revoked.
+    Release ordering is exercised at both sides of the commit
+    point: marker and witness landing after the unconfirmed
+    persist void the release at its final revocation re-read
+    (withdrawal records preemption), while a witness landing
+    after the confirmation persist leaves the release standing
+    (withdrawal notifies its recipients as a committed
+    release), because durability publishes under the flock the
+    release held. A crash at the release entry persist burns
+    the durably allocated sequence — the next release takes
+    the following number, never a reuse. A canonical copy
+    swapped after the confirmation persist is caught by the
+    post-confirmation snapshot re-verification and voids the
+    release before it is reported. Publish undo after cleanup destroyed exactly
     one superseded copy clears the binding instead of reapplying
     the prior binding over mixed copies. A copy swapped during
     journal verification of the other copy never reaches binding
-    persistence; the prior binding stands.
+    persistence; the prior binding stands. A binding
+    application killed after its persist with a copy then
+    mismatched recovers copies and prior binding together
+    (binding persisted before the journal unlink), and a crash
+    during durable-marker undo at the journal unlink leaves
+    the binding already repaired with the journal still
+    present for the next recovery.
     Release refuses a recording ID, seat token, actor ID, session
     ID, token-shaped or path-like recipient before any state
     mutation — including uppercase 64-hex tokens and uppercase
