@@ -717,7 +717,25 @@ Transitions to quarantine:
   fsync does not supersede it, and a later fsync
   failing never erases the recorded proof — replay
   follows the completed denial fsync until a grant
-  fsync completes. An unreadable
+  fsync completes. Denial fsync boxes accumulate
+  append-only in the shared outcome, so a later
+  fsync's box can never replace an earlier box that
+  alone carries a completed denial fsync's proof
+  (its recording preempted) before that later fsync
+  even runs. Supersession is symmetric and total:
+  a grant fsync completing over the grant — a
+  verified trio, or complete grant avenues with no
+  denial mutation landed since, as the fallback's
+  grant classifications establish — records the
+  grant completion in the same step that clears
+  every denial completion proof it supersedes (the
+  recorded fields and every retained denial fsync
+  box), so the commit guard can never resurrect a
+  stale denial proof over the grant the fsync just
+  persisted, and a later denial landing clearing
+  the grant proofs cannot resurrect it either:
+  replay follows the grant fsync until a new
+  denial fsync completes. An unreadable
   verification with attempt-wide denial outstanding fails
   closed the same way — the fsync may have persisted that
   denial, and no commit is recorded on a guess. The sync

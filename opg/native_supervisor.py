@@ -1502,6 +1502,23 @@ class NativeSupervisor:
                              "side", None) == "denial"
                      or box.get("denial_confirmed_visible")
                      or cls._box_landed(box)):
+            # Boxes accumulate append-only: a later
+            # fsync's box must never replace an earlier
+            # box that alone carries a completed denial
+            # fsync's proof (its recording preempted).
+            # Replacing it would erase the only surviving
+            # proof before this fsync even runs, and a
+            # failed sync afterwards could then commit
+            # over denial replay still follows.
+            # _denial_fsync_proven scans every box.
+            boxes = sink.setdefault("denial_fsync_boxes", [])
+            previous = sink.get("denial_fsync_box") or {}
+            if previous and all(
+                    existing is not previous
+                    for existing in boxes):
+                boxes.append(previous)
+            if all(existing is not box for existing in boxes):
+                boxes.append(box)
             sink["denial_fsync_box"] = box
         try:
             dir_fd = os.open(parent, os.O_RDONLY)
@@ -2045,6 +2062,9 @@ class NativeSupervisor:
         if not covered and not box.get(
                 "denial_confirmed_visible"):
             return
+        boxes = sink.setdefault("denial_fsync_boxes", [])
+        if all(existing is not box for existing in boxes):
+            boxes.append(box)
         sink.update({
             "denial_landed": True,
             "denial_fsync_completed": True,
@@ -2095,10 +2115,55 @@ class NativeSupervisor:
         if sink.get("denial_fsync_completed") \
                 and sink.get("denial_fsync_covered"):
             return True
-        box = sink.get("denial_fsync_box") or {}
-        return bool(box.get("durable") and (
-            cls._box_landed(box)
-            or box.get("denial_confirmed_visible")))
+        boxes = list(sink.get("denial_fsync_boxes") or [])
+        latest = sink.get("denial_fsync_box") or {}
+        if latest and all(existing is not latest
+                          for existing in boxes):
+            boxes.append(latest)
+        return any(
+            box.get("durable") and (
+                cls._box_landed(box)
+                or box.get("denial_confirmed_visible"))
+            for box in boxes)
+
+    @classmethod
+    def _record_grant_fsync_completion(cls, sink, box=None):
+        """Record a completed grant fsync in shared state.
+
+        Symmetric to _record_denial_fsync_completion: a
+        fsync that completed over the grant trio — a
+        verified trio, or complete grant avenues with no
+        denial mutation landed since — persisted the
+        grant, so every denial completion proof it
+        supersedes is cleared in the same update: the
+        recorded fields and every retained denial fsync
+        box. Clearing only ``denial_durable`` would
+        leave the older denial proof standing for
+        _denial_fsync_proven to resurrect at the commit
+        guard, refusing a commit over the grant the
+        fsync just persisted. The grant box is shared
+        before the fsync runs wherever the fsync site
+        owns one, so ``grant_fsync_box`` durable alone
+        already supersedes in _denial_fsync_proven; this
+        recording makes the supersession explicit and
+        durable against a later denial landing clearing
+        the grant proofs (the cleared denial boxes
+        cannot resurrect: replay follows this grant
+        fsync until a new denial fsync completes).
+        """
+        if sink is None:
+            return
+        sink.update({
+            "grant_fsync_completed": True,
+            "grant_fsync_box": box if box is not None
+            else sink.get("grant_fsync_box") or {},
+            "denial_durable": False,
+            "denial_fsync_completed": False,
+            "denial_fsync_covered": [],
+            "denial_fsync_box": {},
+            "denial_fsync_boxes": [],
+            "denial_classification_pending": False,
+        })
 
     @classmethod
     def _active_ambiguity_sink(cls):
@@ -3642,9 +3707,13 @@ class NativeSupervisor:
             if grant_verified:
                 if outcome_box is not None:
                     outcome_box["grant_overwrite_verified"] = True
-                    outcome_box["denial_durable"] = False
-                    outcome_box[
-                        "denial_classification_pending"] = False
+                    # This confirming fsync persisted the
+                    # verified trio: record the grant
+                    # completion, superseding every older
+                    # denial fsync proof, before the
+                    # commit guard consults them.
+                    type(self)._record_grant_fsync_completion(
+                        outcome_box, denial_box)
                 return self._record_commit_stands(
                     generation, attempt, target_state,
                     target_detail, outcome_box)
@@ -3667,9 +3736,12 @@ class NativeSupervisor:
                 # recorded when a denial actually landed
                 # and persisted, or when grant proof is
                 # incomplete; here it is complete.
-                outcome_box["denial_durable"] = False
-                outcome_box[
-                    "denial_classification_pending"] = False
+                # The confirming fsync persisted the
+                # grant the avenues landed: record the
+                # grant completion so the older denial
+                # fsync proof cannot refuse the commit.
+                type(self)._record_grant_fsync_completion(
+                    outcome_box, denial_box)
                 return self._record_commit_stands(
                     generation, attempt, target_state,
                     target_detail, outcome_box)
@@ -3789,9 +3861,8 @@ class NativeSupervisor:
                 # trio resolves any pending classification
                 # as a durable grant.
                 if outcome_box is not None:
-                    outcome_box["denial_durable"] = False
-                    outcome_box[
-                        "denial_classification_pending"] = False
+                    type(self)._record_grant_fsync_completion(
+                        outcome_box)
                 return self._record_commit_stands(
                     generation, attempt, target_state,
                     target_detail, outcome_box)
@@ -4226,11 +4297,9 @@ class NativeSupervisor:
                         # boundary, so no interruptible
                         # statement stands between the
                         # completed fsync and its record.
-                        sink["grant_fsync_completed"] = True
-                        sink["denial_durable"] = False
-                        sink["denial_fsync_completed"] = False
-                        sink[
-                            "denial_classification_pending"] = False
+                        type(self) \
+                            ._record_grant_fsync_completion(
+                                sink, box)
                     type(self)._durability_box_local.box = None
                 if box["durable"]:
                     return "durable"
@@ -4421,12 +4490,9 @@ class NativeSupervisor:
                         # boundary, so no interruptible
                         # statement stands between the
                         # completed fsync and its record.
-                        outcome_box["grant_fsync_completed"] = True
-                        outcome_box["denial_durable"] = False
-                        outcome_box[
-                            "denial_fsync_completed"] = False
-                        outcome_box[
-                            "denial_classification_pending"] = False
+                        type(self) \
+                            ._record_grant_fsync_completion(
+                                outcome_box, box)
                     type(self)._durability_box_local.box = None
                 # Without a completed fsync, the commit may
                 # stand on the seal alone only when the seal
@@ -4460,9 +4526,8 @@ class NativeSupervisor:
                     # classification resolves as a durable
                     # grant, and an earlier proven denial
                     # is superseded by the fsynced trio.
-                    outcome_box["denial_durable"] = False
-                    outcome_box[
-                        "denial_classification_pending"] = False
+                    type(self)._record_grant_fsync_completion(
+                        outcome_box, box)
                 self._generation = generation
                 self._attempt = attempt
                 self._max_generation = max(
@@ -4684,12 +4749,9 @@ class NativeSupervisor:
                         # stale: supersede it and record
                         # the commit exactly as the success
                         # path would have.
-                        outcome_box["grant_fsync_completed"] = True
-                        outcome_box["denial_durable"] = False
-                        outcome_box[
-                            "denial_fsync_completed"] = False
-                        outcome_box[
-                            "denial_classification_pending"] = False
+                        type(self) \
+                            ._record_grant_fsync_completion(
+                                outcome_box, grant_box)
                         self._generation = generation
                         self._attempt = attempt
                         self._max_generation = max(

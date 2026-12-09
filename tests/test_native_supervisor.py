@@ -4343,7 +4343,7 @@ class NativeSupervisorTest(unittest.TestCase):
             NativeSupervisor._reassert_sealed_commit)
         flag_lines = [
             start + index for index, line in enumerate(source_lines)
-            if 'outcome_box["denial_durable"] = False' in line]
+            if '_record_grant_fsync_completion(' in line]
         self.assertTrue(flag_lines)
         target_line = flag_lines[-1]
         fired = []
@@ -6462,6 +6462,222 @@ class NativeSupervisorTest(unittest.TestCase):
                     fresh.operator_reset(
                         "fsync failure investigated; reinspected")
                     self.clean_run(fresh)
+
+    def test_fallback_grant_fsync_supersedes_recorded_denial_proof(
+            self):
+        # Sol r27B defect 1: denial is recorded durable
+        # (completed denial fsync, covered mutations),
+        # then every grant avenue lands visibly. The
+        # fallback's denial mutations are rejected and
+        # its confirming fsync completes, persisting the
+        # grant. Both grant classifications — the
+        # readable sealed trio and, when reads fail,
+        # complete-avenues landing proof — must record
+        # the grant completion and supersede the older
+        # denial fsync proof; clearing only
+        # ``denial_durable`` leaves the stale proof for
+        # the commit guard to refuse the commit over
+        # the grant replay follows.
+        import errno
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        real_fsync_dir = NativeSupervisor._fsync_dir
+        real_unlink = os.unlink
+        for case in ("readable_trio", "landing_proof"):
+            with self.subTest(case=case):
+                supervisor = self.supervisor()
+                self.clean_run(supervisor)
+                attempt, outcome = \
+                    self._grant_proven_by_landings_outcome(
+                        supervisor)
+                outcome.update({
+                    "denial_classification_pending": False,
+                    "denial_durable": True,
+                    "denial_fsync_completed": True,
+                    "denial_fsync_generation": 1,
+                    "denial_fsync_covered": [
+                        "write:quarantine"],
+                    "grant_fsync_completed": False,
+                    "grant_fsync_box": {},
+                    "committed": False})
+                durable = {"snapshot": None}
+
+                def tracking_fsync(parent):
+                    result = real_fsync_dir(parent)
+                    durable["snapshot"] = \
+                        self._durable_snapshot(record_paths)
+                    return result
+
+                def commit_unlink_eio(path, *args, **kwargs):
+                    if str(path) == self.commit_record_path:
+                        raise OSError(
+                            errno.EIO,
+                            "commit unlink EIO (injected)")
+                    return real_unlink(path, *args, **kwargs)
+
+                patches = [
+                    mock.patch.object(
+                        NativeSupervisor, "_fsync_dir",
+                        staticmethod(tracking_fsync)),
+                    mock.patch.object(
+                        supervisor, "_write_quarantine_marker",
+                        side_effect=OSError(
+                            "marker write rejected")),
+                    mock.patch.object(
+                        os, "unlink", commit_unlink_eio)]
+                if case == "landing_proof":
+                    patches.append(mock.patch.object(
+                        supervisor, "_load_state",
+                        side_effect=OSError(
+                            "read EIO (injected)")))
+                sink_local = \
+                    NativeSupervisor._ambiguity_sink_local
+                sink_local.box = outcome
+                try:
+                    for patcher in patches:
+                        patcher.start()
+                    try:
+                        result = supervisor \
+                            ._fail_closed_after_unproven_commit(
+                                1, attempt, "idle", "",
+                                outcome)
+                    finally:
+                        for patcher in reversed(patches):
+                            patcher.stop()
+                finally:
+                    sink_local.box = None
+                self.assertTrue(result)
+                self.assertTrue(outcome["committed"])
+                self.assertFalse(outcome["denial_durable"])
+                self.assertFalse(
+                    outcome["denial_fsync_completed"])
+                self.assertTrue(
+                    outcome["grant_fsync_completed"])
+                self.assertFalse(
+                    NativeSupervisor._denial_fsync_proven(
+                        outcome))
+                fresh = self.supervisor()
+                self.assertEqual(fresh.status()["state"], "idle")
+                self.assertTrue(self._replay_grants(
+                    durable["snapshot"], record_paths))
+                self.clean_run(fresh)
+
+    def test_box_only_denial_proof_survives_later_failed_fsyncs(
+            self):
+        # Sol r27B defect 2: a completed denial fsync
+        # whose recording was preempted leaves its proof
+        # only in the shared fsync box. Grant avenues
+        # then land visibly, the fallback's denial
+        # mutations are rejected, and every fallback
+        # fsync and verification read fails EIO — with
+        # the real _fsync_dir running, so its box
+        # sharing executes. The later fsyncs must not
+        # erase the surviving box proof: denial stands,
+        # replay of the last durable snapshot denies,
+        # and no commit is recorded.
+        import errno
+        record_paths = [self.init_marker_path,
+                        self.quarantine_marker_path,
+                        self.commit_record_path, self.state_path]
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt = "a" * 32
+        supervisor._write_quarantine_marker(
+            "operator reset could not durably clear "
+            "quarantine evidence; world remains quarantined",
+            generation=1, attempt=attempt)
+        durable_snapshot = self._durable_snapshot(record_paths)
+        deferred = NativeSupervisor._dir_fsync_deferred
+        deferred.depth = getattr(deferred, "depth", 0) + 1
+        try:
+            supervisor._write_init_marker(1, attempt=attempt)
+            supervisor._write_state_record(
+                "idle", "", generation=1, attempt=attempt)
+            supervisor._write_commit_record(
+                1, attempt=attempt, sealed=True)
+            os.unlink(self.quarantine_marker_path)
+        finally:
+            deferred.depth -= 1
+        outcome = {
+            "state": "landed", "generation": 1,
+            "attempt": attempt, "committed_generation": 0,
+            "committed_attempt": supervisor._attempt,
+            "target_state": "idle", "target_detail": "",
+            "denial_landed": True, "denial_unknown": False,
+            "denial_unknown_dirs": set(),
+            "denial_classification_pending": False,
+            "denial_fsync_completed": False,
+            "denial_durable": False,
+            "denial_fsync_box": {
+                "durable": True,
+                "mutations": {
+                    ("write", "quarantine", attempt):
+                        "landed"}},
+            "grant_avenues": {"init", "state", "commit",
+                              "marker_absent"},
+            "grant_overwrite_landed": True,
+            "grant_overwrite_verified": False,
+            "grant_fsync_completed": False,
+            "grant_fsync_box": {},
+            "committed": False}
+        real_unlink = os.unlink
+        real_fsync = os.fsync
+        import stat as stat_module
+
+        def dir_fsync_eio(fd):
+            # Directory fsyncs fail EIO (the real
+            # _fsync_dir sharing and retry logic runs);
+            # file fsyncs still complete so record
+            # writes can land visibly.
+            if stat_module.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(
+                    errno.EIO, "dir fsync EIO (injected)")
+            return real_fsync(fd)
+
+        def commit_unlink_eio(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(
+                    errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(os, "fsync", dir_fsync_eio), \
+                    mock.patch.object(
+                        supervisor, "_write_quarantine_marker",
+                        side_effect=OSError(
+                            "marker write rejected")), \
+                    mock.patch.object(
+                        os, "unlink", commit_unlink_eio), \
+                    mock.patch.object(
+                        supervisor, "_load_state",
+                        side_effect=OSError(
+                            "read EIO (injected)")):
+                result = supervisor \
+                    ._fail_closed_after_unproven_commit(
+                        1, attempt, "idle", "", outcome)
+        finally:
+            sink_local.box = None
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
+        self.assertTrue(outcome["denial_durable"])
+        self.assertTrue(
+            NativeSupervisor._denial_fsync_proven(outcome))
+        # The reset failed closed: this supervisor's
+        # state denies and replay of the durable
+        # snapshot denies (storage rejected the marker
+        # write, so the visible trio remains on disk
+        # until the reset below lands).
+        self.assertEqual(supervisor._state, "quarantined")
+        self.assertFalse(self._replay_grants(
+            durable_snapshot, record_paths))
+        # Recovery: with storage healthy, a fresh
+        # supervisor reads the visible trio and runs.
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "idle")
+        self.clean_run(fresh)
 
     def _grant_proven_by_landings_outcome(self, supervisor):
         # Records for Sol r19's probes, on a real
