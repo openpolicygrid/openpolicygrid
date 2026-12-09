@@ -338,7 +338,20 @@ reoccupied staging pathname are probed and
 named; a survivor gets one second
 identity-verified removal attempt and is
 preserved and reported when it cannot be
-removed empty. Staged identity checks type-check before
+removed empty. A recorded staging location is
+named from its record when the reporting scan
+itself cannot observe it: only a file-not-found
+result proves a recorded location absent, and a
+location whose listing and fallback check both
+fail is named in the diagnostic as recorded but
+unverified instead of being dropped. Where the
+atomic rename is unavailable, the destination
+name is claimed by an exclusive placeholder
+whose descriptor is closed inside the rename's
+cleanup: a failed close removes the placeholder
+again, and when that removal also fails the
+candidate location is recorded and named, so a
+placeholder is never left behind unreported. Staged identity checks type-check before
 opening and open nonblocking, so a non-regular
 entry substituted for a verified file (a FIFO, for
 example) takes the mismatch restore path instead

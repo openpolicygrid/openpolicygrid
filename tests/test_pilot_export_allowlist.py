@@ -3111,6 +3111,22 @@ class ConsentFixture:
                           "aarch64": 276, "arm64": 276,
                           "i386": 353, "i686": 353, "armv7l": 382}
 
+    class _RenamePlaceholderRemains(OSError):
+        """A no-replace rename claim placeholder may remain.
+
+        Round 31 (Sol r30 defect 2): where renameat2 is
+        unavailable the destination name is claimed by an
+        exclusive placeholder file. When the rename fails
+        after the claim, the placeholder is unlinked again;
+        this signal is raised instead of the original error
+        when that unlink also fails, so the placeholder may
+        still sit at the destination name. Callers must
+        record the destination as preserved instead of
+        treating the rename as provably unmoved. Every
+        other failure of the rename helpers proves the
+        placeholder was removed (or never created).
+        """
+
     @classmethod
     def _rename_noreplace(cls, source, destination):
         """Rename without ever replacing an existing destination.
@@ -3213,10 +3229,13 @@ class ConsentFixture:
         (``O_CREAT | O_EXCL`` fails when a concurrent
         creator wins the name) and the entry is
         renamed onto the attempt's own claim; a
-        failed rename removes the claim again so no
-        placeholder is left behind. When neither
-        mechanism is available the rename fails
-        closed without moving anything.
+        failed rename removes the claim again, and
+        when that removal also fails the
+        placeholder-remains signal is raised so the
+        caller records the destination instead of
+        treating the rename as provably unmoved.
+        When neither mechanism is available the
+        rename fails closed without moving anything.
         """
         syscall_number = cls._RENAMEAT2_SYSCALL.get(platform.machine())
         syscall_function = None
@@ -3252,12 +3271,27 @@ class ConsentFixture:
             raise OSError(
                 "no-replace rename unavailable for "
                 f"{destination_name}: {error}") from error
-        os.close(claim_fd)
+        # Round 31 (Sol r30 defect 2): the claim
+        # descriptor's close runs inside the cleanup
+        # try. The close previously sat between the
+        # claim and the try, so a close failure left
+        # the placeholder behind with no cleanup
+        # attempt and no signal: callers clearing
+        # their recorded intent on the plain OSError
+        # then left the placeholder unnamed. Now any
+        # failure after the claim — close or rename —
+        # unlinks the placeholder; only a failed
+        # unlink (other than file-not-found, which
+        # proves the placeholder gone) raises the
+        # placeholder-remains signal, and every
+        # other failure proves the placeholder was
+        # removed and the rename moved nothing.
         try:
+            os.close(claim_fd)
             os.rename(source_name, destination_name,
                       src_dir_fd=source_dir_fd,
                       dst_dir_fd=destination_dir_fd)
-        except BaseException:
+        except BaseException as error:
             # Remove only this attempt's own empty
             # claim; the claim lives in the held
             # destination directory under a name no
@@ -3265,9 +3299,16 @@ class ConsentFixture:
             try:
                 os.unlink(destination_name,
                           dir_fd=destination_dir_fd)
-            except OSError:
-                pass
-            raise
+            except FileNotFoundError:
+                # The placeholder is provably gone:
+                # the original failure moved nothing.
+                raise error
+            except BaseException:
+                raise cls._RenamePlaceholderRemains(
+                    "no-replace rename claim placeholder "
+                    f"remains at {destination_name}: "
+                    f"{error}") from error
+            raise error
 
     @staticmethod
     def _quarantine_candidates(backup, token):
@@ -4265,8 +4306,15 @@ class ConsentFixture:
                                     # A rename that
                                     # provably moved
                                     # nothing (occupied
-                                    # name, other
-                                    # failure) clears it.
+                                    # name, or a failure
+                                    # whose claim
+                                    # placeholder was
+                                    # removed again)
+                                    # clears it; a
+                                    # placeholder that
+                                    # may remain keeps
+                                    # the candidate
+                                    # recorded below.
                                     staging["teardown_intent"] = (
                                         staging_path.parent
                                         / candidate_name)
@@ -4281,6 +4329,31 @@ class ConsentFixture:
                                             "teardown_intent"
                                         ] = None
                                         continue
+                                    except cls._RenamePlaceholderRemains:
+                                        # Round 31 (Sol
+                                        # r30 defect 2):
+                                        # the fallback
+                                        # claim placeholder
+                                        # may remain at
+                                        # the candidate.
+                                        # The intent is
+                                        # cleared only
+                                        # when the
+                                        # placeholder is
+                                        # provably
+                                        # removed, so
+                                        # record the
+                                        # candidate for
+                                        # the report
+                                        # instead of
+                                        # treating the
+                                        # rename as
+                                        # provably
+                                        # unmoved.
+                                        record_report_path(
+                                            staging[
+                                                "teardown_intent"])
+                                        break
                                     except OSError:
                                         staging[
                                             "teardown_intent"
@@ -4422,6 +4495,21 @@ class ConsentFixture:
                                                 teardown_name,
                                                 parent_fd,
                                                 staging_path.name)
+                                        except cls._RenamePlaceholderRemains:
+                                            # The entry
+                                            # stays at the
+                                            # teardown name
+                                            # and a claim
+                                            # placeholder
+                                            # may sit at
+                                            # the staging
+                                            # pathname:
+                                            # record both
+                                            # locations.
+                                            record_report_path(
+                                                teardown_path)
+                                            record_report_path(
+                                                staging_path)
                                         except OSError:
                                             record_report_path(
                                                 teardown_path)
@@ -4506,11 +4594,39 @@ class ConsentFixture:
                 accounted.add((
                     str(Path(staged_path).parent),
                     Path(staged_path).name))
+            # Round 31 (Sol r30 defect 1): a recorded
+            # path must be named from the record itself
+            # when observation fails. The scan
+            # previously skipped a root whose listdir
+            # raised, skipped it again when the
+            # fallback lstat raised, and its final
+            # fallback covered only the teardown
+            # intent — so a recorded staging directory
+            # whose scan was interrupted was preserved
+            # unnamed behind the pending error. Only
+            # file-not-found proves a recorded root
+            # absent; any other observation failure
+            # leaves its presence unproven, and the
+            # diagnostic names it as recorded but
+            # unverified instead of dropping it.
             named_roots = set()
+            absent_roots = set()
+            unobserved_roots = set()
             for root in roots:
                 try:
                     leftovers = os.listdir(root)
+                except FileNotFoundError:
+                    absent_roots.add(str(root))
+                    continue
+                except NotADirectoryError:
+                    # The recorded root exists as a
+                    # non-directory (a rename claim
+                    # placeholder, for example): the
+                    # directory-level check below
+                    # names it by lstat.
+                    continue
                 except BaseException:
+                    unobserved_roots.add(str(root))
                     continue
                 for leftover in sorted(leftovers):
                     if (str(root), leftover) not in accounted:
@@ -4521,6 +4637,8 @@ class ConsentFixture:
                         named_roots.add(str(root))
             for root in roots:
                 if str(root) in named_roots:
+                    continue
+                if str(root) in absent_roots:
                     continue
                 if any(str(Path(staged_path).parent)
                         == str(root)
@@ -4536,18 +4654,51 @@ class ConsentFixture:
                         and root == staging["teardown_intent"]):
                     try:
                         os.lstat(root)
+                    except FileNotFoundError:
+                        absent_roots.add(str(root))
+                        continue
                     except BaseException:
+                        notes.append(
+                            "removal staging directory "
+                            "could not be verified; "
+                            f"recorded at {root}")
+                        named_roots.add(str(root))
                         continue
                     notes.append(
                         "removal staging directory preserved "
                         f"at {root}")
-            if staging["teardown_error"] is not None and (
-                    staging["teardown_intent"] is not None) and (
-                    not any(str(staging["teardown_intent"])
-                            in note for note in notes)):
-                notes.append(
-                    "removal staging directory preserved at "
-                    f"{staging['teardown_intent']}")
+                    named_roots.add(str(root))
+            # Final fallback over every recorded root
+            # — report paths, the staging pathname,
+            # the claim candidate, and the teardown
+            # intent alike: a root the scan could not
+            # observe is named from its record, and a
+            # teardown location left unnamed by the
+            # checks above is named as preserved.
+            for root in roots:
+                if str(root) in named_roots:
+                    continue
+                if str(root) in absent_roots:
+                    continue
+                if any(str(Path(staged_path).parent)
+                        == str(root)
+                        for _rel, staged_path
+                        in staging["preserved"]):
+                    continue
+                if current is not None and str(
+                        staging["path"]
+                        or staging["candidate"]) == str(root):
+                    continue
+                if str(root) in unobserved_roots:
+                    notes.append(
+                        "removal staging directory "
+                        "could not be verified; "
+                        f"recorded at {root}")
+                elif staging["teardown_error"] is not None and (
+                        root == staging["teardown_intent"]):
+                    notes.append(
+                        "removal staging directory preserved "
+                        f"at {root}")
             if notes:
                 raise OSError(
                     "; ".join(notes)
@@ -15135,6 +15286,246 @@ class ConsentDryRunTest(unittest.TestCase):
             foreign,
             f"reoccupied staging pathname not named: {foreign}")
 
+    def test_reporting_observation_failure_names_recorded_staging(self):
+        # Round 31 (Sol r30 defect 1): the
+        # parent-open failure case, with the
+        # post-teardown reporting scan itself
+        # interrupted — listdir of the staging
+        # directory raises KeyboardInterrupt and
+        # so does the fallback lstat. Both
+        # observation handlers previously skipped
+        # the recorded path, teardown_intent was
+        # unset, and the original pending
+        # exception was re-raised with the
+        # recorded staging directory and its late
+        # entry unnamed. A recorded path whose
+        # observation fails must be named from
+        # the record itself.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-report-scan-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        real_open = os.open
+        real_listdir = os.listdir
+        real_lstat = os.lstat
+        interrupted = []
+        parent_failed = []
+        scan_interrupted = []
+
+        def rename_forward_then_interrupt(cls, src_fd, src_name,
+                                          dst_fd, dst_name):
+            result = real_rename_at(src_fd, src_name,
+                                    dst_fd, dst_name)
+            if dst_name.startswith("e") and not interrupted:
+                interrupted.append(True)
+                raise KeyboardInterrupt
+            return result
+
+        def open_parent_then_fail(path, flags, *args, **kwargs):
+            if str(path) == str(self.root) \
+                    and flags & os.O_DIRECTORY \
+                    and not parent_failed:
+                parent_failed.append(True)
+                (staging / "late-entry").write_bytes(
+                    b"late-bytes")
+                raise PermissionError(
+                    errno.EACCES, "denied", str(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        def listdir_then_interrupt(path=None, *args, **kwargs):
+            if parent_failed and str(path) == str(staging):
+                scan_interrupted.append("listdir")
+                raise KeyboardInterrupt
+            return real_listdir(path, *args, **kwargs)
+
+        def lstat_then_interrupt(path, *args, **kwargs):
+            if parent_failed and str(path) == str(staging):
+                scan_interrupted.append("lstat")
+                raise KeyboardInterrupt
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(rename_forward_then_interrupt)), \
+                mock.patch("os.open", open_parent_then_fail), \
+                mock.patch("os.listdir", listdir_then_interrupt), \
+                mock.patch("os.lstat", lstat_then_interrupt):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(interrupted and parent_failed,
+                        "pending error with parent open "
+                        "failure not exercised")
+        self.assertEqual(scan_interrupted, ["listdir", "lstat"],
+                         "reporting scan interruption not "
+                         "exercised")
+        self.assertEqual((staging / "late-entry").read_bytes(),
+                         b"late-bytes",
+                         "late staging entry altered")
+        self.assertIn(str(staging), str(raised.exception),
+                      "recorded staging directory unnamed "
+                      "when reporting observation failed")
+        self.assertIn("could not be verified",
+                      str(raised.exception),
+                      "observation failure not distinguished "
+                      "from verified preservation")
+
+    def test_rename_fallback_close_failure_placeholder(self):
+        # Round 31 (Sol r30 defect 2): with
+        # renameat2 unavailable, the fallback
+        # claims the destination name exclusively
+        # and closed its descriptor before the
+        # cleanup try. A close failure left the
+        # placeholder behind with no signal, so
+        # callers treated the rename as provably
+        # unmoved. The close now runs inside the
+        # cleanup: a failed close unlinks the
+        # placeholder (provably removed, original
+        # error propagates), and when the unlink
+        # also fails the placeholder remains and
+        # the helper raises its placeholder-
+        # remains signal so the caller records
+        # the candidate.
+        signal = getattr(
+            ConsentFixture, "_RenamePlaceholderRemains", None)
+        self.assertIsNotNone(
+            signal, "placeholder-remains signal missing")
+        source_dir = self.root / "rename-fallback-source"
+        dest_dir = self.root / "rename-fallback-dest"
+        source_dir.mkdir()
+        dest_dir.mkdir()
+        source = source_dir / "entry"
+        source.write_bytes(b"entry-bytes")
+        source_fd = os.open(source_dir, os.O_RDONLY)
+        dest_fd = os.open(dest_dir, os.O_RDONLY)
+        real_open = os.open
+        real_close = os.close
+        real_unlink = os.unlink
+        claim_fds = []
+        close_failed = []
+
+        def open_tracking_claim(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL:
+                claim_fds.append(fd)
+            return fd
+
+        def close_then_fail(fd):
+            if fd in claim_fds and not close_failed:
+                close_failed.append(True)
+                real_close(fd)
+                raise OSError(errno.EIO, "claim close failed")
+            return real_close(fd)
+
+        def unlink_then_fail(path, *args, **kwargs):
+            if path == "moved":
+                raise OSError(errno.EIO, "claim unlink failed")
+            return real_unlink(path, *args, **kwargs)
+
+        try:
+            with mock.patch.object(
+                    ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                    mock.patch("os.open", open_tracking_claim), \
+                    mock.patch("os.close", close_then_fail):
+                with self.assertRaises(OSError) as raised:
+                    ConsentFixture._rename_noreplace_at(
+                        source_fd, "entry", dest_fd, "moved")
+            self.assertTrue(close_failed,
+                            "claim close failure not exercised")
+            self.assertNotIsInstance(
+                raised.exception, signal,
+                "placeholder signal raised although the "
+                "placeholder was removed")
+            self.assertFalse(
+                (dest_dir / "moved").exists(),
+                "placeholder left behind after successful "
+                "cleanup unlink")
+            self.assertEqual(source.read_bytes(), b"entry-bytes",
+                             "source moved by failed rename")
+            close_failed.clear()
+            claim_fds.clear()
+            with mock.patch.object(
+                    ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                    mock.patch("os.open", open_tracking_claim), \
+                    mock.patch("os.close", close_then_fail), \
+                    mock.patch("os.unlink", unlink_then_fail):
+                with self.assertRaises(signal):
+                    ConsentFixture._rename_noreplace_at(
+                        source_fd, "entry", dest_fd, "moved")
+            self.assertTrue(
+                (dest_dir / "moved").exists(),
+                "placeholder missing after failed cleanup "
+                "unlink")
+            self.assertEqual(source.read_bytes(), b"entry-bytes",
+                             "source moved by failed rename")
+        finally:
+            os.close(source_fd)
+            os.close(dest_fd)
+
+    def test_teardown_fallback_placeholder_named(self):
+        # Round 31 (Sol r30 defect 2): teardown's
+        # claim rename runs through the fallback
+        # (renameat2 unavailable); the claim
+        # close fails and the placeholder unlink
+        # fails too, so the placeholder remains
+        # at the teardown candidate. Teardown
+        # previously cleared its intent on the
+        # plain OSError and recorded only the
+        # staging pathname, leaving the
+        # placeholder unnamed. The candidate is
+        # now recorded whenever the placeholder
+        # may exist, so the report names it.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-teardown-placeholder-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        candidate = staging.with_name(staging.name + ".teardown-0")
+        real_open = os.open
+        real_close = os.close
+        real_unlink = os.unlink
+        claim_fds = []
+        close_failed = []
+
+        def open_tracking_claim(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL and ".teardown-" in str(path):
+                claim_fds.append(fd)
+            return fd
+
+        def close_then_fail(fd):
+            if fd in claim_fds and not close_failed:
+                close_failed.append(True)
+                real_close(fd)
+                raise OSError(errno.EIO, "claim close failed")
+            return real_close(fd)
+
+        def unlink_then_fail(path, *args, **kwargs):
+            if ".teardown-" in str(path):
+                raise OSError(errno.EIO, "claim unlink failed")
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.open", open_tracking_claim), \
+                mock.patch("os.close", close_then_fail), \
+                mock.patch("os.unlink", unlink_then_fail):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(close_failed,
+                        "teardown claim close failure not "
+                        "exercised")
+        self.assertTrue(candidate.exists(),
+                        "teardown placeholder missing after "
+                        "failed cleanup unlink")
+        self.assertTrue(staging.is_dir(),
+                        "staging directory removed although "
+                        "its claim rename failed")
+        self.assertTrue(
+            any(str(candidate) in entry for entry in foreign),
+            f"teardown placeholder not named in report: "
+            f"{foreign}")
+
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
         # substituted for the verified file after
@@ -15539,6 +15930,10 @@ class DocumentTieInTest(unittest.TestCase):
                        "every descriptor close is attempted",
                        "both a surviving claimed directory and a\nreoccupied staging pathname",
                        "second\nidentity-verified removal attempt",
+                       "named from its record when the reporting scan",
+                       "recorded but\nunverified instead of being dropped",
+                       "closed inside the rename's\ncleanup",
+                       "placeholder is never left behind unreported",
                        "substitute directory installed at the",
                        "type-check before",
                        "hanging cleanup on a blocking open",
