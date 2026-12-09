@@ -5489,6 +5489,69 @@ async function assertLatchRaces(script) {
     assert.ok(rolesEnabled(r.roomElements));
   }
 
+  // Sol r31 defect: a corrected-final 503's confirmation
+  // threshold follows the generation of the room whose
+  // final tick it corrects, never the generation of the
+  // ending report replayed alongside it. C's ending poll
+  // is issued in A's generation; C's snapshot then
+  // recovers, and C's corrected-final 503 is issued in
+  // C's generation before the ending poll delivers.
+  // The 503 is C's own report, so it confirms at its
+  // receipt sequence and D, issued before that receipt,
+  // holds Ended. Pre-fix replay took the room's
+  // generation from the ending report in C's stop set
+  // (A's generation), treated C's own 503 as an
+  // earlier-generation report, and admitted D at the
+  // 503's request sequence.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const c = r.world(); // C's snapshot issued
+    const cTerm = r.issue('C-term'); // ending poll, A's generation
+    await c.answer(3); // C recovers Live
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const corrected = r.issue('C-corrected'); // C's generation
+    const d = r.world(); // D issued before the receipt arrives
+    await cTerm.answer(term(3)); // C ends, unconfirmed
+    await corrected.answer(s503(8)); // C's corrected final tick 8
+    await d.answer(2); // D predates the confirmation: holds Ended
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(2); // issued after the receipt: recovers
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r31 defect, inverse: both of C's reports are
+  // issued in A's generation, before C's snapshot
+  // delivers. The corrected-final 503 is then an
+  // earlier-generation report re-attributed to C only
+  // to raise its final tick; it confirms nothing about
+  // C at its receipt, so its threshold stays its
+  // request sequence and D, issued after it was
+  // requested, recovers once every poll settles.
+  // Pre-fix replay took the room's generation from the
+  // ending report (also A's generation), matched the
+  // 503 against it, and held D Ended at the receipt
+  // sequence.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const c = r.world(); // C's snapshot issued
+    const cTerm = r.issue('C-term'); // A's generation
+    const corrected = r.issue('C-corrected'); // A's generation
+    await c.answer(3); // C recovers Live
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const d = r.world(); // D issued after the 503 was requested
+    await cTerm.answer(term(3)); // C ends, unconfirmed
+    await corrected.answer(s503(8)); // corrected final tick 8
+    await d.answer(2); // judged on the settled evidence: recovers
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
   // Sol r30 defect 2: a late first snapshot must not
   // invalidate an in-flight poll for the same recovered
   // room. Snapshots at ticks 3 and 5 are issued in that
