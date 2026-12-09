@@ -5627,6 +5627,92 @@ async function assertLatchRaces(script) {
     assert.ok(rolesEnabled(r.roomElements));
   }
 
+  // Sol r33 defect: replay loses a generation when a
+  // later-requested snapshot arrives first. C's tick-5
+  // and tick-6 snapshots, its termination and
+  // corrected-final polls, and D's snapshot are all
+  // issued in A's generation. Tick 6 delivers first
+  // and C goes Live in generation 1; C's termination
+  // delivers, then the delayed tick-5 snapshot
+  // revises C's start boundary. The revision must
+  // preserve the generation C already entered, so D
+  // recovers in generation 2 and D's own
+  // corrected-final 503 confirms at its receipt
+  // sequence: E, issued before that receipt, holds
+  // Ended and a fresh snapshot issued after it
+  // recovers. Pre-fix replay judged C's application
+  // by the snapshot at the revised start boundary
+  // alone; tick 5 delivered after C's termination,
+  // so C dropped out of the generation count, D took
+  // generation 1, D's 503 failed to confirm D, and
+  // the fresh snapshot stayed Ended.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const c5 = r.world(); // C's tick-5 snapshot issued
+    const c6 = r.world(); // C's tick-6 snapshot issued
+    const cTerm = r.issue('C-term'); // A's generation
+    const c503 = r.issue('C-corrected'); // A's generation
+    const d = r.world(); // D's snapshot issued, A's generation
+    await c6.answer(6); // later-requested first: C Live, generation 1
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await cTerm.answer(term(6)); // C ends, unconfirmed
+    await c5.answer(5); // delayed first snapshot: boundary revises
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await c503.answer(s503(8)); // C's corrected final tick 8
+    await d.answer(3); // D recovers Live, generation 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const dTerm = r.issue('D-term'); // D's generation
+    const d503 = r.issue('D-corrected'); // D's generation
+    const e = r.world(); // E issued before the receipt arrives
+    await dTerm.answer(term(3)); // D ends, unconfirmed
+    await d503.answer(s503(5)); // D's corrected final tick 5
+    await e.answer(2); // E predates the confirmation: holds Ended
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(2); // issued after the receipt: recovers
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r33 control: both of C's snapshots deliver
+  // after C's termination, so no snapshot of C's
+  // applied it and D recovers in generation 1. E
+  // stays Ended until a fresh snapshot is issued
+  // after D's 503 receipt.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const c5 = r.world(); // C's tick-5 snapshot issued
+    const c6 = r.world(); // C's tick-6 snapshot issued
+    const cTerm = r.issue('C-term'); // A's generation
+    const c503 = r.issue('C-corrected'); // A's generation
+    const d = r.world(); // D's snapshot issued, A's generation
+    await cTerm.answer(term(6)); // C ends before it applies
+    await c6.answer(6); // both snapshots too late: stays Ended
+    await c5.answer(5);
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await c503.answer(s503(8)); // C's corrected final tick 8
+    await d.answer(3); // D recovers Live, generation 1
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const dTerm = r.issue('D-term'); // D's generation
+    const d503 = r.issue('D-corrected'); // D's generation
+    const e = r.world(); // E issued before the receipt arrives
+    await dTerm.answer(term(3)); // D ends, unconfirmed
+    await d503.answer(s503(5)); // D's corrected final tick 5
+    await e.answer(2); // E predates the confirmation: holds Ended
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(2); // issued after the receipt: recovers
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
   // Sol r30 defect 2: a late first snapshot must not
   // invalidate an in-flight poll for the same recovered
   // room. Snapshots at ticks 3 and 5 are issued in that

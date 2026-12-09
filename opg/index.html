@@ -608,14 +608,15 @@ function adjudicate(ep){
  // Whether a room that replay ends without leaving
  // live actually applied before its ending stop was
  // delivered. Application is a delivery-order fact:
- // the room went Live when its snapshot body had
- // delivered and its predecessor's confirmation had
- // been delivered, so it applied exactly when both
- // deliveries precede the ending stop's delivery —
- // whether or not any request happened to be issued
- // while it was live. A room whose snapshot body
- // delivered after its ending stop never applied
- // and advances no generation. Evidence recorded
+ // the room went Live when one of its snapshot
+ // bodies had delivered and its predecessor's
+ // confirmation had been delivered, so it applied
+ // exactly when both deliveries precede the ending
+ // stop's delivery — whether or not any request
+ // happened to be issued while it was live. A room
+ // none of whose snapshot bodies delivered before
+ // its ending stop never applied and advances no
+ // generation. Evidence recorded
  // without delivery sequences (synthetic sets) falls
  // back to generation tags: a request issued in the
  // room's generation (or later) before the ending
@@ -625,7 +626,25 @@ function adjudicate(ep){
   const cand=sortedCandidates.find(c2=>c2.seq===startSeq);
   const endReceipt=endStop.receiptSeq;
   if(cand&&cand.receiptSeq!==undefined&&endReceipt!==undefined){
-   if(cand.receiptSeq>=endReceipt)return false;
+   // The room's snapshots are its start snapshot and
+   // its continuations in request order: each later
+   // snapshot whose tick does not regress below the
+   // room's running latest tick, up to the first
+   // regression, which starts a later room. The room
+   // applied when ANY of its snapshots delivered
+   // before the ending stop: a later-requested
+   // snapshot may deliver first and apply the room,
+   // and a delayed earlier snapshot revising the
+   // start boundary must not erase that application
+   // by being judged as the room's only snapshot.
+   let latest=cand.tick,applied=false;
+   for(const c2 of sortedCandidates){
+    if(c2.seq<startSeq)continue;
+    if(c2.tick<latest)break;
+    latest=c2.tick;
+    if(c2.receiptSeq!==undefined&&c2.receiptSeq<endReceipt)applied=true;
+   }
+   if(!applied)return false;
    // The predecessor confirmation's delivery: its
    // receipt sequence directly, or the receipt of
    // the stop whose request sequence is the recorded
@@ -1473,8 +1492,42 @@ function adjudicate(ep){
     const endOrder=[...stops.filter(s=>s.tick!==null),
      ...stops.filter(s=>s.tick===null).sort((a,b)=>
       (a.receiptSeq??Infinity)-(b.receiptSeq??Infinity)||a.seq-b.seq)];
+    // The next candidate room after this one, by the
+    // same tick-regression membership the candidate
+    // loop applies, and its eventual final tick. A
+    // ticked report requested after that room started
+    // and reporting a tick it eventually reached is
+    // that room's report, not this room's ending
+    // stop — however this room's start tick compares.
+    // Without this, a start-boundary revision
+    // lowering this room's start tick lets a later
+    // room's equal-tick report qualify here and steal
+    // that room's receipt; a report above the later
+    // room's final tick still ends this room, since
+    // the later room never reached it.
+    let nextStart=null,nextTick=null,nextLatest=c.tick;
+    for(const c2 of sortedCandidates){
+     if(c2.seq<=c.seq)continue;
+     if(c2.tick<nextLatest){nextStart=c2.seq;nextTick=c2.tick;break;}
+     nextLatest=c2.tick;
+    }
+    const nextFinal=nextStart===null?null
+     :eventualCandidateFinal(nextStart,nextTick,used,
+      new Set(stops.filter(t=>!used.has(t.seq)&&t.seq<=nextStart)
+       .map(t=>t.seq))).ref;
+    const roomGen=roomGenFor(c.seq);
     for(const s of endOrder){
      if(used.has(s.seq)||!qualifies(s,c.tick,R,c.seq))continue;
+     // A ticked report issued in a later generation
+     // than this room's is a later room's report and
+     // cannot end this room: generations advance only
+     // when a room recovers, so a stop requested while
+     // a later room was live belongs to that room
+     // however its tick compares.
+     if(s.tick!==null&&s.gen!==undefined&&roomGen!==undefined
+      &&s.gen>roomGen)continue;
+     if(s.tick!==null&&nextStart!==null&&s.seq>nextStart
+      &&s.tick<=nextFinal)continue;
      // A loss stop is bound at receipt to the room whose poll
      // failed (roomStart): it ends only that room, or joins that
      // room's stop set as a repeat report when another report
