@@ -136,8 +136,25 @@ new session. The start gate re-reads the revocation evidence itself,
 not only the persisted per-seat flags: a session whose withdrawal is
 still pending (a visible marker without a validated witness and
 receipt, §5) is refused before any trial runs, exactly like a
-durably revoked one, and a marker landing while a trial runs
-discards the recording instead of completing the session.
+durably revoked one. The evidence is re-read after trial setup,
+immediately before the trial runner is invoked, and the session is
+marked started only after that runner-boundary check passes — a
+marker landing during setup refuses the start
+with zero runner calls and the session not started. A marker landing while a trial
+runs, or after capture but before the session is marked completed
+(the completion gate re-reads the evidence after the raw backup
+copy, immediately before completion is marked), discards the
+uncommitted capture instead of completing the session: the session
+stays started and single-use, never completes, and no capture is
+bound. Discarding is a scoped abort-discard exception to §5's
+pending-evidence deletion ban: abort cleanup may remove only the
+in-progress capture created by the current start attempt — its
+recording tree, plus the raw backup copy that same attempt just
+made when it created one — because that capture was never
+consented into retention and discarding it honors the withdrawal
+signal. Abort cleanup never removes backups of completed
+sessions, completed recordings, or any other session's data;
+those are retained data governed by §5.
 
 ## 4. Opaque session IDs and artifact naming
 
@@ -342,20 +359,39 @@ never unlinks a renamed receipt (unlinking would race readers
 and could undo a retry that already synced the evidence), and
 fails closed leaving the receipt in place if the sync still
 fails. No destructive action runs on visibility alone: the
-acting reader confirms durability with its own syncs — fsync
-the marker, witness, and receipt in place and the state
-directory, then re-validate — and only a successful
-confirmation authorizes destruction, so a sync failure leaves
-copies intact. Confirmation binds the identity of the
-evidence it synced, not only its content: the reader records
-the device and inode of each descriptor it fsynced and,
-after re-validation, requires every evidence file in place to
-be one of those synced inodes. An evidence file replaced
-after its fsync — even byte-identically, so content
-re-validation still passes — was never itself synced, and
-neither was its directory entry, so confirmation fails as
-pending and authorizes nothing until a fresh confirmation
-syncs the replacement inode and its directory entry. The witness is itself a complete record carrying the
+acting reader confirms durability with its own syncs and
+only a successful confirmation authorizes destruction, so
+a sync failure leaves copies intact. Confirmation follows
+a fixed order: verify presence, identity, and content of
+the evidence; fsync the evidence files; fsync the state
+directory; then re-verify presence, identity, and
+content. Each synced descriptor is held open across the
+whole confirmation, and the reader compares each path's
+stat against the held descriptor's fstat signature —
+device, inode, link count, size, and modification and
+change times. Holding the descriptors open means a
+deleted evidence file's inode cannot be reused by a
+recreated file while confirmation runs, and the signature
+detects a name removed and restored inside the
+directory-sync window, even by hardlink to the same
+inode: the restored entry was created after the sync
+covered the directory, so its durability was never
+established and confirmation fails as pending. A required
+evidence name absent at any stage fails confirmation;
+missing evidence is never skipped. An evidence file
+replaced after its fsync — even byte-identically, so
+content re-validation still passes — was never itself
+synced, and neither was its directory entry, so
+confirmation fails as pending and authorizes nothing
+until a fresh confirmation syncs the replacement inode
+and its directory entry. Confirmation binds identity at
+confirmation time; a replacement landing after a
+successful confirmation but before the destructive act is
+outside the check-then-act window and is
+contract-acceptable for cooperating writers that preserve
+confirmed evidence — the crash guarantee depends on that
+preservation, and a later unlink or replacement can
+itself become durable. The witness is itself a complete record carrying the
 session, role, and day plus the SHA-256 of the exact marker
 bytes it attests and a checksum over all of them; the receipt
 carries the session, role, and day plus the SHA-256 of the
@@ -398,7 +434,18 @@ recheck, and release refuses on it (the safe direction), but no
 reader may take destructive or irreversible action on it: no
 publish undo destroying copies, no deletion, no persisted
 revocation, no notifications, because a storage crash can
-still lose the marker entry. *Durable* means a validated
+still lose the marker entry. That pending-evidence deletion
+ban governs retained and completed data — backups, completed
+recordings, derived copies, and other sessions' data. The one
+scoped exception is aborting an uncommitted capture (§3): when
+revocation evidence lands before a trial completes, abort
+cleanup may remove only the in-progress capture created by the
+current start attempt — its recording tree, plus the raw
+backup copy that same attempt just made when it created one —
+because that capture was never consented into retention and
+discarding it honors the withdrawal signal. The exception
+never extends to backups of completed sessions, completed
+recordings, or another session's capture. *Durable* means a validated
 witness plus its sync receipt: a complete witness record whose
 checksum binds the marker content it attests, with a present
 marker's actual bytes hashing to the attested digest, and a

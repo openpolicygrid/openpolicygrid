@@ -1650,13 +1650,17 @@ class ConsentFixture:
     def _sync_revocation_evidence(self, session_id, role):
         """Fsync marker, witness, and receipt in place (no rewrite).
 
-        Returns ``{path: (st_dev, st_ino)}`` for every evidence
-        file synced, keyed by the identity of the descriptor
-        that was fsynced (round 16): confirmation compares
-        these identities against the files in place after the
-        syncs, so a byte-identical replacement swapped in
-        between a file's fsync and re-validation cannot
-        inherit the synced inode's durability.
+        Writer-side re-sync used by marker recording: fsyncs
+        every evidence file present, then the state
+        directory, and returns ``{path: (st_dev, st_ino)}``
+        for the descriptors fsynced. Reader-side
+        confirmation (``_role_revocation_durable_confirmed``)
+        does not rely on this return value: round 17 holds
+        each synced descriptor open across the whole
+        confirmation and compares held-descriptor signatures
+        against the paths in place, so an evidence file
+        replaced after its fsync — even byte-identically —
+        cannot inherit another inode's durability.
         """
         identities = {}
         for evidence in self._evidence_paths(session_id, role):
@@ -2145,6 +2149,35 @@ class ConsentFixture:
                     == witness_record["marker_sha256"])
         return True
 
+    @staticmethod
+    def _fsync_held_evidence(path, fd):
+        """Fsync one held evidence descriptor (round 17 seam).
+
+        Confirmation fsyncs through the descriptor it holds
+        open for identity comparison, never through a fresh
+        open: the synced descriptor is the held descriptor.
+        ``path`` names the evidence file for fault-injection
+        seams in tests.
+        """
+        os.fsync(fd)
+
+    @staticmethod
+    def _evidence_signature(stat):
+        """Identity signature binding an evidence inode and its entry.
+
+        ``(st_dev, st_ino)`` names the inode; ``st_nlink``
+        and ``st_ctime_ns`` change on every link or unlink,
+        and ``st_size``/``st_mtime_ns`` change on every
+        content write — so a signature taken before the
+        directory fsync and compared after it detects a
+        name removed and restored (even by hardlink to the
+        same inode) inside the sync window: the restored
+        entry was created after the fsync covered the
+        directory and its durability was never established.
+        """
+        return (stat.st_dev, stat.st_ino, stat.st_nlink,
+                stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
     def _role_revocation_durable_confirmed(self, session_id, role):
         """Visibility-durable AND sync-confirmed by this reader.
 
@@ -2152,49 +2185,92 @@ class ConsentFixture:
         directory entry is durable, so visibility alone cannot
         authorize destructive action — a storage crash could
         still lose the entry after copies were destroyed. The
-        acting reader therefore establishes durability itself:
-        it validates the evidence, fsyncs the marker, witness,
-        and receipt in place and the state directory, then
-        re-validates. Only a successful confirmation (every
-        sync completed, evidence still validating) returns
-        True; any sync failure is pending — refuse, destroy
-        nothing.
+        acting reader therefore establishes durability itself
+        and only a successful confirmation returns True; any
+        sync failure is pending — refuse, destroy nothing.
 
-        Round 16: confirmation binds evidence identity, not
-        just content. The sync step records the
-        ``(st_dev, st_ino)`` of each descriptor it fsynced;
-        after re-validation, every evidence file in place
-        must be one of those synced inodes. An evidence file
-        replaced after its fsync — even byte-identically, so
-        content re-validation still passes — was never itself
-        synced (nor was its directory entry covered by a sync
-        of the replacement), so confirmation fails as pending
-        and authorizes nothing; a fresh confirmation that
-        syncs the replacement inode and its directory entry
-        may then succeed. An evidence file that appears only
-        after the sync step likewise fails confirmation until
-        a fresh sync covers it.
+        Round 17 confirmation order (Sol r16): verify
+        presence, identity, and content; fsync the evidence
+        files; fsync the directory; re-verify presence,
+        identity, and content. Every synced descriptor is
+        held open across the whole confirmation and the
+        path's stat is compared against the held
+        descriptor's fstat signature, so a deleted evidence
+        file's inode cannot be reused by a recreated file
+        while confirmation runs, and a name removed and
+        restored by hardlink inside the directory-sync
+        window changes the signature (link count and change
+        time) even though the inode is the same — the
+        restored entry was never covered by the sync. A
+        required evidence name (witness, receipt, and the
+        marker when present at first verification) absent
+        at any stage fails confirmation; missing evidence
+        is never skipped. An evidence file that appears
+        only after the first verification likewise fails
+        until a fresh confirmation covers it. Confirmation
+        binds identity at confirmation time; a replacement
+        landing after a successful confirmation but before
+        the destructive act is outside the check-then-act
+        window and is contract-acceptable for cooperating
+        writers that preserve confirmed evidence (Sol r16
+        bound ruling) — the false confirmations this order
+        excludes all occur before confirmation returns.
         """
         if not self._role_revocation_durable(session_id, role):
             return False
+        marker, witness, receipt = self._evidence_paths(session_id, role)
+        held = {}
         try:
-            identities = self._sync_revocation_evidence(session_id, role)
+            # Stage 1: verify presence and identity, holding
+            # each descriptor open; then content.
+            for path in (marker, witness, receipt):
+                if path.is_file():
+                    held[path] = os.open(path, os.O_RDWR, 0o600)
+            if witness not in held or receipt not in held:
+                return False
+            signatures = {path: self._evidence_signature(os.fstat(fd))
+                          for path, fd in held.items()}
+            for path in held:
+                if self._evidence_signature(path.stat()) != signatures[path]:
+                    return False
+            if not self._role_revocation_durable(session_id, role):
+                return False
+            # Stage 2: fsync the evidence files through the
+            # held descriptors.
+            for path, fd in held.items():
+                self._fsync_held_evidence(path, fd)
+            # Stage 3: every held name must still be present
+            # with its stage-1 signature immediately before
+            # the directory fsync, so the sync covers the
+            # entries confirmation will rely on.
+            for path in held:
+                if not path.is_file():
+                    return False
+                if self._evidence_signature(path.stat()) != signatures[path]:
+                    return False
+            # Stage 4: fsync the directory.
+            self._fsync_dir(self._state_dir())
+            # Stage 5: re-verify content, then presence and
+            # identity as the final word. A required name
+            # absent here — including one removed after the
+            # content re-validation — fails confirmation.
+            if not self._role_revocation_durable(session_id, role):
+                return False
+            for path, fd in held.items():
+                if not path.is_file():
+                    return False
+                if self._evidence_signature(path.stat()) != signatures[path]:
+                    return False
+                if self._evidence_signature(os.fstat(fd)) != signatures[path]:
+                    return False
+            if marker not in held and marker.is_file():
+                return False
+            return True
         except OSError:
             return False
-        if not self._role_revocation_durable(session_id, role):
-            return False
-        for evidence in self._evidence_paths(session_id, role):
-            if not evidence.is_file():
-                continue
-            if evidence not in identities:
-                return False
-            try:
-                stat = evidence.stat()
-            except OSError:
-                return False
-            if (stat.st_dev, stat.st_ino) != identities[evidence]:
-                return False
-        return True
+        finally:
+            for fd in held.values():
+                os.close(fd)
 
     def _revocation_state(self, session_id):
         """Reader contract for revocation markers: none/pending/durable.
@@ -2633,38 +2709,85 @@ class ConsentFixture:
             seat["consent_b"] = bool(yes)
             seat["scope"] = scope if yes else None
 
+    def _revoked_for_trial(self, record, session_id):
+        """Revocation present for trial gates: flags or evidence.
+
+        Round 16: the start gate re-reads the revocation
+        evidence itself, exactly like the export gate. The
+        persisted per-seat flags alone are not the contract: a
+        visible-but-unconfirmed (pending) withdrawal loads
+        with both flags false (round 15) yet must refuse the
+        start — no trial runs and no session data is created
+        on a pending or durable revocation for either seat.
+        """
+        return (any(record["seats"][role]["revoked"] for role in SEATS)
+                or self._revocation_recorded(session_id))
+
+    def _discard_uncommitted_capture(self, session_id, raw_active,
+                                     attempt_backup=None):
+        """Discard only this start attempt's uncommitted capture.
+
+        Round 17 scoped abort-discard exception (contract §3
+        and §5): aborting a trial whose revocation evidence
+        landed before completion may remove the in-progress
+        capture created by the current start attempt — its
+        recording tree, plus the raw backup copy that same
+        attempt just made when it created one — because that
+        capture was never consented into retention and
+        discarding it honors the withdrawal signal. The
+        removal is provably scoped: every target must be the
+        canonical recording (or raw-backup) directory of
+        this session, and the backup target is removed only
+        when the caller proves this attempt created it
+        (``attempt_backup``). Backups of completed sessions,
+        completed recordings, and other sessions' data are
+        retained data under §5's pending-evidence deletion
+        ban and are never touched here.
+        """
+        assert Path(raw_active) == self._recording_dir(session_id), \
+            "abort discard target is not this session's recording tree"
+        self._remove_tree(raw_active)
+        if attempt_backup is not None:
+            assert Path(attempt_backup) == self._raw_backup_dir(session_id), \
+                "abort discard target is not this session's raw backup"
+            self._remove_tree(attempt_backup)
+
     # -- trial and export ------------------------------------------------
     def start_trial(self, session_id, runner):
         with self._locked():
             record = self.records[session_id]
-            # Round 16: the start gate re-reads the revocation
-            # evidence itself, exactly like the export gate.
-            # The persisted per-seat flags alone are not the
-            # contract: a visible-but-unconfirmed (pending)
-            # withdrawal loads with both flags false (round 15)
-            # yet must refuse the start with zero runner calls —
-            # no trial runs and no session data is created on a
-            # pending or durable revocation for either seat.
-            if (any(record["seats"][role]["revoked"] for role in SEATS)
-                    or self._revocation_recorded(session_id)):
+            if self._revoked_for_trial(record, session_id):
                 return "refused_revoked"
             if record["started"]:
                 return "refused_already_started"
             if any(not record["seats"][role]["consent_a"] for role in SEATS):
                 return "refused_missing_consent_a"
-            record["started"] = True
             inv = self.inventory[session_id]
             raw_active = self._recording_dir(session_id)
             raw_active.parent.mkdir(parents=True, exist_ok=True)
+            # Round 17 runner-boundary gate: setup above is
+            # not the gate. A withdrawal marker needs no
+            # consent flock, so it can land after the first
+            # gate read — during setup, for example inside
+            # the parent mkdir. Re-read the evidence after
+            # all setup, immediately before the runner is
+            # invoked, and mark the session started only
+            # after that check passes: evidence present at
+            # this boundary refuses with zero runner calls
+            # and ``started`` still false, so no capture ever
+            # runs on a pending or durable revocation.
+            if self._revoked_for_trial(record, session_id):
+                return "refused_revoked"
+            record["started"] = True
             result = runner(raw_active)
-            # A withdrawal marker needs no consent flock, so it
-            # can land while the trial runs. Re-read the
-            # evidence before binding or completing: a marker
-            # landing mid-trial discards the recording instead
-            # of completing the session (the ID stays started
-            # and single-use; no capture is bound).
-            if self._revocation_recorded(session_id):
-                self._remove_tree(raw_active)
+            # A marker can also land while the trial runs.
+            # Re-read the evidence before binding or
+            # completing: a marker landing mid-trial discards
+            # the uncommitted capture instead of completing
+            # the session (the ID stays started and
+            # single-use; no capture is bound).
+            if self._revoked_for_trial(record, session_id):
+                self._discard_uncommitted_capture(session_id, raw_active)
                 return "refused_revoked"
             # Bind the session to the recording this trial actually produced:
             # derived builds consume these exact sources, never a second capture.
@@ -2695,8 +2818,34 @@ class ConsentFixture:
             backup = self._raw_backup_dir(session_id)
             backup.parent.mkdir(parents=True, exist_ok=True)
             self._verify_locks_current("raw backup copy")
+            # Only a backup copy this attempt creates is part
+            # of its uncommitted capture; a pre-existing
+            # backup is retained data the abort path must
+            # never remove (round 17 scoped exception).
+            attempt_backup = None if backup.exists() else backup
             shutil.copytree(raw_active, backup)
             inv["raw_active"], inv["raw_backup"] = raw_active, backup
+            # Round 17 completion gate: a marker can land
+            # after the post-runner check — at backup-copy
+            # entry, during the copy, or while binding.
+            # Re-read the evidence after the backup copies,
+            # immediately before the session is marked
+            # completed. Evidence present here aborts the
+            # uncommitted capture: the scoped discard removes
+            # only this attempt's recording tree and the
+            # backup copy it just made, every binding this
+            # attempt set is cleared, and ``completed`` stays
+            # false — no completion side effects survive.
+            if self._revoked_for_trial(record, session_id):
+                self._discard_uncommitted_capture(
+                    session_id, raw_active, attempt_backup)
+                inv["capture_sources"] = None
+                inv["actors"] = {}
+                inv["trace_sha256"] = None
+                inv["recording_id"] = None
+                inv["forbidden_digests"] = set()
+                inv["raw_active"] = inv["raw_backup"] = None
+                return "refused_revoked"
             record["completed"] = True
             return "trial_completed"
 
@@ -8150,7 +8299,7 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertFalse(persisted["seats"]["walker"]["revoked"])
         self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "walker"),
                         "walker evidence not visible-durable")
-        real_fsync_in_place = ConsentFixture._fsync_file_in_place
+        real_fsync_held = ConsentFixture._fsync_held_evidence
         real_confirmed = ConsentFixture._role_revocation_durable_confirmed
         consulted = []
 
@@ -8158,12 +8307,14 @@ class ConsentDryRunTest(unittest.TestCase):
             consulted.append(role)
             return real_confirmed(fixture, session_id, role)
 
-        def fail_walker_sync(path):
+        def fail_walker_sync(path, fd):
+            # Round 17: confirmation fsyncs through held
+            # descriptors; the injection seam moved with it.
             if "revoked-walker" in Path(path).name:
                 raise OSError("injected walker evidence sync failure")
-            return real_fsync_in_place(path)
+            return real_fsync_held(path, fd)
 
-        with mock.patch.object(ConsentFixture, "_fsync_file_in_place",
+        with mock.patch.object(ConsentFixture, "_fsync_held_evidence",
                                staticmethod(fail_walker_sync)), \
                 mock.patch.object(ConsentFixture,
                                   "_role_revocation_durable_confirmed",
@@ -8411,6 +8562,349 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertFalse((session_dir / "derived").exists(),
                          "undo left the preempted publication in place")
 
+    def test_marker_landing_during_start_setup_refuses_before_runner(self):
+        # Round 17 (Sol r16 defect 1): a marker landing after
+        # the start gate read but before the runner is invoked
+        # — here inside the parent-directory mkdir — must
+        # refuse at the runner-boundary gate: zero runner
+        # calls and the session never marked started.
+        self.consent_both_a()
+        session_dir = self.root / "pilot" / SESSION_ID
+        real_mkdir = Path.mkdir
+        planted = []
+
+        def mkdir_with_marker(path, *args, **kwargs):
+            if Path(path) == session_dir and not planted:
+                planted.append(True)
+                self._plant_pending_marker(SESSION_ID, "car")
+            return real_mkdir(path, *args, **kwargs)
+
+        calls = []
+
+        def spy_runner(path):
+            calls.append(path)
+            return capture_inputs(path)
+
+        with mock.patch.object(Path, "mkdir", mkdir_with_marker):
+            self.assertEqual(self.fx.start_trial(SESSION_ID, spy_runner),
+                             "refused_revoked")
+        self.assertTrue(planted, "setup marker injection not exercised")
+        self.assertEqual(self.fx._revocation_state(SESSION_ID), "pending")
+        self.assertEqual(calls, [],
+                         "marker landing during setup still ran the trial")
+        self.assertFalse(self.fx.records[SESSION_ID]["started"],
+                         "pre-runner refusal marked the session started")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self.assertFalse((session_dir / "recording").exists(),
+                         "pre-runner refusal created a recording")
+
+    def test_marker_landing_at_backup_copy_refuses_completion(self):
+        # Round 17 (Sol r16 defect 2): a marker landing after
+        # the post-runner check — here at raw backup-copy
+        # entry — must refuse at the completion gate:
+        # refused_revoked, completed stays false, and no
+        # completion side effects survive (the uncommitted
+        # capture and the backup copy this attempt made are
+        # discarded, bindings cleared).
+        self.consent_both_a()
+        real_copytree = shutil.copytree
+        planted = []
+
+        def copytree_with_marker(src, dst, *args, **kwargs):
+            if not planted:
+                planted.append(True)
+                self._plant_pending_marker(SESSION_ID, "walker")
+            return real_copytree(src, dst, *args, **kwargs)
+
+        def runner(path):
+            return capture_inputs(path)
+
+        with mock.patch.object(shutil, "copytree", copytree_with_marker):
+            self.assertEqual(self.fx.start_trial(SESSION_ID, runner),
+                             "refused_revoked")
+        self.assertTrue(planted, "backup-entry marker injection not exercised")
+        self.assertTrue(self.fx.records[SESSION_ID]["started"])
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"],
+                         "marker at backup copy still completed the session")
+        session_dir = self.root / "pilot" / SESSION_ID
+        self.assertFalse((session_dir / "recording").exists(),
+                         "aborted capture left its recording behind")
+        self.assertFalse(
+            (self.root / "pilot" / "backups" / SESSION_ID / "raw").exists(),
+            "aborted capture left its attempt-made backup behind")
+        inv = self.fx.inventory[SESSION_ID]
+        self.assertIsNone(inv["capture_sources"])
+        self.assertIsNone(inv["raw_active"])
+        self.assertIsNone(inv["raw_backup"])
+        self.assertIsNone(inv["trace_sha256"])
+        self.assertEqual(self.fx.export_gate(SESSION_ID, "named-investigator"),
+                         "refused_trial_not_completed")
+
+    def test_abort_discard_scoped_to_current_attempt(self):
+        # Round 17 (Sol r16 defect 3): the abort-discard
+        # exception removes only the in-progress capture
+        # created by the current start attempt. A completed
+        # sibling session's recording and raw backup —
+        # retained data under §5's pending-evidence deletion
+        # ban — are untouched by another session's abort.
+        self.complete_trial()
+        sibling_recording = (self.root / "pilot" / SESSION_ID
+                             / "recording" / "trace.jsonl")
+        sibling_backup = (self.root / "pilot" / "backups" / SESSION_ID
+                          / "raw" / "trace.jsonl")
+        sibling_bytes = (sibling_recording.read_bytes(),
+                         sibling_backup.read_bytes())
+        other = "opg-pilot-dddddddddddddddddddddddddddddddd"
+        self.fx.create_session(other)
+        for role in SEATS:
+            self.fx.record_consent_a(other, role, True)
+        real_copytree = shutil.copytree
+        planted = []
+
+        def copytree_with_marker(src, dst, *args, **kwargs):
+            # Marker lands at the other session's backup-copy
+            # entry, so its abort must discard both the
+            # recording tree and the backup copy that attempt
+            # just made — and nothing of the sibling's.
+            if Path(dst) == (self.root / "pilot" / "backups" / other
+                             / "raw") and not planted:
+                planted.append(True)
+                self._plant_pending_marker(other, "car")
+            return real_copytree(src, dst, *args, **kwargs)
+
+        def runner(path):
+            return capture_inputs(path)
+
+        with mock.patch.object(shutil, "copytree", copytree_with_marker):
+            self.assertEqual(self.fx.start_trial(other, runner),
+                             "refused_revoked")
+        self.assertTrue(planted, "scope marker injection not exercised")
+        self.assertFalse((self.root / "pilot" / other / "recording").exists(),
+                         "aborted capture was not discarded")
+        self.assertFalse(
+            (self.root / "pilot" / "backups" / other / "raw").exists(),
+            "abort left the attempt-made backup behind")
+        self.assertEqual(sibling_recording.read_bytes(), sibling_bytes[0],
+                         "abort discard touched a completed recording")
+        self.assertEqual(sibling_backup.read_bytes(), sibling_bytes[1],
+                         "abort discard touched a completed backup")
+        self.assertTrue(self.fx.records[SESSION_ID]["completed"])
+        self.consent_both_b()
+        self.assertEqual(self.fx.export_gate(SESSION_ID, "named-investigator"),
+                         "export_allowed",
+                         "sibling session damaged by another abort")
+
+    def test_hardlink_restored_receipt_name_fails_confirmation(self):
+        # Round 17 (Sol r16 defect 4a): the directory sync
+        # covers a state with the receipt name absent; the
+        # name is then restored by hardlink to the synced
+        # inode. The restored entry was created after the
+        # sync, so confirmation must fail as pending and
+        # authorize nothing, until a fresh confirmation
+        # syncs the entry in place.
+        self.complete_trial()
+        self.fx._record_revocation_marker(SESSION_ID, "car")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        state_dir = self.root / "pilot" / "state"
+        receipt = state_dir / f"{SESSION_ID}.revoked-car.durable.synced"
+        hold = receipt.with_name(receipt.name + ".hold")
+        real_fsync_dir = ConsentFixture._fsync_dir
+        injected = []
+
+        def restore_after_dir_sync(path):
+            if Path(path) == state_dir and receipt.exists():
+                injected.append(True)
+                os.link(receipt, hold)
+                receipt.unlink()
+                real_fsync_dir(path)
+                os.link(hold, receipt)
+                hold.unlink()
+                return
+            return real_fsync_dir(path)
+
+        with mock.patch.object(ConsentFixture, "_fsync_dir",
+                               staticmethod(restore_after_dir_sync)):
+            self.assertFalse(
+                self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+                "hardlink-restored receipt entry inherited a sync "
+                "that never covered it")
+            self.assertFalse(
+                self.fx._revocation_durable(SESSION_ID),
+                "unsynced receipt entry authorized destruction")
+        self.assertTrue(injected, "hardlink injection not exercised")
+        self.assertTrue(
+            self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+            "fresh sync of the restored entry did not confirm")
+
+    def test_recreated_receipt_fails_confirmation(self):
+        # Round 17 (Sol r16 defect 4b): the receipt is
+        # deleted and recreated byte-identically inside the
+        # directory-sync window. Confirmation holds the
+        # synced descriptor open, so the original inode
+        # stays allocated and the recreated file necessarily
+        # has a different identity; confirmation fails as
+        # pending until a fresh sync covers the replacement.
+        self.complete_trial()
+        self.fx._record_revocation_marker(SESSION_ID, "car")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        state_dir = self.root / "pilot" / "state"
+        receipt = state_dir / f"{SESSION_ID}.revoked-car.durable.synced"
+        original_ino = receipt.stat().st_ino
+        real_fsync_dir = ConsentFixture._fsync_dir
+        injected = []
+        held_observed = []
+
+        def recreate_after_dir_sync(path):
+            if Path(path) == state_dir and receipt.exists():
+                injected.append(True)
+                payload = receipt.read_bytes()
+                receipt.unlink()
+                # The synced descriptor must still be held
+                # open here: an open descriptor to the deleted
+                # receipt inode is what makes inode reuse by
+                # the recreated file impossible.
+                try:
+                    held_observed.append(any(
+                        os.readlink(f"/proc/self/fd/{fd}").startswith(
+                            str(receipt))
+                        for fd in os.listdir("/proc/self/fd")))
+                except OSError:
+                    held_observed.append(None)
+                _write_private(receipt, payload)
+            return real_fsync_dir(path)
+
+        with mock.patch.object(ConsentFixture, "_fsync_dir",
+                               staticmethod(recreate_after_dir_sync)):
+            self.assertFalse(
+                self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+                "recreated receipt inherited the synced inode's "
+                "durability")
+            self.assertFalse(
+                self.fx._revocation_durable(SESSION_ID),
+                "recreated receipt authorized destruction")
+        self.assertTrue(injected, "recreate injection not exercised")
+        self.assertTrue(
+            held_observed and all(held_observed),
+            "synced descriptor was not held open across confirmation")
+        self.assertNotEqual(receipt.stat().st_ino, original_ino,
+                            "held descriptor did not keep the synced "
+                            "inode allocated")
+        self.assertTrue(
+            self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+            "fresh sync of the recreated receipt did not confirm")
+
+    def test_receipt_removed_after_revalidation_fails_confirmation(self):
+        # Round 17 (Sol r16 defect 4c): the receipt is
+        # removed after content re-validation. Missing
+        # required evidence at the final presence and
+        # identity check fails confirmation — it is never
+        # skipped.
+        self.complete_trial()
+        self.fx._record_revocation_marker(SESSION_ID, "car")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        state_dir = self.root / "pilot" / "state"
+        receipt = state_dir / f"{SESSION_ID}.revoked-car.durable.synced"
+        receipt_bytes = receipt.read_bytes()
+        real_durable = ConsentFixture._role_revocation_durable
+        validations = []
+
+        def remove_after_second_validation(fixture, session_id, role):
+            result = real_durable(fixture, session_id, role)
+            if result:
+                validations.append(True)
+                if len(validations) == 2 and receipt.exists():
+                    receipt.unlink()
+            return result
+
+        with mock.patch.object(ConsentFixture, "_role_revocation_durable",
+                               remove_after_second_validation):
+            self.assertFalse(
+                self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+                "receipt removed after revalidation still confirmed")
+        self.assertTrue(validations, "revalidation injection not exercised")
+        self.assertFalse(receipt.exists())
+        _write_private(receipt, receipt_bytes)
+        self.assertTrue(
+            self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+            "restored receipt did not confirm on a fresh sync")
+
+    def test_hardlink_restored_receipt_defers_publish_undo(self):
+        # Round 17 (Sol r16 defect 4, recovery path):
+        # committed-publish recovery must not destructively
+        # undo on a receipt whose directory entry was
+        # restored by hardlink after the directory sync.
+        # Recovery defers — publication and binding stand,
+        # undo never runs — until a fresh confirmation syncs
+        # the entry in place.
+        self.complete_trial()
+        self.consent_both_b()
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               real_handoff_builder()),
+                         "derived_built")
+        session_dir = self.root / "pilot" / SESSION_ID
+        digests = ConsentFixture._artifact_files(session_dir / "derived")
+        journal = {"phase": "committed", "scope": "named-investigator",
+                   "digests": digests,
+                   "labels": ["baseline-a", "candidate-b"],
+                   "trace_sha256":
+                       self.fx.inventory[SESSION_ID]["derived_trace_sha256"],
+                   "prior_binding": None,
+                   "had_prior_derived": False, "had_prior_backup": False}
+        self.fx._write_journal(SESSION_ID, journal)
+        self.fx._record_revocation_marker(SESSION_ID, "car")
+        self.assertEqual(self.fx._revocation_state(SESSION_ID), "durable")
+        state_dir = self.root / "pilot" / "state"
+        receipt = state_dir / f"{SESSION_ID}.revoked-car.durable.synced"
+        hold = receipt.with_name(receipt.name + ".hold")
+        real_fsync_dir = ConsentFixture._fsync_dir
+        real_undo = ConsentFixture._undo_committed_publish
+        undo_calls = []
+        injected = []
+
+        def counting_undo(fixture, session_id, journal_, prior):
+            undo_calls.append(session_id)
+            return real_undo(fixture, session_id, journal_, prior)
+
+        def restore_after_dir_sync(path):
+            if Path(path) == state_dir and receipt.exists():
+                injected.append(True)
+                os.link(receipt, hold)
+                receipt.unlink()
+                real_fsync_dir(path)
+                os.link(hold, receipt)
+                hold.unlink()
+                return
+            return real_fsync_dir(path)
+
+        with mock.patch.object(ConsentFixture, "_fsync_dir",
+                               staticmethod(restore_after_dir_sync)), \
+                mock.patch.object(ConsentFixture, "_undo_committed_publish",
+                                  counting_undo):
+            self.assertEqual(
+                self.fx.release(SESSION_ID, "named-investigator",
+                                ["investigator-1"]),
+                "refused_revoked")
+            self.assertEqual(undo_calls, [],
+                             "unsynced receipt entry authorized "
+                             "destructive undo")
+            self.assertEqual(
+                ConsentFixture._artifact_files(session_dir / "derived"),
+                digests, "deferred recovery destroyed the publication")
+            self.assertEqual(
+                self.fx.inventory[SESSION_ID]["derived_scope"],
+                "named-investigator")
+        self.assertTrue(injected, "hardlink injection not exercised")
+        with mock.patch.object(ConsentFixture, "_undo_committed_publish",
+                               counting_undo):
+            self.assertEqual(
+                self.fx.release(SESSION_ID, "named-investigator",
+                                ["investigator-1"]),
+                "refused_revoked")
+        self.assertEqual(len(undo_calls), 1,
+                         "confirmed revocation did not undo the publish")
+        self.assertFalse((session_dir / "derived").exists(),
+                         "undo left the preempted publication in place")
+
     def test_legacy_confirmed_without_finalized_voids_on_load(self):
         # Round 12: a legacy release record with confirmed:true
         # and no finalized field never proved its
@@ -8582,6 +9076,17 @@ class DocumentTieInTest(unittest.TestCase):
                        "never becomes visible",
                        "guarded commit section",
                        "reentrant",
+                       "runner-boundary",
+                       "zero runner calls",
+                       "completion gate",
+                       "abort-discard exception",
+                       "current start attempt",
+                       "never consented into retention",
+                       "pending-evidence deletion",
+                       "held open across",
+                       "verify presence, identity, and content",
+                       "missing evidence is never skipped",
+                       "check-then-act",
                        "byte-identical rebuild leaves"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)
