@@ -11,6 +11,7 @@ to the same named sharing scope before derived data may be released, and
 deletion is verified against inventoried active and backup copies.
 """
 import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -19,6 +20,8 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -30,6 +33,8 @@ from opg.captured_policy_handoff import (
 )
 from opg.policy_offline import run_policy_offline
 from opg.policy_plan import ARM_SCHEMA, build_plan, load_plan, load_scenario, plan_digest
+from opg.capture_study import run_capture_study
+from opg.paired_pack import pack_paired_reference
 from opg.preview_support import main as preview_support_main, preview_support
 from test_captured_policy_case import capture_inputs
 
@@ -274,6 +279,17 @@ def forbidden_values(actors, recording_id, root):
     return values
 
 
+# ``tempfile.tempdir`` and the ``TMPDIR`` environment variable are
+# process-global, so redirecting them is only safe while no other thread
+# can observe the redirect. One module-level reentrant lock serializes
+# every inventoried-tempdir section in this process; ConsentFixture
+# additionally holds its cross-process file lock across production
+# builds, so concurrent builds in other processes cannot interleave
+# either. The redirect therefore never leaks one build's scratch into
+# another build, and exit order can never leave a stale default behind.
+_TEMP_LOCK = threading.RLock()
+
+
 @contextlib.contextmanager
 def _inventoried_tempdir(work_dir):
     """Route every production TemporaryDirectory into inventoried scratch.
@@ -286,16 +302,30 @@ def _inventoried_tempdir(work_dir):
     duration of the build keeps every raw verification copy inside the
     session inventory: a process kill leaves inventoried scratch that
     withdrawal and expiry sweep, never a system-temp orphan.
+
+    The redirect is serialized and child-visible: ``_TEMP_LOCK`` is held
+    for the whole section (threads in this process cannot interleave),
+    ``TMPDIR`` is set in the environment so child processes inherit the
+    inventoried directory, and both ``tempfile.tempdir`` and ``TMPDIR``
+    are restored in a ``finally`` block while the lock is still held, so
+    no exit ordering can strand another build's scratch as the default.
     """
     tmp_dir = Path(work_dir) / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir.chmod(0o700)
-    previous = tempfile.tempdir
-    tempfile.tempdir = str(tmp_dir)
-    try:
-        yield tmp_dir
-    finally:
-        tempfile.tempdir = previous
+    with _TEMP_LOCK:
+        previous_tempdir = tempfile.tempdir
+        previous_tmpdir = os.environ.get("TMPDIR")
+        tempfile.tempdir = str(tmp_dir)
+        os.environ["TMPDIR"] = str(tmp_dir)
+        try:
+            yield tmp_dir
+        finally:
+            tempfile.tempdir = previous_tempdir
+            if previous_tmpdir is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = previous_tmpdir
 
 
 def _build_case_and_handoff(sources, work_dir, handoff_dir, *, baseline_label, candidate_label):
@@ -406,7 +436,19 @@ def make_pilot_handoff(root, *, baseline_label, candidate_label):
 
 
 class ConsentFixture:
-    """File-backed executable form of the consent/retention rules."""
+    """Disk-backed executable form of the consent/retention rules.
+
+    Consent, binding, deletion, and clock state live on disk in the
+    pilot tree (``state/<session>.json``, receipt-safe: opaque IDs,
+    scopes, digests, and dates only — never recording IDs, actor IDs,
+    seat tokens, or local paths), and every operation runs under a
+    cross-process file lock (``fcntl.flock`` on ``.pilot.lock``) plus
+    an in-process reentrant lock. State is re-read from disk whenever
+    the lock is acquired and written back before it is released, so a
+    withdrawal in another process is visible to the publisher's
+    commit-time consent recheck, and a fresh fixture on the same root
+    recovers bindings and journals from disk alone.
+    """
 
     def __init__(self, root):
         self.root = Path(root)
@@ -414,88 +456,245 @@ class ConsentFixture:
         self.day = 0
         self.records = {}
         self.inventory = {}
-        # One lock serializes publication commit against withdrawal and
-        # deletion; builders run outside it and consent is rechecked
+        # One lock serializes publication (build included, so the
+        # process-global tempfile redirect can never interleave)
+        # against withdrawal and deletion, across threads, fixture
+        # instances, and processes. Consent is rechecked from disk
         # under it at commit time.
         self._lock = threading.RLock()
+        self._depth = 0
         # Every receipt emission is recorded with its exact bytes, so the
         # identifier scan is tied to emission, not to a directory layout.
         self.emitted_receipts = []
+        with self._locked():
+            pass  # load any on-disk state for this root
+
+    # -- cross-process lock + disk state --------------------------------
+    @contextlib.contextmanager
+    def _locked(self):
+        """Hold the pilot lock; reload state on entry, persist on exit."""
+        with self._lock:
+            if self._depth > 0:
+                self._depth += 1
+                try:
+                    yield
+                finally:
+                    # Persist at every nesting level: the flock is held
+                    # throughout, so a reentrant withdrawal is durable
+                    # (and visible to the commit-time disk re-read)
+                    # before the outer operation continues.
+                    self._persist_all()
+                    self._depth -= 1
+                return
+            lock_path = self.root / ".pilot.lock"
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                self._depth = 1
+                try:
+                    self._load_all()
+                    yield
+                finally:
+                    self._depth = 0
+                    # Fail-closed: mutations already made (a revocation,
+                    # a binding) persist even if the operation raised.
+                    self._persist_all()
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def _state_dir(self):
+        return self.root / "state"
+
+    def _state_path(self, session_id):
+        return self._state_dir() / f"{session_id}.json"
+
+    def _persist(self, session_id):
+        record = self.records[session_id]
+        inv = self.inventory[session_id]
+        binding = None
+        if inv["derived_digests"] is not None:
+            binding = {"scope": inv["derived_scope"],
+                       "digests": dict(inv["derived_digests"]),
+                       "labels": list(inv["derived_labels"]),
+                       "trace_sha256": inv["derived_trace_sha256"]}
+        payload = {
+            "session_id": session_id, "day": self.day,
+            "seats": record["seats"], "started": record["started"],
+            "completed": record["completed"], "released": record["released"],
+            "release_scope": record["release_scope"],
+            "recipients": record["recipients"], "releases": record["releases"],
+            "session_day": record["session_day"],
+            "raw_deadline_day": record["raw_deadline_day"],
+            "derived_deadline_day": record["derived_deadline_day"],
+            "trace_sha256": inv["trace_sha256"], "binding": binding,
+            "raw_bound": inv["raw_active"] is not None,
+            "deletions": inv["deletions"], "notifications": inv["notifications"],
+        }
+        state_dir = self._state_dir()
+        state_dir.mkdir(parents=True, exist_ok=True)
+        staging = state_dir / f"{session_id}.tmp"
+        _write_json(staging, payload)
+        os.replace(staging, self._state_path(session_id))
+
+    def _persist_all(self):
+        for session_id in list(self.records):
+            self._persist(session_id)
+
+    def _load_all(self):
+        state_dir = self._state_dir()
+        if not state_dir.is_dir():
+            return
+        for path in sorted(state_dir.glob("opg-pilot-*.json")):
+            self._load(path.stem)
+
+    def _load(self, session_id):
+        path = self._state_path(session_id)
+        if not path.is_file():
+            return
+        payload = json.loads(path.read_text())
+        self.day = max(self.day, payload["day"])
+        self.records[session_id] = {
+            "session_id": session_id, "seats": payload["seats"],
+            "started": payload["started"], "completed": payload["completed"],
+            "released": payload["released"], "release_scope": payload["release_scope"],
+            "recipients": payload["recipients"], "releases": payload["releases"],
+            "session_day": payload["session_day"],
+            "raw_deadline_day": payload["raw_deadline_day"],
+            "derived_deadline_day": payload["derived_deadline_day"],
+        }
+        recording = self._recording_dir(session_id)
+        sources = tuple(recording / name for name in
+                        ("trace.jsonl", "ticket.json", "receipt.json", "termination.json"))
+        capture_sources = sources if all(source.is_file() for source in sources) else None
+        recording_id = None
+        if capture_sources is not None:
+            # Kept in memory only; the ticket inside the raw recording
+            # is its sole on-disk home, never the state file.
+            recording_id = json.loads(sources[1].read_text())["recording_id"]
+        binding = payload["binding"]
+        self.inventory[session_id] = {
+            "raw_active": recording if payload["raw_bound"] else None,
+            "derived_active": self._derived_dir(session_id) if binding else None,
+            "raw_backup": self._raw_backup_dir(session_id) if payload["raw_bound"] else None,
+            "derived_backup": self._derived_backup_dir(session_id) if binding else None,
+            "derived_scope": binding["scope"] if binding else None,
+            "derived_files": tuple(sorted(binding["digests"])) if binding else None,
+            "derived_digests": dict(binding["digests"]) if binding else None,
+            "derived_labels": tuple(binding["labels"]) if binding else None,
+            "derived_trace_sha256": binding["trace_sha256"] if binding else None,
+            "capture_sources": capture_sources,
+            "trace_sha256": payload["trace_sha256"],
+            "recording_id": recording_id, "actors": {},
+            "staging": None, "scratch": None,
+            "deletions": payload["deletions"],
+            "notifications": payload["notifications"],
+        }
+
+    # -- canonical paths (sweeps never depend on inventory pointers) ---
+    def _recording_dir(self, session_id):
+        return self.root / session_id / "recording"
+
+    def _derived_dir(self, session_id):
+        return self.root / session_id / "derived"
+
+    def _raw_backup_dir(self, session_id):
+        return self.root / "backups" / session_id / "raw"
+
+    def _derived_backup_dir(self, session_id):
+        return self.root / "backups" / session_id / "derived"
+
+    def _derived_leftovers(self, session_id):
+        """Every canonical derived-scope leftover path, pointer-free."""
+        session_dir = self.root / session_id
+        backup = self._derived_backup_dir(session_id)
+        return (session_dir / "derived.stage", session_dir / "derived.scratch",
+                session_dir / "derived.old", session_dir / "derived.publish.json",
+                session_dir / "derived.publish.tmp",
+                backup.with_name("derived.stage"), backup.with_name("derived.old"))
 
     # -- consent records -------------------------------------------------
     def create_session(self, session_id):
         assert SESSION_ID_RE.fullmatch(session_id), "session id must be opaque"
-        assert session_id not in self.records, "session id already exists; never recycle an ID"
-        self.records[session_id] = {
-            "session_id": session_id,
-            "seats": {role: {"consent_a": False, "consent_b": False, "scope": None,
-                             "revoked": False} for role in SEATS},
-            "started": False, "completed": False, "released": False, "release_scope": None,
-            "recipients": [], "releases": [], "session_day": self.day,
-            "raw_deadline_day": self.day + RAW_TTL_DAYS,
-            "derived_deadline_day": self.day + DERIVED_TTL_DAYS,
-        }
-        self.inventory[session_id] = {"raw_active": None, "derived_active": None,
-                                      "raw_backup": None, "derived_backup": None,
-                                      "derived_scope": None, "derived_files": None,
-                                      "derived_digests": None, "derived_labels": None,
-                                      "derived_trace_sha256": None,
-                                      "capture_sources": None, "trace_sha256": None,
-                                      "recording_id": None, "actors": {},
-                                      "staging": None, "scratch": None,
-                                      "deletions": {}, "notifications": []}
-        return self.records[session_id]
+        with self._locked():
+            assert session_id not in self.records, "session id already exists; never recycle an ID"
+            self.records[session_id] = {
+                "session_id": session_id,
+                "seats": {role: {"consent_a": False, "consent_b": False, "scope": None,
+                                 "revoked": False} for role in SEATS},
+                "started": False, "completed": False, "released": False, "release_scope": None,
+                "recipients": [], "releases": [], "session_day": self.day,
+                "raw_deadline_day": self.day + RAW_TTL_DAYS,
+                "derived_deadline_day": self.day + DERIVED_TTL_DAYS,
+            }
+            self.inventory[session_id] = {"raw_active": None, "derived_active": None,
+                                          "raw_backup": None, "derived_backup": None,
+                                          "derived_scope": None, "derived_files": None,
+                                          "derived_digests": None, "derived_labels": None,
+                                          "derived_trace_sha256": None,
+                                          "capture_sources": None, "trace_sha256": None,
+                                          "recording_id": None, "actors": {},
+                                          "staging": None, "scratch": None,
+                                          "deletions": {}, "notifications": []}
+            return self.records[session_id]
 
     def record_consent_a(self, session_id, role, yes):
-        self.records[session_id]["seats"][role]["consent_a"] = bool(yes)
+        with self._locked():
+            self.records[session_id]["seats"][role]["consent_a"] = bool(yes)
 
     def record_consent_b(self, session_id, role, yes, scope=None):
         if yes and scope is not None and (type(scope) is not str or not scope.strip()):
             raise ValueError("sharing scope must be a non-empty named scope")
-        seat = self.records[session_id]["seats"][role]
-        seat["consent_b"] = bool(yes)
-        seat["scope"] = scope if yes else None
+        with self._locked():
+            seat = self.records[session_id]["seats"][role]
+            seat["consent_b"] = bool(yes)
+            seat["scope"] = scope if yes else None
 
     # -- trial and export ------------------------------------------------
     def start_trial(self, session_id, runner):
-        record = self.records[session_id]
-        if any(record["seats"][role]["revoked"] for role in SEATS):
-            return "refused_revoked"
-        if record["started"]:
-            return "refused_already_started"
-        if any(not record["seats"][role]["consent_a"] for role in SEATS):
-            return "refused_missing_consent_a"
-        record["started"] = True
-        inv = self.inventory[session_id]
-        raw_active = self.root / session_id / "recording"
-        raw_active.parent.mkdir(parents=True, exist_ok=True)
-        result = runner(raw_active)
-        # Bind the session to the recording this trial actually produced:
-        # derived builds consume these exact sources, never a second capture.
-        if isinstance(result, tuple) and len(result) == 2:
-            sources, actors = result
-            sources = tuple(Path(source) for source in sources)
-            if len(sources) != 4 or not all(source.is_file() for source in sources):
-                sources = None
-        else:
-            actors = {}
-            sources = tuple(raw_active / name for name in
-                            ("trace.jsonl", "ticket.json", "receipt.json", "termination.json"))
-            if not all(source.is_file() for source in sources):
-                sources = None
-        inv["capture_sources"] = sources
-        inv["actors"] = actors
-        if sources is not None:
-            inv["trace_sha256"] = hashlib.sha256(sources[0].read_bytes()).hexdigest()
-            inv["recording_id"] = json.loads(sources[1].read_text())["recording_id"]
-        backup = self.root / "backups" / session_id / "raw"
-        backup.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(raw_active, backup)
-        inv["raw_active"], inv["raw_backup"] = raw_active, backup
-        record["completed"] = True
-        return "trial_completed"
+        with self._locked():
+            record = self.records[session_id]
+            if any(record["seats"][role]["revoked"] for role in SEATS):
+                return "refused_revoked"
+            if record["started"]:
+                return "refused_already_started"
+            if any(not record["seats"][role]["consent_a"] for role in SEATS):
+                return "refused_missing_consent_a"
+            record["started"] = True
+            inv = self.inventory[session_id]
+            raw_active = self._recording_dir(session_id)
+            raw_active.parent.mkdir(parents=True, exist_ok=True)
+            result = runner(raw_active)
+            # Bind the session to the recording this trial actually produced:
+            # derived builds consume these exact sources, never a second capture.
+            if isinstance(result, tuple) and len(result) == 2:
+                sources, actors = result
+                sources = tuple(Path(source) for source in sources)
+                if len(sources) != 4 or not all(source.is_file() for source in sources):
+                    sources = None
+            else:
+                actors = {}
+                sources = tuple(raw_active / name for name in
+                                ("trace.jsonl", "ticket.json", "receipt.json", "termination.json"))
+                if not all(source.is_file() for source in sources):
+                    sources = None
+            inv["capture_sources"] = sources
+            inv["actors"] = actors
+            if sources is not None:
+                inv["trace_sha256"] = hashlib.sha256(sources[0].read_bytes()).hexdigest()
+                inv["recording_id"] = json.loads(sources[1].read_text())["recording_id"]
+            backup = self._raw_backup_dir(session_id)
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(raw_active, backup)
+            inv["raw_active"], inv["raw_backup"] = raw_active, backup
+            record["completed"] = True
+            return "trial_completed"
 
     def export_gate(self, session_id, requested_scope):
+        with self._locked():
+            return self._export_gate_locked(session_id, requested_scope)
+
+    def _export_gate_locked(self, session_id, requested_scope):
         record = self.records[session_id]
         if not record["completed"]:
             return "refused_trial_not_completed"
@@ -517,7 +716,13 @@ class ConsentFixture:
 
     @staticmethod
     def _remove_tree(path):
-        if path is not None and Path(path).exists():
+        """Remove a file, symlink, or directory tree; absent is fine."""
+        if path is None:
+            return
+        path = Path(path)
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
             shutil.rmtree(path)
 
     @staticmethod
@@ -569,7 +774,7 @@ class ConsentFixture:
             raise ValueError("staged handoff trace digest differs from the consented recording")
         return files, expected_trace_sha256
 
-    # -- publish journal: artifact, backup, and binding commit together --
+    # -- publish journal: explicit swap-phase markers --------------------
     def _journal_path(self, session_id):
         return self.root / session_id / "derived.publish.json"
 
@@ -586,11 +791,11 @@ class ConsentFixture:
         try:
             return json.loads(path.read_text())
         except (ValueError, OSError):
-            return {"state": "unreadable"}
+            return {"phase": "unreadable"}
 
     def _publish_leftovers(self, session_id):
         session_dir = self.root / session_id
-        backup = self.root / "backups" / session_id / "derived"
+        backup = self._derived_backup_dir(session_id)
         return (session_dir / "derived.old", backup.with_name("derived.old"),
                 session_dir / "derived.scratch")
 
@@ -613,57 +818,74 @@ class ConsentFixture:
 
     def _apply_binding(self, session_id, journal):
         inv = self.inventory[session_id]
-        session_dir = self.root / session_id
-        inv["derived_active"] = session_dir / "derived"
-        inv["derived_backup"] = self.root / "backups" / session_id / "derived"
+        inv["derived_active"] = self._derived_dir(session_id)
+        inv["derived_backup"] = self._derived_backup_dir(session_id)
         inv["derived_scope"] = journal["scope"]
         inv["derived_files"] = tuple(sorted(journal["digests"]))
         inv["derived_digests"] = dict(journal["digests"])
         inv["derived_labels"] = tuple(journal["labels"])
         inv["derived_trace_sha256"] = journal["trace_sha256"]
+        # The binding is durable before the journal may be unlinked:
+        # it must survive in disk state alone, not only in memory.
+        self._persist(session_id)
+
+    def _rollback_publish(self, session_id, journal):
+        """Restore the superseded artifact/backup; never infer from digests.
+
+        The journal's explicit swap-phase markers and ``had_prior_*``
+        flags — not byte equality — decide what landed. A byte-identical
+        rebuild therefore rolls back exactly like a changed one: an
+        untouched backup is never deleted for matching the replacement
+        digests, and the prior binding (already in disk state) stands.
+        """
+        session_dir = self.root / session_id
+        derived_active = self._derived_dir(session_id)
+        backup = self._derived_backup_dir(session_id)
+        stage = session_dir / "derived.stage"
+        backup_stage = backup.with_name("derived.stage")
+        old, backup_old, scratch = self._publish_leftovers(session_id)
+        had_prior_derived = journal.get("had_prior_derived", old.exists() or derived_active.exists())
+        had_prior_backup = journal.get("had_prior_backup", backup_old.exists() or backup.exists())
+        if old.exists():
+            self._remove_tree(derived_active)
+            old.rename(derived_active)
+        elif not had_prior_derived and derived_active.exists() and not stage.exists():
+            self._remove_tree(derived_active)  # stage was moved into place
+        if backup_old.exists():
+            self._remove_tree(backup)
+            backup_old.rename(backup)
+        elif not had_prior_backup and backup.exists() and not backup_stage.exists():
+            self._remove_tree(backup)
+        for leftover in (stage, backup_stage, scratch):
+            self._remove_tree(leftover)
+        self._journal_path(session_id).unlink(missing_ok=True)
+        inv = self.inventory[session_id]
+        inv["staging"] = inv["scratch"] = None
 
     def _recover_publish(self, session_id):
         """Commit or roll back an interrupted publish, never split it.
 
-        A committed journal re-applies its binding and retries cleanup
-        of the superseded copies. A prepared (uncommitted) journal
-        either completes the commit when both swaps already landed
-        (active and backup digests equal the journal) or rolls back to
-        the superseded artifact and backup, leaving the old binding in
-        force. Runs at the start of build, release, and deletion.
+        Only the explicit ``committed`` phase commits: it re-applies
+        its binding (persisting it to disk state) and retries cleanup
+        of the superseded copies. Every earlier phase — ``prepared``
+        (no swaps), ``derived_swapped``, ``backup_swapped`` — rolls
+        back to the superseded artifact and backup under the prior
+        binding, however identical the bytes. Runs at the start of
+        build, release, and deletion, under the pilot lock.
         """
         journal = self._read_journal(session_id)
         if journal is None:
             return
-        session_dir = self.root / session_id
-        derived_active = session_dir / "derived"
-        backup = self.root / "backups" / session_id / "derived"
-        old, backup_old, _scratch = self._publish_leftovers(session_id)
-        if journal.get("state") == "prepared":
-            landed = (self._artifact_files(derived_active) == journal.get("digests")
-                      and self._artifact_files(backup) == journal.get("digests"))
-            if not landed:
-                if self._artifact_files(derived_active) == journal.get("digests"):
-                    self._remove_tree(derived_active)
-                if old.exists() and not derived_active.exists():
-                    old.rename(derived_active)
-                if self._artifact_files(backup) == journal.get("digests"):
-                    self._remove_tree(backup)
-                if backup_old.exists() and not backup.exists():
-                    backup_old.rename(backup)
-                for leftover in (session_dir / "derived.stage",
-                                 backup.with_name("derived.stage")):
-                    self._remove_tree(leftover)
-                self._journal_path(session_id).unlink(missing_ok=True)
-                return
-            journal = {**journal, "state": "committed"}
-            self._write_journal(session_id, journal)
-        if journal.get("state") == "committed":
+        phase = journal.get("phase") or (
+            "committed" if journal.get("state") == "committed" else "prepared")
+        if phase == "committed":
             self._apply_binding(session_id, journal)
             if self._cleanup_publish_leftovers(session_id):
                 self._journal_path(session_id).unlink(missing_ok=True)
                 inv = self.inventory[session_id]
                 inv["staging"] = inv["scratch"] = None
+        else:
+            self._rollback_publish(session_id, journal)
 
     def build_derived(self, session_id, requested_scope, builder,
                       *, baseline_label="baseline-a", candidate_label="candidate-b"):
@@ -676,19 +898,31 @@ class ConsentFixture:
         no independent label or source parameters, so what was checked
         is exactly what gets built.
 
-        Builds are staged inside the session inventory. The builder
-        runs outside the publish lock; the commit runs under it and
-        rechecks consent there, so a withdrawal that lands while the
-        builder runs aborts the publish instead of racing it. The
-        commit is journaled: the replacement artifact, its backup, and
-        the scope binding commit or roll back together, and cleanup of
-        the superseded copies happens only after the commit record, so
-        a cleanup failure leaves inventoried leftovers for recovery,
-        never new bytes under the old binding. A failed build removes
-        staging and scratch and leaves the prior complete artifact
-        intact and still bound to its scope.
+        The whole build — builder and commit — runs under the
+        cross-process pilot lock. That serializes the process-global
+        tempfile redirect inside the production build (concurrent
+        builds can never see each other's scratch) and serializes
+        publication against withdrawal in any process; consent is
+        re-read from disk and rechecked at commit, so a withdrawal
+        that lands while the builder runs aborts the publish. The
+        commit is journaled with explicit swap-phase markers: the
+        replacement artifact, its backup, and the scope binding commit
+        or roll back together, and cleanup of the superseded copies
+        happens only after the commit record, so a cleanup failure
+        leaves inventoried leftovers for recovery, never new bytes
+        under the old binding. A failed build removes staging and
+        scratch and leaves the prior complete artifact intact and
+        still bound to its scope.
         """
-        gate = self.export_gate(session_id, requested_scope)
+        with self._locked():
+            return self._build_derived_locked(session_id, requested_scope, builder,
+                                              baseline_label=baseline_label,
+                                              candidate_label=candidate_label)
+
+    def _build_derived_locked(self, session_id, requested_scope, builder,
+                              *, baseline_label, candidate_label):
+        self._recover_publish(session_id)
+        gate = self._export_gate_locked(session_id, requested_scope)
         if gate != "export_allowed":
             return gate
         try:
@@ -705,13 +939,11 @@ class ConsentFixture:
         stage = session_dir / "derived.stage"
         scratch = session_dir / "derived.scratch"
         old = session_dir / "derived.old"
-        backup = self.root / "backups" / session_id / "derived"
+        backup = self._derived_backup_dir(session_id)
         backup_stage = backup.with_name("derived.stage")
         backup_old = backup.with_name("derived.old")
-        with self._lock:
-            self._recover_publish(session_id)
-            for leftover in (stage, scratch, old, backup_stage, backup_old):
-                self._remove_tree(leftover)
+        for leftover in (stage, scratch, old, backup_stage, backup_old):
+            self._remove_tree(leftover)
         inv["staging"], inv["scratch"] = stage, scratch
         context = {"session_id": session_id, "sources": sources,
                    "trace_sha256": inv["trace_sha256"],
@@ -725,105 +957,98 @@ class ConsentFixture:
                 self._remove_tree(leftover)
             inv["staging"] = inv["scratch"] = None
             return "refused_build_failed"
-        with self._lock:
-            # Consent is rechecked at commit, serialized against
-            # withdrawal: a revocation during the build aborts here.
-            gate = self.export_gate(session_id, requested_scope)
-            if gate != "export_allowed":
-                for leftover in (stage, scratch, backup_stage):
-                    self._remove_tree(leftover)
-                inv["staging"] = inv["scratch"] = None
-                return gate
-            try:
-                file_digests, trace_digest = self._verify_staged_artifact(
-                    stage, labels, inv["trace_sha256"])
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(stage, backup_stage)
-                if self._artifact_files(backup_stage) != self._artifact_files(stage):
-                    raise ValueError("staged backup copy differs from the staged artifact")
-            except Exception:
-                for leftover in (stage, scratch, backup_stage):
-                    self._remove_tree(leftover)
-                inv["staging"] = inv["scratch"] = None
-                return "refused_build_failed"
-            journal = {"state": "prepared", "scope": requested_scope,
-                       "digests": file_digests, "labels": list(labels),
-                       "trace_sha256": trace_digest}
-            try:
-                self._write_journal(session_id, journal)
-            except Exception:
-                for leftover in (stage, scratch, backup_stage):
-                    self._remove_tree(leftover)
-                inv["staging"] = inv["scratch"] = None
-                return "refused_build_failed"
-            derived_active = session_dir / "derived"
-            swapped_derived = swapped_backup = False
-            try:
-                if derived_active.exists():
-                    derived_active.rename(old)
-                stage.rename(derived_active)
-                swapped_derived = True
-                if backup.exists():
-                    backup.rename(backup_old)
-                backup_stage.rename(backup)
-                swapped_backup = True
-            except Exception:
-                if swapped_backup:
-                    self._remove_tree(backup)
-                if backup_old.exists():
-                    backup_old.rename(backup)
-                if swapped_derived:
-                    self._remove_tree(derived_active)
-                if old.exists():
-                    old.rename(derived_active)
-                for leftover in (stage, scratch, backup_stage):
-                    self._remove_tree(leftover)
-                self._journal_path(session_id).unlink(missing_ok=True)
-                inv["staging"] = inv["scratch"] = None
-                return "refused_build_failed"
-            # Commit point: record the commit and bind scope/digests to
-            # the new bytes before any destructive cleanup.
-            journal = {**journal, "state": "committed"}
-            try:
-                self._write_journal(session_id, journal)
-            except Exception:
-                # The prepared journal plus landed swaps still recover
-                # as a commit on the next operation; bind now so the
-                # active bytes never sit under the old binding.
-                pass
-            self._apply_binding(session_id, journal)
-            inv["staging"] = None
-            if self._cleanup_publish_leftovers(session_id):
-                self._journal_path(session_id).unlink(missing_ok=True)
-                inv["scratch"] = None
-            else:
-                # Committed, with superseded copies still inventoried;
-                # the next build/release/deletion recovers the cleanup.
-                inv["scratch"] = scratch if scratch.exists() else None
-            return "derived_built"
+        # Consent is re-read from disk and rechecked at commit,
+        # serialized against withdrawal in any process: a revocation
+        # during the build aborts here.
+        self._load(session_id)
+        inv = self.inventory[session_id]
+        gate = self._export_gate_locked(session_id, requested_scope)
+        if gate != "export_allowed":
+            for leftover in (stage, scratch, backup_stage):
+                self._remove_tree(leftover)
+            inv["staging"] = inv["scratch"] = None
+            return gate
+        try:
+            file_digests, trace_digest = self._verify_staged_artifact(
+                stage, labels, inv["trace_sha256"])
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(stage, backup_stage)
+            if self._artifact_files(backup_stage) != self._artifact_files(stage):
+                raise ValueError("staged backup copy differs from the staged artifact")
+        except Exception:
+            for leftover in (stage, scratch, backup_stage):
+                self._remove_tree(leftover)
+            inv["staging"] = inv["scratch"] = None
+            return "refused_build_failed"
+        derived_active = self._derived_dir(session_id)
+        journal = {"phase": "prepared", "scope": requested_scope,
+                   "digests": file_digests, "labels": list(labels),
+                   "trace_sha256": trace_digest,
+                   "had_prior_derived": derived_active.exists(),
+                   "had_prior_backup": backup.exists()}
+        try:
+            self._write_journal(session_id, journal)
+            if derived_active.exists():
+                derived_active.rename(old)
+            stage.rename(derived_active)
+            journal = {**journal, "phase": "derived_swapped"}
+            self._write_journal(session_id, journal)
+            if backup.exists():
+                backup.rename(backup_old)
+            backup_stage.rename(backup)
+            journal = {**journal, "phase": "backup_swapped"}
+            self._write_journal(session_id, journal)
+        except Exception:
+            self._rollback_publish(session_id, journal)
+            return "refused_build_failed"
+        # Commit point: record the commit and bind scope/digests to
+        # the new bytes (persisted to disk state) before any
+        # destructive cleanup.
+        journal = {**journal, "phase": "committed"}
+        try:
+            self._write_journal(session_id, journal)
+        except Exception:
+            # Without a durable commit record the publish has not
+            # committed: roll back now rather than binding in memory
+            # over a journal that recovery would roll back later.
+            self._rollback_publish(session_id, journal)
+            return "refused_build_failed"
+        self._apply_binding(session_id, journal)
+        inv["staging"] = None
+        if self._cleanup_publish_leftovers(session_id):
+            self._journal_path(session_id).unlink(missing_ok=True)
+            inv["scratch"] = None
+        else:
+            # Committed, with superseded copies still inventoried;
+            # the next build/release/deletion recovers the cleanup.
+            inv["scratch"] = scratch if scratch.exists() else None
+        return "derived_built"
 
     def release(self, session_id, requested_scope, recipients):
-        with self._lock:
+        with self._locked():
             self._recover_publish(session_id)
-            gate = self.export_gate(session_id, requested_scope)
+            gate = self._export_gate_locked(session_id, requested_scope)
             if gate != "export_allowed":
                 return gate
             inv = self.inventory[session_id]
-            derived_active = inv["derived_active"]
-            files = self._artifact_files(derived_active) if derived_active is not None else None
+            if inv["derived_digests"] is None:
+                return "refused_no_derived_export"
+            derived_active = self._derived_dir(session_id)
+            files = self._artifact_files(derived_active)
             if not files:
                 return "refused_no_derived_export"
             if files != inv["derived_digests"]:
                 return "refused_incomplete_derived_export"
-            backup = inv["derived_backup"]
-            if backup is not None and Path(backup).exists() \
-                    and self._artifact_files(backup) != inv["derived_digests"]:
+            # A bound backup must exist and match: a missing backup
+            # refuses release instead of being silently skipped.
+            backup = self._derived_backup_dir(session_id)
+            if not backup.exists() or self._artifact_files(backup) != inv["derived_digests"]:
                 return "refused_incomplete_derived_export"
             # Release always production-verifies the exact four-file
             # handoff and its trace/label binding; no generic artifact
             # is releasable on the pilot path.
             try:
-                self._verify_staged_artifact(Path(derived_active), inv["derived_labels"],
+                self._verify_staged_artifact(derived_active, inv["derived_labels"],
                                              inv["derived_trace_sha256"])
             except Exception:
                 return "refused_incomplete_derived_export"
@@ -840,77 +1065,71 @@ class ConsentFixture:
             return "released"
 
     # -- deletion --------------------------------------------------------
-    def _verify_absent(self, path, markers):
-        assert path is None or not Path(path).exists(), f"{path} still present"
-        session_dir = Path(path).parent if path is not None else None
-        if session_dir is not None and session_dir.exists():
+    def _verify_absent(self, session_id, scope):
+        """Assert the scope's canonical active copy and markers are gone."""
+        canonical = (self._recording_dir(session_id) if scope == "raw"
+                     else self._derived_dir(session_id))
+        assert not canonical.exists(), f"{canonical} still present"
+        session_dir = self.root / session_id
+        if session_dir.exists():
+            markers = self._SCOPE_MARKERS[scope]
             for item in session_dir.rglob("*"):
                 assert item.name not in markers, f"{item} survived deletion"
 
     def delete_scope(self, session_id, scope):
         """Delete one scope; retries re-sweep and keep the first horizon.
 
-        A repeated deletion never returns early: it removes any copy
-        that (re)appeared after the first deletion — a late publish, a
-        staging leftover, a publish journal — while the backup horizon
-        stays fixed by the first deletion. Serialized with publication
-        under the same lock, after publish recovery.
+        A repeated deletion never returns early: it always sweeps the
+        canonical derived/backup/scratch/journal paths (never only
+        inventory pointers, which are ``None`` before the first
+        binding), removing any copy that (re)appeared after the first
+        deletion, while the backup horizon stays fixed by the first
+        deletion. Serialized with publication under the pilot lock,
+        after publish recovery. Deletion handles files and
+        directories alike, and ``active_deleted`` is reported only
+        when the canonical active paths are actually gone.
         """
-        with self._lock:
+        with self._locked():
             self._recover_publish(session_id)
             inv = self.inventory[session_id]
-            active = inv[f"{scope}_active"]
-            if active is not None and Path(active).exists():
-                shutil.rmtree(active)
-            if scope == "derived":
-                session_dir = self.root / session_id
-                backup = self.root / "backups" / session_id / "derived"
-                for leftover in (inv["staging"], inv["scratch"],
-                                 session_dir / "derived.stage", session_dir / "derived.scratch",
-                                 session_dir / "derived.old",
-                                 session_dir / "derived.publish.json",
-                                 session_dir / "derived.publish.tmp",
-                                 backup.with_name("derived.stage"),
-                                 backup.with_name("derived.old")):
+            if scope == "raw":
+                self._remove_tree(self._recording_dir(session_id))
+            else:
+                self._remove_tree(self._derived_dir(session_id))
+                for leftover in self._derived_leftovers(session_id):
                     self._remove_tree(leftover)
                 inv["staging"] = inv["scratch"] = None
-            self._verify_absent(active, self._SCOPE_MARKERS[scope])
+            self._verify_absent(session_id, scope)
             if scope not in inv["deletions"]:
                 inv["deletions"][scope] = {"deletion_day": self.day,
                                            "backup_horizon_day": self.day + BACKUP_HORIZON_DAYS}
-            return self.deletion_receipt(session_id, (scope,))
+            return self._deletion_receipt_locked(session_id, (scope,))
 
     def delete(self, session_id, scopes=("raw", "derived")):
-        for scope in scopes:
-            self.delete_scope(session_id, scope)
-        return self.deletion_receipt(session_id, scopes)
+        with self._locked():
+            for scope in scopes:
+                self.delete_scope(session_id, scope)
+            return self._deletion_receipt_locked(session_id, scopes)
 
     _SCOPE_MARKERS = {"raw": {"trace.jsonl", "ticket.json", "capture-ticket.json"},
                       "derived": HANDOFF_FILES | {"derived-export.json"}}
 
     def _scope_absent(self, session_id, scope):
-        """Verified absence: inventoried paths gone, no marker files left.
+        """Verified absence at canonical paths, pointer-free.
 
-        Scans the session directory and its backup directory, and for the
-        derived scope also requires staging/scratch/swap leftovers gone,
-        so no scratch copy can survive a reported expiry.
+        The canonical active and backup paths must be gone, derived
+        staging/scratch/swap/journal leftovers must be gone, and no
+        scope marker file may remain in the session or backup tree.
         """
-        inv = self.inventory[session_id]
-        for key in (f"{scope}_active", f"{scope}_backup"):
-            if inv[key] is not None and Path(inv[key]).exists():
-                return False
-        if scope == "derived":
-            session_dir = self.root / session_id
-            backup = self.root / "backups" / session_id / "derived"
-            for leftover in (inv["staging"], inv["scratch"],
-                             session_dir / "derived.stage", session_dir / "derived.scratch",
-                             session_dir / "derived.old",
-                             session_dir / "derived.publish.json",
-                             session_dir / "derived.publish.tmp",
-                             backup.with_name("derived.stage"),
-                             backup.with_name("derived.old")):
-                if leftover is not None and Path(leftover).exists():
-                    return False
+        canonical_active = (self._recording_dir(session_id) if scope == "raw"
+                            else self._derived_dir(session_id))
+        canonical_backup = (self._raw_backup_dir(session_id) if scope == "raw"
+                            else self._derived_backup_dir(session_id))
+        if canonical_active.exists() or canonical_backup.exists():
+            return False
+        if scope == "derived" and any(leftover.exists()
+                                      for leftover in self._derived_leftovers(session_id)):
+            return False
         markers = self._SCOPE_MARKERS[scope]
         for base in (self.root / session_id, self.root / "backups" / session_id):
             if base.exists() and any(item.name in markers for item in base.rglob("*")):
@@ -918,10 +1137,18 @@ class ConsentFixture:
         return True
 
     def deletion_status(self, session_id, scopes=("raw", "derived")):
+        with self._locked():
+            return self._deletion_status_locked(session_id, scopes)
+
+    def _deletion_status_locked(self, session_id, scopes):
         inv = self.inventory[session_id]
-        if any(inv[f"{scope}_active"] is not None and Path(inv[f"{scope}_active"]).exists()
-               for scope in scopes):
-            return "retained"
+        # Honest status is canonical: a copy at the canonical active
+        # path means retained, whatever the inventory pointers say.
+        for scope in scopes:
+            canonical = (self._recording_dir(session_id) if scope == "raw"
+                         else self._derived_dir(session_id))
+            if canonical.exists():
+                return "retained"
         deleted = [scope for scope in scopes if scope in inv["deletions"]]
         if not deleted:
             return "not_created"
@@ -937,6 +1164,10 @@ class ConsentFixture:
         return "active_deleted" if self.day <= deletion_day else "backup_pending"
 
     def deletion_receipt(self, session_id, scopes=("raw", "derived")):
+        with self._locked():
+            return self._deletion_receipt_locked(session_id, scopes)
+
+    def _deletion_receipt_locked(self, session_id, scopes):
         inv = self.inventory[session_id]
         record = self.records[session_id]
         deletions = [inv["deletions"][scope] for scope in scopes if scope in inv["deletions"]]
@@ -945,7 +1176,7 @@ class ConsentFixture:
             "scope": "+".join(scopes),
             "deletion_day": max((d["deletion_day"] for d in deletions), default=self.day),
             "backup_horizon_day": max((d["backup_horizon_day"] for d in deletions), default=None),
-            "status": self.deletion_status(session_id, scopes),
+            "status": self._deletion_status_locked(session_id, scopes),
             "verification": "inventoried_active_and_backup_locations_scanned",
             "released_copies_not_recalled": bool(record["released"]),
             "notifications": list(inv["notifications"]),
@@ -973,48 +1204,48 @@ class ConsentFixture:
         return sorted(paths)
 
     def withdraw(self, session_id, role):
-        with self._lock:
-            return self._withdraw_locked(session_id, role)
-
-    def _withdraw_locked(self, session_id, role):
-        record = self.records[session_id]
-        record["seats"][role]["revoked"] = True
-        inv = self.inventory[session_id]
-        # Notify every recipient of every release, under that release's
-        # scope; earlier releases are never overwritten by later ones.
-        notified = {(note["recipient"], note["scope"]) for note in inv["notifications"]}
-        for release in record["releases"]:
-            for recipient in release["recipients"]:
-                if (recipient, release["scope"]) in notified:
-                    continue
-                inv["notifications"].append(
-                    {"recipient": recipient, "day": self.day,
-                     "scope": release["scope"],
-                     "method": "operator_notification_recorded"})
-                notified.add((recipient, release["scope"]))
-        return self.delete(session_id)
+        with self._locked():
+            record = self.records[session_id]
+            record["seats"][role]["revoked"] = True
+            inv = self.inventory[session_id]
+            # Notify every recipient of every release, under that release's
+            # scope; earlier releases are never overwritten by later ones.
+            notified = {(note["recipient"], note["scope"]) for note in inv["notifications"]}
+            for release in record["releases"]:
+                for recipient in release["recipients"]:
+                    if (recipient, release["scope"]) in notified:
+                        continue
+                    inv["notifications"].append(
+                        {"recipient": recipient, "day": self.day,
+                         "scope": release["scope"],
+                         "method": "operator_notification_recorded"})
+                    notified.add((recipient, release["scope"]))
+            return self.delete(session_id)
 
     def advance(self, days):
-        self.day += days
-        for session_id, record in self.records.items():
-            if not record["completed"]:
-                continue
-            inv = self.inventory[session_id]
-            if self.day >= record["raw_deadline_day"] and "raw" not in inv["deletions"]:
-                self.delete_scope(session_id, "raw")
-            if (self.day >= record["derived_deadline_day"]
-                    and inv["derived_active"] is not None and "derived" not in inv["deletions"]):
-                self.delete_scope(session_id, "derived")
-            for scope, deletion in list(inv["deletions"].items()):
-                backup = inv[f"{scope}_backup"]
-                if self.day >= deletion["backup_horizon_day"] and backup is not None \
-                        and Path(backup).exists():
-                    shutil.rmtree(backup)
-                    assert not Path(backup).exists()
-                if scope == "derived" and self.day >= deletion["backup_horizon_day"]:
-                    # Horizon expiry re-sweeps: no staging, scratch,
-                    # superseded, or journal copy may survive it.
+        with self._locked():
+            self.day += days
+            for session_id, record in list(self.records.items()):
+                if not record["completed"]:
+                    continue
+                inv = self.inventory[session_id]
+                if self.day >= record["raw_deadline_day"] and "raw" not in inv["deletions"]:
+                    self.delete_scope(session_id, "raw")
+                if (self.day >= record["derived_deadline_day"]
+                        and "derived" not in inv["deletions"]
+                        and (inv["derived_digests"] is not None
+                             or self._derived_dir(session_id).exists())):
                     self.delete_scope(session_id, "derived")
+                for scope, deletion in list(inv["deletions"].items()):
+                    if self.day < deletion["backup_horizon_day"]:
+                        continue
+                    # Horizon expiry removes the canonical backup and
+                    # re-sweeps the canonical active/leftover paths,
+                    # regardless of inventory pointers.
+                    backup = (self._raw_backup_dir(session_id) if scope == "raw"
+                              else self._derived_backup_dir(session_id))
+                    self._remove_tree(backup)
+                    self.delete_scope(session_id, scope)
 
 
 def _trial_runner(path):
@@ -1828,6 +2059,272 @@ class ConsentDryRunTest(unittest.TestCase):
         self.fx.advance(BACKUP_HORIZON_DAYS)
         self.assertEqual(self.fx.deletion_status(SESSION_ID), "fully_expired")
 
+    def test_tempdir_redirect_serializes_threads_and_reaches_children(self):
+        # tempfile.tempdir/TMPDIR are process-global: concurrent
+        # inventoried sections must serialize, each build must see only
+        # its own scratch (including in child processes), and the
+        # defaults must be restored whatever the exit order.
+        import subprocess as _subprocess
+        original_tempdir = tempfile.tempdir
+        original_tmpdir = os.environ.get("TMPDIR")
+        order = []
+        seen = {}
+
+        def build(name):
+            with _inventoried_tempdir(self.root / name):
+                order.append(f"{name}-enter")
+                seen[name] = tempfile.gettempdir()
+                seen[f"{name}-child"] = _subprocess.check_output(
+                    [sys.executable, "-B", "-c",
+                     "import os; print(os.getenv('TMPDIR'))"], text=True).strip()
+                order.append(f"{name}-exit")
+
+        threads = [threading.Thread(target=build, args=(name,)) for name in ("a", "b")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(seen["a"], str(self.root / "a" / "tmp"))
+        self.assertEqual(seen["b"], str(self.root / "b" / "tmp"))
+        self.assertEqual(seen["a-child"], str(self.root / "a" / "tmp"))
+        self.assertEqual(seen["b-child"], str(self.root / "b" / "tmp"))
+        # Serialized: one section fully exits before the other enters.
+        self.assertIn(order, (["a-enter", "a-exit", "b-enter", "b-exit"],
+                              ["b-enter", "b-exit", "a-enter", "a-exit"]))
+        self.assertEqual(tempfile.tempdir, original_tempdir)
+        self.assertEqual(os.environ.get("TMPDIR"), original_tmpdir)
+
+    def test_concurrent_builds_keep_scratch_isolated(self):
+        # Two fixtures on one root building at once: the cross-process
+        # lock serializes production builds, so every production temp
+        # directory lands in its own session's inventoried scratch.
+        self.complete_trial()
+        self.consent_both_b()
+        other_id = "opg-pilot-" + "1" * 32
+        other = ConsentFixture(self.root / "pilot")
+        other.create_session(other_id)
+        for role in SEATS:
+            other.record_consent_a(other_id, role, True)
+        self.assertEqual(other.start_trial(other_id, _trial_runner), "trial_completed")
+        for role in SEATS:
+            other.record_consent_b(other_id, role, True, scope="named-investigator")
+        recorded = []
+        real_tempdir_class = tempfile.TemporaryDirectory
+
+        class RecordingTemporaryDirectory(real_tempdir_class):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                recorded.append(Path(self.name))
+
+        results = {}
+
+        def run(fixture, session_id):
+            results[session_id] = fixture.build_derived(
+                session_id, "named-investigator", real_handoff_builder())
+
+        with mock.patch("tempfile.TemporaryDirectory", RecordingTemporaryDirectory):
+            threads = [threading.Thread(target=run, args=(self.fx, SESSION_ID)),
+                       threading.Thread(target=run, args=(other, other_id))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+        self.assertEqual(results, {SESSION_ID: "derived_built", other_id: "derived_built"})
+        scratches = [self.root / "pilot" / sid / "derived.scratch"
+                     for sid in (SESSION_ID, other_id)]
+        self.assertTrue(recorded)
+        for created in recorded:
+            self.assertTrue(any(scratch in created.parents for scratch in scratches),
+                            f"production temp dir escaped inventory: {created}")
+
+    def test_paired_pack_staging_lands_in_inventoried_scratch(self):
+        # pack_paired_reference creates its own temp staging outside
+        # the case/handoff call path; exercised directly under the
+        # inventoried redirect, its staging lands in scratch too.
+        self.complete_trial()
+        recording = self.root / "pilot" / SESSION_ID / "recording"
+        trace_bytes = (recording / "trace.jsonl").read_bytes()
+        ticket = json.loads((recording / "ticket.json").read_text())
+        study = self.root / "capture-study.json"
+        _write_json(study, run_capture_study(
+            io.BytesIO(trace_bytes), ticket, role="walker", baseline="gap",
+            candidate="walk", fixed="yield", ticks=10))
+        scratch = self.root / "pilot" / SESSION_ID / "derived.scratch"
+        recorded = []
+        real_tempdir_class = tempfile.TemporaryDirectory
+
+        class RecordingTemporaryDirectory(real_tempdir_class):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                recorded.append(Path(self.name))
+
+        with mock.patch("opg.paired_pack.TemporaryDirectory", RecordingTemporaryDirectory), \
+                _inventoried_tempdir(scratch):
+            result = pack_paired_reference(
+                recording / "trace.jsonl", recording / "receipt.json",
+                recording / "ticket.json", study, self.root / "bundle")
+        self.assertEqual(result["status"], "packed")
+        self.assertTrue(recorded, "paired-pack created no staging directory")
+        for created in recorded:
+            self.assertTrue(scratch in created.parents,
+                            f"paired-pack staging escaped inventory: {created}")
+
+    def _simulate_byte_identical_crash(self, *, move_derived):
+        """Leave a prepared journal for a byte-identical scope-two rebuild."""
+        session_dir = self.root / "pilot" / SESSION_ID
+        derived = session_dir / "derived"
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "derived"
+        digests = ConsentFixture._artifact_files(derived)
+        shutil.copytree(derived, session_dir / "derived.stage")
+        shutil.copytree(derived, backup.with_name("derived.stage"))
+        journal = {"phase": "prepared", "scope": "scope-two", "digests": digests,
+                   "labels": ["baseline-a", "candidate-b"],
+                   "trace_sha256": self.fx.inventory[SESSION_ID]["derived_trace_sha256"],
+                   "had_prior_derived": True, "had_prior_backup": True}
+        self.fx._write_journal(SESSION_ID, journal)
+        if move_derived:
+            derived.rename(session_dir / "derived.old")
+        return digests
+
+    def test_byte_identical_crash_before_swaps_keeps_prior_binding(self):
+        # Prepared journal, no swaps yet, replacement bytes identical:
+        # recovery must not mistake the existing copies for landed
+        # replacements or apply the new scope prematurely.
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one",
+                                               real_handoff_builder()), "derived_built")
+        digests = self._simulate_byte_identical_crash(move_derived=False)
+        self.consent_both_b("scope-two")
+        session_dir = self.root / "pilot" / SESSION_ID
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "derived"
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-two", ["investigator-1"]),
+                         "refused_artifact_scope_mismatch")
+        self.assertEqual(self.fx.inventory[SESSION_ID]["derived_scope"], "scope-one")
+        self.assertEqual(ConsentFixture._artifact_files(session_dir / "derived"), digests)
+        self.assertEqual(ConsentFixture._artifact_files(backup), digests)
+        self.assertFalse((session_dir / "derived.publish.json").exists())
+        self.assertFalse((session_dir / "derived.stage").exists())
+
+    def test_byte_identical_crash_after_derived_move_keeps_backup(self):
+        # Crash just after derived -> derived.old: recovery restores
+        # the active copy and must not delete the untouched backup
+        # whose bytes equal the replacement digests.
+        self.complete_trial()
+        self.consent_both_b("scope-one")
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "scope-one",
+                                               real_handoff_builder()), "derived_built")
+        digests = self._simulate_byte_identical_crash(move_derived=True)
+        self.consent_both_b("scope-two")
+        session_dir = self.root / "pilot" / SESSION_ID
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "derived"
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-two", ["investigator-1"]),
+                         "refused_artifact_scope_mismatch")
+        self.assertEqual(ConsentFixture._artifact_files(session_dir / "derived"), digests)
+        self.assertEqual(ConsentFixture._artifact_files(backup), digests)
+        self.assertEqual(self.fx.inventory[SESSION_ID]["derived_scope"], "scope-one")
+        self.consent_both_b("scope-one")
+        self.assertEqual(self.fx.release(SESSION_ID, "scope-one", ["investigator-1"]),
+                         "released")
+
+    def test_release_refuses_missing_bound_backup(self):
+        self.complete_trial()
+        self.consent_both_b()
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               real_handoff_builder()), "derived_built")
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "derived"
+        shutil.rmtree(backup)
+        self.assertEqual(self.fx.release(SESSION_ID, "named-investigator",
+                                         ["investigator-1"]),
+                         "refused_incomplete_derived_export")
+        self.assertFalse(self.fx.records[SESSION_ID]["released"])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_forked_withdrawal_is_visible_to_publisher(self):
+        # Consent state is on disk under a cross-process lock: a
+        # forked worker's withdrawal binds the publisher process.
+        self.complete_trial()
+        self.consent_both_b()
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               real_handoff_builder()), "derived_built")
+        read_fd, write_fd = os.pipe()
+        child = os.fork()
+        if child == 0:
+            try:
+                os.close(read_fd)
+                worker = ConsentFixture(self.root / "pilot")
+                worker.withdraw(SESSION_ID, "car")
+                os.write(write_fd, worker.export_gate(
+                    SESSION_ID, "named-investigator").encode())
+            finally:
+                os._exit(0)
+        os.close(write_fd)
+        child_gate = os.read(read_fd, 1024).decode()
+        os.close(read_fd)
+        os.waitpid(child, 0)
+        self.assertEqual(child_gate, "refused_revoked")
+        self.assertEqual(self.fx.export_gate(SESSION_ID, "named-investigator"),
+                         "refused_revoked")
+        self.assertEqual(self.fx.release(SESSION_ID, "named-investigator",
+                                         ["investigator-1"]), "refused_revoked")
+        self.assertFalse((self.root / "pilot" / SESSION_ID / "derived").exists())
+
+    def test_fresh_fixture_recovers_binding_and_journal_from_disk(self):
+        # A fresh fixture on the same root recovers from disk state
+        # alone: the committed binding after journal unlink, and a
+        # committed journal with superseded leftovers.
+        self.complete_trial()
+        self.consent_both_b()
+        self.assertEqual(self.fx.build_derived(SESSION_ID, "named-investigator",
+                                               real_handoff_builder()), "derived_built")
+        session_dir = self.root / "pilot" / SESSION_ID
+        self.assertFalse((session_dir / "derived.publish.json").exists())
+        fresh = ConsentFixture(self.root / "pilot")
+        self.assertEqual(fresh.release(SESSION_ID, "named-investigator",
+                                       ["investigator-1"]), "released")
+        # Committed journal + leftover: fresh recovery finishes cleanup.
+        shutil.copytree(session_dir / "derived", session_dir / "derived.old")
+        inv = self.fx.inventory[SESSION_ID]
+        self.fx._write_journal(SESSION_ID, {
+            "phase": "committed", "scope": "named-investigator",
+            "digests": inv["derived_digests"], "labels": list(inv["derived_labels"]),
+            "trace_sha256": inv["derived_trace_sha256"],
+            "had_prior_derived": True, "had_prior_backup": True})
+        fresher = ConsentFixture(self.root / "pilot")
+        self.assertEqual(fresher.release(SESSION_ID, "named-investigator",
+                                         ["investigator-2"]), "released")
+        self.assertFalse((session_dir / "derived.old").exists())
+        self.assertFalse((session_dir / "derived.publish.json").exists())
+
+    def test_withdrawal_before_binding_sweeps_canonical_copies(self):
+        # Withdrawal before any binding: inventory pointers are None,
+        # yet retry and horizon sweeps remove canonical copies and
+        # file leftovers, and status stays honest while a copy exists.
+        self.complete_trial()
+        self.consent_both_b()
+        receipt = self.fx.withdraw(SESSION_ID, "car")
+        self.assertEqual(receipt["status"], "active_deleted")
+        session_dir = self.root / "pilot" / SESSION_ID
+        late = session_dir / "derived"
+        late.mkdir()
+        _write_private(late / "captured-policy-handoff.json", b"{}\n")
+        _write_private(session_dir / "derived.publish.tmp", b"{}\n")
+        _write_private(session_dir / "derived.publish.json", b"{}\n")
+        self.assertEqual(self.fx.deletion_status(SESSION_ID), "retained")
+        retry = self.fx.withdraw(SESSION_ID, "car")
+        self.assertFalse(late.exists())
+        self.assertFalse((session_dir / "derived.publish.tmp").exists())
+        self.assertFalse((session_dir / "derived.publish.json").exists())
+        self.assertEqual(retry["status"], "active_deleted")
+        self.assertEqual(retry["backup_horizon_day"], BACKUP_HORIZON_DAYS)
+        # A copy planted again after the retry is swept at the horizon.
+        late.mkdir()
+        _write_private(late / "captured-policy-handoff.json", b"{}\n")
+        self.fx.advance(BACKUP_HORIZON_DAYS)
+        self.assertFalse(late.exists())
+        self.assertEqual(self.fx.deletion_status(SESSION_ID), "fully_expired")
+        self.assert_all_receipts_clean()
+
     def test_consent_record_holds_opaque_per_seat_fields_only(self):
         record = self.fx.records[SESSION_ID]
         self.assertEqual(set(record), {"session_id", "seats", "started", "completed",
@@ -1865,7 +2362,10 @@ class DocumentTieInTest(unittest.TestCase):
                        "journaled commit", "rechecks consent at commit",
                        "commit or recover together", "cleanup failure",
                        "re-sweeps", "sibling receipt",
-                       "every receipt emission", "notification-bearing"):
+                       "every receipt emission", "notification-bearing",
+                       "cross-process file lock", "TMPDIR", "swap-phase",
+                       "byte-identical", "canonical", "fresh fixture",
+                       "missing backup", "disk state", "serialized"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)
         for name in HANDOFF_FILES:

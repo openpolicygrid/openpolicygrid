@@ -218,31 +218,58 @@ trace/receipt/termination copies that production case verification
 makes in a `TemporaryDirectory` — and the publisher's staging
 directory — land in inventoried scratch. A process kill mid-build
 therefore leaves inventoried scratch that withdrawal and expiry sweep,
-never a system-temp orphan outside the inventory.
+never a system-temp orphan outside the inventory. Because
+`tempfile.tempdir` and `TMPDIR` are process-global, the redirect is
+serialized: production builds run under a cross-process file lock
+(and an in-process lock), `TMPDIR` is set in the environment so child
+processes inherit the inventoried directory, and both defaults are
+restored under the lock, so concurrent builds can never see each
+other's scratch or strand a stale default. The paired-pack staging
+directory (`pack_paired_reference`, a separate entry point from the
+case/handoff publisher) is exercised under the same redirect and
+lands in inventoried scratch as well.
+
+Consent, binding, deletion, and clock state are disk state, not
+process memory: they are persisted in the pilot tree in receipt-safe
+form (opaque IDs, scopes, digests, and dates only — never recording
+IDs, actor IDs, seat tokens, or local paths) and guarded by the same
+cross-process file lock. Every operation re-reads that disk state
+under the lock and writes it back before releasing it, so a
+withdrawal in another process binds the publisher, and a fresh
+fixture on the same root recovers bindings and journals from disk
+alone.
 
 Publishing is a journaled commit serialized against withdrawal. The
-builder runs outside the publish lock; the commit runs under it and
-**rechecks consent at commit**, so a withdrawal that lands while the
-builder runs aborts the publish (`refused_revoked`) instead of racing
-it, and no active copy survives the withdrawal retry or the backup
-horizon. The commit writes a publish journal, swaps the replacement
-artifact and its backup copy, records the commit, and binds scope and
-digests to the new bytes **before** any destructive cleanup of the
-superseded copies. The active artifact, backup, and binding therefore
-commit or recover together: a cleanup failure after the swaps leaves
-the committed binding in force with the superseded copies inventoried
-as leftovers, and the next build, release, or deletion recovers by
-finishing the cleanup; an interrupted uncommitted publish rolls back
-to the superseded artifact under its old binding. A failed rebuild
-(builder error, incomplete file set, label or trace-digest mismatch)
-removes staging and scratch and leaves the prior complete artifact
-intact and still bound to its scope: partial output is never
-releasable, and the prior artifact remains releasable only while
-consent for its bound scope currently holds. Release re-verifies
-completeness against the recorded file set and digests, the backup
-copy's digests, production verification, and the trace binding: a
-directory with no handoff files, a missing or extra file, or altered
-bytes refuses release.
+whole build, builder included, runs under the cross-process file
+lock; the commit re-reads consent from disk and
+**rechecks consent at commit**, so a withdrawal that lands while the builder runs
+aborts the publish (`refused_revoked`) instead of racing it, and no
+active copy survives the withdrawal retry or the backup horizon.
+The commit writes a publish journal with explicit swap-phase
+markers (`prepared`, `derived_swapped`, `backup_swapped`,
+`committed`), swaps the replacement artifact and its backup copy,
+records the commit, and binds scope and digests to the new bytes —
+persisted to disk state — **before** any destructive cleanup of the
+superseded copies. Recovery distinguishes pre-swap from post-swap by
+those markers, never by byte equality: a byte-identical rebuild
+rolls back exactly like a changed one, an untouched backup is never
+deleted for matching the replacement digests, and only the
+`committed` marker commits. The active artifact, backup, and binding
+therefore commit or recover together: a cleanup failure after the
+swaps leaves the committed binding in force with the superseded
+copies inventoried as leftovers, and the next build, release, or
+deletion recovers by finishing the cleanup; an interrupted
+uncommitted publish rolls back to the superseded artifact under its
+old binding. A failed rebuild (builder error, incomplete file set,
+label or trace-digest mismatch) removes staging and scratch and
+leaves the prior complete artifact intact and still bound to its
+scope: partial output is never releasable, and the prior artifact
+remains releasable only while consent for its bound scope currently
+holds. Release re-verifies completeness against the recorded file
+set and digests, the backup copy's digests, production
+verification, and the trace binding: a directory with no handoff
+files, a missing or extra file, altered bytes, or a missing backup
+refuses release.
 
 The only exportable artifact is the private derived-only handoff already
 implemented by `opg/captured_policy_handoff.py`, containing exactly
@@ -385,11 +412,17 @@ storage owner:
    scope's artifact names. The first deletion of a scope fixes its
    backup horizon (deletion date + 35 days); retries return the same
    horizon and never extend it. A retry never returns early: it
-   re-sweeps the scope, removing any copy that reappeared after the
-   first deletion (a late publish, a staging or publish-journal
-   leftover, a restored file), and horizon expiry re-sweeps as well,
-   so no derived copy survives a withdrawal retry or the horizon.
-   Deletion is serialized with publication under the same lock (§5):
+   re-sweeps the scope at its canonical derived, backup, scratch,
+   and journal paths — never only at inventory pointers, which are
+   empty before the first binding — removing any copy that
+   reappeared after the first deletion (a late publish, a staging or
+   publish-journal leftover, a restored file), and horizon expiry
+   re-sweeps the canonical paths as well, so no derived copy
+   survives a withdrawal retry or the horizon. Deletion handles
+   files and directories alike (a leftover journal file cannot abort
+   it), and `active_deleted` is reported only when the canonical
+   active paths are actually gone. Deletion is serialized with
+   publication under the same cross-process file lock (§5):
    withdrawal during a build aborts that build's commit.
 3. Records a deletion receipt containing only: opaque session ID, scope
    deleted (raw / derived / raw+derived), deletion date, backup horizon
@@ -505,6 +538,26 @@ production room machinery. No human data is involved.
    the inventoried scratch area (never system temp), and a simulated
    kill leftover holding raw trace bytes in that temp area is swept
    by withdrawal before `fully_expired`.
+9. **Concurrency, crash recovery, and canonical sweeps.** Two
+   threads redirecting the inventoried temp area serialize: each
+   sees only its own scratch, child processes inherit its `TMPDIR`,
+   and the defaults are restored whatever the exit order; two
+   fixtures building concurrently on one root keep every production
+   temp directory in its own session's scratch, and the paired-pack
+   staging directory lands in inventoried scratch too. A
+   byte-identical rebuild interrupted before any swap keeps the
+   prior binding and both copies; interrupted just after the active
+   copy moves aside, recovery restores it and keeps the untouched
+   backup; release refuses when the bound backup is missing. A
+   forked worker's withdrawal binds the publisher process (the
+   publisher's gate then refuses as revoked), and a fresh fixture
+   recovers the committed binding and finishes a committed
+   journal's cleanup from disk state alone. A withdrawal before any
+   binding, followed by a late copy at the canonical derived path
+   plus journal file leftovers, reports `retained` while the copy
+   exists, removes everything on retry with the horizon unmoved,
+   and sweeps a replanted copy at the horizon before
+   `fully_expired`.
 
 The test also seeds a fake secret and identifying strings (participant
 name and label, voice transcript, location, account ID, seat token)
