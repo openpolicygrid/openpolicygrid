@@ -50,11 +50,20 @@ Ownership model, stated plainly:
   release is ownership-checked by token, so closing a stale lease
   cannot free a newer lease's flock, and the run-started flag is set
   under the close mutex before invocation, so a racing close cannot
-  drop the flock ahead of the runner. Reset asserts the quarantine
-  marker first, writes a quarantined state record before unlinking
-  the marker, and writes idle last, so every prefix of reset steps —
-  including combined unlink-fsync and restore-write failures —
-  leaves a non-claimable record. A supervisor that starts and finds a previous lease
+  drop the flock ahead of the runner. Reset is generation-bound:
+  claims require the state record and the init marker to carry the
+  same generation with no quarantine marker present. Reset writes
+  idle under the next generation while the marker is still asserted
+  and the init marker still carries the old generation, advances
+  the init marker, and removes the quarantine marker last — that
+  removal is the single commit point. A visible idle record before
+  the commit point is therefore non-claimable (marker present and
+  generations disagree), and a failure at any step restores
+  non-claimable visibility through independent records before the
+  flock is released. Clock readings are validated like the gated
+  session's: a non-finite start reading refuses before invocation,
+  and a backward or non-finite elapsed reading quarantines as a
+  clock fault, distinct from a deadline timeout. A supervisor that starts and finds a previous lease
   interrupted mid-flight (leased/running/cleaned) re-reads the state
   under the host lock before recovering, so it cannot overwrite a
   rival's completed cleanup, and quarantines only a lease that is
@@ -408,6 +417,10 @@ class NativeSupervisor:
         self._clock = clock
         self._mutex = threading.RLock()
         self._binding = None
+        # Committed reset generation: the generation the init marker
+        # and the state record must agree on for claims. _load_state
+        # refreshes it from the durable record on every read.
+        self._generation = 0
         self._state, self._detail = self._initialize_or_load()
         if self._state in _INTERRUPTED_STATES:
             # Distinguish a live rival mid-lease from a holder that died or
@@ -502,11 +515,40 @@ class NativeSupervisor:
             return "corrupt", None
         return "ok", value
 
+    @staticmethod
+    def _generation_of(raw):
+        """Reset generation carried by a record, or None if malformed.
+
+        Records written before generations existed carry none and read
+        as generation 0.
+        """
+        generation = raw.get("generation", 0)
+        if type(generation) is not int or generation < 0:
+            return None
+        return generation
+
+    def _read_init_marker(self):
+        """Return ("absent"|"ok"|"corrupt", generation) for the init marker."""
+        try:
+            raw = json.loads(self._init_marker_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return "absent", None
+        except (OSError, ValueError):
+            return "corrupt", None
+        if not isinstance(raw, dict) or raw.get("schema") != INIT_SCHEMA \
+                or raw.get("initialized") is not True:
+            return "corrupt", None
+        generation = self._generation_of(raw)
+        if generation is None:
+            return "corrupt", None
+        return "ok", generation
+
     def _load_state(self):
-        init_status, _ = self._read_marker(
-            self._init_marker_path, INIT_SCHEMA, "initialized")
+        init_status, init_generation = self._read_init_marker()
         quarantine_status, quarantine_detail = self._read_marker(
             self._quarantine_marker_path, QUARANTINE_SCHEMA, "detail")
+        if init_generation is not None:
+            self._generation = init_generation
         if quarantine_status == "corrupt":
             return "quarantined", "quarantine marker corrupt; failing closed"
         if init_status == "corrupt":
@@ -527,6 +569,13 @@ class NativeSupervisor:
         if not isinstance(raw, dict) or raw.get("schema") != SCHEMA \
                 or raw.get("state") not in STATES:
             return "quarantined", "supervisor state malformed; failing closed"
+        state_generation = self._generation_of(raw)
+        if state_generation is None:
+            return "quarantined", "supervisor state malformed; failing closed"
+        if init_status != "ok":
+            # No committed generation to agree with; reset re-bases on
+            # the state record's generation when repairing the marker.
+            self._generation = state_generation
         if quarantine_status == "ok":
             # The marker outranks the mutable state file: editing or
             # replacing the state file cannot clear quarantine.
@@ -536,6 +585,13 @@ class NativeSupervisor:
             # A state file that initialization never wrote is not trusted.
             return "quarantined", \
                 "state file present without initialization marker; failing closed"
+        if state_generation != init_generation:
+            # Generation-bound reset commit point: an idle record
+            # written under a generation the init marker has not
+            # committed (or vice versa) is a reset that did not
+            # complete; it must never read as claimable.
+            return "quarantined", \
+                "reset incomplete: state/init generation mismatch; failing closed"
         detail = raw.get("detail")
         return raw["state"], detail if type(detail) is str else ""
 
@@ -583,42 +639,53 @@ class NativeSupervisor:
             raise SupervisorError(
                 f"supervisor state could not be persisted: {exc}") from exc
 
-    def _write_state_record(self, state, detail):
+    def _write_state_record(self, state, detail, generation=None):
         record = {"schema": SCHEMA, "state": state,
-                  "detail": detail, "pid": os.getpid()}
+                  "detail": detail, "pid": os.getpid(),
+                  "generation": self._generation if generation is None
+                  else generation}
         if self._binding is not None:
             record["expected_ticks"] = self._binding["expected_ticks"]
             record["plan_sha256"] = self._binding["plan_sha256"]
         self._write_json_atomic(self._state_path, record)
 
-    def _write_quarantine_marker(self, detail):
+    def _write_init_marker(self, generation):
         self._write_json_atomic(
-            self._quarantine_marker_path,
-            {"schema": QUARANTINE_SCHEMA, "detail": detail,
-             "pid": os.getpid()})
+            self._init_marker_path,
+            {"schema": INIT_SCHEMA, "initialized": True,
+             "generation": generation, "pid": os.getpid()})
+
+    def _write_quarantine_marker(self, detail, generation=None):
+        record = {"schema": QUARANTINE_SCHEMA, "detail": detail,
+                  "pid": os.getpid()}
+        if generation is not None:
+            record["generation"] = generation
+        self._write_json_atomic(self._quarantine_marker_path, record)
 
     def _restore_quarantine_visibility(self, detail):
         """Best-effort: make the on-disk record non-claimable again.
 
-        Two independent records can each deny claims on their own —
-        the quarantine marker (which outranks the state file) and a
-        quarantined state record — so restoring either one suffices.
-        Both are attempted; visibility flips at each atomic rename
+        Three independent records can each deny claims on their own —
+        the quarantine marker (which outranks the state file), a
+        quarantined state record, and an init marker re-based on the
+        committed generation (which disagrees with any idle record a
+        failed reset wrote under the next generation). Every avenue
+        is attempted independently: a raw OSError on one write must
+        not skip the others. Visibility flips at each atomic rename
         even if that write's directory fsync then fails.
         """
         self._state = "quarantined"
         self._detail = detail
         restored = False
-        try:
-            self._write_state_record("quarantined", detail)
-            restored = True
-        except SupervisorError:
-            pass
-        try:
-            self._write_quarantine_marker(detail)
-            restored = True
-        except SupervisorError:
-            pass
+        for write in (
+                lambda: self._write_state_record("quarantined", detail),
+                lambda: self._write_quarantine_marker(detail),
+                lambda: self._write_init_marker(self._generation)):
+            try:
+                write()
+                restored = True
+            except (SupervisorError, OSError):
+                pass
         return restored
 
     def _persist_state_inner(self, *, clear_quarantine=False,
@@ -628,56 +695,69 @@ class NativeSupervisor:
         # fsynced (file and directory); any failure propagates so the
         # caller fails closed instead of treating the step as durable.
         if clear_quarantine:
-            # Reset ordering, designed so every prefix of steps leaves
-            # a non-claimable record even under combined failures:
-            #   1. assert the quarantine marker (reset in progress);
-            #   2. repair the init marker;
-            #   3. write a quarantined state record, so the state file
-            #      alone denies claims once the marker is unlinked;
-            #   4. unlink the marker and fsync the directory — if this
-            #      fails, step 3's quarantined record still denies
-            #      claims, with no marker restore needed;
-            #   5. write the idle state record LAST — if this fails,
-            #      restore non-claimable visibility through either
-            #      record before the failure propagates.
-            # Claims require the flock, which reset holds throughout,
-            # so the criterion is the record visible when the flock is
+            # Generation-bound reset. Claims require state and init
+            # generations to agree with no quarantine marker present,
+            # so the marker removal is the single commit point and
+            # every earlier prefix is non-claimable by construction:
+            #   1. assert the quarantine marker (reset in progress,
+            #      carrying the next generation);
+            #   2. repair the init marker on the committed (old)
+            #      generation;
+            #   3. write a quarantined state record on the old
+            #      generation;
+            #   4. write the idle state record under the NEXT
+            #      generation — visible, but non-claimable: the
+            #      marker is present and generations disagree, so a
+            #      failure here (including its directory fsync, with
+            #      restore writes also failing) still denies claims;
+            #   5. advance the init marker to the next generation —
+            #      generations now agree, but the marker still denies;
+            #   6. unlink the marker and fsync the directory (the
+            #      commit point; a crash before the fsync can only
+            #      resurrect the marker, which denies);
+            #   7. re-read under the flock and require the committed
+            #      idle record before reporting success.
+            # Any failure restores non-claimable visibility through
+            # independent records (state, marker, init re-base),
+            # catching OSError as well as SupervisorError so one
+            # failed restore cannot skip the others. Claims require
+            # the flock, which reset holds throughout, so the
+            # criterion is the record visible when the flock is
             # released: after any reset failure it must deny claims.
+            old_generation = self._generation
+            new_generation = old_generation + 1
             detail = ("operator reset in progress; reset did not "
                       "complete durably")
             try:
-                self._write_quarantine_marker(detail)
-                if repair_init or not self._init_marker_path.exists():
-                    self._write_json_atomic(
-                        self._init_marker_path,
-                        {"schema": INIT_SCHEMA, "initialized": True,
-                         "pid": os.getpid()})
-                self._write_state_record("quarantined", detail)
+                self._write_quarantine_marker(detail, generation=new_generation)
+                self._write_init_marker(old_generation)
+                self._write_state_record("quarantined", detail,
+                                         generation=old_generation)
+                self._write_state_record(self._state, self._detail,
+                                         generation=new_generation)
+                self._write_init_marker(new_generation)
                 try:
                     os.unlink(self._quarantine_marker_path)
                 except FileNotFoundError:
                     pass
                 self._fsync_dir(self._state_path.parent)
-            except SupervisorError:
+                state, _ = self._load_state()
+                if state != self._state or self._generation != new_generation:
+                    raise SupervisorError(
+                        "operator reset commit could not be verified "
+                        "under the host lock")
+            except (SupervisorError, OSError):
+                self._generation = old_generation
                 self._restore_quarantine_visibility(
                     "operator reset could not durably clear quarantine "
                     "evidence; world remains quarantined")
                 raise
-            try:
-                self._write_state_record(self._state, self._detail)
-            except SupervisorError:
-                self._restore_quarantine_visibility(
-                    "operator reset could not durably record idle; "
-                    "world remains quarantined")
-                raise
+            self._generation = new_generation
             return
         if repair_init or not self._init_marker_path.exists():
             # repair_init is operator-reset only: a corrupt init marker
             # otherwise reports quarantined forever with no repair path.
-            self._write_json_atomic(
-                self._init_marker_path,
-                {"schema": INIT_SCHEMA, "initialized": True,
-                 "pid": os.getpid()})
+            self._write_init_marker(self._generation)
         if self._state == "quarantined":
             self._write_quarantine_marker(self._detail)
         self._write_state_record(self._state, self._detail)
@@ -925,6 +1005,20 @@ class NativeSupervisor:
         finally:
             self._lock.release(lease._lock_token)
 
+    def _read_clock(self):
+        """Return a finite clock reading, or raise SupervisorError.
+
+        Mirrors the gated session's clock validation
+        (``opg.carla_session``): the reading must be an int/float
+        (never a bool) and finite. A clock that raises propagates
+        its own exception; callers treat either as a clock fault.
+        """
+        reading = self._clock()
+        if type(reading) not in (int, float) or not math.isfinite(reading):
+            raise SupervisorError(
+                f"clock returned a non-finite reading: {reading!r}")
+        return float(reading)
+
     @staticmethod
     def _validate_timeout(timeout_seconds, bound_timeout):
         """Return the effective timeout, or raise ValueError.
@@ -1039,7 +1133,12 @@ class NativeSupervisor:
                 # is invoked only after this point, with _started set
                 # and the flock owned by this lease.
                 lease._started = True
-                started = self._clock()
+                # Validate the start reading before invocation, like
+                # the gated session: a clock that raises or returns a
+                # non-finite reading must never let the runner execute.
+                # The persisted "running" record quarantines the next
+                # claim; the except path below releases the flock.
+                started = self._read_clock()
             except BaseException:
                 # A failure before the runner starts — above all a
                 # persistence failure entering "running" — must not
@@ -1063,21 +1162,27 @@ class NativeSupervisor:
         except BaseException as exc:  # includes ForeignFrameError, KeyboardInterrupt
             failure = exc
         # The post-run clock read is inside the failure handling: a
-        # clock that raises (or returns a non-finite reading) after
-        # invocation must quarantine and release, never strand the
-        # flock outside the release path.
+        # clock that raises, returns a non-finite reading, or runs
+        # backwards after invocation must quarantine and release,
+        # never strand the flock outside the release path. A clock
+        # fault is persisted distinctly from a deadline timeout:
+        # deadline compliance is unproven because the clock itself
+        # cannot be trusted, not because the run ran long.
+        clock_fault = False
+        elapsed = None
         try:
-            elapsed = self._clock() - started
-            if not math.isfinite(elapsed):
-                raise SupervisorError("clock returned a non-finite reading")
+            elapsed = self._read_clock() - started
+            if not math.isfinite(elapsed) or elapsed < 0:
+                raise SupervisorError(
+                    "clock did not remain monotonic after invocation")
         except BaseException as exc:
-            timed_out = True
+            clock_fault = True
             if failure is None:
                 failure = TimeoutError(
-                    "run clock failed after invocation; deadline "
+                    "run clock fault after invocation; deadline "
                     "compliance unproven, world restoration unproven")
                 failure.__cause__ = exc
-        if not timed_out and elapsed >= timeout_seconds:
+        if not clock_fault and not timed_out and elapsed >= timeout_seconds:
             # A return at or after the deadline is not trusted: the
             # bounded run's own guarantees lapsed (the gated session
             # treats elapsed >= timeout as expired), so restoration
@@ -1088,6 +1193,12 @@ class NativeSupervisor:
                     "gated run exceeded its deadline; world restoration unproven")
         with self._mutex:
             try:
+                if clock_fault:
+                    self._transition(
+                        "quarantined",
+                        "run clock fault; deadline compliance unproven, "
+                        "world restoration unproven")
+                    raise failure
                 if timed_out:
                     self._transition(
                         "quarantined",
@@ -1273,7 +1384,7 @@ class Lease:
         """Digest of the validated grant plan, or None for horizon grants."""
         return self._binding["plan_sha256"]
 
-    def run(self, *args, **kwargs):
+    def run(self, /, *args, **kwargs):
         """Execute ``run_episode(guard)`` once under this lease.
 
         The expected native tick count was bound at grant time from the
