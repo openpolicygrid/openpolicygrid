@@ -1,13 +1,31 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OpenPolicyGrid | Crosswalk</title><style>
 *{box-sizing:border-box}body{margin:auto;max-width:860px;padding:26px;background:#101a17;color:#ebfff4;font:16px system-ui}h1{margin:0}p{color:#bad7c9}button{padding:10px;margin:3px;color:#101a17;background:#b0e8c5;border:0;border-radius:6px;font:inherit}canvas{width:100%;background:#213b31;border:1px solid #688279}#keys{display:flex;justify-content:center;flex-wrap:wrap}#keys button{touch-action:none;user-select:none}small{color:#bad7c9}output{display:block;min-height:2em;padding:8px 0}aside{border:1px solid #688279;border-radius:6px;padding:12px}aside p{margin:6px 0}input{font:inherit;width:min(100%,32em)}button:disabled{opacity:.65}
+#role,#status{font-weight:600;color:inherit}#trial-feedback:empty{margin:0}
+#room-readout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 16px;margin-top:12px}
+#room-readout p{margin:0}button:focus-visible,input:focus-visible{outline:2px solid #ebfff4;outline-offset:3px}
 </style></head><body><header><small>LOCAL DEVELOPMENT ROOM</small><h1>OpenPolicyGrid</h1><p>One crosswalk. Drive, walk, or watch an external Python policy.</p></header>
 <label for="seat-invite">Seat invite (only if required)</label>
 <input id="seat-invite" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="64">
-<button id="car">Drive a car</button><button id="walker">Walk</button><button id="leave">Leave to spectate</button><output id="status" aria-live="polite">Connecting…</output>
-<button id="ready" hidden disabled>Ready with current controls</button><p id="trial-feedback" aria-live="polite" hidden></p>
-<canvas id="map" width="800" height="400" aria-label="Top-down view of the crosswalk"></canvas>
+<button id="car">Drive a car</button><button id="walker">Walk</button>
+<p id="role" aria-live="polite">Role: Spectator</p>
+<p id="status" role="status">Waiting · Connecting to the room…</p>
+<p id="goals">Car goal: drive along the road past the crossing. Pedestrian goal: use the marked crossing to reach the opposite side of the road.</p>
+<p id="key-map">Car: Up accelerates, Down brakes, Left and Right steer. Pedestrian: the arrow keys move in the corresponding map directions.</p>
+<p id="paired-help">In paired start, hold the desired arrows and activate Ready with Enter or Space. With no arrows held, Ready stages brake or stop. The room advances when both roles are ready.</p>
+<button id="ready" aria-describedby="goals key-map paired-help" hidden disabled>Ready with current controls</button>
+<button id="leave" disabled>Leave to spectate</button>
+<p id="trial-feedback" role="status"></p>
+<div id="room-readout">
+<p id="tick">Map tick: unavailable</p>
+<p id="current-input">Current input: none</p>
+<p id="submitted-target">Last submitted target: none</p>
+<p id="acknowledged-target">Last acknowledged target: none</p>
+</div>
+<p>Ready stages the first action for tick 1. During live control, an acknowledged target means the room queued the command. The applied action is recorded in the room trace.</p>
+<canvas id="map" width="800" height="400" role="img" aria-label="Top-down view of the crosswalk" aria-describedby="map-legend"></canvas>
+<p id="map-legend">+x points right along the road. +y points down across it. Heading is measured in radians from +x toward +y. The car is a rectangle, the pedestrian is a circle, and a line marks each actor’s forward direction. An outline marks your actor.</p>
+<p>Spectator view is for human viewing. Policy controllers use their role-scoped observation feed.</p>
 <div id="keys"><button data-key="ArrowLeft">← Left</button><button data-key="ArrowUp">↑ Forward</button><button data-key="ArrowDown">↓ Brake / down</button><button data-key="ArrowRight">→ Right</button></div>
-<p>Use the arrows or the buttons. The blue vehicle and yellow pedestrian share the same simulated clock.</p>
 <aside aria-labelledby="operator-tools"><h2 id="operator-tools">Room tools</h2>
 <p id="slots">Role slots: checking…</p>
 <p id="capture-status">Capture readiness: checking…</p>
@@ -22,6 +40,10 @@
 const keyboard=new Set(), pointers=new Map(), arrows=new Set(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown']);
 const canvas=document.querySelector('#map'), ctx=canvas.getContext('2d'), status=document.querySelector('#status');
 const seatInvite=document.getElementById('seat-invite');
+const roleLabel=document.getElementById('role'), tickLabel=document.getElementById('tick');
+const currentInput=document.getElementById('current-input'), submittedTarget=document.getElementById('submitted-target');
+const acknowledgedTarget=document.getElementById('acknowledged-target');
+const roleNames={car:'Car',walker:'Pedestrian'};
 const roleButtons={car:document.getElementById('car'),walker:document.getElementById('walker')};
 const readyButton=document.getElementById('ready'), trialFeedback=document.getElementById('trial-feedback');
 const leaveButton=document.getElementById('leave'), inputButtons=[...document.querySelectorAll('[data-key]')];
@@ -49,16 +71,19 @@ function invalidateCapture(){
 function expireCapture(){clearCapture('confirmation expired; checking again…');}
 let session=null, busy=false, changing=false, notice="", spectatorAt=0;
 let trialGeneration=0;
+function showText(element, text){
+ if(element.textContent!==text)element.textContent=text;
+}
 function trialUI(state, message=''){
  const staging=state?.phase==='staging';
+ if(!staging&&document.activeElement===readyButton&&!leaveButton.disabled)leaveButton.focus();
  readyButton.hidden=!staging||!session;
- readyButton.disabled=!staging||!session||changing||session.readyBusy||document.hidden;
- trialFeedback.hidden=!staging&&!message;
+ readyButton.disabled=!staging||!session||changing||document.hidden;
  const label=role=>state.ready[role]?'ready':'waiting';
- trialFeedback.textContent=message||(staging?'Paired start · Car: '+label('car')+' · Pedestrian: '+label('walker'):'');
+ showText(trialFeedback,message||(staging?'Paired start · Car: '+label('car')+' · Pedestrian: '+label('walker'):''));
 }
 async function checkTrial(s){
- if(s.trialBusy||performance.now()<s.trialAt)return;
+ if(s.trialBusy||s.readyBusy||performance.now()<s.trialAt)return;
  const generation=trialGeneration;
  s.trialBusy=true;s.trialAt=performance.now()+250;
  try{
@@ -69,30 +94,33 @@ async function checkTrial(s){
    s.trial=null;trialUI(null);return;
   }
   s.trial=t;
-  if(!s.readyBusy)trialUI(t);
+  trialUI(t);
+  showText(status,t.ready[s.role]?'Ready · Waiting for paired start.':'Waiting · Activate Ready to stage your first action.');
  }catch(e){if(generation===trialGeneration&&session===s&&!s.started&&!changing&&!document.hidden){s.trial=null;trialUI(null,'Waiting for trial status…');}}
  finally{s.trialBusy=false;}
 }
 readyButton.onclick=async()=>{
  const s=session;
  if(!s?.trial||s.started||s.readyBusy||changing||document.hidden)return;
- const generation=trialGeneration, action=manualAction(s.role);
+ const generation=++trialGeneration, action=manualAction(s.role);
  s.readyBusy=true;trialUI(s.trial,'Submitting first action…');
  try{
   const result=await request('/ready','POST',{action},s.token);
   if(result?.ready!==true)throw new Error('Readiness was not acknowledged');
-  if(generation===trialGeneration&&session===s&&!s.started&&!changing&&!document.hidden)
+  if(generation===trialGeneration&&session===s&&!s.started&&!changing&&!document.hidden){
+   showText(status,'Ready · Waiting for paired start.');
    trialUI(s.trial,'First action received. Waiting for both roles to start…');
+  }
  }catch(e){
   if(generation===trialGeneration&&session===s&&!s.started&&!changing&&!document.hidden)
    trialUI(s.trial,e.status===409?'Trial phase changed; checking room…':'Could not confirm readiness. Check room status and retry if needed.');
  }finally{
   s.readyBusy=false;
-  if(generation===trialGeneration&&session===s&&!s.started&&!changing&&!document.hidden){readyButton.disabled=!s.trial;s.trialAt=0;}
+  if(session===s)s.trialAt=0;
  }
 };
-function clearInput(){keyboard.clear();pointers.clear();}
-function acceptsInput(){return !!session&&!changing&&!document.hidden&&document.hasFocus();}
+function clearInput(){keyboard.clear();pointers.clear();showInput();}
+function acceptsInput(){return !!session&&!session.disconnected&&!changing&&!document.hidden&&document.hasFocus();}
 function has(k){return Number(acceptsInput()&&(keyboard.has(k)||[...pointers.values()].includes(k)));}
 function manualAction(role){
  const right=has('ArrowRight'),left=has('ArrowLeft'),down=has('ArrowDown'),up=has('ArrowUp');
@@ -100,12 +128,34 @@ function manualAction(role){
  const dx=right-left,dy=down-up;
  return {dx,dy,speed:dx||dy?1.8:0};
 }
+function showInput(){
+ let description='none';
+ if(session){
+  const action=manualAction(session.role);
+  if(session.role==='car'){
+   const steer=action.steer===0?'straight':action.steer<0?'left':'right';
+   description=(action.throttle?'accelerate':'brake')+', steer '+steer;
+  }else{
+   description=action.speed?'walk '+[
+    action.dy<0?'up':action.dy>0?'down':'',
+    action.dx<0?'left':action.dx>0?'right':''
+   ].filter(Boolean).join(' and ')+' at '+action.speed+' m/s':'stop';
+  }
+ }
+ showText(currentInput,'Current input: '+description);
+}
+function showTargets(){
+ showText(submittedTarget,'Last submitted target: '+(session?.lastTarget??'none'));
+ showText(acknowledgedTarget,'Last acknowledged target: '+(session?.acknowledged??'none'));
+}
 function syncButtons(){
  for(const [role,b] of Object.entries(roleButtons)){
   b.disabled=changing;b.setAttribute('aria-pressed',String(session?.role===role));
  }
  leaveButton.disabled=changing||!session;
  for(const b of inputButtons)b.disabled=changing||!session;
+ showText(roleLabel,'Role: '+(session?roleNames[session.role]:'Spectator'));
+ showInput();showTargets();
 }
 async function request(path,method='GET',body,token,invite){
  if(invite&&(path!=='/join'||method!=='POST'||token||location.protocol!=='http:'||location.hostname!=='127.0.0.1'))
@@ -116,7 +166,12 @@ async function request(path,method='GET',body,token,invite){
   const data=await r.json();
   if(!r.ok)throw Object.assign(new Error(invite?'Seat invite not accepted. Check the role and use an unused invite.':data.error||'Room request failed'),{status:r.status});
   return data;
- }catch(e){if(e.name==='AbortError')throw new Error('Room request timed out.');if(invite&&!e.status)throw new Error('Could not complete the local invite request. Check the room before trying again.');throw e;}
+ }catch(e){
+  if(invite&&!e.status)throw new Error('Could not complete the local invite request. Check the room before trying again.');
+  if(e.name==='AbortError')throw Object.assign(new Error('Room request timed out.'),{disconnected:true});
+  if(e instanceof TypeError&&!e.status)e.disconnected=true;
+  throw e;
+ }
  finally{clearTimeout(timeout);}
 }
 async function pollSlots(){
@@ -163,6 +218,7 @@ async function pollCapture(){
  }finally{captureBusy=false;}
 }
 function observeTick(tick){
+ showText(tickLabel,'Map tick: '+(tick??'unavailable'));
  displayedTick=Number.isSafeInteger(tick)&&tick>0?tick:null;
  markButton.disabled=displayedTick===null;
 }
@@ -226,30 +282,44 @@ copyMarks.onclick=async()=>{
 marks.onfocus=seatInvite.onfocus=clearInput;
 async function change(role){
  if(changing||role===session?.role)return;
- changing=true;notice="";clearInput();invalidateCapture();trialUI(null);
  let invite=role?seatInvite.value:'';
  seatInvite.value='';
  if(invite&&!(invite.length===64&&/^[0-9a-f]+$/.test(invite))){
-  changing=false;status.textContent='Invalid seat invite format.';return;
+  showText(status,'Invalid seat invite format.');return;
  }
+ const returnFocus=!role&&document.activeElement===leaveButton;
+ changing=true;notice="";clearInput();invalidateCapture();trialUI(null);
  const previous=session;session=null;syncButtons();
+ clearMap();
+ showText(status,role?'Waiting · Joining '+roleNames[role]+'…':'Waiting · Releasing seat…');
  try{
   if(previous){
    try{await request('/leave','POST',{},previous.token);}
    catch(e){if(e.status!==401)throw new Error('Could not confirm release. The previous role will expire if disconnected.');}
   }
-  if(role)session={...(await request('/join','POST',{role,mode:'manual'},null,invite)),role,lastTarget:null,trialAt:0};
- }catch(e){notice=e.message;status.textContent=notice;}
- finally{invite=null;changing=false;spectatorAt=0;syncButtons();}
+  if(role){
+   session={...(await request('/join','POST',{role,mode:'manual'},null,invite)),role,trialAt:0};
+   showText(status,'Waiting · Receiving role observation…');
+  }else{
+   notice='Ended · You left your seat.';
+   showText(status,notice);
+  }
+ }catch(e){
+  notice=(previous?'Interrupted · ':'Waiting · ')+e.message;
+  showText(status,notice);
+ }finally{
+  invite=null;changing=false;spectatorAt=0;syncButtons();
+  if(returnFocus)roleButtons[previous.role].focus();
+ }
 }
 for(const [role,b] of Object.entries(roleButtons))b.onclick=()=>change(role);
 leaveButton.onclick=()=>change(null);
 addEventListener('keydown',e=>{
  if(e.target===marks||e.target===seatInvite||!acceptsInput()||!arrows.has(e.key)||e.altKey||e.ctrlKey||e.metaKey)return;
  e.preventDefault();
- if(!e.repeat)keyboard.add(e.key);
+ if(!e.repeat){keyboard.add(e.key);showInput();}
 });
-addEventListener('keyup',e=>{if(keyboard.delete(e.key))e.preventDefault();});
+addEventListener('keyup',e=>{if(keyboard.delete(e.key)){e.preventDefault();showInput();}});
 addEventListener('blur',clearInput);
 addEventListener('pagehide',()=>{seatInvite.value='';clearInput();invalidateCapture();trialGeneration++;trialUI(null);if(session&&!session.started){session.trial=null;session.trialAt=0;}});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)seatInvite.value='';clearInput();invalidateCapture();trialGeneration++;trialUI(null);if(session&&!session.started){session.trial=null;session.trialAt=0;}});
@@ -258,11 +328,15 @@ for(const b of inputButtons){
   if(!acceptsInput()||(e.pointerType==='mouse'&&e.button!==0))return;
   e.preventDefault();
   try{b.setPointerCapture(e.pointerId);}catch{return;}
-  pointers.set(e.pointerId,b.dataset.key);
+  pointers.set(e.pointerId,b.dataset.key);showInput();
  };
- b.onpointerup=b.onpointercancel=b.onlostpointercapture=e=>pointers.delete(e.pointerId);
+ b.onpointerup=b.onpointercancel=b.onlostpointercapture=e=>{pointers.delete(e.pointerId);showInput();};
 }
 syncButtons();
+function clearMap(){
+ ctx.clearRect(0,0,canvas.width,canvas.height);
+ observeTick(null);
+}
 function draw(f){
  const W=800,H=400,S=14,road=f.road,ox=road.crossing_x,oy=road.center_y||0;
  ctx.fillStyle='#213b31';ctx.fillRect(0,0,W,H);ctx.save();ctx.translate(W/2-ox*S,H/2-oy*S);ctx.scale(S,S);
@@ -271,7 +345,8 @@ function draw(f){
  ctx.fillStyle='#e6edeb';for(let y=-road.half_width;y<road.half_width-.32;y+=.65)ctx.fillRect(ox-road.crossing_half_width,oy+y,road.crossing_half_width*2,.32);
  for(const a of f.actors){ctx.save();ctx.translate(a.x,a.y);ctx.rotate(a.yaw);ctx.fillStyle=a.role==='car'?'#62b9ff':'#ffd274';ctx.strokeStyle='#eafff5';ctx.lineWidth=.14;
  if(a.role==='car'){ctx.fillRect(-2,-.88,4,1.76);if(session?.actor===a.id)ctx.strokeRect(-2,-.88,4,1.76);}
- else{ctx.beginPath();ctx.arc(0,0,.44,0,2*Math.PI);ctx.fill();if(session?.actor===a.id)ctx.stroke();}ctx.restore();}
+ else{ctx.beginPath();ctx.arc(0,0,.44,0,2*Math.PI);ctx.fill();if(session?.actor===a.id)ctx.stroke();}
+ ctx.strokeStyle='#101a17';ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(a.role==='car'?1.85:.37,0);ctx.stroke();ctx.restore();}
  ctx.restore();
 }
 async function tick(){
@@ -282,40 +357,55 @@ async function tick(){
  try{
   if(s){
    const obs=await request('/observation','GET',null,s.token);
-   if(!obs.ego||session!==s||changing||document.hidden)return;
+   if(session!==s||changing||document.hidden)return;
+   s.disconnected=false;
+   if(!obs.ego){showText(status,'Waiting · Receiving role observation…');return;}
    const receipt=obs.observation_receipt;
    if(receipt!==undefined&&(typeof receipt!=='string'||receipt.length!==32||!/^[0-9a-f]+$/.test(receipt)))
     throw new Error('Room returned an invalid observation receipt');
+   draw({road:obs.road,actors:[obs.ego,...obs.nearby]});
+   observeTick(obs.tick);
    if(obs.tick===0){
-    draw({road:obs.road,actors:[obs.ego,...obs.nearby]});
-    observeTick(null);status.textContent=s.role+' joined · awaiting trial start';
+    if(!s.trial)showText(status,'Waiting · Checking paired start…');
     void checkTrial(s);
     return;
    }
    if(!s.started){s.started=true;trialUI(null);}
+   showText(status,'Live · Controls active.');
    const target=obs.tick+LEAD_TICKS;
    if(target!==s.lastTarget){
     s.lastTarget=target;
+    showTargets();
     const payload={tick:target,action:manualAction(s.role),source_observation_tick:obs.tick};
     if(receipt!==undefined)payload.observation_receipt=receipt;
-    try{await request('/action','POST',payload,s.token);}
+    try{
+     const result=await request('/action','POST',payload,s.token);
+     if(result?.accepted_tick!==target)throw new Error('Room returned an unexpected acknowledged target.');
+     if(session===s&&!changing){s.acknowledged=result.accepted_tick;showTargets();}
+    }
     catch(e){if(e.status!==400||!/action tick|action for that tick/i.test(e.message))throw e;}
-   }
-   if(session===s&&!changing&&!document.hidden){
-    const frame={road:obs.road,actors:[obs.ego,...obs.nearby],tick:obs.tick};draw(frame);
-    observeTick(frame.tick);status.textContent=s.role+' controls active · tick '+frame.tick;
    }
   }else{
    spectatorAt=performance.now()+SPECTATE_MS;
    const frame=await request('/world');
-   if(!session&&!changing&&!document.hidden){draw(frame);observeTick(frame.tick);status.textContent=notice||('Spectating · '+frame.backend+' · tick '+frame.tick);}
+   if(!session&&!changing&&!document.hidden){
+    draw(frame);observeTick(frame.tick);
+    showText(status,notice||(frame.tick===0?'Waiting · Watching the room at tick 0.':'Live · Watching the room.'));
+   }
   }
  }catch(e){
   if(session!==s||changing)return;
-  if(s&&e.status===401){
-   session=null;spectatorAt=0;clearInput();trialUI(null);syncButtons();notice='Controller disconnected. Join again to take control.';
+  if(e.status===503||(s&&e.status===401)){
+   session=null;spectatorAt=0;clearInput();trialUI(null);syncButtons();
+   if(e.status===503)notice='Ended · Room stopped. Trial outcome unconfirmed.';
+   else notice='Interrupted · Controller disconnected. Join again to take control.';
+  }else if(s&&e.disconnected){
+   s.disconnected=true;s.trial=null;s.trialAt=0;trialGeneration++;
+   clearInput();trialUI(null);
   }
-  observeTick(null);invalidateCapture();status.textContent=notice||e.message;
+  clearMap();invalidateCapture();
+  showText(status,notice||(s||e.disconnected?'Interrupted · ':'Waiting · ')+
+   (e.disconnected?'Room connection lost. Retrying…':e.message));
  }finally{busy=false;}
 }
 setInterval(tick,POLL_MS);tick();

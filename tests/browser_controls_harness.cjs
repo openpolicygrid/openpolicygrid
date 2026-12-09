@@ -15,6 +15,8 @@ const elements = {
   'seat-invite': {value:''},
   car: makeButton(), walker: makeButton(), leave: makeButton(),
   ready: makeButton(), 'trial-feedback': {textContent: ''},
+  role: {textContent: ''}, tick: {textContent: ''}, 'current-input': {textContent: ''},
+  'submitted-target': {textContent: ''}, 'acknowledged-target': {textContent: ''},
   status: {textContent: ''}, slots: {textContent: ''},
   mark: makeButton(), 'mark-confirmed': {...makeButton(), disabled:true},
   'capture-status': {textContent: ''}, 'copy-marks': {...makeButton(), disabled:true},
@@ -49,6 +51,7 @@ const document = {
   },
 };
 let polling, slotPolling, capturePolling, lastObservation, frozenObservation, suspendedObservation;
+let rejectAction=false;
 let captureResponse, ticketResponse, suspendedTicket, clockOffset=0;
 let clipboardText, failClipboard=false;
 const context = vm.createContext({
@@ -79,6 +82,9 @@ const context = vm.createContext({
     }
     if (path === '/observation' && frozenObservation) {
       return {ok: true, json: async () => frozenObservation};
+    }
+    if (path === '/action' && rejectAction) {
+      return {ok: false, status: 400, json: async () => ({error:'Action tick must be within the next six ticks'})};
     }
     const response = await fetch(base+path, options);
     if (path === '/observation' && response.ok) {
@@ -125,28 +131,52 @@ async function nextCommand() {
 const carStop = {steer: 0, throttle: 0, brake: 1};
 const walkerStop = {dx: 0, dy: 0, speed: 0};
 
+async function pollUntil(predicate) {
+  for (let tries = 0; tries < 40; ++tries) {
+    await polling.fn();
+    if (predicate()) return;
+    await sleep(15);
+  }
+  assert.fail('Expected browser state did not arrive');
+}
+
 (async () => {
   const html = await (await fetch(base)).text();
   vm.runInContext(html.split('<script>')[1].split('</script>')[0], context);
   assert.equal(polling.ms, 50);
   assert.equal(key('keydown', 'Up').prevented, undefined); // spectator has no key grab
   assert.equal(elements.leave.disabled, true);
+  assert.equal(elements.role.textContent, 'Role: Spectator');
 
   if(process.argv[3]==='paired'){
     await elements.car.onclick();
-    for(let tries=0;tries<20 && (elements.ready.hidden||elements.ready.disabled);tries++){
-      await polling.fn();await sleep(20);
+    await pollUntil(()=>!elements.ready.hidden&&!elements.ready.disabled);
+    assert.match(elements.status.textContent,/^Waiting/);
+    const stagingPose=lastObservation.ego;
+    key('keydown','Up');
+    assert.match(elements['current-input'].textContent,/accelerate/);
+    for(let i=0;i<4;++i){
+      await sleep(55);
+      await polling.fn();
+      assert.equal(lastObservation.tick,0);
+      assert.deepEqual(lastObservation.ego,stagingPose);
     }
-    assert.equal(elements.ready.hidden,false);
+    assert.equal(elements.tick.textContent,'Map tick: 0');
     assert.equal(actions().length,0);
     assert.equal(calls.filter(c=>c.path==='/ready').length,0);
-    key('keydown','Up');
     await elements.ready.onclick();
     const ready=calls.filter(c=>c.path==='/ready');
     assert.deepEqual(ready.map(c=>c.body),[{action:{steer:0,throttle:1,brake:0}}]);
     assert.ok(ready[0].auth);
     assert.ok(calls.filter(c=>c.path==='/trial-status').every(c=>!c.auth));
     assert.match(elements['trial-feedback'].textContent,/First action received/);
+    assert.match(elements.status.textContent,/^Ready/);
+    assert.equal(elements['acknowledged-target'].textContent,'Last acknowledged target: none');
+    await sleep(55);
+    await polling.fn();
+    assert.equal(lastObservation.tick,0);
+    assert.deepEqual(lastObservation.ego,stagingPose);
+    assert.equal(actions().length,0);
     const join=await fetch(base+'/join',{method:'POST',body:JSON.stringify({role:'walker',mode:'policy'})});
     assert.equal(join.status,201);
     const peer=await join.json();
@@ -155,11 +185,13 @@ const walkerStop = {dx: 0, dy: 0, speed: 0};
     assert.equal(start.status,200);
     assert.deepEqual(await nextCommand(),{steer:0,throttle:1,brake:0});
     assert.equal(elements.ready.hidden,true);
+    assert.match(elements.status.textContent,/^Live/);
     await elements.leave.onclick();
     return;
   }
 
   await elements.car.onclick();
+  assert.equal(elements.role.textContent, 'Role: Car');
   assert.equal(elements.car.attributes['aria-pressed'], 'true');
   assert.equal(elements.leave.disabled, false);
   assert.equal(key('keydown', 'Up').prevented, true);
@@ -167,6 +199,13 @@ const walkerStop = {dx: 0, dy: 0, speed: 0};
   pointer('Right', 'down', 2);
   pointer('Right', 'up', 1); // does not cancel pointer 2
   assert.deepEqual(await nextCommand(), {steer: 1, throttle: 1, brake: 0});
+  await pollUntil(()=>/\d$/.test(elements['acknowledged-target'].textContent));
+  const acknowledged=elements['acknowledged-target'].textContent;
+  rejectAction=true;
+  await nextCommand();
+  rejectAction=false;
+  assert.equal(elements['submitted-target'].textContent,'Last submitted target: '+actions().at(-1).body.tick);
+  assert.equal(elements['acknowledged-target'].textContent,acknowledged);
   assert.equal(slotPolling.ms, 1000);
   for(let tries=0; tries<5 && !elements.slots.textContent.includes('Car: active'); tries++){
     await slotPolling.fn();
@@ -279,9 +318,11 @@ const walkerStop = {dx: 0, dy: 0, speed: 0};
   key('keyup', 'Down');
   pointer('Right', 'cancel', 2);
   assert.deepEqual(await nextCommand(), {steer: 0, throttle: 1, brake: 0});
+  await pollUntil(()=>lastObservation.ego.speed>0);
 
   document.focused = false;
   events.get('blur')();
+  assert.equal(elements['current-input'].textContent, 'Current input: brake, steer straight');
   assert.deepEqual(await nextCommand(), carStop);
   document.focused = true;
   key('keydown', 'Up', {repeat: true});
@@ -300,6 +341,7 @@ const walkerStop = {dx: 0, dy: 0, speed: 0};
   assert.equal(actions().length, beforeSwitch);
   assert.equal(elements.car.attributes['aria-pressed'], 'false');
   assert.equal(elements.walker.attributes['aria-pressed'], 'true');
+  assert.equal(elements.role.textContent, 'Role: Pedestrian');
   const rolePosts = calls.filter(call => call.path === '/join' || call.path === '/leave');
   assert.deepEqual(rolePosts.map(call => [call.path, call.body.role]), [
     ['/join', 'car'], ['/leave', undefined], ['/join', 'walker'],
@@ -321,6 +363,14 @@ const walkerStop = {dx: 0, dy: 0, speed: 0};
   documentEvents.get('visibilitychange')();
   assert.deepEqual(await nextCommand(), walkerStop);
 
+  key('keydown', 'Down');
+  key('keydown', 'Right');
+  assert.deepEqual(await nextCommand(), {dx: 1, dy: 1, speed: 1.8});
+  key('keyup', 'Right');
+  assert.equal(elements['current-input'].textContent, 'Current input: walk down at 1.8 m/s');
+  assert.deepEqual(await nextCommand(), {dx: 0, dy: 1, speed: 1.8});
+  key('keyup', 'Down');
+
   key('keydown', 'Left');
   assert.deepEqual(await nextCommand(), {dx: -1, dy: 0, speed: 1.8});
   events.get('pagehide')();
@@ -332,6 +382,25 @@ const walkerStop = {dx: 0, dy: 0, speed: 0};
   assert.equal(actions().length, afterLeave);
   assert.equal(elements.leave.disabled, true);
   assert.equal(key('keydown', 'Down').prevented, undefined);
+  assert.match(elements.status.textContent,/^Ended/);
+  assert.equal(elements.role.textContent,'Role: Spectator');
+
+  await elements.car.onclick();
+  await nextCommand();
+  const disconnectedAuth=actions().at(-1).auth;
+  const removed=await fetch(base+'/leave',{method:'POST',headers:{Authorization:disconnectedAuth},body:'{}'});
+  assert.equal(removed.status,200);
+  await polling.fn();
+  assert.match(elements.status.textContent,/^Interrupted/);
+  assert.equal(elements.role.textContent,'Role: Spectator');
+  assert.equal(elements['acknowledged-target'].textContent,'Last acknowledged target: none');
+  await elements.walker.onclick();
+  assert.equal(elements.role.textContent,'Role: Pedestrian');
+  assert.equal(elements['acknowledged-target'].textContent,'Last acknowledged target: none');
+  await nextCommand();
+  assert.match(elements.status.textContent,/^Live/);
+  assert.notEqual(actions().at(-1).auth,disconnectedAuth);
+  await elements.leave.onclick();
   const seat=elements['seat-invite'];
   seat.value='a'.repeat(63)+'\n';
   const beforeInvalid=calls.length;
