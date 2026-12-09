@@ -348,10 +348,24 @@ unverified instead of being dropped. Where the
 atomic rename is unavailable, the destination
 name is claimed by an exclusive placeholder
 whose descriptor is closed inside the rename's
-cleanup: a failed close removes the placeholder
-again, and when that removal also fails the
-candidate location is recorded and named, so a
-placeholder is never left behind unreported. Staged identity checks type-check before
+cleanup. The claim's identity is sampled from
+its held descriptor before the close, and
+cleanup removes the placeholder only while it
+still names that identity: the placeholder is
+moved to an attempt-unique cleanup name and
+unlinked only on an identity match there, so a
+foreign entry substituted for the placeholder
+is renamed back and preserved instead of
+deleted. When the placeholder cannot be
+verified away, the candidate location is
+recorded and named, so a placeholder is never
+left behind unreported. The same
+identity-verified cleanup governs the
+quarantine claim directory: a failed
+quarantine rename whose claim cannot be
+removed names the candidate and its claim
+location in the failure instead of leaving the
+claim behind unnamed. Staged identity checks type-check before
 opening and open nonblocking, so a non-regular
 entry substituted for a verified file (a FIFO, for
 example) takes the mismatch restore path instead

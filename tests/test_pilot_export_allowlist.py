@@ -3125,7 +3125,86 @@ class ConsentFixture:
         treating the rename as provably unmoved. Every
         other failure of the rename helpers proves the
         placeholder was removed (or never created).
+
+        Round 32 (Sol r31 defects 1-2): cleanup never
+        removes a placeholder by name alone. The claim's
+        identity is sampled from its held descriptor, the
+        destination is moved to an attempt-unique cleanup
+        name, and only an entry still naming the sampled
+        identity is unlinked there; a replacement is
+        renamed back and preserved. The signal carries
+        ``placeholder_location`` — the name (for the
+        descriptor-relative helper) or path (for the
+        path-based helper) where the unverified entry
+        actually sits — so callers record that location
+        instead of assuming the destination name.
         """
+
+        placeholder_location = None
+
+    @classmethod
+    def _placeholder_remains(cls, location, error):
+        """Build the placeholder-remains signal for a location."""
+        signal = cls._RenamePlaceholderRemains(
+            "no-replace rename claim placeholder remains at "
+            f"{location}: {error}")
+        signal.placeholder_location = location
+        return signal
+
+    @staticmethod
+    def _remove_claim_at(dir_fd, name, identity):
+        """Unlink a claim file only while it names ``identity``.
+
+        Returns True when the name is provably gone (the
+        identity-verified entry was unlinked, or the name
+        was already absent — file-not-found is the only
+        absence proof). A name holding a different entry,
+        an unobservable name, or a failed unlink returns
+        False and removes nothing.
+        """
+        try:
+            current = os.stat(name, dir_fd=dir_fd,
+                              follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        except BaseException:
+            return False
+        if identity is None or (
+                (current.st_dev, current.st_ino) != identity):
+            return False
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return True
+        except BaseException:
+            return False
+        return True
+
+    @staticmethod
+    def _remove_claim_dir(path, identity):
+        """Remove a claim directory only while it names ``identity``.
+
+        The directory counterpart of ``_remove_claim_at``:
+        True only when the path is provably gone (the
+        identity-verified empty directory was removed, or
+        the path was already absent).
+        """
+        try:
+            current = os.lstat(path)
+        except FileNotFoundError:
+            return True
+        except BaseException:
+            return False
+        if identity is None or not stat.S_ISDIR(current.st_mode) \
+                or (current.st_dev, current.st_ino) != identity:
+            return False
+        try:
+            os.rmdir(path)
+        except FileNotFoundError:
+            return True
+        except BaseException:
+            return False
+        return True
 
     @classmethod
     def _rename_noreplace(cls, source, destination):
@@ -3194,19 +3273,147 @@ class ConsentFixture:
             raise OSError(
                 f"no-replace rename unavailable for {destination}: "
                 f"{error}") from error
-        claim_identity = cls._backup_path_identity(destination)
+        # Round 32 (Sol r31 defect 2): the claim's
+        # identity is sampled from a held descriptor
+        # (which also pins the inode against recycling
+        # while the cleanup decision is made), and a
+        # failed rename discards the claim only through
+        # the identity-verified cleanup below. The
+        # round-31 cleanup removed the claim only when
+        # its identity still matched and suppressed the
+        # removal error, so a claim whose removal
+        # failed — or whose identity had changed —
+        # remained behind unnamed: the quarantine
+        # caller had not yet assigned its trash name
+        # and propagated an error naming only the
+        # rename's source. Cleanup failure now raises
+        # the placeholder-remains signal naming the
+        # claim's actual location.
+        claim_fd = None
+        claim_identity = None
+        try:
+            claim_fd = os.open(
+                destination,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            claim_stat = os.fstat(claim_fd)
+            claim_identity = (claim_stat.st_dev, claim_stat.st_ino)
+        except BaseException:
+            claim_identity = None
         try:
             os.rename(source, destination)
-        except BaseException:
-            # Remove only this attempt's own empty claim;
-            # a claim whose identity changed is another
-            # writer's directory and is preserved.
-            if cls._backup_path_identity(destination) == claim_identity:
+        except BaseException as error:
+            cls._discard_rename_claim(
+                destination, claim_fd, claim_identity, error)
+            raise error
+        finally:
+            if claim_fd is not None:
                 try:
-                    os.rmdir(destination)
+                    os.close(claim_fd)
                 except OSError:
                     pass
-            raise
+
+    @classmethod
+    def _discard_rename_claim(cls, destination, claim_fd,
+                              claim_identity, error):
+        """Remove a path-based rename claim, or signal where it sits.
+
+        Round 32 (Sol r31 defect 2): returns only when
+        the claim directory is provably gone (removed
+        after identity verification, or already absent
+        by file-not-found). The claim is first moved to
+        an attempt-unique cleanup name and removed only
+        while it still names the sampled identity, so a
+        directory substituted for the claim is renamed
+        back and preserved instead of removed. Any
+        other outcome raises the placeholder-remains
+        signal naming the location the unverified entry
+        actually occupies.
+        """
+        if claim_identity is None and claim_fd is not None:
+            try:
+                claim_stat = os.fstat(claim_fd)
+                claim_identity = (
+                    claim_stat.st_dev, claim_stat.st_ino)
+            except BaseException:
+                claim_identity = None
+        try:
+            current = os.lstat(destination)
+        except FileNotFoundError:
+            return
+        except BaseException:
+            raise cls._placeholder_remains(
+                destination, error) from error
+        if claim_identity is None \
+                or not stat.S_ISDIR(current.st_mode) \
+                or (current.st_dev, current.st_ino) \
+                != claim_identity:
+            raise cls._placeholder_remains(
+                destination, error) from error
+        cleanup = None
+        cleanup_identity = None
+        for suffix in ("", *(f"-{n}" for n in range(1, 33))):
+            candidate = f"{destination}.opg-claim-cleanup{suffix}"
+            try:
+                os.mkdir(candidate, 0o700)
+            except FileExistsError:
+                continue
+            except BaseException:
+                raise cls._placeholder_remains(
+                    destination, error) from error
+            cleanup = candidate
+            break
+        if cleanup is None:
+            raise cls._placeholder_remains(
+                destination, error) from error
+        cleanup_fd = None
+        try:
+            cleanup_fd = os.open(
+                cleanup,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            cleanup_stat = os.fstat(cleanup_fd)
+            cleanup_identity = (
+                cleanup_stat.st_dev, cleanup_stat.st_ino)
+        except BaseException:
+            cleanup_identity = None
+        finally:
+            if cleanup_fd is not None:
+                try:
+                    os.close(cleanup_fd)
+                except OSError:
+                    pass
+        try:
+            os.rename(destination, cleanup)
+        except FileNotFoundError:
+            if cls._remove_claim_dir(cleanup, cleanup_identity):
+                return
+            raise cls._placeholder_remains(
+                cleanup, error) from error
+        except BaseException:
+            if cls._remove_claim_dir(cleanup, cleanup_identity):
+                raise cls._placeholder_remains(
+                    destination, error) from error
+            raise cls._placeholder_remains(
+                cleanup, error) from error
+        if cls._remove_claim_dir(cleanup, claim_identity):
+            return
+        # The moved entry is not the claim (or its
+        # removal failed): rename it back onto a fresh
+        # exclusive claim of the destination name so it
+        # is preserved where it was found.
+        try:
+            os.mkdir(destination, 0o700)
+        except BaseException:
+            raise cls._placeholder_remains(
+                cleanup, error) from error
+        back_identity = cls._backup_path_identity(destination)
+        try:
+            os.rename(cleanup, destination)
+        except BaseException:
+            cls._remove_claim_dir(destination, back_identity)
+            raise cls._placeholder_remains(
+                cleanup, error) from error
+        raise cls._placeholder_remains(
+            destination, error) from error
 
     @classmethod
     def _rename_noreplace_at(cls, source_dir_fd, source_name,
@@ -3278,37 +3485,154 @@ class ConsentFixture:
         # the placeholder behind with no cleanup
         # attempt and no signal: callers clearing
         # their recorded intent on the plain OSError
-        # then left the placeholder unnamed. Now any
-        # failure after the claim — close or rename —
-        # unlinks the placeholder; only a failed
-        # unlink (other than file-not-found, which
-        # proves the placeholder gone) raises the
-        # placeholder-remains signal, and every
-        # other failure proves the placeholder was
-        # removed and the rename moved nothing.
+        # then left the placeholder unnamed.
+        #
+        # Round 32 (Sol r31 defect 1): the cleanup
+        # unlinked the destination basename without
+        # checking the claim's identity, so a foreign
+        # file substituted for the placeholder before
+        # the failure was deleted by the cleanup and
+        # the plain OSError let teardown clear its
+        # intent. The claim's identity is now sampled
+        # from its held descriptor before the close,
+        # and cleanup removes the placeholder only
+        # through the identity-verified discard below:
+        # a replacement is preserved and the
+        # placeholder-remains signal names where the
+        # unverified entry actually sits.
+        claim_identity = None
         try:
+            claim_stat = os.fstat(claim_fd)
+            claim_identity = (claim_stat.st_dev, claim_stat.st_ino)
             os.close(claim_fd)
+            claim_fd = None
             os.rename(source_name, destination_name,
                       src_dir_fd=source_dir_fd,
                       dst_dir_fd=destination_dir_fd)
         except BaseException as error:
-            # Remove only this attempt's own empty
-            # claim; the claim lives in the held
-            # destination directory under a name no
-            # cooperating writer uses.
-            try:
-                os.unlink(destination_name,
-                          dir_fd=destination_dir_fd)
-            except FileNotFoundError:
-                # The placeholder is provably gone:
-                # the original failure moved nothing.
-                raise error
-            except BaseException:
-                raise cls._RenamePlaceholderRemains(
-                    "no-replace rename claim placeholder "
-                    f"remains at {destination_name}: "
-                    f"{error}") from error
+            cls._discard_rename_claim_at(
+                destination_dir_fd, destination_name,
+                claim_fd, claim_identity, error)
             raise error
+
+    @classmethod
+    def _discard_rename_claim_at(cls, dir_fd, name, claim_fd,
+                                 claim_identity, error):
+        """Remove a descriptor-relative claim, or signal its location.
+
+        Round 32 (Sol r31 defect 1): returns only when
+        the placeholder is provably gone (removed after
+        identity verification, or already absent by
+        file-not-found). The placeholder is first moved
+        to an attempt-unique cleanup name inside the
+        held directory and unlinked only while it still
+        names the sampled claim identity, so an entry
+        substituted for the placeholder — before the
+        cleanup or between its identity check and the
+        move — is renamed back and preserved instead
+        of deleted. Any other outcome raises the
+        placeholder-remains signal naming the location
+        the unverified entry actually occupies.
+        """
+        if claim_identity is None and claim_fd is not None:
+            try:
+                claim_stat = os.fstat(claim_fd)
+                claim_identity = (
+                    claim_stat.st_dev, claim_stat.st_ino)
+            except BaseException:
+                claim_identity = None
+        if claim_fd is not None:
+            try:
+                os.close(claim_fd)
+            except BaseException:
+                pass
+        try:
+            current = os.stat(name, dir_fd=dir_fd,
+                              follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        except BaseException:
+            raise cls._placeholder_remains(name, error) from error
+        if claim_identity is None or (
+                (current.st_dev, current.st_ino)
+                != claim_identity):
+            raise cls._placeholder_remains(name, error) from error
+        cleanup_name = None
+        cleanup_identity = None
+        for suffix in ("", *(f"-{n}" for n in range(1, 33))):
+            candidate = f"{name}.opg-claim-cleanup{suffix}"
+            try:
+                cleanup_fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600, dir_fd=dir_fd)
+            except FileExistsError:
+                continue
+            except BaseException:
+                raise cls._placeholder_remains(
+                    name, error) from error
+            cleanup_name = candidate
+            try:
+                cleanup_stat = os.fstat(cleanup_fd)
+                cleanup_identity = (
+                    cleanup_stat.st_dev, cleanup_stat.st_ino)
+            except BaseException:
+                cleanup_identity = None
+            try:
+                os.close(cleanup_fd)
+            except BaseException:
+                pass
+            break
+        if cleanup_name is None:
+            raise cls._placeholder_remains(name, error) from error
+        try:
+            os.rename(name, cleanup_name,
+                      src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except FileNotFoundError:
+            if cls._remove_claim_at(
+                    dir_fd, cleanup_name, cleanup_identity):
+                return
+            raise cls._placeholder_remains(
+                cleanup_name, error) from error
+        except BaseException:
+            if cls._remove_claim_at(
+                    dir_fd, cleanup_name, cleanup_identity):
+                raise cls._placeholder_remains(
+                    name, error) from error
+            raise cls._placeholder_remains(
+                cleanup_name, error) from error
+        if cls._remove_claim_at(dir_fd, cleanup_name,
+                                claim_identity):
+            return
+        # The moved entry is not the placeholder (or
+        # its unlink failed): rename it back onto a
+        # fresh exclusive claim of the destination
+        # name so it is preserved where it was found.
+        try:
+            back_fd = os.open(
+                name, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600, dir_fd=dir_fd)
+        except BaseException:
+            raise cls._placeholder_remains(
+                cleanup_name, error) from error
+        back_identity = None
+        try:
+            back_stat = os.fstat(back_fd)
+            back_identity = (back_stat.st_dev, back_stat.st_ino)
+        except BaseException:
+            back_identity = None
+        try:
+            os.close(back_fd)
+        except BaseException:
+            pass
+        try:
+            os.rename(cleanup_name, name,
+                      src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            cls._remove_claim_at(dir_fd, name, back_identity)
+            raise cls._placeholder_remains(
+                cleanup_name, error) from error
+        raise cls._placeholder_remains(name, error) from error
 
     @staticmethod
     def _quarantine_candidates(backup, token):
@@ -3352,6 +3676,15 @@ class ConsentFixture:
             raise OSError(
                 f"quarantine restore blocked; canonical path "
                 f"occupied; tree remains at {trash}") from cause
+        except cls._RenamePlaceholderRemains as error:
+            # Round 32 (Sol r31 defect 2): the restore
+            # rename's fallback claim may remain behind;
+            # name its location alongside the tree's.
+            raise OSError(
+                f"quarantine restore failed; tree remains at "
+                f"{trash}; rename claim placeholder remains "
+                f"at {error.placeholder_location}: "
+                f"{error}") from (cause or error)
         except OSError as error:
             raise OSError(
                 f"quarantine restore failed; tree remains at "
@@ -3941,6 +4274,22 @@ class ConsentFixture:
                         staging["current"] = None
                         owned.pop(rel, None)
                         continue
+                    except cls._RenamePlaceholderRemains:
+                        # Round 32 (Sol r31 defect 1):
+                        # the forward rename failed and
+                        # its claim placeholder could
+                        # not be identity-verified away,
+                        # so the staging name holds an
+                        # unverified entry, not this
+                        # entry. Clear the staging
+                        # intent so recovery does not
+                        # rename that entry back over
+                        # this one; the entry stays at
+                        # its path and the post-teardown
+                        # scan names the staging
+                        # leftover.
+                        staging["current"] = None
+                        raise
                     staged_path = staging["path"] / staged_name
                     if not staged_matches(
                             staged_name, signature, digest):
@@ -3973,6 +4322,25 @@ class ConsentFixture:
                             cls._rename_noreplace_at(
                                 staging["fd"], staged_name,
                                 parent_fd, entry.name)
+                        except cls._RenamePlaceholderRemains as restore_error:
+                            # Round 32: the restore's
+                            # claim placeholder could
+                            # not be verified away;
+                            # name its location in the
+                            # entry's directory
+                            # alongside the staged
+                            # entry.
+                            placeholder_at = (
+                                (trash / rel).parent
+                                / restore_error.placeholder_location
+                                if restore_error.placeholder_location
+                                else trash / rel)
+                            raise OSError(
+                                "removal staging entry "
+                                f"preserved at {staged_path}; "
+                                "rename claim placeholder "
+                                f"preserved at {placeholder_at}: "
+                                f"{error}") from restore_error
                         except OSError as restore_error:
                             raise OSError(
                                 "removal staging entry "
@@ -4144,6 +4512,32 @@ class ConsentFixture:
                             staging["fd"], staged_name,
                             parent_fd, name)
                         restored = True
+                    except cls._RenamePlaceholderRemains as signal_error:
+                        # Round 32 (Sol r31 defect 1):
+                        # the rename-back's claim
+                        # placeholder could not be
+                        # identity-verified away, so an
+                        # unverified entry sits in the
+                        # entry's directory. Name it
+                        # alongside the staged entry's
+                        # outcome below.
+                        placeholder_at = (
+                            (trash / _rel).parent
+                            / signal_error.placeholder_location
+                            if signal_error.placeholder_location
+                            else trash / _rel)
+                        if placeholder_at not in (
+                                staging["report_paths"]):
+                            staging["report_paths"].append(
+                                placeholder_at)
+                        try:
+                            os.stat(staged_name,
+                                    dir_fd=staging["fd"],
+                                    follow_symlinks=False)
+                        except FileNotFoundError:
+                            restored = True
+                        except BaseException:
+                            restored = False
                     except BaseException:
                         try:
                             os.stat(staged_name,
@@ -4329,7 +4723,7 @@ class ConsentFixture:
                                             "teardown_intent"
                                         ] = None
                                         continue
-                                    except cls._RenamePlaceholderRemains:
+                                    except cls._RenamePlaceholderRemains as signal_error:
                                         # Round 31 (Sol
                                         # r30 defect 2):
                                         # the fallback
@@ -4350,9 +4744,23 @@ class ConsentFixture:
                                         # rename as
                                         # provably
                                         # unmoved.
+                                        # Round 32 (Sol
+                                        # r31 defect 1):
+                                        # identity-
+                                        # verified cleanup
+                                        # may leave the
+                                        # unverified entry
+                                        # at its cleanup
+                                        # name instead;
+                                        # record that
+                                        # location too.
                                         record_report_path(
                                             staging[
                                                 "teardown_intent"])
+                                        if signal_error.placeholder_location:
+                                            record_report_path(
+                                                staging_path.parent
+                                                / signal_error.placeholder_location)
                                         break
                                     except OSError:
                                         staging[
@@ -4495,7 +4903,7 @@ class ConsentFixture:
                                                 teardown_name,
                                                 parent_fd,
                                                 staging_path.name)
-                                        except cls._RenamePlaceholderRemains:
+                                        except cls._RenamePlaceholderRemains as signal_error:
                                             # The entry
                                             # stays at the
                                             # teardown name
@@ -4506,10 +4914,24 @@ class ConsentFixture:
                                             # pathname:
                                             # record both
                                             # locations.
+                                            # Round 32:
+                                            # identity-
+                                            # verified
+                                            # cleanup may
+                                            # leave the
+                                            # unverified
+                                            # entry at its
+                                            # cleanup name;
+                                            # record that
+                                            # location too.
                                             record_report_path(
                                                 teardown_path)
                                             record_report_path(
                                                 staging_path)
+                                            if signal_error.placeholder_location:
+                                                record_report_path(
+                                                    staging_path.parent
+                                                    / signal_error.placeholder_location)
                                         except OSError:
                                             record_report_path(
                                                 teardown_path)
@@ -4816,6 +5238,21 @@ class ConsentFixture:
                 self._rename_noreplace(backup, candidate)
             except FileExistsError:
                 continue
+            except self._RenamePlaceholderRemains as error:
+                # Round 32 (Sol r31 defect 2): the
+                # fallback claim for this candidate may
+                # remain behind; the trash name was
+                # never assigned, so record the
+                # candidate's placeholder location in
+                # the failure instead of propagating an
+                # error that names only the rename's
+                # source. The tree is still at the
+                # canonical path.
+                raise OSError(
+                    f"quarantine claim placeholder remains "
+                    f"at {error.placeholder_location} for "
+                    f"raw backup discard candidate "
+                    f"{candidate}: {error}") from error
             trash = candidate
             break
         if trash is None:
@@ -15419,7 +15856,12 @@ class ConsentDryRunTest(unittest.TestCase):
             return real_close(fd)
 
         def unlink_then_fail(path, *args, **kwargs):
-            if path == "moved":
+            # Round 32: identity-verified cleanup
+            # unlinks at the claim's cleanup name and
+            # renames the placeholder back when that
+            # unlink fails, so fail every unlink of
+            # the claim or its cleanup name.
+            if str(path).startswith("moved"):
                 raise OSError(errno.EIO, "claim unlink failed")
             return real_unlink(path, *args, **kwargs)
 
@@ -15525,6 +15967,286 @@ class ConsentDryRunTest(unittest.TestCase):
             any(str(candidate) in entry for entry in foreign),
             f"teardown placeholder not named in report: "
             f"{foreign}")
+
+    def test_rename_fallback_replaced_placeholder_preserved(self):
+        # Round 32 (Sol r31 defect 1): the fallback
+        # cleanup unlinked the destination basename
+        # without checking the claim's identity, so
+        # a foreign file substituted for the
+        # placeholder before the failure was deleted
+        # by the cleanup and the plain OSError let
+        # callers treat the rename as provably
+        # unmoved. Cleanup now verifies the sampled
+        # claim identity: a replacement is preserved
+        # untouched and the placeholder-remains
+        # signal names its location.
+        signal = getattr(
+            ConsentFixture, "_RenamePlaceholderRemains", None)
+        self.assertIsNotNone(
+            signal, "placeholder-remains signal missing")
+        source_dir = self.root / "rename-replaced-source"
+        dest_dir = self.root / "rename-replaced-dest"
+        source_dir.mkdir()
+        dest_dir.mkdir()
+        source = source_dir / "entry"
+        source.write_bytes(b"entry-bytes")
+        source_fd = os.open(source_dir, os.O_RDONLY)
+        dest_fd = os.open(dest_dir, os.O_RDONLY)
+        real_open = os.open
+        real_close = os.close
+        real_rename = os.rename
+        claim_fds = []
+        replaced = []
+
+        def open_tracking_claim(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL:
+                claim_fds.append(fd)
+            return fd
+
+        def replace_placeholder():
+            os.unlink("moved", dir_fd=dest_fd)
+            fd = real_open("moved", os.O_WRONLY | os.O_CREAT,
+                           0o600, dir_fd=dest_fd)
+            try:
+                os.write(fd, b"foreign-bytes")
+            finally:
+                real_close(fd)
+            replaced.append(True)
+
+        def close_replace_then_fail(fd):
+            if fd in claim_fds and not replaced:
+                replace_placeholder()
+                real_close(fd)
+                raise OSError(errno.EIO, "claim close failed")
+            return real_close(fd)
+
+        def rename_replace_then_fail(src, dst, *args, **kwargs):
+            if dst == "moved" and not replaced:
+                replace_placeholder()
+                raise OSError(errno.EIO, "rename failed")
+            return real_rename(src, dst, *args, **kwargs)
+
+        try:
+            with mock.patch.object(
+                    ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                    mock.patch("os.open", open_tracking_claim), \
+                    mock.patch("os.close",
+                               close_replace_then_fail):
+                with self.assertRaises(signal) as raised:
+                    ConsentFixture._rename_noreplace_at(
+                        source_fd, "entry", dest_fd, "moved")
+            self.assertTrue(replaced,
+                            "placeholder replacement not "
+                            "exercised")
+            self.assertEqual(
+                raised.exception.placeholder_location, "moved",
+                "signal does not name the replacement "
+                "location")
+            self.assertEqual(
+                (dest_dir / "moved").read_bytes(),
+                b"foreign-bytes",
+                "foreign replacement deleted or altered "
+                "by cleanup")
+            self.assertEqual(source.read_bytes(), b"entry-bytes",
+                             "source moved by failed rename")
+            replaced.clear()
+            claim_fds.clear()
+            (dest_dir / "moved").unlink()
+            with mock.patch.object(
+                    ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                    mock.patch("os.open", open_tracking_claim), \
+                    mock.patch("os.rename",
+                               rename_replace_then_fail):
+                with self.assertRaises(signal) as raised:
+                    ConsentFixture._rename_noreplace_at(
+                        source_fd, "entry", dest_fd, "moved")
+            self.assertTrue(replaced,
+                            "rename-time replacement not "
+                            "exercised")
+            self.assertEqual(
+                raised.exception.placeholder_location, "moved",
+                "signal does not name the replacement "
+                "location")
+            self.assertEqual(
+                (dest_dir / "moved").read_bytes(),
+                b"foreign-bytes",
+                "foreign replacement deleted or altered "
+                "by cleanup")
+            self.assertEqual(source.read_bytes(), b"entry-bytes",
+                             "source moved by failed rename")
+        finally:
+            os.close(source_fd)
+            os.close(dest_fd)
+
+    def test_teardown_replaced_placeholder_named(self):
+        # Round 32 (Sol r31 defect 1): teardown's
+        # fallback claim placeholder is replaced by
+        # a foreign file before the claim close
+        # fails. The round-31 cleanup deleted the
+        # replacement and teardown cleared its
+        # intent on the plain OSError. Identity-
+        # verified cleanup now preserves the
+        # replacement, and teardown keeps its
+        # intent so the report names the candidate.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "staging-teardown-replaced-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        candidate = staging.with_name(staging.name + ".teardown-0")
+        real_open = os.open
+        real_close = os.close
+        claim_fds = []
+        replaced = []
+
+        def open_tracking_claim(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL and ".teardown-" in str(path) \
+                    and "cleanup" not in str(path):
+                claim_fds.append(fd)
+            return fd
+
+        def close_replace_then_fail(fd):
+            if fd in claim_fds and not replaced:
+                os.unlink(candidate)
+                candidate.write_bytes(b"foreign-bytes")
+                replaced.append(True)
+                real_close(fd)
+                raise OSError(errno.EIO, "claim close failed")
+            return real_close(fd)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.open", open_tracking_claim), \
+                mock.patch("os.close", close_replace_then_fail):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(replaced,
+                        "teardown placeholder replacement "
+                        "not exercised")
+        self.assertEqual(candidate.read_bytes(), b"foreign-bytes",
+                         "foreign replacement deleted or "
+                         "altered by teardown cleanup")
+        self.assertTrue(staging.is_dir(),
+                        "staging directory removed although "
+                        "its claim rename failed")
+        self.assertTrue(
+            any(str(candidate) in entry for entry in foreign),
+            f"replaced teardown placeholder not named in "
+            f"report: {foreign}")
+
+    def test_quarantine_fallback_claim_failure_named(self):
+        # Round 32 (Sol r31 defect 2): the
+        # path-based rename fallback claims the
+        # destination by mkdir; when the rename
+        # then fails and removing the claim also
+        # fails, the round-31 cleanup suppressed
+        # the removal error and re-raised the
+        # rename error, leaving the claim directory
+        # behind unnamed. Cleanup failure now
+        # raises the placeholder-remains signal
+        # naming the claim, and the quarantine
+        # caller records the candidate in its
+        # failure.
+        signal = getattr(
+            ConsentFixture, "_RenamePlaceholderRemains", None)
+        self.assertIsNotNone(
+            signal, "placeholder-remains signal missing")
+        source = self.root / "quarantine-claim-source"
+        destination = self.root / "quarantine-claim-dest"
+        source.mkdir()
+        (source / "trace.jsonl").write_bytes(b"attempt-bytes")
+        real_rename = os.rename
+        real_rmdir = os.rmdir
+        rename_failed = []
+        rmdir_failed = []
+
+        def rename_then_fail(src, dst, *args, **kwargs):
+            if os.fspath(dst) == os.fspath(destination) \
+                    and not rename_failed:
+                rename_failed.append(True)
+                raise OSError(errno.EIO, "rename failed")
+            return real_rename(src, dst, *args, **kwargs)
+
+        def rmdir_then_fail(path, *args, **kwargs):
+            if "quarantine-claim-dest" in str(path):
+                rmdir_failed.append(True)
+                raise PermissionError(
+                    errno.EACCES, "claim removal failed")
+            return real_rmdir(path, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.rename", rename_then_fail), \
+                mock.patch("os.rmdir", rmdir_then_fail):
+            with self.assertRaises(signal) as raised:
+                ConsentFixture._rename_noreplace(
+                    source, destination)
+        self.assertTrue(rename_failed and rmdir_failed,
+                        "quarantine claim failure not "
+                        "exercised")
+        self.assertEqual(
+            raised.exception.placeholder_location,
+            os.fspath(destination),
+            "signal does not name the claim location")
+        self.assertTrue(destination.is_dir(),
+                        "claim directory missing after "
+                        "failed cleanup")
+        self.assertEqual(
+            (source / "trace.jsonl").read_bytes(),
+            b"attempt-bytes",
+            "source moved by failed rename")
+        # The quarantine caller records the
+        # candidate when the signal propagates:
+        # the discard failure names the candidate
+        # and its placeholder location, and the
+        # tree stays at the canonical path.
+        backup = self.root / "quarantine-caller-backup"
+        backup.mkdir()
+        (backup / "trace.jsonl").write_bytes(b"attempt-bytes")
+        token = "a" * 32
+        candidate = backup.with_name(
+            ".opg-discard-" + token[:16])
+        proof = (
+            ConsentFixture._backup_path_identity(backup),
+            token, True, {})
+        rename_failed.clear()
+        rmdir_failed.clear()
+
+        def caller_rename_then_fail(src, dst, *args, **kwargs):
+            if os.fspath(dst) == os.fspath(candidate) \
+                    and not rename_failed:
+                rename_failed.append(True)
+                raise OSError(errno.EIO, "rename failed")
+            return real_rename(src, dst, *args, **kwargs)
+
+        def caller_rmdir_then_fail(path, *args, **kwargs):
+            if ".opg-discard-" in str(path):
+                rmdir_failed.append(True)
+                raise PermissionError(
+                    errno.EACCES, "claim removal failed")
+            return real_rmdir(path, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.rename",
+                           caller_rename_then_fail), \
+                mock.patch("os.rmdir",
+                           caller_rmdir_then_fail):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(rename_failed and rmdir_failed,
+                        "caller claim failure not exercised")
+        self.assertIn(str(candidate), str(raised.exception),
+                      "quarantine candidate not named in "
+                      "discard failure")
+        self.assertTrue(candidate.is_dir(),
+                        "quarantine claim directory missing "
+                        "after failed cleanup")
+        self.assertEqual(
+            (backup / "trace.jsonl").read_bytes(),
+            b"attempt-bytes",
+            "backup moved by failed quarantine rename")
 
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
@@ -15933,7 +16655,11 @@ class DocumentTieInTest(unittest.TestCase):
                        "named from its record when the reporting scan",
                        "recorded but\nunverified instead of being dropped",
                        "closed inside the rename's\ncleanup",
-                       "placeholder is never left behind unreported",
+                       "placeholder is never\nleft behind unreported",
+                       "identity is sampled from\nits held descriptor",
+                       "unlinked only on an identity match",
+                       "substituted for the placeholder\nis renamed back and preserved",
+                       "quarantine claim directory",
                        "substitute directory installed at the",
                        "type-check before",
                        "hanging cleanup on a blocking open",
