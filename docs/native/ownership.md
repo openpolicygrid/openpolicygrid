@@ -577,7 +577,18 @@ Transitions to quarantine:
   has since overwritten it, proven by a re-read
   verifying the sealed trio visible or by every grant
   avenue (init, state, sealed commit, marker absent)
-  landing after the last denial landing. An unreadable
+  landing after the last denial landing. An avenue is
+  recorded only on positive landing proof — the
+  rename's return, or inode-plus-content proof after
+  an interrupt; the marker-absent avenue only on a
+  completed unlink or a proven-absent marker — and
+  only for a record carrying the attempt's generation
+  and nonce, so a stale or foreign rewrite can never
+  complete the avenue set falsely; an avenue that
+  cannot be proven landed (a rejected write, an
+  interrupted unlink whose absence cannot be proven)
+  leaves the set incomplete, and incomplete avenues
+  are unproven, never an overwrite. An unreadable
   verification with attempt-wide denial outstanding fails
   closed the same way — the fsync may have persisted that
   denial, and no commit is recorded on a guess. The sync
@@ -590,7 +601,24 @@ Transitions to quarantine:
   the classification lines cannot lose a completed
   denial fsync or its ambiguity, and a retry re-runs the
   durable-state classification instead of standing on
-  the seal. Visible-only denial whose
+  the seal. A pending classification blocks every
+  commit recording until it completes: re-assertion
+  routes to the fallback classification (a confirming
+  fsync over the current visible state, then the
+  re-read that classifies exactly that durable state)
+  instead of standing on the landed seal when its
+  rounds exhaust, the commit-recording choke point
+  delegates to that classification while the flag is
+  set, and a commit recorded beside a pending flag or
+  a proven durable denial is treated as no commit at
+  all — cleared, with the decision re-run — so
+  `committed` never coexists with an unresolved
+  classification. The classification resolves only by
+  evidence: a verified sealed grant after a completing
+  fsync (including a trio fsync over the re-verified
+  trio) stands the commit and clears the flag;
+  readable denial, or unreadable verification over
+  outstanding denial, fails the reset closed. Visible-only denial whose
   fsyncs cleanly
   report failure is provably not durable, so the sealed
   trio is re-asserted durably and the commit stands
@@ -863,4 +891,4 @@ not established by this card:
 Until that host work runs, native execution remains blocked and this
 supervisor is a fake-verified lease core awaiting its host.
 
-- Delivery and durability classification are interrupt-exact at return boundaries: tokens and leases are delivered through pending slots with frame locals cleared, so a retained traceback cannot pin an undelivered flock; descriptor release verifies the open-description sentinel (inode, 16-byte content token, bounded sentinel file position, `F_GETFL` flags) before closing, so a retry never closes or unlocks a same-inode replacement description, an `EIO` identity check retains the registration until the owned descriptor is verifiably closed, and a recorded incomplete release is reaped by later lock observations even while the caller retains its exception; directory-fsync durability is recorded by a confirming retry fsync, so an interrupt after a completed sync is never misclassified as undurable, and fsync ambiguity is sticky across mixed retry sequences, keyed by directory identity, until a confirming fsync of the same directory completes; seal landing requires positive inode-plus-content proof (a missing temp file, a failed stat, or an unreadable destination proves nothing); the fail-closed reset path raises only on proven-durable denial classified against the durable state, accounting for denial landed anywhere in the attempt and for grant avenues landed over it, a failed verification read never records a commit over landed denial, and the wrapper's recorded-commit return absorbs interrupts at its own outcome check; a verified reset reports its recorded success even if final reporting is interrupted; and reset failure reporting works on Python 3.10 (no `sys.exception()`).
+- Delivery and durability classification are interrupt-exact at return boundaries: tokens and leases are delivered through pending slots with frame locals cleared, so a retained traceback cannot pin an undelivered flock; descriptor release verifies the open-description sentinel (inode, 16-byte content token, bounded sentinel file position, `F_GETFL` flags) before closing, so a retry never closes or unlocks a same-inode replacement description, an `EIO` identity check retains the registration until the owned descriptor is verifiably closed, and a recorded incomplete release is reaped by later lock observations even while the caller retains its exception; directory-fsync durability is recorded by a confirming retry fsync, so an interrupt after a completed sync is never misclassified as undurable, and fsync ambiguity is sticky across mixed retry sequences, keyed by directory identity, until a confirming fsync of the same directory completes; seal landing requires positive inode-plus-content proof (a missing temp file, a failed stat, or an unreadable destination proves nothing); the fail-closed reset path raises only on proven-durable denial classified against the durable state, accounting for denial landed anywhere in the attempt and for grant avenues (attempt-bound, positively proven landings only) landed over it, a pending denial classification blocks every commit recording until the fallback classification completes it, a failed verification read never records a commit over landed denial, and the wrapper's recorded-commit return absorbs interrupts at its own outcome check; a verified reset reports its recorded success even if final reporting is interrupted; and reset failure reporting works on Python 3.10 (no `sys.exception()`).
