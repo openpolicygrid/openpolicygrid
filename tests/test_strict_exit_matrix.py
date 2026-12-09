@@ -31,7 +31,8 @@ MATRIX = [
     ("missing_ready", "waiting", "/trial-status.ready", "awaiting_both_ready", "no"),
     ("seat_change_before_start", "waiting", "resets to false for both roles",
      "ready_cleared_seat_change", "no"),
-    ("started_graceful_stop", "clean_ended", "stop_reason=timeout",
+    ("started_graceful_stop", "clean_ended",
+     "stage=started`, `reason=graceful_stop`; launcher summary may add `stop_reason=timeout`",
      "started_graceful_stop", "yes, with qualifying capture"),
     ("operator_stop_staging", "never_started", "stage=staging`, `reason=graceful_stop",
      "operator_stop_staging", "no"),
@@ -46,7 +47,8 @@ MATRIX = [
     ("output_already_existing", "refused attempt (recording state unchanged)",
      "Termination destination already exists.", "destination_exists",
      "attempt: no (recording may still be eligible at a fresh path)"),
-    ("clean_ended_no_capture", "clean_ended", "capture_status=no_eligible_frame_observed",
+    ("clean_ended_no_capture", "clean_ended",
+     "capture_status=no_eligible_frame_observed`; capture-policy-room `status=no_eligible_capture`; case builder skipped",
      "no_qualifying_capture", "no"),
     ("invalid_capture_ticket", "clean_ended", "case builder rejects the ticket",
      "invalid_capture_ticket", "no"),
@@ -291,6 +293,12 @@ class StrictExitMatrixTest(unittest.TestCase):
                 self.assertEqual(cells[4], f"`{classification}`")
                 self.assertEqual(cells[5], publishable)
                 self.assertTrue(cells[6])  # exactly one next operator action
+        # Guard required wording inside the Ending cells themselves.
+        self.assertIn("before termination publication", rows["process_death"][1])
+        self.assertIn("launcher timeout during staging", rows["operator_stop_staging"][1])
+        self.assertIn("launcher `--seconds` deadline", rows["started_graceful_stop"][1])
+        self.assertNotIn("mismatched receipt, refused output", doc)
+        self.assertIn("death before termination publication / evidence failure", doc)
         self.assertIn("classifications are not runtime reason values", doc)
         self.assertIn("no paired-room deadline\n  transition", doc)
         self.assertIn("shuts down successfully without a\n  recorded interruption", doc)

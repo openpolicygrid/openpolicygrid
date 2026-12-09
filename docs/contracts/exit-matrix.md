@@ -13,7 +13,7 @@ waiting ──both seats ready──▶ armed ──tick 1 applied──▶ runn
    └── seat change clears ──────┘                          ├─▶ clean_ended
        both ready actions                                  └─▶ interrupted
 waiting/armed ──operator stop──▶ never_started
-any state ──process death / evidence failure──▶ broken
+any state ──death before termination publication / evidence failure──▶ broken
 ```
 
 - **waiting**: staging at tick 0, at least one seat not ready.
@@ -31,8 +31,10 @@ any state ──process death / evidence failure──▶ broken
   joins are refused, capture returns 503, ticks stay frozen, and the
   interrupted run never becomes a comparison input.
 - **never_started**: staging stopped with `graceful_stop` at tick 0.
-- **broken**: the ending cannot be evidenced (process death, missing or
-  mismatched receipt, refused output). Broken is not a trial outcome.
+- **broken**: the ending cannot be evidenced (death before termination
+  publication, missing or mismatched receipt). Broken is not a trial
+  outcome. A refused output destination is a refused attempt, not a
+  broken trial.
 
 ## Eligibility rule
 
