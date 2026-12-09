@@ -126,7 +126,15 @@ must be quoted narrowly:
 - The lock file is created once and never unlinked (unlinking would let
   a rival lock a fresh inode while the holder keeps the old one). The
   holder record written into it (pid, schema) is informational only and
-  grants no clock authority.
+  grants no clock authority. The lock file is prior-use evidence by
+  **existence**, not by size or content: a lock file present before
+  initialization — even size-zero or partial, as a holder interrupted
+  between creating the file and writing its record leaves it — refuses
+  fresh initialization. Only an initialization whose own lock
+  acquisition created the file (`O_EXCL`) may treat the directory as
+  fresh, so a competitor that created the file, died mid-record, and
+  released the flock between a newcomer's evidence check and its lock
+  acquisition still counts as prior use.
 - **Release is ownership-checked.** Each acquisition returns an opaque
   token and only the lease holding the current token can release the
   flock. Closing a refused or superseded lease after a newer lease was
@@ -146,10 +154,11 @@ survives process death. Four files carry the durable record:
 - a **quarantine marker** (`<state>.quarantine.json`), written whenever
   the world enters quarantine and cleared only by operator reset (§4);
 - a **reset commit record** (`<state>.commit.json`), written by
-  initialization and by operator reset (fsynced while the quarantine
-  marker is still asserted); claims require its generation and
-  reset-attempt nonce to agree with the state file and the
-  initialization marker;
+  initialization (sealed) and by operator reset (written unsealed and
+  fsynced while the quarantine marker is still asserted, sealed only
+  after the marker unlink is fsynced); claims require a sealed record
+  whose generation and reset-attempt nonce agree with the state file
+  and the initialization marker;
 - the **state file** itself (`<state>.json`).
 
 The lock file's holder record is a fifth piece of prior-use evidence.
@@ -159,7 +168,7 @@ quarantine, the quarantine marker outranks any state-file content, a
 corrupt marker fails closed, and a state file that initialization
 never wrote is not trusted. Re-initialization after evidence loss
 requires an operator reset. Only a directory with no evidence at all
-— no markers, no state file, no lock record — is fresh, and it becomes
+— no markers, no state file, no lock file — is fresh, and it becomes
 idle only through explicit initialization that writes the markers
 first. (Deleting every evidence file including the lock file is
 indistinguishable from a fresh directory; the evidence files live on
@@ -206,8 +215,16 @@ Transitions to quarantine:
   integer `timeout_seconds` is preserved exactly through
   validation), so at magnitudes past 2**53 a one-second backward
   step or deadline breach cannot be rounded into an elapsed time
-  of zero, and equality at the exact deadline breaches. The flock
-  is released on every clock-fault path.
+  of zero, and equality at the exact deadline breaches. A
+  `Fraction` timeout is snapshotted to an exact built-in
+  `Fraction` from its stored numerator and denominator before any
+  comparison, so a `Fraction` subclass whose comparisons lie
+  about zero or raise at the deadline comparison is canonicalized
+  into honest exact arithmetic and can neither pass validation
+  dishonestly nor strand the lease; the deadline comparison
+  itself is additionally guarded so any comparison exception
+  quarantines and releases like a clock fault. The flock is
+  released on every clock-fault path.
 - **Verification failure.** Snapshotted settings subset not restored,
   handles changed, foreign tick owners reported, tick/snapshot
   mismatch, a frame advance or guard record that does not match the
@@ -246,48 +263,76 @@ Transitions to quarantine:
   lock, and `close()` can always free a lease whose run never
   started. Reset is generation-bound, attempt-bound, and
   commit-record-gated: claims require the state record, the
-  initialization marker, and a separate reset commit record to
-  all carry the same generation and the same reset-attempt nonce
-  with no quarantine marker present. Each reset attempt mints a
-  fresh nonce and advances the generation past every generation
-  any readable record carries (the state record is always read
-  for the scan, even when another record is corrupt); if any
-  record is unreadable — a transient read error such as EIO, as
-  opposed to corrupt content — reset refuses outright rather
-  than guess a generation, so a stale commit record can never
-  validate a later attempt. Reset asserts the quarantine
-  marker, advances the initialization marker, writes a quarantined
-  state record, writes the idle record under the attempt
-  generation and nonce (visible but non-claimable: the marker is
-  present and the commit record still carries the previous
-  generation and nonce), writes and fsyncs the commit record
-  while the marker is still asserted — so a commit fsync failure
-  denies claims with no restore needed; if the commit rename is
-  visible but its fsync failed, durability is confirmed with one
-  more fsync, and only a commit record matching this attempt's
-  generation and nonce may be so confirmed — and only then
-  unlinks the marker as the commit point, verified by a re-read
-  under the flock before success is reported. On any failure,
-  non-claimable visibility is restored through independent
-  avenues, each attempted even when another raises a raw
-  `OSError`: the quarantine marker, a quarantined state record,
-  the init marker rewritten at the attempt generation with the
-  committed nonce (which disagrees with both the committed and
-  the attempt trio), and record unlinks that stop as soon as one
-  lands durably and never remove the last evidence record (a
-  record-free directory would read as fresh). Restore never
-  writes a commit record and never rewrites the init marker onto
-  the committed generation and nonce, so it cannot manufacture
-  the missing evidence for a claimable trio. A directory-fsync
-  failure on the marker unlink therefore still leaves the world
-  quarantined even when every restore write also fails, and a
-  crash before the unlink fsync can only resurrect the marker,
-  which denies claims. A failed reset never reopens claims — in
-  particular, repairing a corrupt initialization marker cannot
-  combine with a stale idle state file into a claimable world
-  before the reset completes durably, and an idle record whose
-  generation or nonce the commit record has not committed fails
-  closed.
+  initialization marker, and a separate sealed reset commit
+  record to all carry the same generation and the same
+  reset-attempt nonce with no quarantine marker present. Each
+  reset attempt mints a fresh nonce and advances the generation
+  past every generation any JSON-parseable record carries as a
+  valid nonnegative integer — the state record is always read
+  for the scan even when another record is corrupt, and an
+  otherwise malformed record (invalid state value, wrong
+  schema, malformed nonce) still contributes its parseable
+  generation, so a malformed record naming generation 9 forces
+  the next attempt past 9, never back to 1; content that does
+  not parse as JSON contributes no generation (and the fresh
+  nonce still prevents any stale commit from validating the
+  attempt). If any record is unreadable — a transient read
+  error such as EIO, as opposed to corrupt content — reset
+  refuses outright rather than guess a generation, so a stale
+  commit record can never validate a later attempt. Reset
+  asserts the quarantine marker, advances the initialization
+  marker, writes a quarantined state record, writes the idle
+  record under the attempt generation and nonce (visible but
+  non-claimable: the marker is present and the commit record
+  still carries the previous generation and nonce), writes and
+  fsyncs the commit record unsealed while the marker is still
+  asserted — so a commit fsync failure denies claims with no
+  restore needed; if the commit rename is visible but its fsync
+  failed, durability is confirmed with one more fsync, and only
+  a commit record matching this attempt's generation and nonce
+  may be so confirmed — then unlinks the marker and fsyncs the
+  directory, verifies the attempt trio by re-read under the
+  flock, and only then seals the commit record. Because claims
+  require a sealed commit, the commit is not claimable until
+  the unlink's fsync has succeeded: a directory-fsync failure
+  on the marker unlink leaves an unsealed commit record that
+  denies claims in the same boot even when every restore write
+  and unlink also fails, and a crash before the unlink fsync
+  can only resurrect the marker, which also denies. The seal
+  rename is the commit point: a seal confirmed visible by
+  re-read commits the reset in the same boot even if its
+  directory fsync fails (a confirming fsync is attempted
+  first); after a crash the unsealed record may resurrect,
+  which denies claims — reboot denial after a seal fsync
+  failure is bounded by storage behavior, never a grant. On
+  any failure before the seal lands — including
+  `KeyboardInterrupt` or `SystemExit` anywhere in the commit
+  region, for example during the verification read after the
+  marker unlink — non-claimable visibility is restored through
+  independent avenues before the flock is released and the
+  failure re-raised, each avenue attempted even when another
+  raises a raw `OSError` or is itself interrupted: the
+  quarantine marker, a quarantined state record, the init
+  marker rewritten at the attempt generation with the committed
+  nonce (which disagrees with both the committed and the
+  attempt trio), and record unlinks that stop as soon as one
+  lands durably and never remove the last evidence record (any
+  single remaining record already denies claims by itself,
+  while a record-free directory could read as fresh; restore
+  re-reads the record afterwards and retries the marker and
+  commit unlink if claims would still be grantable). Restore
+  never writes a commit record and never rewrites the init
+  marker onto the committed generation and nonce, so it cannot
+  manufacture the missing evidence for a claimable trio. An
+  interruption after the seal rename has landed rolls back
+  when restore can land; when storage rejects every restore
+  mutation, the commit stands and reset reports success —
+  reset never raises over a grantable record. A failed reset
+  never reopens claims — in particular, repairing a corrupt
+  initialization marker cannot combine with a stale idle state
+  file into a claimable world before the reset completes
+  durably, and an idle record whose generation or nonce the
+  sealed commit record has not committed fails closed.
 
 Pre-mutation refusals (foreign tick owners, incompatible substepping,
 frame-pair mismatch, handle or settings drift before the run) are not
@@ -326,17 +371,22 @@ path back to idle.
    step): assert the quarantine marker, advance the init marker,
    write a quarantined state record, write idle under the attempt
    generation and nonce, write and fsync the reset commit record
-   while the marker is still asserted, and unlink the quarantine
-   marker as the commit point, verified by re-read under the
-   flock. A reset that fails partway — including at the marker
-   unlink's fsync with restore writes also failing — leaves the
-   world quarantined rather than briefly claimable, because
-   claims require the commit record to agree with the state and
-   init records on generation and attempt nonce with no marker
-   present, and restore re-denies through unlinks without ever
+   unsealed while the marker is still asserted, unlink the
+   quarantine marker and fsync, verify the attempt trio by
+   re-read under the flock, and seal the commit record as the
+   commit point. A reset that fails partway — including at the
+   marker unlink's fsync with every restore write and unlink
+   also failing, or an interrupt during verification — leaves
+   the world quarantined rather than briefly claimable, because
+   claims require a sealed commit record agreeing with the state
+   and init records on generation and attempt nonce with no
+   marker present, the unsealed record denies on its own, and
+   restore re-denies through independent avenues without ever
    removing the last evidence record. If any record is
    unreadable (a transient read error), the reset is refused
-   before any write: generations are never reused on a guess.
+   before any write: generations are never reused on a guess,
+   and the generation scan counts any parseable generation even
+   in an otherwise malformed record.
    The next lease proceeds through the normal inspection path.
 
 Reset destroys nothing and changes no settings; it records that a human
@@ -359,7 +409,7 @@ retries the episode automatically.
 
 ## 6. Verification status
 
-Verified with fakes (`tests/test_native_supervisor.py`, 95 tests):
+Verified with fakes (`tests/test_native_supervisor.py`, 105 tests):
 simultaneous claim with exactly one winner and no concurrent episodes;
 live lock never stolen; foreign tick owners and incompatible substepping
 refused before mutation; handle drift refused; foreign frame increment
@@ -398,7 +448,18 @@ durably clear evidence keeps quarantine); a fsync failure entering
 instead of stranding it, and a reset fsync failure after the
 init-marker repair or after the marker unlink keeps quarantine, as
 does a combined unlink-fsync failure with every restore write
-failing;
+failing; a `KeyboardInterrupt` at the post-unlink verification
+read or during a restore avenue still denies claims, an unlink
+fsync failure with every restore write and unlink frozen denies
+through the unsealed commit record, a seal fsync failure commits
+consistently in the same boot, a post-seal interrupt rolls back
+or the commit stands (never a raise over a grantable record),
+restore never unlinks the last evidence record, a size-zero or
+partial lock file (including one raced into existence between
+the evidence check and lock acquisition) refuses fresh
+initialization, a lying or raising `Fraction` subclass timeout
+is canonicalized and cannot strand the lease, and a malformed
+record carrying generation 9 forces the next reset past 9;
 startup recovery re-reads under the lock and adopts a rival's
 completed cleanup instead of overwriting it, while a still-interrupted
 lease quarantines; quarantine persists across supervisor instances;
