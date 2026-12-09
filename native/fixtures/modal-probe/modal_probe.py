@@ -602,7 +602,21 @@ def _launcher_ok(path, tree_root):
     component the shell lookup would fail at. The carriage-
     return scan covers every command line before any
     invocation is accepted, so a CRLF command after a valid
-    invocation still fails the launcher."""
+    invocation still fails the launcher.
+
+    Fix round 11 (Sol r11 defects 1-3): the walker resolves
+    each component through symlinks as the kernel does, so
+    `..` after a symlink pops the target's last component
+    (`./link/../CarlaUE4/...` with link -> nested/deeper
+    resolves under nested/ and fails); assignment tracking
+    honors the full dirname operand (`dirname
+    "$0/missing/child"`), trailing comments, `;`/`&&`
+    segment boundaries, and the cd/pwd form, and a literal
+    assignment value never resolves (only $0-derived values
+    do); the carriage-return scan reads the whole launcher
+    (oversize fails closed) and only a line whose first
+    space/tab-skipped character is `#` counts as a comment,
+    so a line beginning with a carriage return fails."""
     import os
     import re
     import shutil
@@ -612,11 +626,20 @@ def _launcher_ok(path, tree_root):
                             require_single_link=True):
         return False
     try:
-        mode = os.lstat(path).st_mode
-        if mode & 0o500 != 0o500:
+        info = os.lstat(path)
+        if info.st_mode & 0o500 != 0o500:
+            return False
+        # Fix round 11 (Sol r11 defect 3): scan the whole
+        # launcher, not a 256 KiB prefix a CRLF command could
+        # hide beyond; an oversize launcher fails closed
+        # instead of certifying from a truncated read. The
+        # real CarlaUE4.sh is a few KiB.
+        if info.st_size > 1048576:
             return False
         with open(path, "rb") as f:
-            raw = f.read(262144)
+            raw = f.read(info.st_size + 1)
+        if len(raw) != info.st_size:
+            return False
     except OSError:
         return False
     lines = raw.split(b"\n")
@@ -653,62 +676,148 @@ def _launcher_ok(path, tree_root):
         os.path.abspath(tree_root), SERVER_BINARY_REL))
 
     def _walk(candidate, final_is_file):
-        # Component-walking resolution (fix round 10, Sol r10
-        # defect 1): simulate shell/kernel path lookup on an
-        # absolute candidate. Every intermediate component must
-        # exist as a directory before it is traversed —
-        # including before a `..` pop — so a path through a
-        # missing component fails where the real lookup would,
-        # instead of collapsing lexically onto the inventoried
-        # binary. Returns the normalized absolute path, or
-        # None when lookup would fail.
+        # Kernel-style component resolution (fix round 10,
+        # Sol r10 defect 1; symlink semantics fix round 11,
+        # Sol r11 defect 1): simulate path lookup on an
+        # absolute candidate, resolving each component
+        # through symlinks as it is traversed. `current` is
+        # always the real directory reached so far, so `..`
+        # pops the resolved target's last component — with
+        # link -> nested/deeper, `./link/../CarlaUE4/...`
+        # resolves under nested/, where the kernel lookup
+        # goes, not back at the tree root. Every intermediate
+        # component must resolve to an existing directory
+        # before it is traversed, so a path through a missing
+        # component fails where the real lookup would.
+        # Returns the fully resolved absolute path, or None
+        # when lookup would fail.
         parts = candidate.split("/")
         meaningful = [i for i, part in enumerate(parts)
                       if part not in ("", ".")]
         if not meaningful:
             return None
         last = meaningful[-1]
-        stack = []
+        current = "/"
         for index, part in enumerate(parts):
             if part in ("", "."):
                 continue
             if part == "..":
-                if not os.path.isdir("/" + "/".join(stack)):
-                    return None
-                if stack:
-                    stack.pop()
+                current = os.path.dirname(current)
                 continue
-            stack.append(part)
-            current = "/" + "/".join(stack)
+            nxt = os.path.join(current, part)
             if index < last:
-                if not os.path.isdir(current):
+                if not os.path.isdir(nxt):
                     return None
+                current = os.path.realpath(nxt)
             elif final_is_file:
-                if not os.path.isfile(current):
+                if not os.path.isfile(nxt):
                     return None
-            elif not os.path.lexists(current):
-                return None
-        return "/" + "/".join(stack)
+                current = os.path.realpath(nxt)
+            else:
+                if not os.path.lexists(nxt):
+                    return None
+                current = os.path.realpath(nxt)
+        if final_is_file and not os.path.isfile(current):
+            return None
+        return current
 
-    def _substitution_target(inner, resolved):
-        match = re.search(r"\$\{?(0|[A-Za-z_][A-Za-z0-9_]*)\}?", inner)
+    _VAR_SUFFIX = re.compile(
+        r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*|0)\}"
+        r"|([A-Za-z_][A-Za-z0-9_]*|0))(/.*)?$")
+
+    def _var_operand(text, resolved):
+        # The absolute path a `$VAR`/`$0` operand with an
+        # optional literal `/suffix` names, or None. The
+        # suffix is part of the operand: dirname of
+        # `$0/missing/child` is the launcher directory's
+        # `missing` child, not the launcher directory (fix
+        # round 11, Sol r11 defect 2).
+        match = _VAR_SUFFIX.match(text)
         if match is None:
             return None
-        if match.group(1) == "0":
-            return launcher_path
-        return resolved.get(match.group(1))
+        name = match.group(1) or match.group(2)
+        suffix = match.group(3) or ""
+        if "$" in suffix:
+            return None
+        base = launcher_path if name == "0" else resolved.get(name)
+        if base is None:
+            return None
+        return base + suffix
+
+    def _dirname_lexical(path):
+        # Shell dirname: strip trailing slashes, drop the
+        # last component; no slash means ".", an empty
+        # remainder means "/".
+        trimmed = path.rstrip("/")
+        if "/" not in trimmed:
+            return "."
+        return trimmed[:trimmed.rfind("/")].rstrip("/") or "/"
+
+    def _walked_dir(path):
+        if path == "/":
+            return "/"
+        walked = _walk(path, final_is_file=False)
+        if walked is None or not os.path.isdir(walked):
+            return None
+        return walked
+
+    def _dir_substitution(inner, resolved):
+        # The directory a `$(...)` substitution evaluates to,
+        # or None (fix round 11, Sol r11 defect 2). Only two
+        # forms resolve: `dirname <operand>` with the operand
+        # honored in full, and `cd <operand> && pwd`, whose
+        # operand must itself resolve to an existing
+        # directory. A nested `dirname` inside some other
+        # command no longer certifies by substring.
+        cd_match = re.match(
+            r"^\s*cd\s+(.+?)\s*(?:&&|;)\s*pwd(?:\s+-P)?\s*$",
+            inner, re.DOTALL)
+        if cd_match is not None:
+            target = _resolve_value(cd_match.group(1), resolved)
+            if target is None:
+                return None
+            return _walked_dir(target)
+        try:
+            tokens = shlex.split(inner)
+        except ValueError:
+            return None
+        if tokens and tokens[0] == "dirname":
+            operands = tokens[1:]
+            if operands and operands[0] == "--":
+                operands = operands[1:]
+            if len(operands) != 1:
+                return None
+            operand = _var_operand(operands[0], resolved)
+            if operand is None:
+                return None
+            return _walked_dir(_dirname_lexical(operand))
+        return None
+
+    def _is_readlink_of_zero(inner):
+        # The UE4 pattern `echo "$0" | xargs readlink -f`:
+        # readlink applied to exactly $0. A readlink of
+        # `$0/missing` names a different path and does not
+        # resolve.
+        try:
+            tokens = shlex.split(inner)
+        except ValueError:
+            return False
+        return "readlink" in tokens and any(
+            token in ("$0", "${0}") for token in tokens)
 
     def _resolve_value(rhs, resolved):
         # Resolve an assignment RHS to an absolute path by
         # walking it against the tree, or None (fix round 10,
-        # defect 1). The full value is tracked, suffix
+        # defect 1; operand and literal rules fix round 11,
+        # Sol r11 defect 2). The full value is tracked, suffix
         # included: `ROOT="$(dirname "$0")/missing"` resolves
         # to the missing directory and can never certify an
         # invocation through it. Only $0-derived forms resolve
-        # (dirname of $0 or a resolved variable, a readlink of
-        # $0 as in the UE4 UE4_TRUE_SCRIPT_NAME pattern, a
-        # resolved variable plus a literal suffix, or a literal
-        # path); anything else is unresolved.
+        # (a dirname/cd-pwd substitution, a readlink of $0 as
+        # in the UE4 UE4_TRUE_SCRIPT_NAME pattern, or a
+        # resolved variable plus a literal suffix); a literal
+        # assignment value never resolves, even one pointing
+        # at the tree.
         rhs = rhs.strip()
         if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in "\"'":
             rhs = rhs[1:-1]
@@ -731,37 +840,21 @@ def _launcher_ok(path, tree_root):
             suffix = rhs[close + 1:]
             if "$" in suffix or (suffix and not suffix.startswith("/")):
                 return None
-            if "dirname" in inner:
-                target = _substitution_target(inner, resolved)
-                if target is None:
-                    return None
-                base = os.path.dirname(target)
-            elif "readlink" in inner and (
-                    "$0" in inner or "${0}" in inner):
-                base = launcher_path
-            else:
-                return None
-            if not suffix:
-                return base
-            return _walk(base + suffix, final_is_file=False)
-        match = re.match(
-            r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}"
-            r"|([A-Za-z_][A-Za-z0-9_]*|0))(.*)$", rhs)
-        if match is not None:
-            name = match.group(1) or match.group(2)
-            suffix = match.group(3)
-            if "$" in suffix or (suffix and not suffix.startswith("/")):
-                return None
-            base = launcher_path if name == "0" else resolved.get(name)
+            base = _dir_substitution(inner, resolved)
             if base is None:
-                return None
+                if not _is_readlink_of_zero(inner):
+                    return None
+                base = launcher_path
             if not suffix:
                 return base
             return _walk(base + suffix, final_is_file=False)
-        if any(char in rhs for char in "$~*?[\\"):
+        operand = _var_operand(rhs, resolved)
+        if operand is None:
             return None
-        candidate = rhs if os.path.isabs(rhs) else launcher_dir + "/" + rhs
-        return _walk(candidate, final_is_file=False)
+        match = _VAR_SUFFIX.match(rhs)
+        if match is not None and not match.group(3):
+            return operand
+        return _walk(operand, final_is_file=False)
 
     def _resolves(token, resolved):
         # True only if the command token names the inventoried
@@ -786,12 +879,10 @@ def _launcher_ok(path, tree_root):
             rest = token[close + 1:]
             if "$" in rest or not rest.startswith("/"):
                 return False
-            if "dirname" not in inner:
+            base = _dir_substitution(inner, resolved)
+            if base is None:
                 return False
-            target = _substitution_target(inner, resolved)
-            if target is None:
-                return False
-            candidate = os.path.dirname(target) + rest
+            candidate = base + rest
         elif token.startswith("$"):
             match = re.match(
                 r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}"
@@ -812,7 +903,11 @@ def _launcher_ok(path, tree_root):
             candidate = token if os.path.isabs(token) else (
                 launcher_dir + "/" + token)
         walked = _walk(candidate, final_is_file=True)
-        return walked is not None and walked == expected and (
+        # Kernel resolution is the criterion (fix round 11,
+        # Sol r11 defect 1): the walked path is already fully
+        # resolved, so it must name the inventoried binary
+        # itself, not merely a lexical spelling of it.
+        return walked is not None and (
             os.path.realpath(walked) == os.path.realpath(expected))
 
     def _is_plain_assignment(text):
@@ -838,48 +933,160 @@ def _launcher_ok(path, tree_root):
 
     # Carriage-return scan over every line before any
     # invocation is accepted (fix round 10, Sol r10 defect
-    # 2): a CRLF command after a valid invocation still
-    # fails the launcher. Only blank and comment lines may
-    # carry a carriage return harmlessly.
+    # 2; comment rule fix round 11, Sol r11 defect 3): a
+    # CRLF command after a valid invocation still fails the
+    # launcher. Only a comment line may carry a carriage
+    # return harmlessly, and a line is a comment only when
+    # its first character after spaces/tabs is `#` — a line
+    # beginning with a carriage return is a command line
+    # whose first token starts with that carriage return.
     for line in lines[1:]:
-        if b"\r" in line:
-            try:
-                stripped = line.decode("ascii").strip()
-            except UnicodeDecodeError:
-                return False
-            if stripped and not stripped.startswith("#"):
-                return False
+        if b"\r" in line and not line.lstrip(b" \t").startswith(b"#"):
+            return False
+
+    def _strip_comment(text):
+        # The code part of a line: a `#` at the start of a
+        # word outside quotes begins a comment (fix round
+        # 11, Sol r11 defect 2 — `ROOT=/missing # alternate
+        # root` reassigns ROOT; the comment is not part of
+        # the value and does not turn the assignment into an
+        # invocation).
+        quote = None
+        index = 0
+        while index < len(text):
+            char = text[index]
+            if quote is not None:
+                if char == "\\" and quote == '"':
+                    index += 1
+                elif char == quote:
+                    quote = None
+            elif char in "\"'":
+                quote = char
+            elif char == "#" and (
+                    index == 0 or text[index - 1] in " \t;&|("):
+                return text[:index]
+            index += 1
+        return text
+
+    def _segments(code):
+        # Split a line into command segments at `;`, `&&`,
+        # `||`, `|`, and `&` outside quotes and command
+        # substitution, so an assignment in an earlier
+        # segment governs invocations in later ones exactly
+        # as the shell would run them.
+        segments = []
+        start = 0
+        depth = 0
+        quote = None
+        index = 0
+        while index < len(code):
+            char = code[index]
+            if quote is not None:
+                if char == "\\" and quote == '"':
+                    index += 1
+                elif char == quote:
+                    quote = None
+            elif char in "\"'":
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0 and char in ";&|":
+                segments.append(code[start:index])
+                if char in "&|" and index + 1 < len(code) \
+                        and code[index + 1] == char:
+                    index += 1
+                start = index + 1
+            index += 1
+        segments.append(code[start:])
+        return segments
+
+    def _split_tokens(segment):
+        # Whitespace tokenization that understands command
+        # substitution nesting: shlex splits
+        # `"$(cd "$(dirname "$0")" && pwd)/..."` at the inner
+        # spaces, but the shell keeps it one word. Spaces
+        # split only outside quotes at substitution depth
+        # zero; quote characters are dropped, content kept.
+        tokens = []
+        current = []
+        depth = 0
+        quote = None
+        index = 0
+        while index < len(segment):
+            char = segment[index]
+            if quote == "'":
+                if char == "'":
+                    quote = None
+                else:
+                    current.append(char)
+            elif char == "\\" and quote != "'":
+                if index + 1 < len(segment):
+                    current.append(segment[index + 1])
+                    index += 1
+            elif char in "\"'":
+                if quote is None:
+                    quote = char
+                elif quote == char:
+                    quote = None
+                else:
+                    current.append(char)
+            elif char == "(":
+                depth += 1
+                current.append(char)
+            elif char == ")":
+                depth -= 1
+                if depth < 0:
+                    return None
+                current.append(char)
+            elif char in " \t" and quote is None and depth == 0:
+                if current:
+                    tokens.append("".join(current))
+                    current = []
+            else:
+                current.append(char)
+            index += 1
+        if quote is not None or depth != 0:
+            return None
+        if current:
+            tokens.append("".join(current))
+        return tokens
 
     resolved = {}
     for line in lines[1:]:
         try:
-            text = line.decode("ascii").strip()
+            text = line.decode("ascii")
         except UnicodeDecodeError:
             continue
-        if not text or text.startswith("#"):
-            continue
-        assignment = re.match(
-            r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$", text)
-        if assignment is not None:
-            body = re.sub(r"^export\s+", "", text)
-            if _is_plain_assignment(body):
-                # Track the fully resolved value; a later
-                # reassignment replaces it, resolved or not.
-                resolved[assignment.group(1)] = _resolve_value(
-                    assignment.group(2), resolved)
+        for segment in _segments(_strip_comment(text)):
+            segment = segment.strip()
+            if not segment:
                 continue
-        try:
-            tokens = shlex.split(text)
-        except ValueError:
-            continue
-        index = 0
-        if index < len(tokens) and tokens[index] == "exec":
-            index += 1
-        while index < len(tokens) and re.match(
-                r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[index]):
-            index += 1
-        if index < len(tokens) and _resolves(tokens[index], resolved):
-            return True
+            assignment = re.match(
+                r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$",
+                segment)
+            if assignment is not None:
+                body = re.sub(r"^export\s+", "", segment)
+                if _is_plain_assignment(body):
+                    # Track the fully resolved value; a later
+                    # reassignment replaces it, resolved or
+                    # not.
+                    resolved[assignment.group(1)] = _resolve_value(
+                        assignment.group(2), resolved)
+                    continue
+            tokens = _split_tokens(segment)
+            if tokens is None:
+                continue
+            index = 0
+            if index < len(tokens) and tokens[index] == "exec":
+                index += 1
+            while index < len(tokens) and re.match(
+                    r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[index]):
+                index += 1
+            if index < len(tokens) and _resolves(
+                    tokens[index], resolved):
+                return True
     return False
 
 
@@ -5296,6 +5503,105 @@ def _offline_checks():
                                b"Linux/CarlaUE4-Linux-Shipping\" "
                                b"\"$@\"\n")),
                   _chmod(os.path.join(r, "CarlaUE4.sh"), 0o755))))
+
+        # Fix round 11 (Sol r11 defects 1-3): kernel symlink
+        # semantics before `..`, assignment tracking that
+        # matches the shell (dirname operand suffix, trailing
+        # comments, literal values, cd/pwd), and a whole-file
+        # carriage-return scan with a space/tab comment rule.
+        def _symlink_dotdot(root):
+            os.makedirs(os.path.join(root, "nested", "deeper"))
+            os.symlink("nested/deeper", os.path.join(root, "link"))
+            _replace(os.path.join(root, "CarlaUE4.sh"),
+                     _write_bytes(
+                         b"#!/bin/sh\nexec ./link/../CarlaUE4/"
+                         b"Binaries/Linux/"
+                         b"CarlaUE4-Linux-Shipping\n" + b"#" * 64))
+            _chmod(os.path.join(root, "CarlaUE4.sh"), 0o755)
+
+        check("inventory: symlink .. launcher fails",
+              not mutate_tree("symlink-dotdot-launcher-tree",
+                              _symlink_dotdot))
+
+        def _symlink_dotdot_ok(root):
+            os.symlink("CarlaUE4", os.path.join(root, "link2"))
+            _replace(os.path.join(root, "CarlaUE4.sh"),
+                     _write_bytes(
+                         b"#!/bin/sh\nexec ./link2/../CarlaUE4/"
+                         b"Binaries/Linux/"
+                         b"CarlaUE4-Linux-Shipping \"$@\"\n"
+                         + b"#" * 64))
+            _chmod(os.path.join(root, "CarlaUE4.sh"), 0o755)
+
+        check("inventory: symlink .. to real dir launcher passes",
+              mutate_tree("symlink-dotdot-ok-launcher-tree",
+                          _symlink_dotdot_ok))
+        check("inventory: dirname operand suffix launcher fails",
+              _launcher_tree("dirname-suffix-launcher-tree",
+                             b"#!/bin/sh\nROOT=\"$(dirname "
+                             b"\"$0/missing/child\")\"\nexec "
+                             b"\"$ROOT/CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: comment reassignment launcher fails",
+              _launcher_tree("comment-reassign-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\")\n"
+                             b"ROOT=/missing # alternate root\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: literal ROOT launcher fails",
+              not mutate_tree("literal-root-launcher-tree",
+                              lambda r: (
+                                  _replace(
+                                      os.path.join(r, "CarlaUE4.sh"),
+                                      _write_bytes(
+                                          b"#!/bin/sh\nROOT="
+                                          + r.encode()
+                                          + b"\nexec \"$ROOT/"
+                                          b"CarlaUE4/Binaries/"
+                                          b"Linux/"
+                                          b"CarlaUE4-Linux-"
+                                          b"Shipping\"\n"
+                                          + b"#" * 64)),
+                                  _chmod(os.path.join(
+                                      r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: cd/pwd variable launcher passes",
+              mutate_tree("cd-pwd-launcher-tree", lambda r: (
+                  _replace(os.path.join(r, "CarlaUE4.sh"),
+                           _write_bytes(
+                               b"#!/bin/sh\nROOT=\"$(cd "
+                               b"\"$(dirname \"$0\")\" && pwd)\"\n"
+                               b"exec \"$ROOT/CarlaUE4/Binaries/"
+                               b"Linux/CarlaUE4-Linux-Shipping\" "
+                               b"\"$@\"\n")),
+                  _chmod(os.path.join(r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: cd missing variable launcher fails",
+              _launcher_tree("cd-missing-launcher-tree",
+                             b"#!/bin/sh\nROOT=\"$(cd "
+                             b"\"$(dirname \"$0\")/missing\" "
+                             b"&& pwd)\"\nexec \"$ROOT/CarlaUE4/"
+                             b"Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: CRLF beyond 256 KiB launcher fails",
+              _launcher_tree("crlf-late-launcher-tree",
+                             b"#!/bin/sh\nexec ./CarlaUE4/"
+                             b"Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\n"
+                             + b"#" * (300 * 1024) + b"\ntrue\r\n"))
+        check("inventory: CR-hash line launcher fails",
+              _launcher_tree("cr-hash-launcher-tree",
+                             b"#!/bin/sh\nexec ./CarlaUE4/"
+                             b"Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\n"
+                             b"\r# not a comment\n" + b"#" * 64))
+        check("inventory: oversize launcher fails",
+              _launcher_tree("oversize-launcher-tree",
+                             b"#!/bin/sh\nexec ./CarlaUE4/"
+                             b"Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\n"
+                             + b"#" * (1100 * 1024) + b"\n"))
 
         def _fifo_engine(root):
             os.remove(os.path.join(
