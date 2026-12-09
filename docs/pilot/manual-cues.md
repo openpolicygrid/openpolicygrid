@@ -107,25 +107,39 @@ said or did before receiving help.
   a tick-0 snapshot requested before the recovered room's 503 stays
   Ended until the next snapshot, and while that room's stop poll is
   still outstanding the snapshot does not enable the role buttons
-  even briefly. Confirmation is monotonic for a room: a repeat 503
+  even briefly — whether the poll was requested before or after
+  the snapshot. When an outstanding poll settles without supplying
+  a stop, the held snapshot is judged again at once, so a benign
+  poll never leaves an eligible snapshot waiting for a fresh one.
+  Confirmation is monotonic for a room: a repeat 503
   reporting the same final tick never revokes a confirmation an
   earlier receipt already granted, so a room at tick 2 stays Live
   when a repeat stop at tick 10 arrives after it. A tickless 503
-  from an older room is retired once a replacement room has
-  recovered: it neither ends nor confirms the replacement's stop,
-  so a tick-0 snapshot after the replacement ends on termination
-  evidence alone stays Ended until the replacement's own 503. When
+  confirms only the room it was requested for: once the evidence
+  chain has advanced past that room's stop the receipt is spent
+  and neither ends nor confirms a later room's stop, whether its
+  headers arrived before the replacement room recovered and its
+  body only completed afterward, or the whole response arrived
+  before the recovery. So a tick-0 snapshot after the replacement
+  ends on termination evidence alone stays Ended until the
+  replacement's own 503. When
   two stops at tick 4 were both requested before a candidate
   snapshot, their tick evidence alone implies two rooms ending at
   4, so the candidate at tick 3 recovers and one at tick 4 stays
-  Ended in every delivery order. A fresh staging room at
+  Ended in every delivery order — and while either stop's body is
+  still in flight, or its poll still outstanding, the candidate
+  holds Ended with the role buttons disabled at every step, so a
+  tick-4 candidate never goes Live even briefly before a body
+  supplies tick 4; the tick-3 candidate recovers once both bodies
+  have settled. A fresh staging room at
   tick 0 likewise recovers even after a staging end at tick 0, so a
   fresh staging room at tick 0 recovers even after a staging end at
   tick 0. A snapshot that was already in flight when the Ended
   status appeared is never part of the set and must never revive the
   page. A 503 is recorded as stop evidence when its headers arrive,
-  before its body is read, so a snapshot completing while a 503 body
-  is still in flight never re-enables the role buttons; the body
+  before its body is read, so a snapshot completing while its own
+  room's 503 body is still in flight never re-enables the role
+  buttons; the body
   only supplies the stop's tick afterward, and a 503 whose body
   cannot be parsed still counts as a stop with the room's last known
   tick as its final tick. The final tick is the termination
