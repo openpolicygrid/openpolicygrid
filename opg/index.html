@@ -6,22 +6,23 @@
 </style></head><body><header><small>LOCAL DEVELOPMENT ROOM</small><h1>OpenPolicyGrid</h1><p>One crosswalk. Drive, walk, or watch an external Python policy.</p></header>
 <label for="seat-invite">Seat invite (only if required)</label>
 <input id="seat-invite" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="64">
-<button id="car">Drive a car</button><button id="walker">Walk</button>
+<button id="car" aria-describedby="seat-release-help">Drive a car</button><button id="walker" aria-describedby="seat-release-help">Walk</button>
+<p id="seat-release-help">Once tick 1 has run in a strict trial, leaving your seat or switching roles interrupts the trial. An interrupted trial is ineligible for comparison.</p>
 <p id="role" aria-live="polite">Role: Spectator</p>
 <p id="status" role="status">Waiting · Connecting to the room…</p>
 <p id="goals">Car goal: drive along the road past the crossing. Pedestrian goal: use the marked crossing to reach the opposite side of the road.</p>
 <p id="key-map">Car: Up accelerates, Down brakes, Left and Right steer. Pedestrian: the arrow keys move in the corresponding map directions.</p>
 <p id="paired-help">In paired start, hold the desired arrows and activate Ready with Enter or Space. With no arrows held, Ready stages brake or stop. The room advances when both roles are ready.</p>
 <button id="ready" aria-describedby="goals key-map paired-help" hidden disabled>Ready with current controls</button>
-<button id="leave" disabled>Leave to spectate</button>
+<button id="leave" aria-describedby="seat-release-help" disabled>Leave seat</button>
 <p id="trial-feedback" role="status"></p>
 <div id="room-readout">
 <p id="tick">Map tick: unavailable</p>
 <p id="current-input">Current input: none</p>
-<p id="submitted-target">Last submitted target: none</p>
-<p id="acknowledged-target">Last acknowledged target: none</p>
+<p id="submitted-target">Last live submission target: none</p>
+<p id="acknowledged-target">Last live queue acknowledgment: none</p>
 </div>
-<p>Ready stages the first action for tick 1. During live control, an acknowledged target means the room queued the command. The applied action is recorded in the room trace.</p>
+<p>A staging acknowledgment means the room is holding your first action for tick 1. A live queue acknowledgment means the room queued a live command. The room trace records the applied action.</p>
 <canvas id="map" width="800" height="400" role="img" aria-label="Top-down view of the crosswalk" aria-describedby="map-legend"></canvas>
 <p id="map-legend">+x points right along the road. +y points down across it. Heading is measured in radians from +x toward +y. The car is a rectangle, the pedestrian is a circle, and a line marks each actor’s forward direction. An outline marks your actor.</p>
 <p>Spectator view is for human viewing. Policy controllers use their role-scoped observation feed.</p>
@@ -91,9 +92,11 @@ async function checkTrial(s){
   if(generation!==trialGeneration||session!==s||changing||document.hidden||s.started)return;
   if(t?.schema!==1||t.mode!=='paired-start'||t.phase!=='staging'||t.tick!==0
      ||typeof t.ready?.car!=='boolean'||typeof t.ready?.walker!=='boolean'){
-   s.trial=null;trialUI(null);return;
+   s.trial=null;trialUI(null);showTargets();return;
   }
   s.trial=t;
+  s.stagedSubmitted=s.stagedAcknowledged=t.ready[s.role];
+  showTargets();
   trialUI(t);
   showText(status,t.ready[s.role]?'Ready · Waiting for paired start.':'Waiting · Activate Ready to stage your first action.');
  }catch(e){if(generation===trialGeneration&&session===s&&!s.started&&!changing&&!document.hidden){s.trial=null;trialUI(null,'Waiting for trial status…');}}
@@ -103,11 +106,13 @@ readyButton.onclick=async()=>{
  const s=session;
  if(!s?.trial||s.started||s.readyBusy||changing||document.hidden)return;
  const generation=++trialGeneration, action=manualAction(s.role);
+ s.stagedSubmitted=true;showTargets();
  s.readyBusy=true;trialUI(s.trial,'Submitting first action…');
  try{
   const result=await request('/ready','POST',{action},s.token);
   if(result?.ready!==true)throw new Error('Readiness was not acknowledged');
   if(generation===trialGeneration&&session===s&&!s.started&&!changing&&!document.hidden){
+   s.stagedAcknowledged=true;showTargets();
    showText(status,'Ready · Waiting for paired start.');
    trialUI(s.trial,'First action received. Waiting for both roles to start…');
   }
@@ -145,8 +150,13 @@ function showInput(){
  showText(currentInput,'Current input: '+description);
 }
 function showTargets(){
- showText(submittedTarget,'Last submitted target: '+(session?.lastTarget??'none'));
- showText(acknowledgedTarget,'Last acknowledged target: '+(session?.acknowledged??'none'));
+ if(session?.trial&&!session.started){
+  showText(submittedTarget,'Staged submission: '+(session.stagedSubmitted?'tick 1':'none'));
+  showText(acknowledgedTarget,'Staging acknowledgment: '+(session.stagedAcknowledged?'tick 1':'none'));
+ }else{
+  showText(submittedTarget,'Last live submission target: '+(session?.lastTarget??'none'));
+  showText(acknowledgedTarget,'Last live queue acknowledgment: '+(session?.acknowledged??'none'));
+ }
 }
 function syncButtons(){
  for(const [role,b] of Object.entries(roleButtons)){
@@ -292,20 +302,27 @@ async function change(role){
  const previous=session;session=null;syncButtons();
  clearMap();
  showText(status,role?'Waiting · Joining '+roleNames[role]+'…':'Waiting · Releasing seat…');
+ let releaseNotice='';
  try{
   if(previous){
-   try{await request('/leave','POST',{},previous.token);}
-   catch(e){if(e.status!==401)throw new Error('Could not confirm release. The previous role will expire if disconnected.');}
+   try{
+    const result=await request('/leave','POST',{},previous.token);
+    if(result?.left!==true)throw new Error('Seat release was not acknowledged.');
+    releaseNotice='Seat released. Trial outcome unconfirmed.';
+   }catch(e){
+    if(e.status!==401)throw new Error('Could not confirm seat release. Trial outcome unconfirmed.');
+    releaseNotice='Seat no longer active. Trial outcome unconfirmed.';
+   }
   }
   if(role){
    session={...(await request('/join','POST',{role,mode:'manual'},null,invite)),role,trialAt:0};
    showText(status,'Waiting · Receiving role observation…');
   }else{
-   notice='Ended · You left your seat.';
+   notice=releaseNotice;
    showText(status,notice);
   }
  }catch(e){
-  notice=(previous?'Interrupted · ':'Waiting · ')+e.message;
+  notice=releaseNotice?releaseNotice+' '+e.message:(previous?'':'Waiting · ')+e.message;
   showText(status,notice);
  }finally{
   invite=null;changing=false;spectatorAt=0;syncButtons();
@@ -370,7 +387,7 @@ async function tick(){
     void checkTrial(s);
     return;
    }
-   if(!s.started){s.started=true;trialUI(null);}
+   if(!s.started){s.started=true;trialUI(null);showTargets();}
    showText(status,'Live · Controls active.');
    const target=obs.tick+LEAD_TICKS;
    if(target!==s.lastTarget){
@@ -397,14 +414,14 @@ async function tick(){
   if(session!==s||changing)return;
   if(e.status===503||(s&&e.status===401)){
    session=null;spectatorAt=0;clearInput();trialUI(null);syncButtons();
-   if(e.status===503)notice='Ended · Room stopped. Trial outcome unconfirmed.';
-   else notice='Interrupted · Controller disconnected. Join again to take control.';
+   if(e.status===401)notice='Interrupted · Controller disconnected. Join again to take control.';
   }else if(s&&e.disconnected){
    s.disconnected=true;s.trial=null;s.trialAt=0;trialGeneration++;
    clearInput();trialUI(null);
   }
   clearMap();invalidateCapture();
-  showText(status,notice||(s||e.disconnected?'Interrupted · ':'Waiting · ')+
+  showText(status,e.status===503?'Room stopped. '+(notice||'Trial outcome unconfirmed.'):
+   notice||(s||e.disconnected?'Interrupted · ':'Waiting · ')+
    (e.disconnected?'Room connection lost. Retrying…':e.message));
  }finally{busy=false;}
 }
