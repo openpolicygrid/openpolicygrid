@@ -424,12 +424,20 @@ Transitions to quarantine:
   re-read (sealed for this attempt: landed; unsealed or stale:
   not landed; reads failing: unconfirmable) and by the rename
   boundary itself, recorded in shared state at the rename:
-  positive filesystem proof — the destination carrying the
-  temp file's recorded (device, inode) after an interrupt at
-  the rename — proves the rename landed even while commit
-  reads fail, so a landed-but-unreadable seal reaches the
-  commit point and its outcome is decided by rollback
-  durability. A missing temp file proves nothing (another
+  positive filesystem proof — after an interrupt at the
+  rename, the destination carrying the temp file's recorded
+  (device, inode) AND reading back with exactly the sealed
+  record's bytes — proves the rename landed even while
+  commit-record reads fail, so a proven landed seal reaches
+  the commit point and its outcome is decided by rollback
+  durability. Inode equality without content verification
+  proves nothing: an unrelated file can carry a reused
+  inode number, so a destination whose bytes cannot be
+  read leaves the landing unproven and the reset fails
+  closed — there is no landed-but-unreadable
+  classification, because identity without content cannot
+  distinguish the rename landing from an inode-number
+  coincidence. A missing temp file proves nothing (another
   writer may have removed it, and a stat failure reads as
   absence), and any stat error leaves the landing unproven.
   A rename that failed before landing leaves no such proof; with
@@ -465,8 +473,9 @@ Transitions to quarantine:
   failure, and only an interrupt at or after actual fsync
   completion counts the denial durable. Landing is likewise
   classified by positive filesystem proof (the destination
-  carrying the temp file's recorded inode proves the rename
-  landed; a stat raising `FileNotFoundError` proves the
+  carrying the temp file's recorded inode and reading back
+  with exactly the payload's bytes proves the rename landed;
+  a stat raising `FileNotFoundError` proves the
   unlink landed — absence inferred from a failed stat proves
   nothing), so an interrupt delivered before a mutation runs
   never counts as landed. The same recording covers every
@@ -516,7 +525,17 @@ Transitions to quarantine:
   clears only its own directory's ambiguity, because it
   persists only that directory's pending changes, so an
   unrelated directory's fsync on the same thread can never
-  settle the state directory's ambiguity. An interrupted
+  settle the state directory's ambiguity. When the
+  directory identity cannot be read (fstat fails), the
+  identity is unknown, never a path-based guess — two
+  different directories at the same path would share a
+  path key: ambiguity recorded under an unknown identity
+  blocks later success claims for the path, a completing
+  fsync with an unknown identity clears nothing (the
+  directory at the path may have been replaced since the
+  ambiguous sync), and only a completing fsync with a
+  proven identity settles ambiguity, so an identity
+  failure fails closed instead of clearing on a guess. An interrupted
   return — at a classification line, at a helper's return
   boundary — cannot discard it, and every retry of the
   same reset (rollback, re-assertion, the fail-closed
@@ -538,26 +557,40 @@ Transitions to quarantine:
   reboot replay in agreement. The fail-closed path raises
   only on proven denial: it re-asserts denial and raises
   once a confirming fsync completes after the denial
-  mutations land. A completed fsync alone proves nothing
-  about denial — when every denial mutation failed before
-  landing, the fsync persisted the sealed grant instead —
-  so denial counts durable only when a mutation actually
-  landed (tracked at the rename/unlink boundary), and the
-  synced state is then classified by re-reading the disk:
-  a sealed grant found standing keeps the commit. The
-  accounting is attempt-wide: a denial mutation the
-  rollback landed earlier in the same reset attempt counts
-  like one landed in the fallback, because the completing
-  fsync persists it too; it stops counting only when a
-  re-read has since verified the sealed trio visible,
-  proving the grant side overwrote it. An unreadable
+  mutations land and the durable state is classified by
+  re-reading the disk. A completed fsync alone proves
+  nothing about denial — it persists whatever directory
+  state was visible at fsync time, which may be the
+  sealed grant: when every denial mutation failed before
+  landing, or when re-assertion landed the grant trio
+  over an earlier denial mutation, the fsync persisted
+  the grant instead — so denial counts durable only when
+  a mutation actually landed (tracked at the
+  rename/unlink boundary) and the post-fsync re-read
+  does not verify the sealed grant: a sealed grant found
+  standing keeps the commit, readable denial raises, and
+  unreadable verification fails closed. The accounting
+  is attempt-wide: a denial mutation the rollback landed
+  earlier in the same reset attempt counts like one
+  landed in the fallback, because the completing fsync
+  persists it too; it stops counting when the grant side
+  has since overwritten it, proven by a re-read
+  verifying the sealed trio visible or by every grant
+  avenue (init, state, sealed commit, marker absent)
+  landing after the last denial landing. An unreadable
   verification with attempt-wide denial outstanding fails
   closed the same way — the fsync may have persisted that
-  denial, and no commit is recorded on a guess. The
-  classification is recorded in shared state on every
-  exit from the denial syncs, so an interrupt at the
-  classification lines cannot lose a completed denial
-  fsync or its ambiguity. Visible-only denial whose
+  denial, and no commit is recorded on a guess. The sync
+  facts are recorded in shared state on every exit from
+  the denial syncs — a fallback-landed denial plus a
+  completed fsync records denial durable immediately,
+  since the landed mutation was the visible state the
+  fsync persisted, while an outstanding earlier denial
+  records a pending classification — so an interrupt at
+  the classification lines cannot lose a completed
+  denial fsync or its ambiguity, and a retry re-runs the
+  durable-state classification instead of standing on
+  the seal. Visible-only denial whose
   fsyncs cleanly
   report failure is provably not durable, so the sealed
   trio is re-asserted durably and the commit stands
@@ -775,9 +808,14 @@ fallback fsync under EIO verification raising instead of
 committing (with the no-rollback-denial control still
 committing), an unrelated directory fsync leaving
 state-directory ambiguity intact through the re-assertion
-retry, a seal rename interrupted with its temp file
-removed independently (or its stat returning EIO) staying
-unproven, a retained `ReleaseIncompleteError` still
+retry, a fallback fsync completing over a re-asserted
+grant trio reporting the commit replay grants (with the
+standing-denial control still raising), directory
+identity failure preserving ambiguity across a
+replacement directory's fsync, a seal rename interrupted
+with its temp file removed independently (or its stat
+returning EIO, or its inode number reused without the
+sealed bytes) staying unproven, a retained `ReleaseIncompleteError` still
 reaping once `fstat` recovers, and acquire succeeding
 under the modeled ext4 seek bound with the content token
 distinguishing a same-position replacement
@@ -825,4 +863,4 @@ not established by this card:
 Until that host work runs, native execution remains blocked and this
 supervisor is a fake-verified lease core awaiting its host.
 
-- Delivery and durability classification are interrupt-exact at return boundaries: tokens and leases are delivered through pending slots with frame locals cleared, so a retained traceback cannot pin an undelivered flock; descriptor release verifies the open-description sentinel (inode, 16-byte content token, bounded sentinel file position, `F_GETFL` flags) before closing, so a retry never closes or unlocks a same-inode replacement description, an `EIO` identity check retains the registration until the owned descriptor is verifiably closed, and a recorded incomplete release is reaped by later lock observations even while the caller retains its exception; directory-fsync durability is recorded by a confirming retry fsync, so an interrupt after a completed sync is never misclassified as undurable, and fsync ambiguity is sticky across mixed retry sequences, keyed by directory identity, until a confirming fsync of the same directory completes; seal landing requires positive inode proof (a missing temp file or failed stat proves nothing); the fail-closed reset path raises only on proven-durable denial, accounting for denial landed anywhere in the attempt, a failed verification read never records a commit over landed denial, and the wrapper's recorded-commit return absorbs interrupts at its own outcome check; a verified reset reports its recorded success even if final reporting is interrupted; and reset failure reporting works on Python 3.10 (no `sys.exception()`).
+- Delivery and durability classification are interrupt-exact at return boundaries: tokens and leases are delivered through pending slots with frame locals cleared, so a retained traceback cannot pin an undelivered flock; descriptor release verifies the open-description sentinel (inode, 16-byte content token, bounded sentinel file position, `F_GETFL` flags) before closing, so a retry never closes or unlocks a same-inode replacement description, an `EIO` identity check retains the registration until the owned descriptor is verifiably closed, and a recorded incomplete release is reaped by later lock observations even while the caller retains its exception; directory-fsync durability is recorded by a confirming retry fsync, so an interrupt after a completed sync is never misclassified as undurable, and fsync ambiguity is sticky across mixed retry sequences, keyed by directory identity, until a confirming fsync of the same directory completes; seal landing requires positive inode-plus-content proof (a missing temp file, a failed stat, or an unreadable destination proves nothing); the fail-closed reset path raises only on proven-durable denial classified against the durable state, accounting for denial landed anywhere in the attempt and for grant avenues landed over it, a failed verification read never records a commit over landed denial, and the wrapper's recorded-commit return absorbs interrupts at its own outcome check; a verified reset reports its recorded success even if final reporting is interrupted; and reset failure reporting works on Python 3.10 (no `sys.exception()`).

@@ -1520,7 +1520,41 @@ class NativeSupervisor:
                         if sink is not None:
                             unknown_dirs = sink.setdefault(
                                 "denial_unknown_dirs", set())
-                            unknown_dirs.discard(dir_identity)
+                            if dir_identity[0] == "unknown":
+                                # The completing fsync's
+                                # directory identity could not
+                                # be established, so it cannot
+                                # prove it synced the directory
+                                # any recorded ambiguity
+                                # belongs to — the directory at
+                                # this path may have been
+                                # replaced since the ambiguous
+                                # sync. It clears nothing:
+                                # ambiguity persists and the
+                                # decision fails closed instead
+                                # of settling on a guess.
+                                pass
+                            else:
+                                unknown_dirs.discard(dir_identity)
+                                # A completing fsync with a
+                                # proven identity also settles
+                                # unknown-identity ambiguity
+                                # recorded for this path: the
+                                # fsync proves the directory
+                                # now at the path durable, and
+                                # every classification re-reads
+                                # the current records, so
+                                # ambiguity about an earlier
+                                # sync whose directory identity
+                                # was unreadable cannot change
+                                # the outcome. Known-identity
+                                # ambiguity of a different
+                                # directory is never settled
+                                # this way.
+                                unknown_dirs.discard(
+                                    ("unknown",
+                                     os.path.realpath(
+                                         str(parent))))
                             sink["denial_unknown"] = bool(
                                 unknown_dirs)
                         break
@@ -1605,11 +1639,14 @@ class NativeSupervisor:
     # is set after the rename/unlink returns, and an
     # interrupt around it is classified by positive
     # filesystem proof (the destination carrying the temp
-    # file's recorded inode proves the rename landed; a
-    # stat raising FileNotFoundError proves the unlink
-    # landed — a missing temp file or a failed stat proves
-    # nothing), so an interrupt delivered before the
-    # mutation runs never counts as landed. Thread-local
+    # file's recorded inode AND reading back with exactly
+    # the payload's bytes proves the rename landed — inode
+    # equality alone does not, since an unrelated file can
+    # carry a reused inode number; a stat raising
+    # FileNotFoundError proves the unlink landed — a
+    # missing temp file or a failed stat proves nothing),
+    # so an interrupt delivered before the mutation runs
+    # never counts as landed. Thread-local
     # for the same reason as the deferred-fsync depth
     # above: writes run synchronously on the caller's
     # thread under the supervisor mutex.
@@ -1650,9 +1687,14 @@ class NativeSupervisor:
     # landed earlier, and classifying by the fallback's own
     # mutations alone would record a commit over it. A
     # landed denial mutation also clears the box's
-    # grant-overwrite verification: only a re-read that
-    # verifies the sealed trio visible after the last
-    # denial landing proves the grant side overwrote it.
+    # grant-overwrite proofs. The grant side overwrites a
+    # denial landing when every grant avenue (init, state,
+    # sealed commit, marker absent) has since landed, or
+    # when a re-read verifies the sealed trio visible;
+    # either proof means a completing fsync persists the
+    # grant trio rather than the superseded denial, and
+    # the fallback classifies by that durable state
+    # instead of by fsync completion alone.
     _mutation_side_local = threading.local()
 
     @classmethod
@@ -1663,25 +1705,75 @@ class NativeSupervisor:
     def _active_ambiguity_sink(cls):
         return getattr(cls._ambiguity_sink_local, "box", None)
 
+    # The avenues a grant overwrite must land to supersede
+    # a denial mutation: every record a claim reads must
+    # carry the attempt's grant-side value — init, state,
+    # and sealed commit rewritten, quarantine marker
+    # absent. A denial avenue left standing (for example a
+    # marker whose unlink was rejected) keeps the visible
+    # state denying, so partial grant landings never count
+    # as an overwrite.
+    _GRANT_AVENUES = frozenset(
+        ("init", "state", "commit", "marker_absent"))
+
     @classmethod
-    def _record_landed_mutation(cls):
+    def _record_landed_mutation(cls, avenue=None):
         """Record a landed mutation into the reset decision's box.
 
         Denial-side landings set ``denial_landed`` and clear
-        ``grant_overwrite_verified`` in the active ambiguity
-        sink (the decision's outcome box); grant-side
-        landings record nothing — only a re-read verifying
-        the sealed trio visible proves a grant overwrite.
-        Outside a reset decision (no sink, or no side set)
-        this is a no-op.
+        both grant-overwrite proofs in the active ambiguity
+        sink (the decision's outcome box). Grant-side
+        landings record their avenue; when every avenue has
+        landed since the last denial landing, the grant
+        side has visibly overwritten the denial —
+        ``grant_overwrite_landed`` — so a directory fsync
+        completing after that point persists the grant
+        trio, not the superseded denial. A re-read
+        verifying the sealed trio visible
+        (``grant_overwrite_verified``) remains the stronger
+        proof and is recorded separately where re-reads
+        run; the landed-avenue proof covers the case where
+        the trio landed but verification reads fail, which
+        a re-read alone cannot settle. Outside a reset
+        decision (no sink, or no side set) this is a
+        no-op.
         """
         sink = cls._active_ambiguity_sink()
         if sink is None:
             return
-        if getattr(cls._mutation_side_local, "side", None) \
-                == "denial":
+        side = getattr(cls._mutation_side_local, "side", None)
+        if side == "denial":
             sink["denial_landed"] = True
             sink["grant_overwrite_verified"] = False
+            sink["grant_avenues"] = set()
+            sink["grant_overwrite_landed"] = False
+        elif side == "grant" and avenue is not None:
+            avenues = sink.setdefault("grant_avenues", set())
+            avenues.add(avenue)
+            if cls._GRANT_AVENUES <= avenues:
+                sink["grant_overwrite_landed"] = True
+
+    @classmethod
+    def _grant_avenue_of(cls, payload_dict):
+        """Grant avenue a record write lands, from its payload.
+
+        Only grant-side record values count: the sealed
+        commit (an unsealed commit write denies), a
+        non-quarantined state record, and the init marker.
+        The marker-absent avenue is landed by unlinking
+        the quarantine marker, never by a write.
+        """
+        schema = payload_dict.get("schema")
+        if schema == INIT_SCHEMA:
+            return "init"
+        if schema == COMMIT_SCHEMA:
+            return "commit" \
+                if payload_dict.get("sealed") is True else None
+        if schema == SCHEMA:
+            return "state" \
+                if payload_dict.get("state") != "quarantined" \
+                else None
+        return None
 
     @classmethod
     def _dir_identity(cls, dir_fd, parent):
@@ -1689,19 +1781,25 @@ class NativeSupervisor:
 
         (st_dev, st_ino) of the directory itself, so two
         paths naming the same directory share one identity
-        and different directories never do. Falls back to
-        the canonical path when fstat fails; a fallback
-        identity never matches an fstat identity, so a
-        completing fsync whose identity could not be read
-        the same way settles nothing — ambiguity persists
-        and the decision fails closed instead of clearing
-        on a guess.
+        and different directories never do. When fstat
+        fails the identity is unknown — ("unknown", path) —
+        never a path-based guess at identity: two different
+        directories at the same path (a replacement) would
+        share a path key, so a completing fsync keyed by
+        path alone could clear ambiguity recorded for a
+        directory it never synced. An unknown identity
+        records ambiguity that blocks later success claims
+        for the path, and a completing fsync with an
+        unknown identity clears nothing (see _fsync_dir);
+        only a completing fsync with a proven identity
+        settles ambiguity, so an identity failure fails
+        closed instead of clearing on a guess.
         """
         try:
             stat = os.fstat(dir_fd)
             return (stat.st_dev, stat.st_ino)
         except BaseException:
-            return ("path", os.path.realpath(str(parent)))
+            return ("unknown", os.path.realpath(str(parent)))
 
     @classmethod
     def _write_json_atomic(cls, path, payload_dict):
@@ -1712,29 +1810,42 @@ class NativeSupervisor:
             os.write(fd, payload)
             os.fsync(fd)
             # Record the temp file's identity before the
-            # rename: it is the positive landing proof an
-            # interrupt around the rename is classified
-            # by. The rename landed exactly when the
-            # destination now carries this inode.
+            # rename, and hold the descriptor open across
+            # it: the identity is part of the positive
+            # landing proof an interrupt around the rename
+            # is classified by, and holding the descriptor
+            # keeps the inode allocated, so no unrelated
+            # file can reuse the number while the proof is
+            # checked.
             tmp_stat = os.fstat(fd)
             tmp_identity = (tmp_stat.st_dev, tmp_stat.st_ino)
-            os.close(fd)
-            fd = None
             try:
                 os.replace(tmp, path)
             except OSError:
                 raise
             except BaseException:
                 # An interrupt around the rename is
-                # classified by positive filesystem proof:
-                # the rename landed exactly when the
-                # destination stat matches the temp file's
-                # recorded (device, inode). A missing temp
-                # file proves nothing — another writer may
-                # have removed it, and a stat failure (EIO)
-                # reads as absence to exists() — so absence
-                # never counts as landed, and any stat
-                # error leaves the landing unproven.
+                # classified by positive filesystem proof,
+                # and inode equality alone is not proof:
+                # an unrelated file can carry the temp
+                # file's inode number (reuse after the
+                # temp link was removed), and a missing
+                # temp file proves nothing — another
+                # writer may have removed it, and a stat
+                # failure (EIO) reads as absence to
+                # exists(). The rename counts landed only
+                # when the destination both carries the
+                # temp file's recorded (device, inode)
+                # and reads back with exactly this
+                # payload's bytes — the record this write
+                # sealed. A destination whose bytes cannot
+                # be read leaves the landing unproven and
+                # the caller fails closed; there is no
+                # landed-but-unreadable classification,
+                # because identity without content cannot
+                # distinguish the rename landing from an
+                # inode-number coincidence.
+                landed = False
                 try:
                     dest_stat = os.stat(path)
                 except OSError:
@@ -1742,13 +1853,21 @@ class NativeSupervisor:
                 if dest_stat is not None and (
                         dest_stat.st_dev, dest_stat.st_ino) \
                         == tmp_identity:
+                    try:
+                        with open(path, "rb") as stream:
+                            landed = stream.read() == payload
+                    except OSError:
+                        landed = False
+                if landed:
                     if durability_box is not None:
                         durability_box["landed"] = True
-                    cls._record_landed_mutation()
+                    cls._record_landed_mutation(
+                        cls._grant_avenue_of(payload_dict))
                 raise
             if durability_box is not None:
                 durability_box["landed"] = True
-            cls._record_landed_mutation()
+            cls._record_landed_mutation(
+                cls._grant_avenue_of(payload_dict))
         finally:
             if fd is not None:
                 os.close(fd)
@@ -1845,6 +1964,13 @@ class NativeSupervisor:
         interrupted before it runs is never durable.
         """
         durability_box = type(self)._active_durability_box()
+        # Unlinking the quarantine marker lands the
+        # marker-absent grant avenue; unlinking any other
+        # record is a denial avenue. The side decides how
+        # the landing is recorded (see
+        # _record_landed_mutation).
+        avenue = "marker_absent" \
+            if path == self._quarantine_marker_path else None
         try:
             os.unlink(path)
         except FileNotFoundError:
@@ -1863,13 +1989,13 @@ class NativeSupervisor:
             except FileNotFoundError:
                 if durability_box is not None:
                     durability_box["landed"] = True
-                type(self)._record_landed_mutation()
+                type(self)._record_landed_mutation(avenue)
             except OSError:
                 pass
             raise
         if durability_box is not None:
             durability_box["landed"] = True
-        type(self)._record_landed_mutation()
+        type(self)._record_landed_mutation(avenue)
         try:
             self._fsync_dir(path.parent)
         except SupervisorError:
@@ -2235,18 +2361,23 @@ class NativeSupervisor:
         is "landed" when the seal rename took effect (the write
         returned normally, a confirmation re-read shows this
         attempt's sealed record, or the rename is proven landed
-        by positive filesystem proof — the destination carrying
-        the temp file's recorded inode after an interrupt at
-        the rename boundary), "not_landed" when
+        by positive filesystem proof — after an interrupt at
+        the rename boundary, the destination carries the temp
+        file's recorded inode AND reads back with exactly the
+        sealed record's bytes; inode equality without content
+        verification proves nothing, since an unrelated file
+        can carry a reused inode number), "not_landed" when
         the seal definitively did not take effect and the
         unsealed record still denies, and "unknown" when the
         rename's effect cannot be confirmed because reads fail
-        and no rename proof exists. A landed seal is the
-        reset's commit point: from there the outcome is decided
-        by durable state, not by fallible verification reads.
-        An unproven seal never records a commit: the failure
-        decision re-reads the record and fails closed while it
-        stays unreadable.
+        and no rename proof exists — including a destination
+        whose bytes cannot be read, which leaves the seal
+        unproven rather than landed-but-unreadable. A landed
+        seal is the reset's commit point: from there the
+        outcome is decided by durable state, not by fallible
+        verification reads. An unproven seal never records a
+        commit: the failure decision re-reads the record and
+        fails closed while it stays unreadable.
 
         ``seal_box``, when supplied, is updated in place the
         moment the classification is known — before this
@@ -2265,13 +2396,15 @@ class NativeSupervisor:
         # exactly: ``landed`` is set when the rename returns,
         # or — for an interrupt at the rename itself — when
         # the destination carries the temp file's recorded
-        # inode, proving the rename took effect. A rename
-        # that failed before landing (or whose landing
-        # cannot be positively proven) leaves it false. The
-        # classification below therefore
-        # distinguishes a landed-but-unreadable seal (commit
-        # point reached; outcome decided by rollback
-        # durability) from a seal that never landed behind
+        # inode and reads back with exactly the sealed
+        # record's bytes, proving the rename took effect.
+        # A rename that failed before landing (or whose
+        # landing cannot be positively proven, including a
+        # destination whose bytes cannot be read) leaves it
+        # false. The classification below therefore
+        # distinguishes a proven landed seal (commit point
+        # reached; outcome decided by rollback durability)
+        # from a seal whose landing is unproven behind
         # failing reads (no commit may be recorded).
         rename_box = {"landed": False, "durable": False}
         type(self)._durability_box_local.box = rename_box
@@ -2353,19 +2486,25 @@ class NativeSupervisor:
         then a commit-record unlink while evidence remains —
         and the reset raises (returns False) only once that
         denial is proven durable: a confirming directory
-        fsync completed after the denial mutations landed.
-        A completed fsync alone proves nothing about denial:
-        when every denial mutation failed before landing, the
-        fsync persisted the sealed grant instead, so denial
-        counts durable only when a mutation actually landed
-        (tracked at the rename/unlink itself) and the synced
-        state is then classified by re-reading the disk.
-        The accounting is attempt-wide: a denial mutation
-        the rollback landed earlier in this reset attempt
-        counts like one landed here, because the completing
-        fsync persists it too; it stops counting only when
-        a re-read has since verified the sealed trio
-        visible, proving the grant side overwrote it.
+        fsync completed after the denial mutations landed,
+        and the durable state is then classified by
+        re-reading the disk. A completed fsync alone proves
+        nothing about denial: it persists whatever directory
+        state was visible at fsync time, which may be the
+        sealed grant — when every denial mutation failed
+        before landing, or when a re-assertion landed the
+        grant trio over an earlier denial mutation — so
+        denial counts durable only when a mutation actually
+        landed (tracked at the rename/unlink itself) and
+        the post-fsync re-read does not verify the sealed
+        grant. The accounting is attempt-wide: a denial
+        mutation the rollback landed earlier in this reset
+        attempt counts like one landed here, because the
+        completing fsync persists it too; it stops counting
+        when the grant side has since overwritten it,
+        proven by a re-read verifying the sealed trio
+        visible or by every grant avenue landing after the
+        last denial landing.
         Visible-only denial is never enough to raise: when
         every denial fsync cleanly reports failure, denial
         is provably not durable and the earlier durable
@@ -2444,58 +2583,61 @@ class NativeSupervisor:
             # reset attempt counts exactly like one landed
             # here, because a completing fsync persists
             # every pending directory change, rollback
-            # mutations included. It stops counting only
-            # when a re-read has since verified the sealed
-            # trio visible (a proven grant overwrite after
-            # the last denial landing). Compute it here, in
-            # shared-state terms, before any classification
-            # line below runs.
+            # mutations included. It stops counting when
+            # the grant side has since overwritten it —
+            # proven either by a re-read verifying the
+            # sealed trio visible, or by every grant avenue
+            # landing after the last denial landing, which
+            # is what a completing fsync then persists.
+            # Compute it here, in shared-state terms, before
+            # any classification line below runs.
             denial_outstanding = bool(
                 outcome_box
                 and outcome_box.get("denial_landed")
                 and not outcome_box.get(
-                    "grant_overwrite_verified"))
-            # Record the denial classification in shared
-            # state on every exit, before any classification
-            # line below runs: an interrupt delivered at
-            # those lines (or at this call's return) must
-            # not lose a completed denial fsync or its
-            # ambiguity. Denial is durable only when a
-            # denial mutation actually landed — in this
-            # fallback or earlier in the attempt — and a
-            # confirming fsync then completed; a completed
-            # fsync over mutations that never landed
-            # persisted the grant, not denial.
+                    "grant_overwrite_verified")
+                and not outcome_box.get(
+                    "grant_overwrite_landed"))
+            # Record the sync facts in shared state on
+            # every exit, before any classification line
+            # below runs: an interrupt delivered at those
+            # lines (or at this call's return) must not
+            # lose a completed fsync or its ambiguity. A
+            # denial mutation landed by this fallback plus
+            # a completed fsync already proves denial
+            # durable — the landed marker or commit unlink
+            # was the visible state the fsync persisted,
+            # and no mutation lands between the fsync and
+            # the classification — so that case records
+            # ``denial_durable`` here. An earlier attempt
+            # denial with no fallback landing is different:
+            # the fsync may have persisted the grant trio a
+            # re-assertion landed over it, so classifying
+            # from fsync completion alone would raise over
+            # a durable grant. That case records only
+            # ``denial_classification_pending``; the
+            # classification below re-reads the durable
+            # state, and a retry after an interrupt
+            # re-runs it instead of standing on the seal.
             if outcome_box is not None:
-                if denial_box["durable"] and (
-                        landed or denial_box["landed"]
-                        or denial_outstanding):
+                outcome_box["denial_fsync_completed"] = bool(
+                    denial_box["durable"])
+                if denial_box["durable"] and landed:
                     outcome_box["denial_durable"] = True
-                    outcome_box["denial_unknown"] = bool(
-                        outcome_box.get("denial_unknown_dirs"))
-                elif denial_box.get("unknown"):
+                elif denial_box["durable"] \
+                        and denial_outstanding:
+                    outcome_box[
+                        "denial_classification_pending"] = True
+                if denial_box.get("unknown"):
                     outcome_box["denial_unknown"] = True
-        denial_durable = bool(denial_box["durable"]) and (
-            landed or denial_outstanding)
         denial_ambiguous = bool(denial_box.get("unknown")) \
             or denial_unknown
-        if denial_durable:
-            # Denial is proven durable: the reset fails and
-            # claims deny live and after replay, whatever a
-            # verification read now returns — a failed
-            # verification read must never convert durable
-            # denial into a recorded commit.
-            if outcome_box is not None:
-                outcome_box["denial_durable"] = True
-            self._state = "quarantined"
-            self._detail = ("operator reset could not durably clear "
-                            "quarantine evidence; world remains "
-                            "quarantined")
-            return False
         # Verification, with bounded retries for transient
         # read failures. ``verified`` stays None when reads
-        # fail or records are unreadable.
+        # fail or records are unreadable; ``grant_verified``
+        # additionally requires the sealed attempt trio.
         verified = None
+        grant_verified = False
         for _ in range(3):
             try:
                 visible_state, _ = self._load_state()
@@ -2504,7 +2646,45 @@ class NativeSupervisor:
             if self._records_unreadable:
                 continue
             verified = visible_state
+            grant_verified = visible_state == target_state \
+                and self._generation == generation \
+                and self._attempt == attempt
             break
+        if denial_box["durable"] and (
+                landed or denial_outstanding):
+            # A confirming fsync completed over a landed
+            # denial mutation. Classify by the durable
+            # state the fsync persisted, re-read above —
+            # no mutation has landed since the fsync, so
+            # the verified state is the durable state. A
+            # verified sealed grant means the fsync
+            # persisted the trio a re-assertion landed
+            # over the denial mutation: the commit stands,
+            # and raising would raise over a record replay
+            # grants. Readable denial means the fsync
+            # persisted denial: the reset fails, and a
+            # failed verification read must never convert
+            # that into a recorded commit. Unreadable
+            # verification cannot distinguish the two, so
+            # it fails closed with denial standing.
+            if grant_verified:
+                if outcome_box is not None:
+                    outcome_box["grant_overwrite_verified"] = True
+                    outcome_box["denial_durable"] = False
+                    outcome_box[
+                        "denial_classification_pending"] = False
+                return self._record_commit_stands(
+                    generation, attempt, target_state,
+                    target_detail, outcome_box)
+            if outcome_box is not None:
+                outcome_box["denial_durable"] = True
+                outcome_box[
+                    "denial_classification_pending"] = False
+            self._state = "quarantined"
+            self._detail = ("operator reset could not durably clear "
+                            "quarantine evidence; world remains "
+                            "quarantined")
+            return False
         if verified is None:
             if landed or denial_outstanding:
                 # A denial mutation landed — here, or
@@ -2640,6 +2820,14 @@ class NativeSupervisor:
         ambiguous = False
         for _round in range(3):
             deferred.depth = getattr(deferred, "depth", 0) + 1
+            # Trio mutations are grant-side: their landings
+            # record grant avenues, so a later completing
+            # fsync can be classified against the trio it
+            # actually persisted (see
+            # _record_landed_mutation).
+            side_local = type(self)._mutation_side_local
+            previous_side = getattr(side_local, "side", None)
+            side_local.side = "grant"
             try:
                 for write in (
                         lambda: self._write_init_marker(
@@ -2656,13 +2844,18 @@ class NativeSupervisor:
                 for _ in range(2):
                     try:
                         os.unlink(self._quarantine_marker_path)
+                        type(self)._record_landed_mutation(
+                            "marker_absent")
                         break
                     except FileNotFoundError:
+                        type(self)._record_landed_mutation(
+                            "marker_absent")
                         break
                     except BaseException:
                         pass
             finally:
                 deferred.depth -= 1
+                side_local.side = previous_side
             try:
                 visible_state, _ = self._load_state()
             except BaseException:
@@ -2796,6 +2989,14 @@ class NativeSupervisor:
             outcome_box and outcome_box.get("denial_unknown"))
         for _round in range(3):
             deferred.depth = getattr(deferred, "depth", 0) + 1
+            # Re-assertion mutations are grant-side: their
+            # landings record grant avenues, so a later
+            # completing fsync can be classified against
+            # the trio it actually persisted (see
+            # _record_landed_mutation).
+            side_local = type(self)._mutation_side_local
+            previous_side = getattr(side_local, "side", None)
+            side_local.side = "grant"
             try:
                 for write in (
                         lambda: self._write_init_marker(
@@ -2812,13 +3013,18 @@ class NativeSupervisor:
                 for _ in range(2):
                     try:
                         os.unlink(self._quarantine_marker_path)
+                        type(self)._record_landed_mutation(
+                            "marker_absent")
                         break
                     except FileNotFoundError:
+                        type(self)._record_landed_mutation(
+                            "marker_absent")
                         break
                     except BaseException:
                         pass
             finally:
                 deferred.depth -= 1
+                side_local.side = previous_side
             try:
                 visible_state, _ = self._load_state()
             except BaseException:
@@ -2868,11 +3074,21 @@ class NativeSupervisor:
                 # ambiguous; an unconfirmed seal (commit
                 # reads failing) settles nothing, so the
                 # fail-closed fallback classifies the synced
-                # state by re-reading instead.
+                # state by re-reading instead. A pending
+                # denial classification (a completed fallback
+                # fsync over an outstanding attempt denial
+                # whose durable-state classification was
+                # interrupted) likewise routes to the
+                # fallback: standing on the seal would skip
+                # the re-read that decides grant vs denial.
                 seal_confirmed = outcome_box is not None \
                     and outcome_box.get("state") == "landed"
+                classification_pending = outcome_box is not None \
+                    and outcome_box.get(
+                        "denial_classification_pending")
                 if not box["durable"] and (denial_unknown
                                             or box.get("unknown")
+                                            or classification_pending
                                             or not seal_confirmed):
                     return self._fail_closed_after_unproven_commit(
                         generation, attempt, target_state,
@@ -3051,6 +3267,8 @@ class NativeSupervisor:
         outcome_box.setdefault("denial_unknown_dirs", set())
         outcome_box.setdefault("denial_landed", False)
         outcome_box.setdefault("grant_overwrite_verified", False)
+        outcome_box.setdefault("grant_avenues", set())
+        outcome_box.setdefault("grant_overwrite_landed", False)
         outcome_box["denial_unknown"] = bool(
             outcome_box.get("denial_unknown")
             or outcome_box["denial_unknown_dirs"])
