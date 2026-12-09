@@ -77,9 +77,12 @@ said or did before receiving help.
   consumes one room generation as an implied intermediate room, so
   two stops at tick 4 after a final tick of 10 imply two rooms ending
   at 4 and a snapshot at tick 3 starts a third room and recovers on
-  its first snapshot, while a stop above the current final tick is a
-  conflicting later report of the same room and ends that room at its
-  tick. The outcome — the
+  its first snapshot, while a stop requested before that snapshot
+  and reporting a tick above the previous final tick belongs to the
+  ended room: it raises the final tick to its corrected value and
+  never ends the new room, so a room displayed at tick 10 whose
+  delayed capture status then reports tick 12 still recovers into a
+  room at tick 2 in either delivery order. The outcome — the
   final tick, and whether the page recovers — is identical for every
   delivery order of the same snapshots and stops: with a previous
   final tick of 10, a tick-2 snapshot and a tick-4 stop leave a
@@ -93,9 +96,16 @@ said or did before receiving help.
   already held, so a room displayed at tick 5 whose held 503 body
   reports a final tick of 10 recovers into a room at tick 7 whether
   the body or the snapshot completes first, because the 503 headers
-  recorded the confirmation before the snapshot was requested. A
-  snapshot requested before a 503 confirmation was recorded does not
-  recover on that 503; the next snapshot does. A fresh staging room at
+  recorded the confirmation before the snapshot was requested, and
+  the recovered room's map and tick readout show tick 7 immediately
+  in either order, with no extra poll. A snapshot requested before
+  a 503 confirmation was recorded does not recover on that 503; the
+  next snapshot does. Confirmation belongs to the room it confirms:
+  when a recovered room stops again before settling, only a
+  snapshot requested after that room's own 503 confirmation
+  recovers — an earlier room's confirmation never carries over, so
+  a tick-0 snapshot requested before the recovered room's 503 stays
+  Ended until the next snapshot. A fresh staging room at
   tick 0 likewise recovers even after a staging end at tick 0, so a
   fresh staging room at tick 0 recovers even after a staging end at
   tick 0. A snapshot that was already in flight when the Ended
@@ -121,9 +131,11 @@ said or did before receiving help.
   current room's final tick and never ends a recovered room, so an
   older room's delayed final tick of 10 cannot revive a recovered
   room that is still running at tick 6. Stop confirmation is a 503
-  response requested in the current room's generation — a delayed
-  503 from an older room neither confirms the current stop nor
-  authorizes recovery for it — or a connection failure (the listener
+  response requested for the room whose stop it confirms — a
+  delayed 503 from an older room neither confirms the current stop
+  nor authorizes recovery for it, and each room's confirmation
+  governs only the recovery that replaces that room — or a
+  connection failure (the listener
   refused or closed the connection, so no response was received) on
   a request made after the Ended status appeared; a request timeout
   alone is not confirmation, because a slow server is not a stopped
@@ -151,13 +163,15 @@ said or did before receiving help.
   reporting a tick at or after the recovered tick — including a
   tick equal to the previous final tick — or stop evidence whose
   tick is at or after the recovered tick and below the previous
-  final tick, returns the page to Ended. One residual is expected
-  behaviour, not a failure: stop evidence requested before the
-  recovery snapshot and carrying no tick that distinguishes it from
-  the ended room (no tick, or a tick at or beyond the previous
-  final tick) does not end the recovered room at the moment of
-  recovery, but the next poll cycle ends it if the new room has
-  stopped. A connection failure after the page has recovered and
+  final tick, returns the page to Ended. Stop evidence requested
+  before the recovery snapshot belongs to the ended room: a tick
+  above the previous final tick raises that final tick and the
+  recovery proceeds below it, and tickless evidence does not end
+  the recovered room at the moment of recovery; the next poll
+  cycle ends the new room if it has stopped. One residual is
+  expected behaviour, not a failure: a fresh room reaching exactly
+  the previous final tick stays Ended and needs a reload, as
+  above. A connection failure after the page has recovered and
   seen the new room live returns the page to Ended with the outcome
   unconfirmed and the role buttons disabled; if the failure was
   merely transient, the same room recovers as a continuation on its
