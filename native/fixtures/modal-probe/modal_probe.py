@@ -170,10 +170,38 @@ def _nonroot_setup_cmd(local_dir):
 # Volumes resolve concurrent writes per-file last-write-wins, so a
 # competing concurrent stage0 could invalidate a certified tree;
 # stage0 must be run by a single writer at a time.
+#
+# Defects (r6): (1) the r5 inventory still renewed the marker for
+# an incomplete cached tree under a single writer: it followed
+# symlinks (CarlaUE4-Linux-Shipping -> /bin/true outside the tree
+# passed as a non-empty binary) and accepted zero-byte
+# CarlaUE4.sh/Town01.umap/Town02.umap files. The inventory now
+# requires every checked artifact to be a regular file by lstat
+# (symlinks rejected at the final component), contained in the
+# tree by realpath (symlinked parent directories rejected), at
+# or above a minimum plausible size, with ELF magic on the
+# server binary. (2) The re-extraction path started `rm -rf`
+# while the old marker was still present and invalidated it only
+# after _run returned, so an interruption during extraction left
+# the marker certifying a partially deleted tree. stage0 now
+# invalidates the marker (and tmp marker) BEFORE the destructive
+# step and aborts if invalidation fails.
 EXTRACTION_MARKER = f"{CARLA_DIR}/.opg-extraction-complete"
 SERVER_BINARY_REL = "CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping"
 MAPS_REL = "CarlaUE4/Content/Carla/Maps"
 EXPECTED_MAP_FILES = ("Town01.umap", "Town02.umap")
+# Minimum plausible sizes (fix round 6, Sol r6): the r5 inventory
+# accepted zero-byte launcher/map files and followed symlinks, so a
+# tree with CarlaUE4-Linux-Shipping symlinked to /bin/true outside
+# the tree plus empty CarlaUE4.sh/Town01.umap/Town02.umap still
+# renewed its marker. Real CARLA 0.9.16 artifacts are orders of
+# magnitude above these floors (launcher script, >100 MB server
+# binary, multi-MB cooked .umap packages), so the floors reject
+# truncated/placeholder files without false-failing a real tree.
+MIN_LAUNCHER_BYTES = 64
+MIN_BINARY_BYTES = 1024 * 1024
+MIN_MAP_BYTES = 64 * 1024
+ELF_MAGIC = b"\x7fELF"
 
 
 def _extraction_complete(marker_path=EXTRACTION_MARKER,
@@ -185,10 +213,16 @@ def _extraction_complete(marker_path=EXTRACTION_MARKER,
     tree, stale/mismatched marker, missing launcher) is treated as
     incomplete and re-extracted. A True result does NOT by itself
     certify the tree: stage0 invalidates the marker and re-runs
-    _inventory_tree before writing a fresh marker."""
+    _inventory_tree before writing a fresh marker. The launcher
+    must be a regular file by lstat (fix round 6): a symlinked
+    launcher does not even earn the skip-extraction hint."""
     import os
+    import stat
 
-    if not os.path.isfile(launcher_path):
+    try:
+        if not stat.S_ISREG(os.lstat(launcher_path).st_mode):
+            return False
+    except OSError:
         return False
     try:
         with open(marker_path) as f:
@@ -216,33 +250,80 @@ def _invalidate_marker(marker_path=EXTRACTION_MARKER):
     return ok and not os.path.exists(marker_path)
 
 
+def _regular_file_ok(path, tree_root, min_bytes):
+    """True only if `path` is a regular file inside `tree_root`
+    of at least `min_bytes` (fix round 6, Sol r6). lstat rejects
+    symlinks at the final component (S_ISREG is False for a link,
+    however plausible its target), and the realpath containment
+    check rejects paths that escape the tree through a symlinked
+    parent directory. A zero-byte or placeholder file fails the
+    size floor. Any filesystem error fails closed."""
+    import os
+    import stat
+
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if st.st_size < min_bytes:
+        return False
+    root_real = os.path.realpath(tree_root)
+    path_real = os.path.realpath(path)
+    try:
+        return os.path.commonpath([path_real, root_real]) == root_real
+    except ValueError:
+        return False
+
+
 def _inventory_tree(carla_dir=CARLA_DIR,
                     expected_wheel_sha256=EXPECTED_WHEEL_SHA256,
                     expected_map_files=EXPECTED_MAP_FILES):
-    """Inventory an extracted CARLA tree (fix round 5). Checks, in
-    one pass: the CarlaUE4.sh launcher; the server binary present
-    and non-empty; the pinned PythonAPI wheel present with a
-    matching SHA-256; and the Maps directory present, non-empty,
-    and containing every expected .umap file. Returns a details
-    dict with per-check results; "ok" is True only if every check
-    passes. Pure filesystem reads, so the offline checks exercise
-    this directly against fake trees."""
+    """Inventory an extracted CARLA tree (fix rounds 5-6). Checks,
+    in one pass: the CarlaUE4.sh launcher; the server binary; the
+    pinned PythonAPI wheel; and the Maps directory containing
+    every expected .umap file. Every checked artifact must be a
+    regular file inside the tree by lstat + realpath containment
+    (symlinks rejected, fix round 6), the launcher/binary/maps
+    must meet minimum plausible sizes, the binary must carry ELF
+    magic, and the wheel must match its pinned SHA-256. Returns
+    a details dict with per-check results; "ok" is True only if
+    every check passes. Pure filesystem reads, so the offline
+    checks exercise this directly against fake trees."""
     import hashlib
     import os
+    import stat
 
     checks = {}
+    sizes = {}
+
+    def _size(path):
+        try:
+            return os.lstat(path).st_size
+        except OSError:
+            return None
 
     launcher = os.path.join(carla_dir, "CarlaUE4.sh")
-    checks["launcher"] = os.path.isfile(launcher)
+    sizes["launcher"] = _size(launcher)
+    checks["launcher"] = _regular_file_ok(
+        launcher, carla_dir, MIN_LAUNCHER_BYTES)
 
     binary = os.path.join(carla_dir, SERVER_BINARY_REL)
-    checks["server_binary"] = (os.path.isfile(binary)
-                               and os.path.getsize(binary) > 0)
+    sizes["server_binary"] = _size(binary)
+    binary_ok = _regular_file_ok(binary, carla_dir, MIN_BINARY_BYTES)
+    if binary_ok:
+        try:
+            with open(binary, "rb") as f:
+                binary_ok = f.read(len(ELF_MAGIC)) == ELF_MAGIC
+        except OSError:
+            binary_ok = False
+    checks["server_binary"] = binary_ok
 
     wheel = os.path.join(carla_dir, "PythonAPI", "carla", "dist",
                          WHEEL_NAME)
     wheel_sha256 = None
-    if os.path.isfile(wheel):
+    if _regular_file_ok(wheel, carla_dir, 1):
         h = hashlib.sha256()
         with open(wheel, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -252,10 +333,18 @@ def _inventory_tree(carla_dir=CARLA_DIR,
 
     maps_dir = os.path.join(carla_dir, MAPS_REL)
     map_files = []
-    if os.path.isdir(maps_dir):
-        map_files = sorted(n for n in os.listdir(maps_dir)
-                           if n.endswith(".umap")
-                           and os.path.isfile(os.path.join(maps_dir, n)))
+    try:
+        maps_is_dir = stat.S_ISDIR(os.lstat(maps_dir).st_mode)
+    except OSError:
+        maps_is_dir = False
+    if maps_is_dir:
+        for name in sorted(os.listdir(maps_dir)):
+            if not name.endswith(".umap"):
+                continue
+            path = os.path.join(maps_dir, name)
+            sizes[name] = _size(path)
+            if _regular_file_ok(path, carla_dir, MIN_MAP_BYTES):
+                map_files.append(name)
     checks["maps_nonempty"] = len(map_files) > 0
     checks["expected_maps"] = all(m in map_files
                                   for m in expected_map_files)
@@ -263,6 +352,7 @@ def _inventory_tree(carla_dir=CARLA_DIR,
     return {
         "ok": all(checks.values()),
         "checks": checks,
+        "sizes": sizes,
         "wheel_sha256": wheel_sha256,
         "map_files": map_files,
         "expected_map_files": list(expected_map_files),
@@ -380,8 +470,20 @@ def stage0():
         # Incomplete or unproven tree (fix round 4, Sol r4): a
         # markerless tree may be a partial extraction persisted by
         # Modal's background Volume commits, so delete it outright
-        # (this also removes any stale marker) and re-extract from
-        # the hash-verified tarball.
+        # and re-extract from the hash-verified tarball. Invalidate
+        # the marker BEFORE the destructive step (fix round 6,
+        # Sol r6): the r5 flow invalidated only after _run
+        # returned, so an interruption during rm/tar left the old
+        # marker certifying a partially deleted tree. If the
+        # marker cannot be invalidated, refuse to delete anything.
+        R["steps"]["marker_invalidated_before_extract"] = \
+            _invalidate_marker()
+        if not R["steps"]["marker_invalidated_before_extract"]:
+            R["fatal"] = ("could not invalidate pre-existing marker "
+                          "before re-extraction; refusing to delete "
+                          "the tree")
+            print(json.dumps(R, indent=2))
+            return R
         R["steps"]["extract"] = _run(
             f"rm -rf {CARLA_DIR} && mkdir -p {CARLA_DIR} && "
             f"tar -xzf {TARBALL} -C {CARLA_DIR} && ls {CARLA_DIR}",
@@ -391,20 +493,23 @@ def stage0():
         # inventory, no marker. A partial tree may still reach the
         # Volume via background commits, but without the marker the
         # next run treats it as incomplete and re-extracts (r4).
-        # Invalidate explicitly (fix round 5) so even a failed
-        # `rm -rf` cannot leave a stale marker behind.
+        # The marker was already invalidated before the destructive
+        # step (fix round 6), so even an interruption inside _run
+        # cannot leave it behind; invalidate again here as
+        # belt-and-braces for any torn tmp marker.
         R["steps"]["marker_invalidated"] = _invalidate_marker()
         R["fatal"] = "tarball extraction failed; refusing to use a partial tree"
         print(json.dumps(R, indent=2))
         return R
-    # Completeness proof (fix rounds 4-5): invalidate any
+    # Completeness proof (fix rounds 4-6): invalidate any
     # pre-existing marker BEFORE inventory on every path (cached
     # tree included), run the strengthened inventory (launcher,
-    # non-empty server binary, pinned wheel SHA-256, non-empty
-    # Maps containing the expected .umap files), and write the
-    # marker only after that inventory passes. A failed inventory
-    # is fatal and leaves NO marker, so the next run deletes and
-    # re-extracts the tree instead of trusting it.
+    # server binary, pinned wheel SHA-256, Maps with the expected
+    # .umap files — each a regular in-tree file by lstat with a
+    # minimum plausible size, ELF magic on the binary), and write
+    # the marker only after that inventory passes. A failed
+    # inventory is fatal and leaves NO marker, so the next run
+    # deletes and re-extracts the tree instead of trusting it.
     _ok, _details = _validate_and_mark_tree()
     R["steps"]["inventory"] = _details.get("inventory")
     R["steps"]["marker"] = _details
@@ -3879,7 +3984,7 @@ def survey5_main():
     print(json.dumps(survey5.remote(), indent=2, default=str))
 
 
-# --- Offline mock checks (T21 fix rounds 4-5, Sol r4-r5) ---
+# --- Offline mock checks (T21 fix rounds 4-6, Sol r4-r6) ---
 #
 # Run locally, no Modal calls, no network, no Modal SDK required
 # (the SDK import is guarded, fix round 5):
@@ -3897,8 +4002,14 @@ def survey5_main():
 # _validate_and_mark_tree invalidates a pre-existing marker before
 # inventory, so marker+launcher with a failing inventory leaves NO
 # marker, while a complete tree gets a fresh marker carrying the
-# pinned tarball hash. Also scans this file's source so the
-# semicolon setup form, the CarlaUE4.sh-only trust, and the
+# pinned tarball hash. Proves the r6 fixes: (5) the inventory
+# rejects symlinked launcher/binary/maps, zero-byte launcher/
+# binary/maps, a non-ELF binary, and an undersized ELF binary, and
+# the exact r6 repro tree (binary symlinked outside the tree,
+# zero-byte launcher/maps, pinned wheel, current-hash marker)
+# loses its marker; (6) source order keeps marker invalidation
+# before the re-extraction rm -rf. Also scans this file's source
+# so the semicolon setup form, the CarlaUE4.sh-only trust, and the
 # marker-retention path cannot creep back into a runner.
 def _offline_checks():
     import os
@@ -3974,7 +4085,9 @@ def _offline_checks():
               not _extraction_complete(marker, launcher))
 
         # Strengthened inventory + marker invalidation (fix
-        # round 5, Sol r5) against fake extracted trees.
+        # rounds 5-6, Sol r5-r6) against fake extracted trees.
+        # Fake artifacts carry plausible sizes (above the r6
+        # floors) so the complete tree still passes.
         import hashlib
 
         def make_tree(root, wheel_bytes=b"fake wheel bytes",
@@ -3991,15 +4104,17 @@ def _offline_checks():
                     exist_ok=True)
                 with open(os.path.join(root, SERVER_BINARY_REL),
                           "wb") as f:
-                    f.write(b"\x7fELF fake server binary")
+                    f.write(ELF_MAGIC + b"\x00" * MIN_BINARY_BYTES)
             maps_dir = os.path.join(root, MAPS_REL)
             os.makedirs(maps_dir, exist_ok=True)
             for name in maps:
                 with open(os.path.join(maps_dir, name), "wb") as f:
-                    f.write(b"fake map")
+                    f.write(b"\x00" * MIN_MAP_BYTES)
             if launcher:
                 with open(os.path.join(root, "CarlaUE4.sh"), "w") as f:
-                    f.write("#!/bin/sh\n")
+                    f.write("#!/bin/sh\n# fake CarlaUE4 launcher\n"
+                            "exec ./CarlaUE4/Binaries/Linux/"
+                            "CarlaUE4-Linux-Shipping \"$@\"\n")
             return hashlib.sha256(wheel_bytes).hexdigest()
 
         good = os.path.join(td, "good-tree")
@@ -4024,6 +4139,79 @@ def _offline_checks():
 
         check("inventory: wheel hash mismatch fails",
               not _inventory_tree(good, "0" * 64)["ok"])
+
+        # Fix round 6 (Sol r6) adversarial cases: symlinks and
+        # zero-byte/placeholder artifacts must fail inventory.
+        def mutate_tree(name, mutate):
+            root = os.path.join(td, name)
+            sha = make_tree(root)
+            mutate(root)
+            return _inventory_tree(root, sha)["ok"]
+
+        def _replace(path, write):
+            os.remove(path)
+            write(path)
+
+        def _write_bytes(data):
+            def _w(path):
+                with open(path, "wb") as f:
+                    f.write(data)
+            return _w
+
+        def _write_empty(path):
+            with open(path, "wb"):
+                pass
+
+        check("inventory: symlinked server binary fails",
+              not mutate_tree("symlink-binary-tree", lambda r: _replace(
+                  os.path.join(r, SERVER_BINARY_REL),
+                  lambda p: os.symlink("/bin/true", p))))
+        check("inventory: zero-byte launcher fails",
+              not mutate_tree("empty-launcher-tree", lambda r: _replace(
+                  os.path.join(r, "CarlaUE4.sh"), _write_empty)))
+        check("inventory: symlinked launcher fails",
+              not mutate_tree("symlink-launcher-tree", lambda r: _replace(
+                  os.path.join(r, "CarlaUE4.sh"),
+                  lambda p: os.symlink("/bin/true", p))))
+        check("inventory: zero-byte expected maps fail",
+              not mutate_tree("empty-maps-files-tree", lambda r: [
+                  _replace(os.path.join(r, MAPS_REL, m), _write_empty)
+                  for m in EXPECTED_MAP_FILES]))
+        check("inventory: symlinked expected map fails",
+              not mutate_tree("symlink-map-tree", lambda r: _replace(
+                  os.path.join(r, MAPS_REL, "Town01.umap"),
+                  lambda p: os.symlink("/bin/true", p))))
+        check("inventory: non-ELF server binary fails",
+              not mutate_tree("nonelf-binary-tree", lambda r: _replace(
+                  os.path.join(r, SERVER_BINARY_REL),
+                  _write_bytes(b"NOPE" + b"\x00" * MIN_BINARY_BYTES))))
+        check("inventory: undersized ELF server binary fails",
+              not mutate_tree("tiny-binary-tree", lambda r: _replace(
+                  os.path.join(r, SERVER_BINARY_REL),
+                  _write_bytes(ELF_MAGIC + b"\x00" * 64))))
+        check("inventory: zero-byte server binary fails",
+              not mutate_tree("empty-binary-tree", lambda r: _replace(
+                  os.path.join(r, SERVER_BINARY_REL), _write_empty)))
+
+        # The exact r6 repro at validate level: pinned wheel,
+        # binary symlinked outside the tree, zero-byte launcher
+        # and maps, current-hash marker present. Validation must
+        # fail AND leave no marker.
+        r6 = os.path.join(td, "r6-tree")
+        r6_sha = make_tree(r6)
+        _replace(os.path.join(r6, SERVER_BINARY_REL),
+                 lambda p: os.symlink("/bin/true", p))
+        _replace(os.path.join(r6, "CarlaUE4.sh"), _write_empty)
+        for _m in EXPECTED_MAP_FILES:
+            _replace(os.path.join(r6, MAPS_REL, _m), _write_empty)
+        r6_marker = os.path.join(r6, ".opg-extraction-complete")
+        with open(r6_marker, "w") as f:
+            f.write(EXPECTED_TARBALL_SHA256 + "\n")
+        ok, _details = _validate_and_mark_tree(
+            r6, r6_marker, expected_wheel_sha256=r6_sha)
+        check("validate: r6 symlink/zero-byte tree loses its marker",
+              not ok and not os.path.exists(r6_marker)
+              and not os.path.exists(r6_marker + ".tmp"))
 
         # The r5 defect path: current-hash marker + launcher on an
         # incomplete tree. Validation must fail AND leave no
@@ -4070,9 +4258,10 @@ def _offline_checks():
               not ok and not os.path.exists(good_marker))
 
     # Source scan: every runner uses the fail-closed builder, the
-    # semicolon form is gone, stage0 gates on the marker, and the
-    # r5 invalidation ordering holds (invalidate -> inventory ->
-    # marker write) with a guarded Modal import.
+    # semicolon form is gone, stage0 gates on the marker, the r5
+    # invalidation ordering holds (invalidate -> inventory ->
+    # marker write), the r6 inventory hardening and pre-extraction
+    # invalidation are present, with a guarded Modal import.
     src = open(__file__).read()
     check("source: >=6 runners use _nonroot_setup_cmd",
           src.count("_nonroot_setup_cmd(local_dir)") >= 6)
@@ -4092,6 +4281,16 @@ def _offline_checks():
     check("source: inventory checks server binary and expected maps",
           "SERVER_BINARY_REL" in src and "EXPECTED_MAP_FILES" in src
           and '"server_binary"' in src and '"expected_maps"' in src)
+    check("source: inventory rejects symlinks via lstat regular-file "
+          "check with size floors and ELF magic",
+          "_regular_file_ok" in src and "os.lstat" in src
+          and "stat.S_ISREG" in src and "ELF_MAGIC" in src
+          and "MIN_BINARY_BYTES" in src and "MIN_MAP_BYTES" in src
+          and "MIN_LAUNCHER_BYTES" in src)
+    _stage0 = src[src.index("def stage0():"):]
+    check("source: marker invalidated before re-extraction rm -rf",
+          _stage0.index('"marker_invalidated_before_extract"')
+          < _stage0.index("rm -rf"))
     check("source: Modal SDK import guarded for offline runs",
           "except ModuleNotFoundError:" in src)
 
