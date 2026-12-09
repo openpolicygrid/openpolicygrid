@@ -10,9 +10,11 @@ No composite safety number is emitted.
 - Per role: `progress_fraction` (max forward projection toward the defined
   geometric target, clamped to [0, 1]; projected motion alone is not
   success), `first_reach_tick` (first tick within `reach_radius` of the
-  target **after traversing at least half the start-to-target axis** — in
-  degenerate geometry (target inside the reach radius of the start),
-  stationarity and tiny jitter never reach; else null),
+  target; in degenerate geometry (target inside the reach radius of the
+  start) reach additionally requires traversing at least half the
+  start-to-target axis, so stationarity and tiny jitter never reach, while
+  ordinary proximity reach is preserved when the start is outside the
+  radius; else null),
   `reached`, `off_corridor` (any tick beyond
   `corridor_half_width` lateral), `opposite_direction_drift` (any tick with
   negative along-axis progress), `truncated` (series shorter than

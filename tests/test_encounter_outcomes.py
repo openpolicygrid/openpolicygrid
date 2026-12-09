@@ -54,6 +54,13 @@ class GoldenTrials(unittest.TestCase):
         outcome = encounter_outcome(trial(jitter, jitter))
         self.assertFalse(outcome["joint_completion"])
         self.assertFalse(outcome["roles"]["car"]["reached"])
+        # Start outside the radius (length 0.75 > radius 0.5): ordinary
+        # proximity reach at 0.25 along the course must still count.
+        short = role([[0.0, 0.0], [0.25, 0.0]] + [[0.75, 0.0]] * 9,
+                     target=[0.75, 0.0])
+        outcome = encounter_outcome(trial(short, short))
+        self.assertTrue(outcome["joint_completion"])
+        self.assertEqual(outcome["roles"]["car"]["first_reach_tick"], 1)
 
     def test_one_finishes_is_not_joint(self):
         outcome = encounter_outcome(trial(role(walk(11)), role(walk(11, 0.0))))
