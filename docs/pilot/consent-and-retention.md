@@ -462,9 +462,10 @@ the pending error was raised under, and no link of
 its exception chain resurrects the stale location.
 The quarantine path is recognized structurally — by
 the error's filename and argument paths, in every
-link of its exception chain — as well as in its
+link of its exception chain, however long, and in
+its exception notes — as well as in its
 rendered text, raw or escaped (repr, bytes, ascii,
-or json spellings), so a
+or json spellings, uppercase hex included), so a
 canonical path containing a backslash is rewritten
 the same way and the correction itself never fails
 on the path's
@@ -472,7 +473,11 @@ spelling; path boundaries follow a terminator
 whitelist, so sentence punctuation after the path
 still corrects while a sibling suffix never does,
 and dotdot re-entry spellings normalize to the
-restored file they denote. A failure that names
+restored file they denote, as do dot, dotdot, and
+doubled-slash segments anywhere inside the path
+prefix. Notes naming the quarantine tree are
+rewritten to the restored tree and preserved on
+the corrected error. A failure that names
 only a sibling staging location, which the restore
 does not rename, propagates as the original exception with
 its traceback and cause intact. The correction is
@@ -484,10 +489,13 @@ deeply nested exception arguments cannot trigger a
 correction naming no quarantine reference, a bytes
 filename is recognized the same way as a text one, and
 placeholder locations naming the quarantine tree
-are reported at their restored counterparts. The
+are reported at their restored counterparts, at
+any nesting depth and through shared, cyclic, and
+iterable containers. The
 corrected error is audited after construction —
 its rendering, filename, arguments, error parts,
-chain, and locations must name the restored tree
+notes, chain, and locations are read repeatedly
+and must name the restored tree
 and no quarantine form, or a plain error reports
 the restore instead. A
 backup substituted during abort cleanup itself is
