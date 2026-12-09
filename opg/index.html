@@ -176,7 +176,7 @@ let requestSeq=0, latchSeq=-1, confirmSeq=-1, lastSnapshotSeq=-1;
 let stopConfirmed=false, lossSinceLatch=false;
 let recovery=null, episode=null, roomGeneration=0, latchedGeneration=0;
 let responseCounter=0, bodyCounter=0;
-const inFlight=new Map(); // seq -> generation at issue, for outstanding-poll deferral
+const inFlight=new Map(); // seq -> {gen, roomStart, tick} at issue: generation for outstanding-poll deferral, and the room live at issue (its first snapshot sequence, or null while latched) so a delayed failure binds to the room whose poll failed, never to the room the chain ends at when the failure lands
 function latchEnded(reference,confirmation){
  roomEnded=true;latchSeq=requestSeq;latchedGeneration=roomGeneration;
  session=null;trialGeneration++;
@@ -188,7 +188,7 @@ function latchEnded(reference,confirmation){
   confirm503Seq:confirmation==='503'?requestSeq:Infinity,
   lossConfirmed:confirmation==='loss',lossBodyCounter:bodyCounter,lossContradictedSeq:undefined,
   lossStopSet:confirmation==='loss'?new Set([null]):new Set(),
-  ownStopReported:false,
+  ownStopReportedSeq:null,
   continuationTick:null,continuationSeq:null,recoveryHighWater:-1};
  stopConfirmed=confirmation==='503';lossSinceLatch=confirmation==='loss';
  confirmSeq=confirmation?requestSeq:-1;
@@ -606,14 +606,14 @@ function adjudicate(ep){
    if(s.msg)endMsg=s.msg;}
   used.add(s.seq);
  }
- return {R,live,liveStartR,endMsg,RStopSet};
+ return {R,live,liveStartR,endMsg,RStopSet,RRoomStart};
 }
 function latchedPollOutstanding(exceptSeq){
  // Any in-flight request issued in the latched room's generation
  // could still deliver that room's stop evidence, whenever it was
  // issued — including a poll issued before the latch was set. The
  // candidate snapshot's own request is not a blocker.
- return [...inFlight].some(([seq,gen])=>gen===latchedGeneration&&seq!==exceptSeq);
+ return [...inFlight].some(([seq,f])=>f.gen===latchedGeneration&&seq!==exceptSeq);
 }
 // Same-room continuation is valid only while the room whose poll
 // failed has no stop report of its own. Any termination or 503
@@ -626,21 +626,39 @@ function latchedPollOutstanding(exceptSeq){
 // confirmation gate. The comparison is against the room's own
 // stop evidence, never against the incoming snapshot's tick. A
 // delayed termination record for the latched room (requested
-// before the latch, delivered after) is recorded as
-// ownStopReported when it belongs to the continuation room.
+// before the latch, delivered after) is recorded against the
+// room it belongs to (ownStopReportedSeq, that room's first
+// snapshot sequence) when it belongs to the continuation room.
 function continuationVoided(ep){
  if(!recovery)return true;
- // A stop report voids continuation when it belongs to the
- // continued room: requested for its generation, or reporting
- // a final tick below the base reference — a report the chain
- // itself treats as ending a room after the base room, so the
- // continued room is ended in the chain however the report
- // was requested. A base-room repeat at the base reference
- // tick belongs to the base room and voids nothing.
- return ep.ownStopReported
-  ||ep.stops.some(s=>!s.loss&&s.seq>recovery.seq
-   &&(s.gen===recovery.generation
-    ||(s.tick!==null&&s.tick<ep.baseRef)));
+ // A stop report voids continuation only when it belongs to
+ // the continued room itself: requested for its generation
+ // after its first snapshot, a delayed termination record
+ // recorded against that room's start sequence, or a report
+ // the chain itself attributes to that room — ending it, or
+ // joining its stop set as a repeat or corrected final tick,
+ // however the report was requested (a termination delivered
+ // by a poll issued before the room recovered still ends the
+ // room in the chain). Every piece of continuation state is
+ // keyed by room identity, so an earlier room's termination
+ // record never voids a later room's pure-loss continuation,
+ // and a later room's stop never voids this room's: when the
+ // chain has advanced past the continued room, the snapshot
+ // is judged as a candidate instead.
+ if(ep.ownStopReportedSeq===recovery.seq)return true;
+ if(ep.stops.some(s=>!s.loss&&s.seq>recovery.seq
+   &&s.gen===recovery.generation))return true;
+ const out=adjudicate(ep);
+ const nonLossInSet=[...out.RStopSet].some(seq=>{
+  const s=ep.stops.find(t=>t.seq===seq);return s&&!s.loss;});
+ if(out.live)return out.live.startSeq!==recovery.seq;
+ // The base room's identity in the chain is the null stop
+ // report; a settled recovered room latched by loss is the
+ // base room of its episode.
+ if(recovery.generation===ep.baseGen&&recovery.seq<=ep.startSeq)
+  return !out.RStopSet.has(null)||nonLossInSet;
+ if(out.RRoomStart!==recovery.seq)return true;
+ return nonLossInSet;
 }
 function applyChain(fromSnapshot,arrivingSeq=-1){
  if(!episode)return;
@@ -714,8 +732,8 @@ function applyChain(fromSnapshot,arrivingSeq=-1){
  // re-adjudicates the held snapshot at once. Polls for the base
  // room itself do not gate recovery past it: their evidence is
  // adjudicated in the chain like any other stop.
- const activePollOutstanding=out.live&&[...inFlight].some(([seq,gen])=>
-  gen>ep.baseGen&&seq!==out.live.latestSeq);
+ const activePollOutstanding=out.live&&[...inFlight].some(([seq,f])=>
+  f.gen>ep.baseGen&&seq!==out.live.latestSeq);
  // Stop evidence issued before the candidate is attributed in
  // request order against the predecessor room: a single such stop
  // is that room's confirmation, but two or more stops are
@@ -1056,7 +1074,7 @@ function recordRoomEnd(httpStatus,data,seq,gen){
    // last live tick is judged as a candidate instead of
    // resurrecting the room.
    if(candidate&&recovery&&gen===recovery.generation
-      &&episode.continuationSeq===recovery.seq)episode.ownStopReported=true;
+      &&episode.continuationSeq===recovery.seq)episode.ownStopReportedSeq=recovery.seq;
    if(tickEvidence!==null&&gen===latchedGeneration)
     episode.baseRef=Math.max(episode.baseRef,lastLiveTick??0,tickEvidence);
    if(candidate&&gen===latchedGeneration&&tickEvidence!==null&&tickEvidence>=episode.baseRef)
@@ -1081,7 +1099,7 @@ async function request(path,method='GET',body,token,invite){
  if(invite&&(path!=='/join'||method!=='POST'||token||location.protocol!=='http:'||location.hostname!=='127.0.0.1'))
   throw new Error('Seat invites can only be used to join a local room at 127.0.0.1.');
  const seq=++requestSeq, gen=roomGeneration;
- inFlight.set(seq,gen);
+ inFlight.set(seq,{gen,roomStart:(!roomEnded&&recovery)?recovery.seq:null,tick:lastLiveTick});
  const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),REQUEST_TIMEOUT_MS);
  let responseReceived=false;
  try{
@@ -1133,26 +1151,38 @@ async function request(path,method='GET',body,token,invite){
    if(episode&&seq>episode.startSeq&&gen===roomGeneration){
     confirmSeq=requestSeq;
     // Loss evidence binds to the room whose poll failed,
-    // identified by that room's stop reports: the failed poll's
-    // own stop sequence when the recovered room was live (its
-    // loss stop ends that room in the chain), else the stop
-    // reports of the room the chain currently ends at. Further
-    // stop reports of the same room join its set without
-    // displacing the confirmation; recovery past any later
-    // room needs that room's own confirmation, and this loss
-    // confirms no later room. The loss stop records the failed
-    // room's start sequence (roomStart) so adjudication binds
-    // it to that room in every replay.
-    const lossStopSet=(!roomEnded&&recovery&&seq>recovery.seq)?new Set([seq])
-     :new Set(adjudicate(episode).RStopSet);
-    episode.lossConfirmed=true;episode.lossBodyCounter=bodyCounter;episode.lossContradictedSeq=undefined;
-    episode.lossStopSet=lossStopSet;
-    lossSinceLatch=true;
+    // identified at the poll's issue, never at the failure's
+    // delivery: a poll issued while a recovered room was live
+    // belongs to that room (its first snapshot sequence,
+    // recorded in inFlight at issue), so its delayed failure
+    // confirms that room only — even when the chain has since
+    // advanced past it to an implied room, whose stop still
+    // needs its own confirmation. The loss stop records that
+    // roomStart so adjudication joins it to its own room's set
+    // in every replay. Only a poll issued while latched (no
+    // room live at issue) binds to the stop reports of the
+    // room the chain currently ends at. Further stop reports
+    // of the same room join its set without displacing the
+    // confirmation; recovery past any later room needs that
+    // room's own confirmation.
+    const issue=inFlight.get(seq);
+    const issueRoomStart=issue?issue.roomStart:null;
+    let lossStopSet;
     if(!roomEnded&&recovery&&seq>recovery.seq){
      upsertStop(seq,lastLiveTick,'',{loss:true,gen,roomStart:recovery.seq,receiptSeq:requestSeq,bodySettled:true});
      episode.continuationTick=lastLiveTick;
      episode.continuationSeq=recovery.seq;
+     lossStopSet=new Set([seq]);
+    }else if(issueRoomStart!==null){
+     upsertStop(seq,issue.tick,'',{loss:true,gen,roomStart:issueRoomStart,receiptSeq:requestSeq,bodySettled:true});
+     const out=adjudicate(episode);
+     lossStopSet=out.RRoomStart===issueRoomStart?new Set(out.RStopSet):new Set([seq]);
+    }else{
+     lossStopSet=new Set(adjudicate(episode).RStopSet);
     }
+    episode.lossConfirmed=true;episode.lossBodyCounter=bodyCounter;episode.lossContradictedSeq=undefined;
+    episode.lossStopSet=lossStopSet;
+    lossSinceLatch=true;
     applyChain(false);
    }else if(!episode&&!roomEnded&&recovery&&gen===roomGeneration&&seq>recovery.seq){
     terminationMessage='';latchEnded(lastLiveTick,'loss');

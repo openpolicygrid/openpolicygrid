@@ -266,7 +266,18 @@ said or did before receiving help.
   that room and voids its continuation the same way. A delayed connection
   failure from an earlier room — requested before the current
   room recovered, delivered after — never ends the room now
-  live: the page stays Live with the role buttons enabled. The continuation snapshot is held to the same
+  live: the page stays Live with the role buttons enabled. A
+  connection failure is bound to the room live when its poll
+  was requested, not to the room the evidence chain ends at
+  when the failure lands: a held poll from a room that has
+  since ended, rejected after later rooms' stops have
+  advanced the chain, confirms only its own room, so the
+  next snapshot stays Ended until the last implied room's
+  own 503. Likewise every continuation record is keyed to
+  its own room: an earlier room's termination record voids
+  only that room's continuation, so a fresh room whose own
+  poll later fails transiently still recovers as a
+  continuation on its next snapshot. The continuation snapshot is held to the same
   outstanding-poll rule: while a poll for that room is still in
   flight it does not re-enable the role buttons, and it applies
   when the poll settles unless the poll delivered the room's stop
