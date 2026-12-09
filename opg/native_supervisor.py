@@ -46,9 +46,15 @@ Ownership model, stated plainly:
   completed reset actually re-enables claims. A persistence step whose
   fsync fails is never treated as durable: the transition fails closed
   into quarantine, and the host flock is released on every failure
-  path — a persistence failure can never strand the lock. Reset
-  asserts quarantine evidence first and removes it last, so a failed
-  reset can never briefly reopen claims. A supervisor that starts and finds a previous lease
+  path — a persistence failure can never strand the lock. Lock
+  release is ownership-checked by token, so closing a stale lease
+  cannot free a newer lease's flock, and the run-started flag is set
+  under the close mutex before invocation, so a racing close cannot
+  drop the flock ahead of the runner. Reset asserts the quarantine
+  marker first, writes a quarantined state record before unlinking
+  the marker, and writes idle last, so every prefix of reset steps —
+  including combined unlink-fsync and restore-write failures —
+  leaves a non-claimable record. A supervisor that starts and finds a previous lease
   interrupted mid-flight (leased/running/cleaned) re-reads the state
   under the host lock before recovering, so it cannot overwrite a
   rival's completed cleanup, and quarantines only a lease that is
@@ -286,11 +292,17 @@ class _HostLock:
 
     The lock file is created once and never unlinked: unlinking would let a
     rival lock a fresh inode while this holder still holds the old one.
+
+    Release is ownership-checked: ``acquire`` returns an opaque token and
+    only ``release`` with that exact token frees the flock. A stale lease
+    closing after a newer lease was granted on the same supervisor
+    therefore cannot drop the newer lease's lock.
     """
 
     def __init__(self, path):
         self._path = Path(path)
         self._fd = None
+        self._token = None
 
     def acquire(self):
         if fcntl is None:
@@ -321,15 +333,26 @@ class _HostLock:
             raise SupervisorError(
                 f"host lock holder record could not be written: {exc}") from exc
         self._fd = fd
+        self._token = object()
+        return self._token
 
-    def release(self):
-        if self._fd is None:
+    def release(self, token=None):
+        """Release the flock only for its current owner.
+
+        ``token`` must be the token ``acquire`` returned for the live
+        hold; a stale or foreign token is a no-op, so closing a refused
+        or superseded lease can never free a newer lease's lock.
+        """
+        if self._fd is None or token is not self._token:
             return
-        fd, self._fd = self._fd, None
+        fd, self._fd, self._token = self._fd, None, None
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+    def owns(self, token):
+        return token is not None and token is self._token
 
     @property
     def held(self):
@@ -395,7 +418,7 @@ class NativeSupervisor:
             # and this acquisition — so the state is re-read under the
             # flock and recovery acts only on what the re-read shows.
             try:
-                self._lock.acquire()
+                token = self._lock.acquire()
             except LeaseUnavailable:
                 self._detail = "a cooperating lease is in progress on this host"
             else:
@@ -411,7 +434,7 @@ class NativeSupervisor:
                         # under the lock; adopt its persisted truth.
                         self._state, self._detail = state, detail
                 finally:
-                    self._lock.release()
+                    self._lock.release(token)
 
     # -- state persistence -------------------------------------------------
     #
@@ -444,7 +467,7 @@ class NativeSupervisor:
         # Fresh directory: initialize explicitly under the host lock so a
         # simultaneous fresh contender cannot interleave marker writes.
         try:
-            self._lock.acquire()
+            token = self._lock.acquire()
         except SupervisorError:
             # A rival is initializing or holding a lease; report the
             # persisted truth (fail-closed until initialization lands).
@@ -459,7 +482,7 @@ class NativeSupervisor:
             self._persist_state()
             return self._state, self._detail
         finally:
-            self._lock.release()
+            self._lock.release(token)
 
     @staticmethod
     def _read_marker(path, schema, field):
@@ -560,6 +583,44 @@ class NativeSupervisor:
             raise SupervisorError(
                 f"supervisor state could not be persisted: {exc}") from exc
 
+    def _write_state_record(self, state, detail):
+        record = {"schema": SCHEMA, "state": state,
+                  "detail": detail, "pid": os.getpid()}
+        if self._binding is not None:
+            record["expected_ticks"] = self._binding["expected_ticks"]
+            record["plan_sha256"] = self._binding["plan_sha256"]
+        self._write_json_atomic(self._state_path, record)
+
+    def _write_quarantine_marker(self, detail):
+        self._write_json_atomic(
+            self._quarantine_marker_path,
+            {"schema": QUARANTINE_SCHEMA, "detail": detail,
+             "pid": os.getpid()})
+
+    def _restore_quarantine_visibility(self, detail):
+        """Best-effort: make the on-disk record non-claimable again.
+
+        Two independent records can each deny claims on their own —
+        the quarantine marker (which outranks the state file) and a
+        quarantined state record — so restoring either one suffices.
+        Both are attempted; visibility flips at each atomic rename
+        even if that write's directory fsync then fails.
+        """
+        self._state = "quarantined"
+        self._detail = detail
+        restored = False
+        try:
+            self._write_state_record("quarantined", detail)
+            restored = True
+        except SupervisorError:
+            pass
+        try:
+            self._write_quarantine_marker(detail)
+            restored = True
+        except SupervisorError:
+            pass
+        return restored
+
     def _persist_state_inner(self, *, clear_quarantine=False,
                              repair_init=False):
         # Markers first: a crash between writes must leave the more
@@ -567,20 +628,49 @@ class NativeSupervisor:
         # fsynced (file and directory); any failure propagates so the
         # caller fails closed instead of treating the step as durable.
         if clear_quarantine:
-            # Reset ordering: quarantine evidence is asserted FIRST and
-            # removed LAST, with a directory fsync after every step, so
-            # no intermediate visible state reads as claimable. Without
-            # this, repairing a corrupt init marker (rename visible
-            # before its directory fsync) could briefly combine with a
-            # stale idle state file into a claimable world even though
-            # the reset then fails. Any failure below leaves this
-            # marker in place and the world quarantined.
-            self._write_json_atomic(
-                self._quarantine_marker_path,
-                {"schema": QUARANTINE_SCHEMA,
-                 "detail": "operator reset in progress; reset did not "
-                           "complete durably",
-                 "pid": os.getpid()})
+            # Reset ordering, designed so every prefix of steps leaves
+            # a non-claimable record even under combined failures:
+            #   1. assert the quarantine marker (reset in progress);
+            #   2. repair the init marker;
+            #   3. write a quarantined state record, so the state file
+            #      alone denies claims once the marker is unlinked;
+            #   4. unlink the marker and fsync the directory — if this
+            #      fails, step 3's quarantined record still denies
+            #      claims, with no marker restore needed;
+            #   5. write the idle state record LAST — if this fails,
+            #      restore non-claimable visibility through either
+            #      record before the failure propagates.
+            # Claims require the flock, which reset holds throughout,
+            # so the criterion is the record visible when the flock is
+            # released: after any reset failure it must deny claims.
+            detail = ("operator reset in progress; reset did not "
+                      "complete durably")
+            try:
+                self._write_quarantine_marker(detail)
+                if repair_init or not self._init_marker_path.exists():
+                    self._write_json_atomic(
+                        self._init_marker_path,
+                        {"schema": INIT_SCHEMA, "initialized": True,
+                         "pid": os.getpid()})
+                self._write_state_record("quarantined", detail)
+                try:
+                    os.unlink(self._quarantine_marker_path)
+                except FileNotFoundError:
+                    pass
+                self._fsync_dir(self._state_path.parent)
+            except SupervisorError:
+                self._restore_quarantine_visibility(
+                    "operator reset could not durably clear quarantine "
+                    "evidence; world remains quarantined")
+                raise
+            try:
+                self._write_state_record(self._state, self._detail)
+            except SupervisorError:
+                self._restore_quarantine_visibility(
+                    "operator reset could not durably record idle; "
+                    "world remains quarantined")
+                raise
+            return
         if repair_init or not self._init_marker_path.exists():
             # repair_init is operator-reset only: a corrupt init marker
             # otherwise reports quarantined forever with no repair path.
@@ -589,42 +679,8 @@ class NativeSupervisor:
                 {"schema": INIT_SCHEMA, "initialized": True,
                  "pid": os.getpid()})
         if self._state == "quarantined":
-            self._write_json_atomic(
-                self._quarantine_marker_path,
-                {"schema": QUARANTINE_SCHEMA, "detail": self._detail,
-                 "pid": os.getpid()})
-        record = {"schema": SCHEMA, "state": self._state,
-                  "detail": self._detail, "pid": os.getpid()}
-        if self._binding is not None:
-            record["expected_ticks"] = self._binding["expected_ticks"]
-            record["plan_sha256"] = self._binding["plan_sha256"]
-        self._write_json_atomic(self._state_path, record)
-        if clear_quarantine:
-            # Only operator reset may clear quarantine evidence, and only
-            # after fresh inspections pass. Clearing after the state write
-            # keeps every crash interleaving fail-closed. If the clear
-            # cannot be made durable, restore the quarantine marker and
-            # fail: a reset that did not durably clear evidence must not
-            # report success.
-            try:
-                os.unlink(self._quarantine_marker_path)
-            except FileNotFoundError:
-                pass
-            try:
-                self._fsync_dir(self._state_path.parent)
-            except SupervisorError:
-                self._state = "quarantined"
-                self._detail = (
-                    "operator reset could not durably clear quarantine "
-                    "evidence; world remains quarantined")
-                try:
-                    self._write_json_atomic(
-                        self._quarantine_marker_path,
-                        {"schema": QUARANTINE_SCHEMA,
-                         "detail": self._detail, "pid": os.getpid()})
-                except SupervisorError:
-                    pass  # the original failure is the one reported
-                raise
+            self._write_quarantine_marker(self._detail)
+        self._write_state_record(self._state, self._detail)
 
     def _transition(self, state, detail, *, clear_quarantine=False,
                     repair_init=False):
@@ -739,7 +795,7 @@ class NativeSupervisor:
                 raise LeaseUnavailable("this supervisor already holds a lease")
             # The flock serializes cooperating contenders; persisted state
             # is only trusted when read under it.
-            self._lock.acquire()
+            token = self._lock.acquire()
             try:
                 state, detail = self._load_state()
                 if state == "quarantined":
@@ -774,9 +830,9 @@ class NativeSupervisor:
                     raise LeaseRefused(
                         f"world inspection failed before mutation: {exc}") from exc
             except BaseException:
-                self._lock.release()
+                self._lock.release(token)
                 raise
-            return Lease(self, inspection, binding)
+            return Lease(self, inspection, binding, token)
 
     def operator_reset(self, note):
         """Clear quarantine after operator reinspection of the world.
@@ -792,7 +848,7 @@ class NativeSupervisor:
         with self._mutex:
             if self._lock.held:
                 raise SupervisorError("cannot reset while this supervisor holds a lease")
-            self._lock.acquire()
+            token = self._lock.acquire()
             try:
                 state, detail = self._load_state()
                 self._state, self._detail = state, detail
@@ -810,9 +866,9 @@ class NativeSupervisor:
                     "idle", f"operator reset after reinspection: {note.strip()}",
                     clear_quarantine=True, repair_init=True)
             except BaseException:
-                self._lock.release()
+                self._lock.release(token)
                 raise
-            self._lock.release()
+            self._lock.release(token)
             return self.status()
 
     # -- run execution (called by Lease) --------------------------------------
@@ -867,7 +923,7 @@ class NativeSupervisor:
         try:
             self._transition("idle", detail)
         finally:
-            self._lock.release()
+            self._lock.release(lease._lock_token)
 
     @staticmethod
     def _validate_timeout(timeout_seconds, bound_timeout):
@@ -904,7 +960,7 @@ class NativeSupervisor:
         with self._mutex:
             if lease._consumed:
                 raise SupervisorError("this lease has already been used")
-            if self._state != "leased" or not self._lock.held:
+            if self._state != "leased" or not self._lock.owns(lease._lock_token):
                 lease._consumed = True
                 raise SupervisorError("lease is no longer active")
             # A malformed call — extra positional or keyword arguments
@@ -975,6 +1031,15 @@ class NativeSupervisor:
                 guard = FrameGuard(baseline["frame"])
                 lease._guard = guard
                 self._transition("running", "gated run executing under lease")
+                # Mark the run started and read the start clock while
+                # still holding the mutex. close() takes the same mutex
+                # and frees only leases that never started, so there is
+                # no window in which a concurrent close can release the
+                # flock and let the runner enter without it: the runner
+                # is invoked only after this point, with _started set
+                # and the flock owned by this lease.
+                lease._started = True
+                started = self._clock()
             except BaseException:
                 # A failure before the runner starts — above all a
                 # persistence failure entering "running" — must not
@@ -983,26 +1048,40 @@ class NativeSupervisor:
                 # persistence failure leaves the persisted record
                 # interrupted (leased/running), so the next claim
                 # quarantines. Here we only guarantee the lock is free.
-                self._lock.release()
+                self._lock.release(lease._lock_token)
                 raise
         # The mutex is not held across the run: status stays readable and a
         # same-process rival observes state "running" and is refused. The
         # host flock, held throughout, excludes cooperating processes.
-        started = self._clock()
         result = None
         failure = None
         timed_out = False
-        lease._started = True
         try:
             result = run_episode(guard)
         except TimeoutError as exc:
             failure, timed_out = exc, True
         except BaseException as exc:  # includes ForeignFrameError, KeyboardInterrupt
             failure = exc
-        elapsed = self._clock() - started
-        if not timed_out and elapsed > timeout_seconds:
-            # A late return is not trusted: the bounded run's own
-            # guarantees lapsed, so restoration is unproven.
+        # The post-run clock read is inside the failure handling: a
+        # clock that raises (or returns a non-finite reading) after
+        # invocation must quarantine and release, never strand the
+        # flock outside the release path.
+        try:
+            elapsed = self._clock() - started
+            if not math.isfinite(elapsed):
+                raise SupervisorError("clock returned a non-finite reading")
+        except BaseException as exc:
+            timed_out = True
+            if failure is None:
+                failure = TimeoutError(
+                    "run clock failed after invocation; deadline "
+                    "compliance unproven, world restoration unproven")
+                failure.__cause__ = exc
+        if not timed_out and elapsed >= timeout_seconds:
+            # A return at or after the deadline is not trusted: the
+            # bounded run's own guarantees lapsed (the gated session
+            # treats elapsed >= timeout as expired), so restoration
+            # is unproven.
             timed_out = True
             if failure is None:
                 failure = TimeoutError(
@@ -1032,7 +1111,7 @@ class NativeSupervisor:
                 # The lock is released even when a persistence step
                 # fails; the persisted state then still shows an
                 # interrupted lease, which the next claim quarantines.
-                self._lock.release()
+                self._lock.release(lease._lock_token)
             if failure is not None:
                 raise failure
             return result
@@ -1142,30 +1221,36 @@ class NativeSupervisor:
             if lease._consumed:
                 # The run was refused or failed before the runner
                 # started. _execute releases the lock on those paths;
-                # if it is somehow still held, release it here so
-                # close() can always free a lease whose run never
-                # started. The persisted record is left as the refusal
-                # path left it — an interrupted record quarantines the
-                # next claim rather than claiming nothing mutated.
-                if self._lock.held:
-                    self._lock.release()
+                # if it is somehow still held by THIS lease, release it
+                # here so close() can always free a lease whose run
+                # never started. Release is ownership-checked: a stale
+                # lease closing after a newer lease was granted holds a
+                # superseded token and cannot free the newer lock. The
+                # persisted record is left as the refusal path left it
+                # — an interrupted record quarantines the next claim
+                # rather than claiming nothing mutated.
+                self._lock.release(lease._lock_token)
                 return
             lease._consumed = True
-            if self._state == "leased" and self._lock.held:
+            if self._state == "leased" and self._lock.owns(lease._lock_token):
                 # No run started, so this supervisor mutated nothing.
                 try:
                     self._transition("idle", "lease released without running")
                 finally:
-                    self._lock.release()
+                    self._lock.release(lease._lock_token)
 
 
 class Lease:
     """One granted lease. Runs the gated episode exactly once."""
 
-    def __init__(self, supervisor, inspection, binding):
+    def __init__(self, supervisor, inspection, binding, lock_token):
         self._supervisor = supervisor
         self._inspection = inspection
         self._binding = binding
+        # The flock token this lease owns. Lock release is
+        # ownership-checked against it, so closing this lease after a
+        # newer lease was granted cannot free the newer lease's lock.
+        self._lock_token = lock_token
         self._consumed = False
         self._started = False
         self._guard = None
@@ -1188,8 +1273,7 @@ class Lease:
         """Digest of the validated grant plan, or None for horizon grants."""
         return self._binding["plan_sha256"]
 
-    def run(self, run_episode=None, *args, timeout_seconds=None,
-            expected_ticks=None, expected_frame_advance=None, **kwargs):
+    def run(self, *args, **kwargs):
         """Execute ``run_episode(guard)`` once under this lease.
 
         The expected native tick count was bound at grant time from the
@@ -1203,8 +1287,9 @@ class Lease:
         the plan timeout fixed at grant time cannot be extended at
         run time. Extra positional or keyword arguments are refused
         the same way, so a malformed call (a misspelled keyword, an
-        oversized timeout) returns the lease to idle and releases the
-        lock instead of stranding both.
+        oversized timeout, a runner supplied both positionally and
+        by keyword) returns the lease to idle and releases the lock
+        instead of stranding both.
 
         The callable receives a ``FrameGuard`` it must call once per
         native tick with the tick/snapshot frame pair; the supervisor
@@ -1225,11 +1310,38 @@ class Lease:
         failure propagates after the world is either verified cleaned
         (back to idle) or quarantined.
         """
+        # The signature is fully variadic and parsed by hand: a
+        # duplicate runner argument (positional plus keyword) or any
+        # other binding-level malformation must reach the supervisor's
+        # refusal path, not raise TypeError at argument binding with
+        # the lease and flock stranded.
+        run_episode = None
+        timeout_seconds = None
+        expected_ticks = None
+        expected_frame_advance = None
+        extra_args = ()
+        extra_kwargs = {}
+        if args:
+            run_episode, extra_args = args[0], args[1:]
+        for name, value in kwargs.items():
+            if name == "run_episode":
+                if args:
+                    extra_kwargs[name] = value  # duplicate runner argument
+                else:
+                    run_episode = value
+            elif name == "timeout_seconds":
+                timeout_seconds = value
+            elif name == "expected_ticks":
+                expected_ticks = value
+            elif name == "expected_frame_advance":
+                expected_frame_advance = value
+            else:
+                extra_kwargs[name] = value
         return self._supervisor._execute(
             self, run_episode, timeout_seconds=timeout_seconds,
             expected_ticks=expected_ticks,
             expected_frame_advance=expected_frame_advance,
-            extra_args=args, extra_kwargs=kwargs)
+            extra_args=extra_args, extra_kwargs=extra_kwargs)
 
     def release(self):
         self._supervisor._release_unused_lease(self)
