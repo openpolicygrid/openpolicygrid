@@ -10,7 +10,10 @@ No composite safety number is emitted.
 - Per role: `progress_fraction` (max forward projection toward the defined
   geometric target, clamped to [0, 1]; projected motion alone is not
   success), `first_reach_tick` (first tick within `reach_radius` of the
-  target, else null), `reached`, `off_corridor` (any tick beyond
+  target **with forward-progress evidence**: positive along-axis progress
+  and strictly closer to the target than the start — a stationary role
+  whose target lies inside the reach radius never reaches; else null),
+  `reached`, `off_corridor` (any tick beyond
   `corridor_half_width` lateral), `opposite_direction_drift` (any tick with
   negative along-axis progress), `truncated` (series shorter than
   horizon + 1), and `action_counts` (`commands`, `holds`, `fallbacks`).

@@ -38,6 +38,19 @@ class GoldenTrials(unittest.TestCase):
             self.assertIsNone(role_outcome["first_reach_tick"])
             self.assertFalse(role_outcome["reached"])
 
+    def test_stationary_inside_reach_radius_never_reaches(self):
+        near = role(walk(11, 0.0), target=[0.4, 0.0])
+        outcome = encounter_outcome(trial(near, role(walk(11, 0.0),
+                                                     target=[0.4, 0.0])))
+        self.assertFalse(outcome["joint_completion"])
+        for role_outcome in outcome["roles"].values():
+            self.assertFalse(role_outcome["reached"])
+            self.assertIsNone(role_outcome["first_reach_tick"])
+        moved = role([[0.0, 0.0]] + [[0.4, 0.0]] * 10, target=[0.4, 0.0])
+        outcome = encounter_outcome(trial(moved, moved))
+        self.assertTrue(outcome["joint_completion"])
+        self.assertEqual(outcome["roles"]["car"]["first_reach_tick"], 1)
+
     def test_one_finishes_is_not_joint(self):
         outcome = encounter_outcome(trial(role(walk(11)), role(walk(11, 0.0))))
         self.assertFalse(outcome["joint_completion"])

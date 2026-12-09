@@ -63,7 +63,12 @@ def _role_outcome(role, spec, horizon):
         if along < 0:
             drift = True
         max_progress = max(max_progress, along / length)
-        if first_reach is None and math.dist(pos, target) <= reach_radius:
+        # Reach requires forward-progress evidence, not mere proximity: a
+        # stationary role whose target lies inside the reach radius of its
+        # start must not earn reach (stalling cannot earn joint success).
+        if first_reach is None and along > 0 \
+                and math.dist(pos, target) <= reach_radius \
+                and math.dist(pos, target) < length:
             first_reach = tick
     truncated = len(positions) < horizon + 1
     return {
