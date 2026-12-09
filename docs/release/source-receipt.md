@@ -163,7 +163,7 @@ merge, or authorization to push, publish, or deploy.
 - Historical inventory (pin blobs): SHA-256
   `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4`.
 - Current archive: SHA-256
-  `17bc98974c8fa5db57f0e834449a550ec1c8ac7a7ffe01de0e82fdbc976568`,
+  `17bc98974c8fa5db57f0d9e834449a550ec1c8ac7a7ffe01de0e82fdbc976568`,
   463447 bytes, 54 members, member-inventory SHA-256
   `1f760a8c450115ec19eaf0dea58fcf49ead1c2c76c6debc9ce16d89cac9635cc`.
   Two clean builds byte-identical (`cmp` clean).
