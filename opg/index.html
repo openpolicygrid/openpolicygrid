@@ -72,6 +72,7 @@ function invalidateCapture(message='checking…'){
 function expireCapture(){clearCapture('confirmation expired; checking again…');}
 let session=null, busy=false, changing=false, notice="", spectatorAt=0;
 let trialGeneration=0, roomEnded=false, terminationMessage='';
+let lastLiveTick=null, endedLastTick=null, endConfirmedByStop=false;
 function showText(element, text){
  if(element.textContent!==text)element.textContent=text;
 }
@@ -167,22 +168,49 @@ function syncButtons(){
  showText(roleLabel,'Role: '+(session?roleNames[session.role]:'Spectator'));
  showInput();showTargets();
 }
+function noteLiveSnapshot(path,httpStatus,data){
+ // A valid snapshot from a fresh room clears the ended latch. Snapshots carry
+ // no room identity, so freshness is tick-based: tick 0, a tick below the
+ // ended room's last tick, or any live snapshot after a stop response (503 or
+ // listener loss) confirmed the old room is gone. A bare 503 or listener loss
+ // produces no snapshot, so established evidence survives both.
+ if(httpStatus!==200||(path!=='/world'&&path!=='/observation'))return;
+ if(!data||typeof data!=='object'||!Number.isSafeInteger(data.tick)||data.tick<0)return;
+ if(roomEnded){
+  const reference=Math.max(endedLastTick??0,lastLiveTick??0);
+  if(data.tick!==0&&data.tick>=reference&&!endConfirmedByStop)return;
+  roomEnded=false;terminationMessage='';endConfirmedByStop=false;endedLastTick=null;
+  notice='';spectatorAt=0;trialGeneration++;
+  clearInput();trialUI(null);invalidateCapture();syncButtons();
+ }
+ lastLiveTick=data.tick;
+}
 function recordRoomEnd(httpStatus,data){
- // An HTTP stop confirms that the room ended. A reason requires a termination record.
+ // An HTTP stop confirms that the room ended. A reason requires a termination
+ // record. The shipped server writes termination reasons to a local sidecar
+ // after HTTP shutdown and does not deliver them to the browser today, so
+ // clean or interrupted text appears only when a reason-bearing response
+ // exists; without one the outcome stays unconfirmed. Delivering termination
+ // evidence to the browser is a T15/runtime wiring item.
  const end=data?.termination??data;
- if(!terminationMessage&&end?.termination_schema===1&&end.kind==='opg_paired_trial_termination'
+ const validTermination=end?.termination_schema===1&&end.kind==='opg_paired_trial_termination'
     &&Number.isSafeInteger(end.last_tick)&&end.last_tick>=0
     &&end.stage===(end.last_tick===0?'staging':'started')
-    &&typeof end.trace_sha256==='string'&&end.trace_sha256.length===64&&/^[0-9a-f]{64}$/.test(end.trace_sha256)){
+    &&typeof end.trace_sha256==='string'&&end.trace_sha256.length===64&&/^[0-9a-f]{64}$/.test(end.trace_sha256);
+ if(!terminationMessage&&validTermination){
   if(end.reason==='graceful_stop')
    terminationMessage=end.last_tick===0?'Room stopped cleanly before the trial started.':'Room stopped cleanly.';
   if(end.last_tick>0&&end.reason==='actor_left')terminationMessage='Trial interrupted because a participant left.';
   if(end.last_tick>0&&end.reason==='lease_expired')terminationMessage='Trial interrupted because a seat timed out.';
  }
  if(httpStatus!==503&&!terminationMessage)return;
+ if(httpStatus===503)endConfirmedByStop=true;
  if(!roomEnded){
   roomEnded=true;session=null;trialGeneration++;
+  endedLastTick=validTermination?end.last_tick:lastLiveTick;
   clearInput();trialUI(null);syncButtons();clearMap();invalidateCapture('room stopped.');
+ }else if(validTermination){
+  endedLastTick=Math.max(endedLastTick??0,end.last_tick);
  }
  showText(status,'Ended · '+(terminationMessage||'Room stopped. Trial outcome unconfirmed.'));
 }
@@ -195,13 +223,15 @@ async function request(path,method='GET',body,token,invite){
   let data;
   try{data=await r.json();}
   catch(e){if(r.status!==503)throw e;}
+  noteLiveSnapshot(path,r.status,data);
   recordRoomEnd(r.status,data);
   if(!r.ok||roomEnded)throw Object.assign(new Error(invite?'Seat invite not accepted. Check the role and use an unused invite.':data?.error||'Room request failed'),{status:r.status});
   return data;
  }catch(e){
   if(invite&&!e.status)throw new Error('Could not complete the local invite request. Check the room before trying again.');
-  if(e.name==='AbortError')throw Object.assign(new Error('Room request timed out.'),{disconnected:true});
   if(e instanceof TypeError&&!e.status)e.disconnected=true;
+  if(roomEnded&&(e.disconnected||e.name==='AbortError'))endConfirmedByStop=true;
+  if(e.name==='AbortError')throw Object.assign(new Error('Room request timed out.'),{disconnected:true});
   throw e;
  }
  finally{clearTimeout(timeout);}

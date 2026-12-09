@@ -273,6 +273,120 @@ async function assertEndedStates(script) {
   }
 }
 
+async function runRoomScenario(script, steps) {
+  const roomElements = Object.fromEntries(Object.entries(elements).map(([id, element]) => [id, {...element}]));
+  const roomDocument = {...document, getElementById: id => roomElements[id],
+    querySelector: selector => roomElements[selector.slice(1)],
+    querySelectorAll: () => Object.values(touch).map(button => makeButton(button.dataset.key)),
+  };
+  let tickRoom, clock = 0, call = 0;
+  vm.runInNewContext(script, {
+    ...context, document: roomDocument, performance: {now: () => clock}, TypeError,
+    addEventListener() {},
+    setInterval(fn, ms) {if (ms === 50) tickRoom = fn;},
+    async fetch(path) {
+      if (path !== '/world') return {ok: true, status: 200, json: async () => ({})};
+      const step = steps[Math.min(call++, steps.length - 1)];
+      if (step.throw) throw new TypeError('fetch failed');
+      return {ok: step.status === 200, status: step.status, json: async () => step.body};
+    },
+  });
+  await sleep(0); // let the initial world snapshot settle
+  return {roomElements, advance: async () => {clock += 100; await tickRoom();}};
+}
+
+async function assertFreshRoomRecovery(script) {
+  const worldAt = tick => ({tick, actors: [], road: {crossing_x: 0, half_width: 4, crossing_half_width: 1.6}});
+  const live = tick => ({status: 200, body: worldAt(tick)});
+  const stopped = {status: 503, body: {error: 'Simulation stopped'}};
+  const ended = reason => ({status: 503, body: {termination: {termination_schema: 1,
+    kind: 'opg_paired_trial_termination', stage: 'started', last_tick: 5,
+    trace_sha256: 'a'.repeat(64), reason}}});
+  const clean = 'Ended · Room stopped cleanly.';
+  const waiting0 = 'Waiting · Watching the room at tick 0.';
+  const rolesEnabled = room => room.car.disabled === false && room.walker.disabled === false;
+  const rolesDisabled = room => room.car.disabled === true && room.walker.disabled === true;
+
+  // Clean end, bare 503 preserves it, then a fresh tick-0 room recovers live.
+  {
+    const {roomElements, advance} = await runRoomScenario(script,
+      [live(5), {status: 200, body: ended('graceful_stop').body}, stopped, live(0), live(2)]);
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+    await advance();
+    assert.equal(roomElements.status.textContent, clean);
+    assert.ok(rolesDisabled(roomElements));
+    await advance(); // bare 503, no fresh snapshot: evidence survives
+    assert.equal(roomElements.status.textContent, clean);
+    assert.ok(rolesDisabled(roomElements));
+    await advance(); // fresh room at tick 0: latch clears without reload
+    assert.equal(roomElements.status.textContent, waiting0);
+    assert.ok(rolesEnabled(roomElements));
+    await advance();
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.equal(roomElements.tick.textContent, 'Map tick: 2');
+  }
+
+  // Interrupted end, then a fresh room already past tick 0 (tick regression).
+  {
+    const {roomElements, advance} = await runRoomScenario(script,
+      [live(5), ended('actor_left'), live(2)]);
+    await advance();
+    assert.equal(roomElements.status.textContent,
+      'Ended · Trial interrupted because a participant left.');
+    assert.ok(rolesDisabled(roomElements));
+    await advance();
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // Bare 503 end, then a fresh tick-0 room recovers.
+  {
+    const {roomElements, advance} = await runRoomScenario(script, [live(5), stopped, live(0)]);
+    await advance();
+    assert.equal(roomElements.status.textContent,
+      'Ended · Room stopped. Trial outcome unconfirmed.');
+    assert.ok(rolesDisabled(roomElements));
+    await advance();
+    assert.equal(roomElements.status.textContent, waiting0);
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // Termination evidence alone does not let a same-room continuation snapshot
+  // resurrect the page; a stop response confirms the old room is gone, and
+  // the next live snapshot is a fresh room.
+  {
+    const {roomElements, advance} = await runRoomScenario(script,
+      [live(5), {status: 200, body: ended('graceful_stop').body}, live(6), stopped, live(7)]);
+    await advance();
+    assert.equal(roomElements.status.textContent, clean);
+    await advance(); // tick 6 continuation claim: latch holds
+    assert.equal(roomElements.status.textContent, clean);
+    assert.ok(rolesDisabled(roomElements));
+    await advance(); // 503 confirms the stop; evidence still shown
+    assert.equal(roomElements.status.textContent, clean);
+    await advance(); // live snapshot after confirmed stop: fresh room
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+  }
+
+  // Mid-trial tick regression without an ended latch stays sane.
+  {
+    const {roomElements, advance} = await runRoomScenario(script,
+      [live(5), live(3), live(0), live(1)]);
+    assert.equal(roomElements.tick.textContent, 'Map tick: 5');
+    await advance();
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.equal(roomElements.tick.textContent, 'Map tick: 3');
+    assert.ok(rolesEnabled(roomElements));
+    await advance();
+    assert.equal(roomElements.status.textContent, waiting0);
+    await advance();
+    assert.match(roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(roomElements));
+  }
+}
+
 (async () => {
   const html = await (await fetch(base)).text();
   for(const anchor of ['<button id="car">','<output id="status"','<div id="keys">','function draw(','async function tick(']){
@@ -282,6 +396,7 @@ async function assertEndedStates(script) {
   const script = html.split('<script>')[1].split('</script>')[0];
   await assertGeneratedPlayback();
   await assertEndedStates(script);
+  await assertFreshRoomRecovery(script);
   vm.runInContext(script, context);
   assert.match(html,/<button id="leave" aria-describedby="seat-release-help" disabled>Leave seat<\/button>/);
   assert.match(html,/<p id="seat-release-help">Once tick 1 has run in a strict trial, leaving your seat or switching roles interrupts the trial\. An interrupted trial is ineligible for comparison\.<\/p>/);
