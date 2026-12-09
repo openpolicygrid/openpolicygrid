@@ -4137,6 +4137,115 @@ class NativeSupervisorTest(unittest.TestCase):
             "standing denial investigated; reinspected")
         self.clean_run(restarted)
 
+    def _pending_classification_outcome(self, supervisor):
+        # Records for Sol r18's 'pending' probe, on a real
+        # supervisor: the attempt trio (init, idle state,
+        # sealed commit at generation 1) is visible, the
+        # quarantine marker still stands, and the outcome
+        # box records a completed fallback fsync over the
+        # outstanding rollback denial whose durable-state
+        # classification was interrupted — pending, with
+        # ambiguity already cleared by that fsync.
+        attempt = "a" * 32
+        supervisor._write_init_marker(1, attempt=attempt)
+        supervisor._write_state_record(
+            "idle", "", generation=1, attempt=attempt)
+        supervisor._write_commit_record(
+            1, attempt=attempt, sealed=True)
+        supervisor._write_quarantine_marker(
+            "rollback denial standing", generation=1,
+            attempt=attempt)
+        outcome = {
+            "state": "landed", "generation": 1,
+            "attempt": attempt, "committed_generation": 0,
+            "committed_attempt": supervisor._attempt,
+            "target_state": "idle", "target_detail": "",
+            "denial_landed": True, "denial_unknown": False,
+            "denial_unknown_dirs": set(),
+            "denial_fsync_completed": True,
+            "denial_classification_pending": True,
+            "grant_avenues": {"init", "state", "commit"},
+            "grant_overwrite_landed": False,
+            "grant_overwrite_verified": False,
+            "committed": False}
+        return attempt, outcome
+
+    def test_pending_denial_classification_blocks_commit(self):
+        # Sol r18 'pending' probe: classification pending,
+        # commit reads failing, marker unlink rejected.
+        # Re-assertion rounds exhaust without verifying
+        # the trio; standing on the landed seal would
+        # record committed=True beside the pending flag
+        # and report success while the durable state
+        # (marker standing) denies. The pending
+        # classification must complete through the
+        # fallback instead: the reset fails, no commit
+        # is recorded, and claims deny.
+        import errno
+        from pathlib import Path
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._pending_classification_outcome(
+            supervisor)
+        real_read_text = Path.read_text
+        real_unlink = os.unlink
+
+        def commit_eio(path, *args, **kwargs):
+            if str(path) == self.commit_record_path:
+                raise OSError(errno.EIO, "commit read EIO (injected)")
+            return real_read_text(path, *args, **kwargs)
+
+        def marker_unlink_eio(path, *args, **kwargs):
+            if str(path) == self.quarantine_marker_path:
+                raise OSError(errno.EIO, "marker unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(Path, "read_text", commit_eio), \
+                    mock.patch.object(os, "unlink", marker_unlink_eio):
+                result = supervisor._reassert_recorded(
+                    1, attempt, "idle", "", outcome,
+                    denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
+        self.assertFalse(outcome["denial_classification_pending"])
+        self.assertTrue(outcome["denial_durable"])
+        self.assertEqual(supervisor.status()["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            supervisor.acquire_lease(horizon_ticks=4)
+
+    def test_pending_classification_resolving_to_grant_commits(self):
+        # Sol r18 'pending' control: same pending
+        # classification, but commit reads recover and
+        # the marker unlink lands, so re-assertion
+        # verifies the sealed trio and its confirming
+        # fsync completes over it. That fsync resolves
+        # the classification as a durable grant: the
+        # commit stands, the pending flag is cleared,
+        # and claims grant.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        attempt, outcome = self._pending_classification_outcome(
+            supervisor)
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            result = supervisor._reassert_recorded(
+                1, attempt, "idle", "", outcome,
+                denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertTrue(result)
+        self.assertTrue(outcome["committed"])
+        self.assertFalse(outcome["denial_classification_pending"])
+        self.assertFalse(os.path.exists(self.quarantine_marker_path))
+        self.assertEqual(supervisor.status()["state"], "idle")
+        self.clean_run(supervisor)
+
     def test_directory_identity_failure_preserves_ambiguity(self):
         # Sol r17B probe b: ambiguity is keyed by directory
         # identity, but when fstat fails the identity is
