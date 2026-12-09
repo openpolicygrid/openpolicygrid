@@ -13,6 +13,21 @@ for T25–T28 native claims.
 - Base revision: `eef1df4` (integration head at claim), branch `work/T21-card`.
 - Probe code: `native/fixtures/modal-probe/modal_probe.py` (staged; every
   step records into JSON; failures recorded verbatim).
+- **Scope exception (recorded for principal approval, Sol r1 fix 3):** the
+  T21 card names two writable paths (`docs/native/map-survey.md`,
+  `native/fixtures/anchor-schema.json`). The Modal probe is a third path,
+  retained as a fixture because the host evidence below is only
+  reproducible with it. It is test tooling, not runtime code; it verifies
+  the pinned tarball/wheel SHA-256 before use and fails on mismatch or a
+  missing wheel (no size-trust cache, no PyPI fallback). If the principal
+  declines the exception, the probe moves out of the card diff and this
+  receipt stands as the evidence record.
+- Fix-round runs (Sol r1 ACCEPT-WITH-FIXES, 2026-12-09): exact-transform
+  probe `ap-0BjzyUDO6v4ac0DUos8tO2`; signal-status survey
+  `ap-iGs54R0bJPnS7mnLGDNCZb` (Town02 + Town01 restart race, §4);
+  mid-block survey `ap-DR7y6nIfR6D2ITnuD403sk`; final evidence run
+  `ap-1MXFFrRyr9V9KhUuLJ4UEC`. Fix-round billing: metered
+  **28.59 → 29.00** (spend **$0.41**, cap $0.80), billed **$0.00**.
 - Modal runs (profile `realkhagendra`): Stage 0 fetch
   `ap-pcOIg5zfD2uzbQxCYXfQrz`; GPU attempts `ap-AwbNWuV3LNlNyiOdsNpOD5`
   (root refusal), `ap-6HdQzkGmr54oVrzeHNJ9ny` + `ap-wxb1ISQaxLV6To4zNmPCHE`
@@ -45,11 +60,15 @@ for T25–T28 native claims.
   RPC port open **10.0 s** after launch in every successful attempt.
 - Ports: `/proc/net/tcp` shows `2000` and `2001` in LISTEN (`0A`) bound to
   `0.0.0.0` inside the container; socket connects to `127.0.0.1:2000`
-  succeed. No Modal port forwarding was configured, so the server was not
-  reachable off-container — but the server itself does not bind loopback
-  only. **A dedicated host must still enforce loopback-only publishing;
-  Q5's exposure criterion is met by platform isolation here, not by the
-  server's bind address.**
+  succeed. No Modal port forwarding was configured. Fix-round
+  off-container test (separate Modal container, server live): connection
+  attempts to the server container's addresses on 2000/2001 returned
+  `ConnectionRefusedError` (loopback address of the probing container)
+  and `OSError: No route to host` (server container's private address) —
+  the server was not reachable off-container, but it binds `0.0.0.0`
+  in-container, so **a dedicated host must still enforce loopback-only
+  publishing; Q5's exposure criterion is met by platform isolation here,
+  not by the server's bind address.**
 - World: `load_world("Town01")` in 14.56 s (Town01_Opt: 14.11 s in the
   earlier session). Map `Carla/Maps/Town01`, OpenDRIVE SHA-256
   `97a7f6ac67812567e5c8ee0599cd823b23f80f30f3f97c502212e38b72e2b709`
@@ -64,10 +83,13 @@ for T25–T28 native claims.
   point, not a T35 native pacing claim.
 - Settings: synchronous mode applied, then restored and re-read verified
   (`synchronous_mode=false`, `fixed_delta_seconds=null`) after the session.
-- Shutdown: SIGINT exited cleanly in two attempts; in the final run SIGINT
-  did not stop the server within 30 s and terminate was required
-  (`terminate_after_sigint_timeout`). Graceful Ctrl+C shutdown (Q10) is
-  therefore **not reliably established** on this host.
+- Shutdown: SIGINT exited cleanly in two early attempts; in the final
+  original run and every fix-round run SIGINT did not stop the server
+  within 30 s and terminate was required
+  (`terminate_after_sigint_timeout`, recorded process returncode **-15**;
+  `sigint_clean` is now recorded only when the exit status is 0).
+  Graceful Ctrl+C shutdown (Q10) is therefore **not reliably
+  established** on this host.
 - Stability boundary: a single `load_world` + session is stable; repeated
   `load_world` calls wedge or crash the server (Signal 11 after destroying
   stale post-reload actor handles; 60 s load timeout on the third map).
@@ -92,55 +114,125 @@ stopped sensor. The desk-flagged drift risk in T02 §2.2 is **confirmed
 real**. The fix (call `sensor.is_listening()`) is an adapter change outside
 T21's write scope; it is filed here for the T24/adapter owner and must land
 before any native session claims cleanup correctness. The probe exercised
-`apply_control` directly; the `carla.command` batch path used by the OPG
-engine was **not** exercised against the real server (T24 scope).
+`apply_control` directly. Fix-round import-path check (real 0.9.16
+client): `import carla.command` succeeds; `ApplyVehicleControl`,
+`ApplyWalkerControl`, `DestroyActor`, `SpawnActor` are all present, and
+`client.apply_batch_sync` exists. Real batch execution against the
+server remains T24 scope.
 
 ## 4. Crossing survey (Q6)
 
-Town01's OpenDRIVE carries **no crosswalk polygons** in 0.9.16:
-`get_crosswalks()` returned 0 on Town01_Opt, Town01, and Town02. The
-crossing was therefore derived from junction road geometry, with every
-dimension measured from waypoints — recorded plainly so the preflight
-crosswalk-metadata check dispositions it as unmapped rather than the
-survey inventing metadata.
+Town01's OpenDRIVE carries **no crosswalk polygons** in 0.9.16
+(`get_crosswalks()` returned 0 on Town01_Opt, Town01, and Town02), so no
+map-marked crossing exists to adopt; the stripe is derived from road
+geometry and recorded plainly so the preflight crosswalk-metadata check
+dispositions it as unmapped rather than the survey inventing metadata.
+**Stripe-substitution flag (owner approval requested, not claimed):**
+the card asks for one existing unsignalized crossing; because Town01
+carries no crosswalk polygons at all, this survey derives the stripe at
+a genuinely unsignalized location (below). Accepting a derived stripe in
+place of a map-marked crossing is an owner/principal decision; Q9 stays
+`NEEDS_REVIEW` on exactly this point.
 
-Method: generated 3,266 driving waypoints (2 m spacing); found 9 junction
-approaches whose lane yaw is within 20° of +x; chose junction **54**,
-approach road 2 lane 1 (lane width 4.0 m, yaw 0.006°). The stripe centre
-sits 1.5 m inside the junction entry along +x; road y-extent at the
-crossing was measured by exact (non-projected) driving-lane lookups every
-0.5 m across y.
+### Signal-status survey (fix round)
+
+The original survey chose junction 54. The fix round measured signal
+status directly (traffic-light actors + their stop waypoints):
+
+- **Town01:** all 9 +x junction approaches are signal-controlled
+  (nearest traffic light 5.7–8.6 m from the stripe centre; nearest stop
+  waypoint 10.8–15.7 m). Junction 54: light at 7.06 m, stop waypoint at
+  13.02 m. The original junction-54 anchor is therefore **superseded**:
+  it is not an unsignalized crossing.
+- **Town02:** all 6 +x junction approaches are likewise
+  signal-controlled (light 6.4–8.3 m; stop waypoint 12.2–14.2 m).
+- **Mid-block scan (Town01):** 7 straight +x non-junction stretches far
+  from any signal were found. The surveyed crossing is the road-3
+  mid-block stretch: nearest traffic light **34.22 m**, nearest stop
+  waypoint **26.75 m**, sidewalk ground on both sides. No signal governs
+  this crossing.
+
+### Surveyed crossing: Town01 road 3, mid-block
+
+Method: +x driving-lane waypoints with a 25 m straight run ahead and
+20 m behind on the same road/lane, outside every junction; road
+y-extent at the crossing measured by exact (non-projected) driving-lane
+lookups every 0.5 m; ground measured by downward `cast_ray` (walkable
+surface = highest Roads/Sidewalks hit; sub-surface hits recorded but
+never used as ground) **before any actor was spawned**, so no ray can
+hit an actor.
 
 | Survey item | Value |
 | --- | --- |
 | Map / OpenDRIVE digest | `Town01` / `97a7f6ac…e2b709` |
-| Crossing frame origin | (148.4597930908203, 0.20446979999542236, 0.0) m; +x = car approach, +y = walker crossing; v1 projection translates origin only, no rotation (lane yaw 0.006°) |
-| Road geometry | crossing_x 148.4598, center_y 0.2045, road y-range [−3.5455, 3.9545], half_width 3.75 m, crossing_half_width 1.5 m |
-| Car spawn | `vehicle.audi.a2` at (132.9598, 1.9532, 0.0), yaw 0.006°, road 2 lane 1 — 12 m before the approach waypoint, 15.5 m before the stripe centre, on a +x driving lane |
-| Walker spawn | `walker.pedestrian.0022` at (148.4598, −5.5455, 1.0571), yaw 90° — 2.0 m south of the road edge, inside the stripe's x-bounds, off every driving lane |
-| Goal corridors | Car goal x 159.9598 (beyond far stripe edge 149.9598); walker goal y 8.9545 (beyond far road edge 3.9545) |
-| Local/native round-trip | Car local (−15.5000, +1.7487), walker local (0.0000, −5.7500) relative to the frame origin; translation-only, exact by construction; recorded tolerance 0.01 m |
-| Config | `crosswalk.json` SHA-256 `a4e724c0716aa2e1ec26560b0970b39ce9497bd655263ad9ff9bd66ac3e7bdd0` (canonical JSON) |
+| Crossing frame origin | (43.38066864013672, −0.03054332733154297, 0.0) m; +x = car approach, +y = walker crossing; v1 projection translates origin only, no rotation (lane yaw 359.981°, i.e. −0.019°) |
+| Road geometry | crossing_x 43.3807, center_y −0.0305, road y-range [−4.0305, 3.9695], half_width 4.0 m, crossing_half_width 1.5 m; road 3 lane 1, lane width 4.0 m |
+| Signal status | Unsignalized: nearest traffic light 34.22 m, nearest stop waypoint 26.75 m; mid-block, no junction |
+| Car spawn | `vehicle.audi.a2` at (23.3807, 1.9760, 0.0), yaw 359.981° — 20.0 m before the stripe centre on the +x lane |
+| Walker spawn | `walker.pedestrian.0022` at (43.3807, −6.0305, 1.0558), yaw 90° — 2.0 m south of the road edge on the south sidewalk (raycast ground z 0.1043, `Sidewalks`), inside the stripe's x-bounds, off every driving lane |
+| Goal corridors | Car goal x 54.8807 (beyond far stripe edge 44.8807); walker goal y 8.9695 (beyond far road edge 3.9695) |
+| Local/native round-trip | Car local (−20.0000, +2.0065), walker local (0.0000, −6.0000) relative to the frame origin; translation-only, exact by construction; recorded tolerance 0.01 m |
+| Config | `crosswalk.json` SHA-256 `be8b87ac6887a7b69271dfbb410da8fc08774fecfa2ae74f5d65875d5f1f7d98` (canonical JSON) |
 
-Spawn clearance and ground confirmation were gathered **separately from
-metadata**, as the card requires:
+### Spawn clearance and ground confirmation (exact planned transforms)
 
-- `try_spawn_actor` succeeded for both actors at the surveyed transforms
-  (`car_spawn_clear`, `walker_spawn_clear`).
-- After 5 settling ticks: car transform (132.9598, 1.9532, z 0.1815,
-  pitch/roll 0.0) — vehicle rest height on the lane; walker transform
-  (148.4598, −5.5455, z 1.0571, pitch/roll 0.0, yaw 90.0) — pedestrian
-  origin height, stable, confirming a usable walking surface at the spawn
-  (the preflight lane query alone cannot establish this).
-- Elevation: road plane z = 0.0 across the crossing; car spawn z minus
-  waypoint z = +0.00 m.
+Attempted transforms are the planned transforms above, recorded
+separately from settled transforms (Sol r1 fix 1; the original survey's
+z+0.5 m attempts are superseded):
 
-Blueprints: car `vehicle.audi.a2` (first `vehicle.*` in library order;
-`vehicle.tesla.model3` also present and used for the tick session),
-walker `walker.pedestrian.0022`, collision sensor `sensor.other.collision`
-— all confirmed present by live preflight. No map or mesh data is
-redistributed by this survey; only coordinates and digests are recorded.
-Placement review: native map lead (role), via this probe record.
+- `try_spawn_actor` succeeded for both actors at the exact planned
+  transforms (car z = 0.0; walker z = 1.0558 = raycast ground 0.1043 +
+  measured pedestrian origin offset 0.9515).
+- Sustained support over **120 synchronous ticks** (sampled every 10):
+  car origin z range **0.007 m** (−0.0079…−0.0009, settled z −0.0079,
+  pitch 0.064°, speed 0.0); walker origin z **constant 1.0558**
+  (range 0.0000, pitch/roll 0.0, speed 0.0). Neither actor fell, sank,
+  or drifted.
+- Raycast ground survey (pre-actor): centreline reads `Sidewalks`
+  z 0.1043 (y −6.03…−4.03) → `Roads` z 0.0 (y −3.53…3.97) →
+  `Sidewalks` z 0.1039 (y 4.47…7.97) → terrain z 0.087 (y 8.47…8.97);
+  stripe edges (±1.5 m) read the same profile; car corridor reads
+  `Roads` z 0.0 at every 2 m sample from spawn to goal. One obstruction
+  feature: a vegetation row on the north sidewalk at y ≈ 4.97
+  (raycast `Vegetation` up to z 0.68 at the centreline, `Static`
+  z 0.27 at both stripe edges). No guardrail anywhere in the south
+  approach band (grid scan empty).
+- Walker settle probes (teleport to raycast ground + origin offset,
+  20 ticks, rest check): supported at walker spawn, south sidewalk,
+  south road edge, stripe centre, north sidewalk, walker goal, and
+  both stripe-edge midpoints (resting origin z = ground + 0.9515,
+  speed 0.0). At the north road edge the walker rests stable (speed
+  0.0) with origin z 1.0282 vs the road-plane expectation 0.9515 —
+  the +0.077 m offset is the curb rise at that exact edge point.
+
+### Placement review by role
+
+- **Car approach:** 20 m straight run-up on road 3 lane 1; corridor
+  raycast `Roads` z 0.0 throughout; driven traversal (throttle 0.6)
+  reached the goal x 54.8807 in 171 ticks, origin z −0.0117…−0.0073
+  throughout. No obstruction.
+- **Walker crossing:** closed-loop calibrated traversal (per-tick
+  steering toward the stripe centreline; WalkerControl direction
+  mapping calibrated from two measured probes, effective speed
+  1.4 m/s) reached the goal y 8.9695 in 174 ticks with maximum
+  x-deviation **1.287 m** (inside the 1.5 m stripe half-width).
+  Origin z ranged 0.9515…1.6515: the walker steps up over the
+  north-sidewalk vegetation row at y ≈ 4.97 and remains supported;
+  the route is traversable, with the vegetation step-up recorded as
+  the one surface irregularity.
+- **Blueprints:** car `vehicle.audi.a2`, walker
+  `walker.pedestrian.0022`, collision sensor `sensor.other.collision`
+  — all present (live preflight). Recorded allowed attributes:
+  vehicle — `has_dynamic_doors`, `generation`, `number_of_wheels`,
+  `special_type`, `base_type`, `object_type`, `sticky_control`,
+  `color`, `terramechanics`, `ros_publish_tf`, `ros_frame_id`,
+  `ros_name`, `has_lights`, `role_name`; walker —
+  `can_use_wheelchair`, `generation`, `gender`, `use_wheelchair`,
+  `speed`, `age`, `ros_publish_tf`, `ros_frame_id`, `is_invincible`,
+  `ros_name`, `role_name`; collision sensor — `ros_publish_tf`,
+  `ros_frame_id`, `ros_name`, `role_name`.
+- Placement review: native map lead (role), via this probe record.
+  No map or mesh data is redistributed; only coordinates and digests.
 
 ### Anchor sidecar instance (schema: `native/fixtures/anchor-schema.json`)
 
@@ -152,33 +244,41 @@ Placement review: native map lead (role), via this probe record.
   "build": {"server_version": "0.9.16", "client_version": "0.9.16",
             "server_package_sha256": "09e3ebb28df17962f0c997e66f4b914ad5ea6f1d6a6dbbf13c9f87eb38346d57",
             "client_wheel_sha256": "ace4724791470bf8f8d8a504043acea33c00ba80f209b4cd552a7cdd1f22322c"},
-  "crossing_frame": {"origin": {"x": 148.4597930908203, "y": 0.20446979999542236, "z": 0.0},
+  "crossing_frame": {"origin": {"x": 43.38066864013672, "y": -0.03054332733154297, "z": 0.0},
                      "x_axis": "car approach direction, aligned with the driving-lane direction at the crossing",
                      "y_axis": "walker crossing direction, from the negative-y approach side toward positive y",
                      "tolerance_m": 0.01},
-  "road": {"crossing_x": 148.4597930908203, "center_y": 0.20446979999542236,
-           "crossing_half_width": 1.5, "half_width": 3.75},
-  "car_spawn": {"blueprint": "vehicle.audi.a2", "road_id": 2, "lane_id": 1,
-                "transform": {"location": {"x": 132.9597930908203, "y": 1.9531891345977783, "z": 0.0},
-                              "rotation": {"pitch": 0.0, "roll": 0.0, "yaw": 0.0061187744140625}},
+  "road": {"crossing_x": 43.38066864013672, "center_y": -0.03054332733154297,
+           "crossing_half_width": 1.5, "half_width": 4.0},
+  "car_spawn": {"blueprint": "vehicle.audi.a2", "road_id": 3, "lane_id": 1,
+                "transform": {"location": {"x": 23.38066864013672, "y": 1.9759749174118042, "z": 0.0},
+                              "rotation": {"pitch": 0.0, "roll": 0.0, "yaw": 359.9813232421875}},
                 "clearance": {"spawn_clear": true, "ground_confirmed": true,
-                              "settled_transform": {"location": {"x": 132.9597930908203, "y": 1.9531890153884888, "z": 0.18150001764297485},
-                                                    "rotation": {"pitch": 0.0, "roll": 0.0, "yaw": 0.006118773482739925}}}},
+                              "attempted_transform": {"location": {"x": 23.38066864013672, "y": 1.9759749174118042, "z": 0.0},
+                                                      "rotation": {"pitch": 0.0, "roll": 0.0, "yaw": 359.9813232421875}},
+                              "sustained_ticks": 120, "z_range_m": 0.007,
+                              "settled_transform": {"location": {"x": 23.381052017211914, "y": 1.975974678993225, "z": -0.007881240919232368},
+                                                    "rotation": {"pitch": 0.06352075934410095, "roll": 8.142224416397836e-13, "yaw": -0.0186767540872097}}}},
   "walker_spawn": {"blueprint": "walker.pedestrian.0022",
-                   "transform": {"location": {"x": 148.4597930908203, "y": -5.545530200004578, "z": 1.05713951587677},
+                   "transform": {"location": {"x": 43.38066864013672, "y": -6.030543327331543, "z": 1.0558},
                                  "rotation": {"pitch": 0.0, "roll": 0.0, "yaw": 90.0}},
                    "clearance": {"spawn_clear": true, "ground_confirmed": true,
-                                 "settled_transform": {"location": {"x": 148.4597930908203, "y": -5.545530319213867, "z": 1.05713951587677},
+                                 "attempted_transform": {"location": {"x": 43.38066864013672, "y": -6.030543327331543, "z": 1.0558},
+                                                         "rotation": {"pitch": 0.0, "roll": 0.0, "yaw": 90.0}},
+                                 "sustained_ticks": 120, "z_range_m": 0.0,
+                                 "settled_transform": {"location": {"x": 43.38066864013672, "y": -6.030542850494385, "z": 1.055799961090088},
                                                        "rotation": {"pitch": 0.0, "roll": 0.0, "yaw": 89.99998474121094}}}},
-  "plan_reference": {"plan_digest": "2fc4986cfa7aae28998d38234070b69f6b8d7bca6f6e2b393abb9b2d756d4624",
-                     "crosswalk_config_sha256": "a4e724c0716aa2e1ec26560b0970b39ce9497bd655263ad9ff9bd66ac3e7bdd0"},
+  "plan_reference": {"plan_digest": "dc97e44c4b25f5daf417aecab77520695f4c103dff4ed89a602b91a77467d526",
+                     "crosswalk_config_sha256": "be8b87ac6887a7b69271dfbb410da8fc08774fecfa2ae74f5d65875d5f1f7d98"},
   "review": {"reviewer_role": "native map lead",
              "host_boundary": "Surveyed on an ephemeral Modal T4 container (gVisor), owner-designated test host 2026-12-09; not an authorized dedicated host. Re-survey or re-confirm on the dedicated host before T24 qualification.",
-             "surveyed_utc": "2026-12-09T19:23:00Z"}
+             "surveyed_utc": "2026-12-09T20:12:00Z"}
 }
 ```
 
 ## 5. OPG chain results (Q8, Q9, card verification)
+
+Against the road-3 mid-block config (`be8b87ac…`):
 
 - `python3 -m unittest discover -s tests -p test_carla_plan.py` → **3 tests
   OK** (local, base `eef1df4`).
@@ -187,35 +287,33 @@ Placement review: native map lead (role), via this probe record.
   **`needs_review`**: pass on config, version_match (0.9.16), loaded_map,
   car/walker/collision blueprints, car_spawn_lane (0.0°), car_spawn_elevation
   (+0.00 m), walker_spawn_lane, crossing_lane; `walker_ground_support`
-  **unverified** (by design — dispositioned by the separate spawn/settle
-  ground confirmation in §4); `crosswalk_metadata` **needs_review**
-  (Town01 OpenDRIVE has no crosswalk polygons — dispositioned by the
-  junction-derived survey method; a reviewer must either accept the
-  junction-derived stripe or re-survey on a map whose OpenDRIVE carries
-  crosswalk objects).
+  **unverified** (by design — dispositioned by the exact-transform
+  spawn/sustained/settle evidence in §4); `crosswalk_metadata`
+  **needs_review** (Town01 OpenDRIVE has no crosswalk polygons — the
+  derived-stripe substitution flagged in §4 is the open review item).
 - `opg carla-plan` → exit 0; plan digest
-  `2fc4986cfa7aae28998d38234070b69f6b8d7bca6f6e2b393abb9b2d756d4624`
-  (horizon 120 ticks, step 0.05 s, goals car_x 159.9598 / walker_y 8.9545).
+  `dc97e44c4b25f5daf417aecab77520695f4c103dff4ed89a602b91a77467d526`
+  (horizon 120 ticks, step 0.05 s, goals car_x 54.8807 / walker_y 8.9695).
 - `opg carla-prepare episode-plan.json --inspect-local --port 2000
-  --timeout 3` → exit 1, `needs_review`, same two dispositions;
-  `plan_sha256` matches the compiled plan digest.
-- Walkable clearance inspected separately from metadata: §4 spawn/settle
-  evidence (walker stable at z 1.0571, pitch/roll 0.0, 2.0 m off-road).
+  --timeout 3` → exit 1, `needs_review`, same two dispositions.
+- Walkable clearance inspected separately from metadata: §4
+  exact-transform spawns, 120-tick sustained support, raycast ground
+  profile, settle probes, and both role traversals.
 
 ## 6. Q1–Q12 disposition
 
 | # | Item | Verdict | Evidence |
 | --- | --- | --- | --- |
 | Q1 | Operator authorization + exclusive ownership | **PARTIAL** | Owner designated Modal as test host 2026-12-09; single client per ephemeral container. Not a dedicated host; shared tenancy. |
-| Q2 | OS/arch + GPU/driver | **PASS (container)** | Ubuntu 22.04 userland x86_64 (gVisor kernel); Tesla T4 15 GB ≥ 8 GB floor; driver 620.70.06. |
-| Q3 | Server package pinned | **PASS** | Tarball SHA-256 `09e3ebb2…`, 8,346,095,504 B, official URL HEAD-verified. |
-| Q4 | Client pinned | **PASS** | cp311 wheel SHA-256 `ace47247…`; Python 3.11.17. |
-| Q5 | Server starts loopback-only | **PARTIAL** | Starts headless, ports 2000/2001 LISTEN, unreachable off-container (no forwarding). Server binds 0.0.0.0 in-container; loopback enforcement remains a dedicated-host duty. |
-| Q6 | Crossing surveyed + config | **PASS** | §4: junction-derived crossing, config SHA-256 `a4e724c0…`, clearance + ground confirmed separately. |
-| Q7 | API-drift spot checks | **PASS (answered)** | §3: `is_listening` is a method; OPG property read confirmed as drift, fix filed for adapter owner. `carla.command` batch path not exercised (T24). |
+| Q2 | OS/arch + GPU/driver | **PASS (container)** | Ubuntu 22.04 userland x86_64 (gVisor kernel); Tesla T4 15 GB ≥ 8 GB floor; driver 620.70.06. RTX 2070-class equivalence still unverified. |
+| Q3 | Server package pinned | **PASS** | Tarball SHA-256 `09e3ebb2…`, 8,346,095,504 B, official URL HEAD-verified; fix-round replay verifies the hash before use and fails on mismatch. |
+| Q4 | Client pinned | **PASS** | cp311 wheel SHA-256 `ace47247…` verified before install (missing/mismatched wheel is fatal, no fallback); Python 3.11.17. |
+| Q5 | Server starts loopback-only | **PARTIAL** | Starts headless, ports 2000/2001 LISTEN; off-container connection attempts from a separate container refused/no-route (§2). Server binds 0.0.0.0 in-container; loopback enforcement remains a dedicated-host duty. |
+| Q6 | Crossing surveyed + config | **PASS** | §4: unsignalized mid-block crossing (road 3; nearest light 34.22 m), config SHA-256 `be8b87ac…`, exact-transform clearance + 120-tick sustained support + both traversals. Derived-stripe substitution flagged for owner approval (no crosswalk polygons exist on Town01). |
+| Q7 | API-drift spot checks | **PASS (answered)** | §3: `is_listening` is a method (property-style read confirmed drift, fix filed for adapter owner); `carla.command` import path recorded (all batch symbols present). Real batch execution is T24. |
 | Q8 | Offline preflight | **PASS** | Exit 0, `offline_valid`. |
-| Q9 | Live read-only preflight | **NEEDS_REVIEW** | Version/map/blueprints/lanes/elevation pass; ground support unverified-by-design (dispositioned §4); crosswalk metadata unmapped on Town01 (dispositioned §4). |
-| Q10 | Acceptance trials | **NOT RUN** | Probe session (100 sync ticks, sequential frames, camera delivery, settings restore) is not the §3 trial set; contact completeness unestablished; SIGINT shutdown unreliable. |
+| Q9 | Live read-only preflight | **NEEDS_REVIEW** | Version/map/blueprints/lanes/elevation pass; ground support unverified-by-design (dispositioned §4); crosswalk metadata unmapped on Town01 (derived stripe — owner/principal acceptance open). |
+| Q10 | Acceptance trials | **NOT RUN** | Probe sessions are not the §3 trial set; contact completeness unestablished; SIGINT shutdown unreliable (returncode -15 after terminate in every fix-round run). |
 | Q11 | Guarded session path | **NOT RUN** | `carla-plan` exit 0 and `carla-prepare --inspect-local` recorded; `carla-run --execute` and episode-check not run. |
 | Q12 | Receipt issued | **THIS DOCUMENT** | Modal qualifies as a test host; dedicated-host qualification remains open (below). |
 
@@ -224,20 +322,28 @@ Placement review: native map lead (role), via this probe record.
 Establishes: CARLA 0.9.16 server + pinned client run end-to-end on a
 T4-class GPU with Vulkan offscreen rendering; the OPG adapter's version
 gate, blueprint/lane/elevation preflight checks, plan compilation, and
-prepare inspection all work against a real server; one Town01 crossing is
-surveyed with clearance/ground evidence and a compiled plan; the
-`is_listening` drift is real and precisely located; synchronous ticking at
-the OPG cadence is comfortably feasible (55–74 Hz observed vs 20 Hz
-target, Low quality, small camera — feasibility only).
+prepare inspection all work against a real server; one genuinely
+unsignalized Town01 crossing (road-3 mid-block; every +x junction
+approach on Town01 and Town02 is signal-controlled) is surveyed with
+exact-transform clearance, sustained ground support, stripe-contained
+walker traversal, and a compiled plan; the `is_listening` drift is real
+and precisely located, and the `carla.command` import path is present;
+synchronous ticking at the OPG cadence is comfortably feasible
+(55–74 Hz observed vs 20 Hz target, Low quality, small camera —
+feasibility only).
 
 Does not establish: dedicated-host qualification (Q1/Q5/Q10/Q11 remain
-open); contact-evidence completeness (T23 still needs its physical sensor
-check); tick-ownership contention behavior (T22/T24); determinism of
-repeated physics; native pacing under T35's method; graceful-shutdown
-reliability; stability across map reloads. T24's qualification receipt
-must still be earned on an authorized dedicated host, re-confirming this
-survey (or re-surveying) there. Nothing here unlocks native outcome runs.
+open); acceptance of the derived stripe in place of a map-marked
+crossing (owner/principal decision, §4); contact-evidence completeness
+(T23 still needs its physical sensor check); tick-ownership contention
+behavior (T22/T24); determinism of repeated physics; native pacing
+under T35's method; graceful-shutdown reliability; stability across map
+reloads or server restarts in one container (run 3's restart raced
+teardown and the server segfaulted — treat each map as a fresh server).
+T24's qualification receipt must still be earned on an authorized
+dedicated host, re-confirming this survey (or re-surveying) there.
+Nothing here unlocks native outcome runs.
 
 ## 8. Handoff
 
-`T21 | base eef1df4 | branch work/T21-card | changed docs/native/map-survey.md, native/fixtures/anchor-schema.json, native/fixtures/modal-probe/modal_probe.py | test_carla_plan.py: 3 pass / 0 fail / 0 skip; live chain: preflight offline_valid, live needs_review (2 dispositions recorded), carla-plan exit 0, carla-prepare --inspect-local needs_review | artifact: Town01 junction-54 crossing survey + Modal test-host evidence, spend $0.66 metered / $0.00 billed | not tested: Q10 acceptance trials, Q11 guarded execute path, carla.command batch path, contact completeness, dedicated-host properties | decision requested: none for testing; dedicated-host designation still required for T24 qualification.`
+`T21 | base eef1df4 | branch work/T21-card | changed docs/native/map-survey.md, native/fixtures/anchor-schema.json, native/fixtures/modal-probe/modal_probe.py (scope exception recorded in header, principal approval requested) | test_carla_plan.py: 3 pass / 0 fail / 0 skip; live chain: preflight offline_valid, live needs_review (2 dispositions recorded), carla-plan exit 0, carla-prepare --inspect-local needs_review | artifact: Town01 road-3 unsignalized mid-block crossing survey (exact-transform clearance, 120-tick sustained support, stripe-contained traversals) + Modal test-host evidence, fix-round spend $0.41 metered / $0.00 billed (round total $1.07 / $0.00) | not tested: Q10 acceptance trials, Q11 guarded execute path, carla.command batch execution, contact completeness, dedicated-host properties | decision requested: derived-stripe substitution acceptance (§4) and probe scope exception (header); dedicated-host designation still required for T24 qualification.`
