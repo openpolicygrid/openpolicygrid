@@ -1862,13 +1862,17 @@ class NativeSupervisor:
         ``"unknown"`` when stat fails: a failed stat
         proves neither presence nor absence, so
         re-derivation from it must stay unresolved
-        rather than guess.
+        rather than guess. An interrupt delivered at
+        the stat is a failed observation like any
+        other: it yields ``"unknown"`` instead of
+        escaping into the avenue or fallback that
+        asked, whose remaining work must still run.
         """
         try:
             stat = os.stat(path)
         except FileNotFoundError:
             return None
-        except OSError:
+        except BaseException:
             return "unknown"
         return (stat.st_dev, stat.st_ino)
 
@@ -2529,6 +2533,7 @@ class NativeSupervisor:
         # An interrupt delivered before a sync runs records
         # nothing: the box distinguishes sync-never-ran from
         # sync-completed, and only completion counts durable.
+        avenues_attempted = False
         try:
             for path, write in (
                     (self._quarantine_marker_path,
@@ -2544,61 +2549,101 @@ class NativeSupervisor:
                      lambda: self._write_init_marker(
                          attempt_generation,
                          attempt=committed_attempt))):
-                # Snapshot the destination identity so an
-                # interrupt that preempts the write's own
-                # classification recording can still be
-                # re-derived from the destination state
-                # (see _write_landed_by_identity), and the
-                # grant proofs so a proven non-landing
-                # undoes the revocation an uncertain
-                # classification caused.
-                before = type(self)._dest_identity(path)
-                sink = type(self)._active_ambiguity_sink()
-                grant_snapshot = type(self) \
-                    ._snapshot_grant_proofs(sink)
+                avenues_attempted = True
                 box = {"landed": False, "durable": False}
                 type(self)._durability_box_local.box = box
                 try:
-                    write()
-                    # A write that returns normally fsynced its file
-                    # and directory: this denial avenue survives a
-                    # crash, and no later avenue removes the marker
-                    # or otherwise undoes it durably.
-                    restored = True
-                    durable_denial = True
-                    landed_visible = True
-                except SupervisorError:
-                    # The write's rename landed and its directory
-                    # fsync failed: denial is visible but not yet
-                    # durable — unless the box shows the fsync
-                    # itself completed (the reported failure
-                    # then came after it, for example closing
-                    # the directory descriptor). A mixed retry
-                    # sequence (a reported failure wrapping an
-                    # interrupt after completion) leaves the
-                    # box ambiguous: that ambiguity is sticky
-                    # and must reach the outcome decision, so
-                    # it is folded in here exactly like the
-                    # interrupt path below.
-                    restored = True
-                    landed_visible = True
-                    if box["durable"]:
+                    # Snapshot the destination identity so an
+                    # interrupt that preempts the write's own
+                    # classification recording can still be
+                    # re-derived from the destination state
+                    # (see _write_landed_by_identity), and the
+                    # grant proofs so a proven non-landing
+                    # undoes the revocation an uncertain
+                    # classification caused. The snapshots run
+                    # inside the avenue's guard: an interrupt
+                    # delivered at a snapshot leaves the
+                    # identity unknown (and the proof snapshot
+                    # absent, so no revocation is undone on
+                    # its word) and the avenue still runs —
+                    # a snapshot failure must never skip this
+                    # or the remaining independent avenues.
+                    before = "unknown"
+                    sink = None
+                    grant_snapshot = None
+                    try:
+                        before = type(self)._dest_identity(path)
+                    except BaseException:
+                        before = "unknown"
+                    try:
+                        sink = type(self) \
+                            ._active_ambiguity_sink()
+                        grant_snapshot = type(self) \
+                            ._snapshot_grant_proofs(sink)
+                    except BaseException:
+                        grant_snapshot = None
+                    try:
+                        write()
+                        # A write that returns normally fsynced its file
+                        # and directory: this denial avenue survives a
+                        # crash, and no later avenue removes the marker
+                        # or otherwise undoes it durably.
+                        restored = True
                         durable_denial = True
-                    if box.get("unknown"):
-                        denial_unknown = True
-                except BaseException:
-                    identity_landed = type(self) \
-                        ._write_landed_by_identity(before, path)
-                    landed = type(self)._box_landed(box) \
-                        or identity_landed is True
-                    if landed:
+                        landed_visible = True
+                    except SupervisorError:
+                        # The write's rename landed and its directory
+                        # fsync failed: denial is visible but not yet
+                        # durable — unless the box shows the fsync
+                        # itself completed (the reported failure
+                        # then came after it, for example closing
+                        # the directory descriptor). A mixed retry
+                        # sequence (a reported failure wrapping an
+                        # interrupt after completion) leaves the
+                        # box ambiguous: that ambiguity is sticky
+                        # and must reach the outcome decision, so
+                        # it is folded in here exactly like the
+                        # interrupt path below.
                         restored = True
                         landed_visible = True
                         if box["durable"]:
                             durable_denial = True
-                    elif identity_landed is False:
-                        type(self)._restore_grant_proofs(
-                            sink, grant_snapshot)
+                        if box.get("unknown"):
+                            denial_unknown = True
+                    except BaseException:
+                        try:
+                            identity_landed = type(self) \
+                                ._write_landed_by_identity(
+                                    before, path)
+                        except BaseException:
+                            identity_landed = None
+                        landed = type(self)._box_landed(box) \
+                            or identity_landed is True
+                        if landed:
+                            restored = True
+                            landed_visible = True
+                            if box["durable"]:
+                                durable_denial = True
+                        elif identity_landed is False:
+                            type(self)._restore_grant_proofs(
+                                sink, grant_snapshot)
+                        else:
+                            denial_unknown = True
+                        if box.get("unknown"):
+                            denial_unknown = True
+                except BaseException:
+                    # A second interrupt preempted the
+                    # avenue's own re-derivation or fold:
+                    # record only what the box itself
+                    # proves and continue with the
+                    # remaining avenues.
+                    if box.get("durable"):
+                        restored = True
+                        durable_denial = True
+                        landed_visible = True
+                    elif box.get("landed"):
+                        restored = True
+                        landed_visible = True
                     else:
                         denial_unknown = True
                     if box.get("unknown"):
@@ -2613,66 +2658,107 @@ class NativeSupervisor:
             if marker_present:
                 candidates.append(self._init_marker_path)
             for path in candidates:
-                sink = type(self)._active_ambiguity_sink()
-                grant_snapshot = type(self) \
-                    ._snapshot_grant_proofs(sink)
+                avenues_attempted = True
                 box = {"landed": False, "durable": False}
                 type(self)._durability_box_local.box = box
+                landed = False
+                durable = False
+                stop_unlinks = False
+                interrupted = False
+                unlink_attempted = False
                 try:
-                    if self._evidence_record_count() <= 1:
-                        # Never delete the last evidence record: it
-                        # already denies claims by itself.
-                        break
-                    landed, durable = self._unlink_record(path)
-                except BaseException:
-                    # Re-derive from destination presence:
-                    # a record absent now landed its
-                    # unlink (or already denied by its
-                    # absence), whatever the interrupted
-                    # classification recording managed; a
-                    # record present proves the unlink did
-                    # not land and undoes its revocation.
-                    identity = type(self)._dest_identity(path)
-                    if type(self)._box_landed(box) \
-                            or identity is None:
+                    # Proof snapshot inside the avenue's
+                    # guard, as in the write avenues: an
+                    # interrupt at the snapshot leaves it
+                    # absent and the unlink still runs.
+                    sink = None
+                    grant_snapshot = None
+                    try:
+                        sink = type(self) \
+                            ._active_ambiguity_sink()
+                        grant_snapshot = type(self) \
+                            ._snapshot_grant_proofs(sink)
+                    except BaseException:
+                        grant_snapshot = None
+                    try:
+                        if self._evidence_record_count() <= 1:
+                            # Never delete the last evidence record: it
+                            # already denies claims by itself.
+                            stop_unlinks = True
+                        else:
+                            unlink_attempted = True
+                            landed, durable = \
+                                self._unlink_record(path)
+                    except BaseException:
+                        # Re-derive from destination presence:
+                        # a record absent now landed its
+                        # unlink (or already denied by its
+                        # absence), whatever the interrupted
+                        # classification recording managed; a
+                        # record present proves the unlink did
+                        # not land and undoes its revocation.
+                        identity = type(self)._dest_identity(path)
+                        if type(self)._box_landed(box) \
+                                or identity is None:
+                            restored = True
+                            landed_visible = True
+                            if box["durable"]:
+                                durable_denial = True
+                                stop_unlinks = True
+                        elif identity == "unknown":
+                            denial_unknown = True
+                        else:
+                            type(self)._restore_grant_proofs(
+                                sink, grant_snapshot)
+                        if box.get("unknown"):
+                            denial_unknown = True
+                        interrupted = True
+                    if not interrupted and box.get("unknown"):
+                        # The unlink's fsync sequence was ambiguous
+                        # (an interrupt after completion among
+                        # reported failures): the denial may
+                        # already be durable, and no later handler
+                        # may clear that ambiguity — only a
+                        # confirming fsync completing after the
+                        # last mutation settles it.
+                        denial_unknown = True
+                    if unlink_attempted and not interrupted \
+                            and landed:
                         restored = True
                         landed_visible = True
-                        if box["durable"]:
+                        if durable:
                             durable_denial = True
-                            break
-                    elif identity == "unknown":
-                        denial_unknown = True
-                    else:
+                            stop_unlinks = True
+                    elif unlink_attempted and not interrupted \
+                            and isinstance(
+                            type(self)._dest_identity(path), tuple):
+                        # The record is still present: the
+                        # unlink provably did not land, so any
+                        # revocation its uncertain
+                        # classification caused is undone.
                         type(self)._restore_grant_proofs(
                             sink, grant_snapshot)
+                except BaseException:
+                    # A second interrupt preempted the
+                    # avenue's re-derivation or fold:
+                    # record what the box proves and
+                    # continue with the remaining avenues.
+                    if box.get("durable"):
+                        restored = True
+                        durable_denial = True
+                        landed_visible = True
+                        stop_unlinks = True
+                    elif box.get("landed"):
+                        restored = True
+                        landed_visible = True
+                    else:
+                        denial_unknown = True
                     if box.get("unknown"):
                         denial_unknown = True
-                    continue
                 finally:
                     type(self)._durability_box_local.box = None
-                if box.get("unknown"):
-                    # The unlink's fsync sequence was ambiguous
-                    # (an interrupt after completion among
-                    # reported failures): the denial may
-                    # already be durable, and no later handler
-                    # may clear that ambiguity — only a
-                    # confirming fsync completing after the
-                    # last mutation settles it.
-                    denial_unknown = True
-                if landed:
-                    restored = True
-                    landed_visible = True
-                    if durable:
-                        durable_denial = True
-                        break
-                elif isinstance(
-                        type(self)._dest_identity(path), tuple):
-                    # The record is still present: the
-                    # unlink provably did not land, so any
-                    # revocation its uncertain
-                    # classification caused is undone.
-                    type(self)._restore_grant_proofs(
-                        sink, grant_snapshot)
+                if stop_unlinks:
+                    break
             # Verify denial from the record itself; if claims would
             # still be grantable (for example a sealed commit landed
             # before the failure and every avenue above was
@@ -2686,75 +2772,127 @@ class NativeSupervisor:
             self._state = "quarantined"
             self._detail = detail
             if visible_state != "quarantined":
-                sink = type(self)._active_ambiguity_sink()
-                grant_snapshot = type(self) \
-                    ._snapshot_grant_proofs(sink)
-                before = type(self)._dest_identity(
-                    self._quarantine_marker_path)
+                avenues_attempted = True
                 box = {"landed": False, "durable": False}
                 type(self)._durability_box_local.box = box
                 try:
-                    self._write_quarantine_marker(
-                        detail, generation=attempt_generation, attempt=attempt)
-                    restored = True
-                    durable_denial = True
-                    landed_visible = True
-                except SupervisorError:
-                    restored = True
-                    landed_visible = True
-                    if box["durable"]:
-                        durable_denial = True
-                    if box.get("unknown"):
-                        denial_unknown = True
-                except BaseException:
-                    identity_landed = type(self) \
-                        ._write_landed_by_identity(
-                            before,
+                    # Snapshots inside the avenue's guard,
+                    # as in the first write loop.
+                    before = "unknown"
+                    sink = None
+                    grant_snapshot = None
+                    try:
+                        before = type(self)._dest_identity(
                             self._quarantine_marker_path)
-                    landed = type(self)._box_landed(box) \
-                        or identity_landed is True
-                    if landed:
+                    except BaseException:
+                        before = "unknown"
+                    try:
+                        sink = type(self) \
+                            ._active_ambiguity_sink()
+                        grant_snapshot = type(self) \
+                            ._snapshot_grant_proofs(sink)
+                    except BaseException:
+                        grant_snapshot = None
+                    try:
+                        self._write_quarantine_marker(
+                            detail,
+                            generation=attempt_generation,
+                            attempt=attempt)
+                        restored = True
+                        durable_denial = True
+                        landed_visible = True
+                    except SupervisorError:
                         restored = True
                         landed_visible = True
                         if box["durable"]:
                             durable_denial = True
-                    elif identity_landed is False:
-                        type(self)._restore_grant_proofs(
-                            sink, grant_snapshot)
+                        if box.get("unknown"):
+                            denial_unknown = True
+                    except BaseException:
+                        try:
+                            identity_landed = type(self) \
+                                ._write_landed_by_identity(
+                                    before,
+                                    self._quarantine_marker_path)
+                        except BaseException:
+                            identity_landed = None
+                        landed = type(self)._box_landed(box) \
+                            or identity_landed is True
+                        if landed:
+                            restored = True
+                            landed_visible = True
+                            if box["durable"]:
+                                durable_denial = True
+                        elif identity_landed is False:
+                            type(self)._restore_grant_proofs(
+                                sink, grant_snapshot)
+                        else:
+                            denial_unknown = True
+                        if box.get("unknown"):
+                            denial_unknown = True
+                except BaseException:
+                    if box.get("durable"):
+                        restored = True
+                        durable_denial = True
+                        landed_visible = True
+                    elif box.get("landed"):
+                        restored = True
+                        landed_visible = True
                     else:
                         denial_unknown = True
                     if box.get("unknown"):
                         denial_unknown = True
                 finally:
                     type(self)._durability_box_local.box = None
-                sink = type(self)._active_ambiguity_sink()
-                grant_snapshot = type(self) \
-                    ._snapshot_grant_proofs(sink)
                 box = {"landed": False, "durable": False}
                 type(self)._durability_box_local.box = box
                 try:
-                    if self._evidence_record_count() > 1:
-                        landed, durable = self._unlink_record(
+                    sink = None
+                    grant_snapshot = None
+                    try:
+                        sink = type(self) \
+                            ._active_ambiguity_sink()
+                        grant_snapshot = type(self) \
+                            ._snapshot_grant_proofs(sink)
+                    except BaseException:
+                        grant_snapshot = None
+                    try:
+                        if self._evidence_record_count() > 1:
+                            landed, durable = self._unlink_record(
+                                self._commit_record_path)
+                            restored = restored or landed
+                            landed_visible = \
+                                landed_visible or landed
+                            durable_denial = \
+                                durable_denial or durable
+                            if box.get("unknown"):
+                                denial_unknown = True
+                    except BaseException:
+                        identity = type(self)._dest_identity(
                             self._commit_record_path)
-                        restored = restored or landed
-                        landed_visible = landed_visible or landed
-                        durable_denial = durable_denial or durable
+                        if type(self)._box_landed(box) \
+                                or identity is None:
+                            restored = True
+                            landed_visible = True
+                            if box["durable"]:
+                                durable_denial = True
+                        elif identity == "unknown":
+                            denial_unknown = True
+                        else:
+                            type(self)._restore_grant_proofs(
+                                sink, grant_snapshot)
                         if box.get("unknown"):
                             denial_unknown = True
                 except BaseException:
-                    identity = type(self)._dest_identity(
-                        self._commit_record_path)
-                    if type(self)._box_landed(box) \
-                            or identity is None:
+                    if box.get("durable"):
+                        restored = True
+                        durable_denial = True
+                        landed_visible = True
+                    elif box.get("landed"):
                         restored = True
                         landed_visible = True
-                        if box["durable"]:
-                            durable_denial = True
-                    elif identity == "unknown":
-                        denial_unknown = True
                     else:
-                        type(self)._restore_grant_proofs(
-                            sink, grant_snapshot)
+                        denial_unknown = True
                     if box.get("unknown"):
                         denial_unknown = True
                 finally:
@@ -2813,12 +2951,15 @@ class NativeSupervisor:
             # interrupt skip it. ``durable_denial`` here is
             # proven-only: it is set solely from completed
             # fsyncs (see _fsync_dir), never from an
-            # interrupted sync.
+            # interrupted sync. ``completed`` records that
+            # denial avenues actually ran: an exit before
+            # any avenue was attempted never reports the
+            # rollback as completed.
             if restore_box is not None:
                 restore_box["restored"] = restored
                 restore_box["durable_denial"] = durable_denial
                 restore_box["denial_unknown"] = denial_unknown
-                restore_box["completed"] = True
+                restore_box["completed"] = avenues_attempted
             side_local.side = previous_side
 
     def _confirm_seal(self, generation, attempt, seal_box=None):
@@ -3168,7 +3309,16 @@ class NativeSupervisor:
             cls = type(self)
             marker_identity = cls._dest_identity(
                 self._quarantine_marker_path)
-            marker_visible = marker_identity != None
+            # Only an observed identity tuple proves the
+            # marker present: ``"unknown"`` (a failed
+            # stat) proves neither presence nor absence
+            # and must never count as visible denial —
+            # a proven non-landing excuses the marker
+            # mutation regardless of the stat failure,
+            # and an unproven one stays unresolved
+            # through the uncertainty terms below.
+            marker_visible = isinstance(
+                marker_identity, tuple)
             commit_identity = cls._dest_identity(
                 self._commit_record_path)
             marker_excused = marker_identity is None \
@@ -3195,6 +3345,13 @@ class NativeSupervisor:
                 unlink_interrupted
                 or unlink_state == "uncertain"
                 or keyless_uncertain)
+            # A recorded landing counts unless the
+            # destination proves it never landed (marker
+            # absent, commit present): an unobservable
+            # destination proves nothing either way, so
+            # the box record governs there, while a
+            # proven non-landing above excuses its
+            # mutation even when its stat fails.
             landed = bool(
                 marker_visible
                 or commit_identity is None
@@ -3709,36 +3866,71 @@ class NativeSupervisor:
                     (self._commit_record_path, "commit",
                      lambda: self._write_commit_record(
                          generation, attempt=attempt, sealed=True))):
-                before = type(self)._dest_identity(path)
-                sink = type(self)._active_ambiguity_sink()
-                snapshot = type(self) \
-                    ._snapshot_grant_proofs(sink)
+                # Snapshots inside the mutation's guard:
+                # an interrupt delivered at a snapshot
+                # leaves the identity unknown (and the
+                # proof snapshot absent, so no revocation
+                # is undone on its word) and the write
+                # still runs — a snapshot failure must
+                # never skip this or the remaining grant
+                # mutations.
+                before = "unknown"
+                sink = None
+                snapshot = None
                 try:
-                    write()
-                except (OSError, SupervisorError, BaseException):
-                    # The mutation layer classified a
-                    # reported failure itself; an interrupt
-                    # may have preempted that recording.
-                    # Either way the destination identity
-                    # settles the landing: proven landed
-                    # records the avenue and undoes any
-                    # revocation this mutation's uncertain
-                    # classification caused, proven not
-                    # landed undoes it without the avenue,
-                    # and unobservable identity leaves the
-                    # revocation standing (recording the
-                    # uncertainty when the mutation layer
-                    # could not).
-                    landed = type(self) \
-                        ._write_landed_by_identity(before, path)
-                    if landed is True:
-                        type(self)._restore_grant_proofs(
-                            sink, snapshot, avenue)
-                    elif landed is False:
-                        type(self)._restore_grant_proofs(
-                            sink, snapshot)
-                    else:
+                    try:
+                        before = type(self)._dest_identity(path)
+                    except BaseException:
+                        before = "unknown"
+                    try:
+                        sink = type(self) \
+                            ._active_ambiguity_sink()
+                        snapshot = type(self) \
+                            ._snapshot_grant_proofs(sink)
+                    except BaseException:
+                        snapshot = None
+                    try:
+                        write()
+                    except (OSError, SupervisorError,
+                            BaseException):
+                        # The mutation layer classified a
+                        # reported failure itself; an interrupt
+                        # may have preempted that recording.
+                        # Either way the destination identity
+                        # settles the landing: proven landed
+                        # records the avenue and undoes any
+                        # revocation this mutation's uncertain
+                        # classification caused, proven not
+                        # landed undoes it without the avenue,
+                        # and unobservable identity leaves the
+                        # revocation standing (recording the
+                        # uncertainty when the mutation layer
+                        # could not).
+                        try:
+                            landed = type(self) \
+                                ._write_landed_by_identity(
+                                    before, path)
+                        except BaseException:
+                            landed = None
+                        if landed is True:
+                            type(self)._restore_grant_proofs(
+                                sink, snapshot, avenue)
+                        elif landed is False:
+                            type(self)._restore_grant_proofs(
+                                sink, snapshot)
+                        else:
+                            type(self) \
+                                ._record_uncertain_mutation()
+                except BaseException:
+                    # A second interrupt preempted the
+                    # mutation's re-derivation or fold:
+                    # record the uncertainty (best effort)
+                    # and continue with the remaining
+                    # mutations.
+                    try:
                         type(self)._record_uncertain_mutation()
+                    except BaseException:
+                        pass
             for _ in range(2):
                 try:
                     os.unlink(self._quarantine_marker_path)
@@ -3750,18 +3942,26 @@ class NativeSupervisor:
                         "marker_absent")
                     break
                 except BaseException:
-                    identity = type(self)._dest_identity(
-                        self._quarantine_marker_path)
-                    if identity is None:
-                        type(self)._record_landed_mutation(
-                            "marker_absent")
-                        break
-                    if identity == "unknown":
-                        type(self)._record_uncertain_mutation()
-                    # A marker still present proves the
-                    # unlink did not land: grant proof
-                    # built before it stands, and the
-                    # retry may still remove it.
+                    try:
+                        identity = type(self)._dest_identity(
+                            self._quarantine_marker_path)
+                        if identity is None:
+                            type(self)._record_landed_mutation(
+                                "marker_absent")
+                            break
+                        if identity == "unknown":
+                            type(self) \
+                                ._record_uncertain_mutation()
+                        # A marker still present proves the
+                        # unlink did not land: grant proof
+                        # built before it stands, and the
+                        # retry may still remove it.
+                    except BaseException:
+                        try:
+                            type(self) \
+                                ._record_uncertain_mutation()
+                        except BaseException:
+                            pass
         finally:
             side_local.side = previous_side
 

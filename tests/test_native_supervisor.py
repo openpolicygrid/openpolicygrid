@@ -5584,6 +5584,263 @@ class NativeSupervisorTest(unittest.TestCase):
                 self.assertTrue(
                     os.path.exists(self.quarantine_marker_path))
 
+    def test_marker_stat_eio_never_reports_denial_over_grant(self):
+        # Sol r24 defect 1: both fallback denial mutations
+        # are proven not landed, the confirming fsync
+        # completes over the sealed grant, and verification
+        # reads fail. A marker stat failure in the
+        # destination re-derivation proves neither presence
+        # nor absence, so it must not flip the outcome to
+        # durable denial: the grant resolves identically
+        # whether the marker is observed absent or its
+        # stat fails.
+        import errno
+        for stat_fault in (False, "marker", "commit"):
+            with self.subTest(stat_fault=stat_fault):
+                supervisor = self._fresh_supervisor()
+                attempt, outcome = \
+                    self._grant_proven_by_landings_outcome(
+                        supervisor)
+                real_replace = os.replace
+                real_unlink = os.unlink
+                real_stat = os.stat
+                fsync_done = []
+
+                def marker_rename_rejected(src, dst, *args,
+                                           **kwargs):
+                    if str(dst) == self.quarantine_marker_path:
+                        raise OSError(
+                            errno.EIO,
+                            "marker rename EIO (injected)")
+                    return real_replace(src, dst, *args, **kwargs)
+
+                def commit_unlink_rejected(path, *args,
+                                           **kwargs):
+                    if str(path) == self.commit_record_path:
+                        raise OSError(
+                            errno.EIO,
+                            "commit unlink EIO (injected)")
+                    return real_unlink(path, *args, **kwargs)
+
+                def marker_stat_after_fsync(path, *args,
+                                            **kwargs):
+                    fault_path = {
+                        "marker": self.quarantine_marker_path,
+                        "commit": self.commit_record_path,
+                    }.get(stat_fault)
+                    if fault_path is not None and fsync_done \
+                            and str(path) == fault_path:
+                        raise OSError(
+                            errno.EIO,
+                            "destination stat EIO (injected)")
+                    return real_stat(path, *args, **kwargs)
+
+                real_fsync_dir = supervisor._fsync_dir
+
+                def fsync_then_fault(path):
+                    real_fsync_dir(path)
+                    fsync_done.append(True)
+
+                sink_local = NativeSupervisor \
+                    ._ambiguity_sink_local
+                sink_local.box = outcome
+                try:
+                    with mock.patch.object(
+                            os, "replace",
+                            marker_rename_rejected), \
+                            mock.patch.object(
+                                os, "unlink",
+                                commit_unlink_rejected), \
+                            mock.patch.object(
+                                os, "stat",
+                                marker_stat_after_fsync), \
+                            mock.patch.object(
+                                supervisor, "_fsync_dir",
+                                fsync_then_fault), \
+                            mock.patch.object(
+                                supervisor, "_load_state",
+                                side_effect=OSError(
+                                    "read EIO (injected)")):
+                        result = supervisor \
+                            ._fail_closed_after_unproven_commit(
+                                1, attempt, "idle", "",
+                                outcome, denial_unknown=False)
+                finally:
+                    sink_local.box = None
+                self.assertTrue(fsync_done)
+                self.assertTrue(result)
+                self.assertTrue(outcome["committed"])
+                self.assertFalse(outcome["denial_durable"])
+                self.assertEqual(
+                    supervisor.status()["state"], "idle")
+                self.clean_run(supervisor)
+
+    def test_snapshot_interrupt_never_skips_rollback_avenues(self):
+        # Sol r24 defect 2 (rollback): an interrupt during
+        # the first avenue's snapshot — at its destination
+        # stat, at its grant-proof snapshot, or at both
+        # the stat and the write that follows — must not
+        # skip the independent denial avenues. The
+        # snapshot failure leaves the identity unknown
+        # and the avenue proceeds; the marker and state
+        # writes are still attempted and the rollback
+        # outcome is recorded as completed only because
+        # avenues actually ran.
+        for injection in ("stat", "snapshot", "stat+write"):
+            with self.subTest(injection=injection):
+                supervisor = self._fresh_supervisor()
+                real_stat = os.stat
+                real_replace = os.replace
+                fired = []
+                writes = {"marker": 0, "state": 0}
+
+                def stat_interrupt_once(path, *args, **kwargs):
+                    if injection != "snapshot" \
+                            and str(path) == \
+                            self.quarantine_marker_path \
+                            and not fired:
+                        fired.append(True)
+                        raise KeyboardInterrupt(
+                            "interrupt at identity snapshot "
+                            "(injected)")
+                    return real_stat(path, *args, **kwargs)
+
+                real_snapshot = NativeSupervisor \
+                    ._snapshot_grant_proofs.__func__
+
+                def snapshot_interrupt_once(cls, sink):
+                    if injection == "snapshot" and not fired:
+                        fired.append(True)
+                        raise KeyboardInterrupt(
+                            "interrupt at proof snapshot "
+                            "(injected)")
+                    return real_snapshot(cls, sink)
+
+                def marker_write_interrupt(src, dst, *args,
+                                           **kwargs):
+                    if injection == "stat+write" \
+                            and str(dst) == \
+                            self.quarantine_marker_path:
+                        raise KeyboardInterrupt(
+                            "interrupt at marker write "
+                            "(injected)")
+                    return real_replace(src, dst, *args,
+                                        **kwargs)
+
+                real_marker_write = \
+                    supervisor._write_quarantine_marker
+                real_state_write = \
+                    supervisor._write_state_record
+
+                def counting_marker_write(*args, **kwargs):
+                    writes["marker"] += 1
+                    return real_marker_write(*args, **kwargs)
+
+                def counting_state_write(*args, **kwargs):
+                    writes["state"] += 1
+                    return real_state_write(*args, **kwargs)
+
+                restore_box = {}
+                with mock.patch.object(
+                        os, "stat", stat_interrupt_once), \
+                        mock.patch.object(
+                            os, "replace",
+                            marker_write_interrupt), \
+                        mock.patch.object(
+                            NativeSupervisor,
+                            "_snapshot_grant_proofs",
+                            classmethod(
+                                snapshot_interrupt_once)), \
+                        mock.patch.object(
+                            supervisor,
+                            "_write_quarantine_marker",
+                            counting_marker_write), \
+                        mock.patch.object(
+                            supervisor, "_write_state_record",
+                            counting_state_write):
+                    restored, durable = supervisor \
+                        ._restore_quarantine_visibility(
+                            "probe", 1, "a" * 32,
+                            supervisor._attempt,
+                            restore_box=restore_box)
+                self.assertTrue(fired)
+                self.assertGreaterEqual(writes["marker"], 1)
+                self.assertGreaterEqual(writes["state"], 1)
+                self.assertTrue(restored)
+                self.assertTrue(durable)
+                self.assertTrue(restore_box["completed"])
+                self.assertTrue(restore_box["durable_denial"])
+                if injection != "stat+write":
+                    self.assertTrue(os.path.exists(
+                        self.quarantine_marker_path))
+
+    def test_snapshot_interrupt_never_skips_grant_mutations(self):
+        # Sol r24 defect 2 (grant loop): an interrupt
+        # during a trio mutation's snapshot — at its
+        # destination stat or at its grant-proof
+        # snapshot — must not abort the remaining grant
+        # mutations. The snapshot failure leaves the
+        # identity unknown, the write proceeds, and the
+        # trio still lands durably with every avenue
+        # recorded.
+        for injection in ("stat", "snapshot"):
+            with self.subTest(injection=injection):
+                supervisor = self._fresh_supervisor()
+                attempt, outcome = \
+                    self._grant_proven_by_landings_outcome(
+                        supervisor)
+                outcome["grant_avenues"] = {
+                    "init", "commit", "marker_absent"}
+                outcome["grant_overwrite_landed"] = False
+                real_stat = os.stat
+                fired = []
+
+                def stat_interrupt_once(path, *args, **kwargs):
+                    if injection == "stat" \
+                            and str(path) == self.state_path \
+                            and not fired:
+                        fired.append(True)
+                        raise KeyboardInterrupt(
+                            "interrupt at identity snapshot "
+                            "(injected)")
+                    return real_stat(path, *args, **kwargs)
+
+                real_snapshot = NativeSupervisor \
+                    ._snapshot_grant_proofs.__func__
+
+                def snapshot_interrupt_once(cls, sink):
+                    if injection == "snapshot" and not fired:
+                        fired.append(True)
+                        raise KeyboardInterrupt(
+                            "interrupt at proof snapshot "
+                            "(injected)")
+                    return real_snapshot(cls, sink)
+
+                sink_local = NativeSupervisor \
+                    ._ambiguity_sink_local
+                sink_local.box = outcome
+                try:
+                    with mock.patch.object(
+                            os, "stat", stat_interrupt_once), \
+                            mock.patch.object(
+                                NativeSupervisor,
+                                "_snapshot_grant_proofs",
+                                classmethod(
+                                    snapshot_interrupt_once)):
+                        trio = supervisor \
+                            ._reassert_trio_durably(
+                                1, attempt, "idle", "")
+                finally:
+                    sink_local.box = None
+                self.assertTrue(fired)
+                self.assertEqual(trio, "durable")
+                self.assertIn("state", outcome["grant_avenues"])
+                self.assertFalse(
+                    outcome["grant_mutation_uncertain"])
+                self.assertEqual(
+                    supervisor.status()["state"], "idle")
+                self.clean_run(supervisor)
+
     def _grant_proven_by_landings_outcome(self, supervisor):
         # Records for Sol r19's probes, on a real
         # supervisor: the attempt trio (init, idle state,

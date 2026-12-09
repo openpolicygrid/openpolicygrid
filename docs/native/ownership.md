@@ -647,7 +647,24 @@ Transitions to quarantine:
   fails closed. A proven non-landing therefore
   survives an interrupt at its recording, and a
   completed fsync over an unchanged sealed grant is
-  never recorded as durable denial.
+  never recorded as durable denial. A failed
+  destination stat is an unobserved destination, not
+  a presence: it proves neither that the quarantine
+  marker stands nor that it is absent, so it never
+  counts as visible denial on its own — a mutation
+  with its own proven non-landing stays excused
+  however its destination stat fails, and only an
+  observed identity, a recorded landing the
+  destination does not contradict, or unresolved
+  uncertainty counts as landed denial. The
+  pre-write identity snapshots are taken inside each
+  avenue's and mutation's own guard: an interrupt
+  delivered at a snapshot leaves the identity
+  unknown and the write still runs, so a snapshot
+  failure never skips the remaining independent
+  rollback avenues or grant mutations, and the
+  recorded rollback outcome reports completion only
+  when denial avenues actually ran.
   Grant-side uncertainty is symmetric: an unproven
   grant mutation revokes the grant proofs built
   before it (avenues, verified overwrite, completed
