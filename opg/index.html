@@ -513,22 +513,48 @@ function adjudicate(ep){
   // consumed here, and the corrected final then admits
   // that candidate as a distinct room whose own receipt
   // is already spent. Mirror advanceBefore's attribution
-  // over the stops after this stop, in request order.
+  // over the stops after this stop, in request order,
+  // tracking the running reference as it rises: a stop
+  // reporting the running reference tick is this room's
+  // own repeat report (replay joins it to the room's stop
+  // set without starting a new room), so it is attributed
+  // to this room exactly like a corrected final raiser —
+  // judging it against the final reference alone would
+  // misread a repeat below a later correction as an
+  // implied room and cut the interval off at the repeat,
+  // excluding this room's own receipts requested after
+  // it. Only a stop below the running reference at its
+  // request point is an implied room's stop. Each
+  // attributed raiser also records the running reference
+  // from its sequence onward, so a candidate's boundary
+  // test below can use the reference replay had reached
+  // when that candidate was requested.
   let finalReference=reference;
-  const correctedFinal=new Set();
+  const attributed=new Set();
+  const referenceBreakpoints=[];
   const sortedCandidates=[...ep.candidates].sort((a,b)=>a.seq-b.seq);
   for(const t of [...stops].sort((a,b)=>a.seq-b.seq)){
    if(t.seq<=s.seq||t.tick===null)continue;
    if(t.loss){
-    if(t.roomStart===roomStartSeq&&t.tick>finalReference){
-     finalReference=t.tick;correctedFinal.add(t.seq);}
+    if(t.roomStart===roomStartSeq){
+     if(t.tick>finalReference){
+      finalReference=t.tick;attributed.add(t.seq);
+      referenceBreakpoints.push({seq:t.seq,ref:finalReference});}
+     else if(t.tick===finalReference)attributed.add(t.seq);}
     continue;
    }
-   if(t.tick<=finalReference)continue;
+   if(t.tick===finalReference){attributed.add(t.seq);continue;}
+   if(t.tick<finalReference)continue;
    const cNext=sortedCandidates.find(c2=>c2.seq>t.seq);
    if(!cNext||t.tick>cNext.tick){
-    finalReference=t.tick;correctedFinal.add(t.seq);}
+    finalReference=t.tick;attributed.add(t.seq);
+    referenceBreakpoints.push({seq:t.seq,ref:finalReference});}
   }
+  const referenceAt=seq=>{
+   let running=reference;
+   for(const b of referenceBreakpoints)if(b.seq<seq)running=b.ref;
+   return running;
+  };
   const rivalSet=new Set([stopToken(s)]);
   for(const t of stops)if(t.loss&&t.roomStart===roomStartSeq
    &&t.tick!==null&&t.tick<=finalReference)rivalSet.add(stopToken(t));
@@ -539,26 +565,31 @@ function adjudicate(ep){
   // A receipt confirms this room only inside this room's
   // interval: requested after its first snapshot and before
   // the next room starts. The next room starts at the first
-  // later candidate that can only recover past this room's
-  // final reference (a tick-0 snapshot, or a snapshot below
-  // the final reference requested after this stop), or at
-  // an implied room's stop below the final reference
-  // requested after this stop — this room's own corrected
-  // final stops are not implied rooms and never bound the
-  // interval. A receipt at or after that boundary was
-  // issued for the later room: consuming it here would
-  // spend the later room's own confirmation on this room
-  // and leave the later room unconfirmed.
+  // later candidate replay admits as a distinct room past
+  // this one — a tick-0 snapshot, or a snapshot below the
+  // running reference replay had reached when the
+  // candidate was requested (a snapshot at or above that
+  // running reference is a same-room continuation replay
+  // never admits, even when a correction requested after
+  // it later raises the final reference past its tick) —
+  // or at an implied room's stop below the final
+  // reference requested after this stop. This room's own
+  // attributed stops — corrected final raisers and
+  // same-tick repeats alike — are not implied rooms and
+  // never bound the interval. A receipt at or after that
+  // boundary was issued for the later room: consuming it
+  // here would spend the later room's own confirmation on
+  // this room and leave the later room unconfirmed.
   // Predecessor-first spending above is not bounded this
   // way: while the predecessor is unconfirmed the receipt
   // binds that earlier room first, whichever later room it
   // was requested after.
   let nextStartSeq=Infinity;
   for(const c2 of ep.candidates)if(c2.seq>s.seq
-   &&(c2.tick===0||c2.tick<finalReference)&&c2.seq<nextStartSeq)
+   &&(c2.tick===0||c2.tick<referenceAt(c2.seq))&&c2.seq<nextStartSeq)
    nextStartSeq=c2.seq;
   for(const t of stops)if(!t.loss&&t.tick!==null&&t.seq>s.seq
-   &&!correctedFinal.has(t.seq)
+   &&!attributed.has(t.seq)
    &&t.tick<finalReference&&t.seq<nextStartSeq)nextStartSeq=t.seq;
   let best=Infinity;
   for(const t of stops){
@@ -641,8 +672,12 @@ function adjudicate(ep){
      // room's stop for a candidate buffered before it arrived, but
      // only when it was issued for that predecessor room: a receipt
      // at or before the predecessor's start boundary belongs to an
-     // older room and is spent.
-     if(live.confirmSeq===Infinity&&s.is503&&s.seq>live.predBoundary)live.confirmSeq=s.receiptSeq??Infinity;
+     // older room and is spent. Confirmation is monotonic: the
+     // earliest qualifying receipt governs, so a receipt requested
+     // later but delivered earlier still lowers the confirmation
+     // to its own receipt sequence instead of leaving a later
+     // receipt sequence recorded by an earlier request.
+     if(s.is503&&s.seq>live.predBoundary)live.confirmSeq=Math.min(live.confirmSeq,s.receiptSeq??Infinity);
      if(s.tick!==null&&s.tick<c.tick)used.add(s.seq);
     }
     continue;
@@ -655,7 +690,12 @@ function adjudicate(ep){
     // sequence past the predecessor's start boundary). A receipt
     // from an older room is spent once the chain has advanced past
     // that room, whether it arrived before or after the advance.
-    if(RConfirmSeq===Infinity&&s.is503&&s.seq>RBoundary)RConfirmSeq=s.receiptSeq??Infinity;
+    // Stops are consumed in request order, but receipts arrive in
+    // delivery order: the earliest qualifying receipt governs, so
+    // a later request whose headers arrived earlier lowers the
+    // confirmation to its receipt sequence rather than leaving
+    // the later receipt sequence an earlier request recorded.
+    if(s.is503&&s.seq>RBoundary)RConfirmSeq=Math.min(RConfirmSeq,s.receiptSeq??Infinity);
     continue;
    }
    if(s.loss){
@@ -809,8 +849,9 @@ function adjudicate(ep){
    endRoom(s,s.tick??live.latestTick,live.startSeq,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,live.latestSeq);
   else if(live){
    // Same predecessor scoping as in advanceBefore: only a receipt
-   // issued for the live room's predecessor confirms its stop.
-   if(live.confirmSeq===Infinity&&s.is503&&s.seq>live.predBoundary)live.confirmSeq=s.receiptSeq??Infinity;
+   // issued for the live room's predecessor confirms its stop,
+   // and the earliest qualifying receipt governs.
+   if(s.is503&&s.seq>live.predBoundary)live.confirmSeq=Math.min(live.confirmSeq,s.receiptSeq??Infinity);
   }
   else if(s.loss){
    // With no live room, a loss stop joins only its own
