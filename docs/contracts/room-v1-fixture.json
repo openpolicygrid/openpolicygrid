@@ -1,0 +1,310 @@
+{
+  "contract": {
+    "action_validation": {
+      "bounds_inclusive": true,
+      "exact_fields": true,
+      "reject": [
+        "booleans",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "missing fields",
+        "extra fields",
+        "out-of-bounds values",
+        "non-integer target tick"
+      ],
+      "value_types": "JSON numbers; booleans are not numbers",
+      "walker": {
+        "direction_length_above_1": "dx/dy scaled down to unit length",
+        "zero_direction": "speed forced to 0.0"
+      }
+    },
+    "compatibility": {
+      "acquires_lease": false,
+      "compare": "required fields and values, not dictionary order",
+      "decide_before_joining": true,
+      "minor_versions": "any minor is acceptable if all required capabilities still match; unknown metadata is ignored",
+      "reject_if": [
+        "discovery missing or not a JSON object",
+        "name is not openpolicygrid-room",
+        "scope is not loopback-development",
+        "version.major unsupported or not an integer, or version.minor malformed",
+        "required role not advertised",
+        "required mode not advertised",
+        "role fields missing, not number-typed, with nonfinite or narrower-than-required bounds, or not exactly the fields the consumer can send",
+        "tick_window missing, malformed, or unusable (min_offset > max_offset)"
+      ],
+      "supported_major_versions": [
+        1
+      ]
+    },
+    "phases": {
+      "command_acceptance": {
+        "ack_means": "queued for the target tick; not yet applied and not evidence the command was used",
+        "auth": "Bearer actor token",
+        "method": "POST",
+        "path": "/action",
+        "rejections": {
+          "400": [
+            "target offset outside the advertised window at acceptance",
+            "duplicate action for actor and tick",
+            "missing or extra action fields",
+            "boolean, nonfinite, or out-of-bounds values",
+            "non-integer target tick"
+          ],
+          "401": [
+            "missing or invalid token"
+          ],
+          "409": [
+            "paired trial staging; submit /ready first"
+          ]
+        },
+        "request": {
+          "action": "exactly the role fields, in bounds",
+          "tick": "integer target tick"
+        },
+        "response_fields": [
+          "accepted_tick"
+        ],
+        "status": 202
+      },
+      "discovery": {
+        "auth": "none",
+        "method": "GET",
+        "path": "/protocol",
+        "purpose": "compatibility check before joining",
+        "response": "the discovery section of this fixture",
+        "side_effects": "none: does not join, refresh a lease, advance the tick, or expose room state or credentials",
+        "status": 200
+      },
+      "observation": {
+        "auth": "Bearer actor token",
+        "ego_absent_response_fields": [
+          "tick",
+          "ego",
+          "nearby"
+        ],
+        "method": "GET",
+        "nearby_excludes_actor_id": true,
+        "nearby_radius_m": 22,
+        "optional_fields": [
+          "observation_receipt (only when decision receipts are enabled and the room is not staging)"
+        ],
+        "path": "/observation",
+        "response_fields": [
+          "tick",
+          "ego",
+          "nearby",
+          "road"
+        ],
+        "status": 200,
+        "unauthenticated_status": 401
+      },
+      "observed_application": {
+        "ack_is_not_application": true,
+        "applied_fields": [
+          "action",
+          "source",
+          "role",
+          "mode"
+        ],
+        "command_applied_fields": [
+          "enqueue_to_apply_ms",
+          "accepted_after_tick"
+        ],
+        "evidence": "trace frame applied[actor], written when the room advances to the target tick",
+        "interrupted_queue": "a queued command whose actor leaves or whose lease expires before the target tick is discarded and never appears as an applied command",
+        "sources": {
+          "command": "queued command reached its target tick",
+          "fallback": "role fallback after the hold expires",
+          "hold": "previous command reused for up to hold_ticks ticks"
+        }
+      },
+      "seat_admission": {
+        "admission_is_not": [
+          "readiness",
+          "command acceptance",
+          "observed application"
+        ],
+        "auth": "none, plus an optional single-use seat invite header when the room is configured with seat invites",
+        "lease_refreshed_by": [
+          "observation",
+          "accepted action",
+          "ready (paired staging)"
+        ],
+        "lease_seconds": 5,
+        "method": "POST",
+        "path": "/join",
+        "readiness_note": "in paired staging, POST /ready latches a first action; it is applied at tick 1 only once both seats are ready, and /action is refused (409) while staging",
+        "request": {
+          "mode": "one of discovery.modes",
+          "role": "one of discovery.roles"
+        },
+        "response_fields": [
+          "actor",
+          "token"
+        ],
+        "status": 201,
+        "token_use": "Authorization: Bearer <token> for actor operations"
+      }
+    },
+    "roles": {
+      "car": {
+        "fallback": {
+          "brake": 1.0,
+          "steer": 0.0,
+          "throttle": 0.0
+        },
+        "fields": {
+          "brake": {
+            "max": 1,
+            "min": 0,
+            "type": "number"
+          },
+          "steer": {
+            "max": 1,
+            "min": -1,
+            "type": "number"
+          },
+          "throttle": {
+            "max": 1,
+            "min": 0,
+            "type": "number"
+          }
+        }
+      },
+      "walker": {
+        "fallback": {
+          "dx": 0.0,
+          "dy": 0.0,
+          "speed": 0.0
+        },
+        "fields": {
+          "dx": {
+            "max": 1,
+            "min": -1,
+            "type": "number"
+          },
+          "dy": {
+            "max": 1,
+            "min": -1,
+            "type": "number"
+          },
+          "speed": {
+            "max": 2.5,
+            "min": 0,
+            "type": "number"
+          }
+        }
+      }
+    },
+    "timing": {
+      "hold_ticks": 2,
+      "lease_seconds": 5,
+      "one_per_actor_per_tick": true,
+      "step_seconds": 0.05,
+      "target_tick_type": "integer",
+      "tick_window": {
+        "max_offset": 6,
+        "min_offset": 1,
+        "relative_to": "room_tick_at_acceptance"
+      },
+      "window_evaluated": "against the room tick at acceptance, so a target computed from an older observation can become stale"
+    },
+    "transport": {
+      "bind": "127.0.0.1",
+      "experimental": true,
+      "host_authority_note": "the server socket binds 127.0.0.1 only; the handler accepts 127.0.0.1 or localhost Host authorities for that socket, and the trusted client accepts only a literal http://127.0.0.1 origin",
+      "literal_loopback_only": true,
+      "public_api": false,
+      "scope": "loopback-development"
+    }
+  },
+  "discovery": {
+    "action": {
+      "bounds_inclusive": true,
+      "exact_fields": true,
+      "hold_ticks": 2,
+      "one_per_actor_per_tick": true,
+      "roles": {
+        "car": {
+          "fallback": {
+            "brake": 1.0,
+            "steer": 0.0,
+            "throttle": 0.0
+          },
+          "fields": {
+            "brake": {
+              "max": 1,
+              "min": 0,
+              "type": "number"
+            },
+            "steer": {
+              "max": 1,
+              "min": -1,
+              "type": "number"
+            },
+            "throttle": {
+              "max": 1,
+              "min": 0,
+              "type": "number"
+            }
+          }
+        },
+        "walker": {
+          "fallback": {
+            "dx": 0.0,
+            "dy": 0.0,
+            "speed": 0.0
+          },
+          "fields": {
+            "dx": {
+              "max": 1,
+              "min": -1,
+              "type": "number"
+            },
+            "dy": {
+              "max": 1,
+              "min": -1,
+              "type": "number"
+            },
+            "speed": {
+              "max": 2.5,
+              "min": 0,
+              "type": "number"
+            }
+          }
+        }
+      },
+      "tick_window": {
+        "max_offset": 6,
+        "min_offset": 1,
+        "relative_to": "room_tick_at_acceptance"
+      }
+    },
+    "experimental": true,
+    "lease_seconds": 5,
+    "modes": [
+      "manual",
+      "policy"
+    ],
+    "name": "openpolicygrid-room",
+    "roles": [
+      "car",
+      "walker"
+    ],
+    "scope": "loopback-development",
+    "step_seconds": 0.05,
+    "version": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "fixture": "opg.room-v1-contract",
+  "fixture_version": 1,
+  "source": {
+    "generated_from": "opg.server.protocol()",
+    "scrub_rule": "host, port, URL, actor, token, session and recording identifiers are never recorded; protocol() contains none and the snapshot test fails if any appear",
+    "scrubbed": true
+  }
+}
