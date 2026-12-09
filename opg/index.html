@@ -173,6 +173,21 @@ let lastLiveTick=null, endedLastTick=null;
 // tick evidence afterward, and that enrichment re-adjudicates the set
 // and applies the outcome.
 let requestSeq=0, latchSeq=-1, confirmSeq=-1, lastSnapshotSeq=-1;
+// One event sequence orders both request issues and evidence
+// deliveries: issuing a request takes the next sequence, and
+// each stop/loss delivery takes a fresh one for its receipt
+// sequence. Deriving a receipt sequence from the issue counter
+// alone would give back-to-back deliveries (no request issued
+// between them) the same sequence, and the request-order
+// tie-break would then spend the later-delivered receipt on
+// the predecessor and the earlier-delivered one on the ending
+// room — recovery would depend on whether an unrelated request
+// happened to be issued between the deliveries. A fresh
+// sequence per delivery keeps receipt order identical to
+// delivery order, and every sequence comparison (candidate
+// issued after a confirmation, receipt past a room boundary)
+// stays in the one ordering.
+const nextReceiptSeq=()=>++requestSeq;
 let stopConfirmed=false, lossSinceLatch=false;
 let recovery=null, episode=null, roomGeneration=0, latchedGeneration=0;
 let responseCounter=0, bodyCounter=0;
@@ -607,6 +622,76 @@ function adjudicate(ep){
   }
   return {ref,spent};
  };
+ // The implied-room intervals after a room's boundary,
+ // simulated from the stops and candidates themselves —
+ // whether or not replay has advanced the chain to those
+ // rooms yet, so binding bounds never depend on which
+ // rooms replay has pushed so far. An implied room's
+ // interval runs from its stop's request sequence to the
+ // next room's start, implied or candidate. A receipt
+ // issued inside an implied room's interval confirms
+ // that room's own stop, never an older room: an implied
+ // room's stop evidence qualifies by its tick, so its
+ // receipt is its own however the deliveries were
+ // ordered. A receipt issued inside a candidate room's
+ // interval spends predecessor-first on the oldest
+ // unconfirmed room, as before.
+ const impliedIntervalsAfter=(boundary,T0)=>{
+  let Rsim=T0;
+  const consumed=new Set(),available=new Set();
+  const starts=[],candidateStarts=[];
+  const events=[
+   ...sortedCandidates.filter(c2=>c2.seq>boundary).map(c2=>({seq:c2.seq,cand:c2})),
+   ...stops.filter(t=>!t.loss&&t.tick!==null&&t.seq>boundary).map(t=>({seq:t.seq,stop:t})),
+  ].sort((a,b)=>a.seq-b.seq);
+  for(const ev of events){
+   if(ev.cand){
+    const c2=ev.cand;
+    if(c2.tick===0||c2.tick<Rsim){
+     candidateStarts.push(c2.seq);
+     const {ref,spent}=eventualCandidateFinal(c2.seq,c2.tick,consumed,available);
+     for(const seq of spent)consumed.add(seq);
+     Rsim=ref;
+    }
+    continue;
+   }
+   const t=ev.stop;
+   if(consumed.has(t.seq))continue;
+   const cNext=sortedCandidates.find(c2=>c2.seq>t.seq);
+   if(t.tick<ep.baseRef&&(!cNext||t.tick<cNext.tick)){
+    if(t.tick!==Rsim)starts.push(t.seq);
+    consumed.add(t.seq);Rsim=t.tick;continue;
+   }
+   if(cNext&&t.tick>cNext.tick){
+    if(t.tick<=Rsim){
+     if(t.tick!==Rsim)starts.push(t.seq);
+     consumed.add(t.seq);Rsim=t.tick;continue;
+    }
+    if(t.tick>ep.baseRef||cNext.tick>=T0){consumed.add(t.seq);Rsim=t.tick;continue;}
+   }
+   available.add(t.seq);
+  }
+  return starts.map((s,i)=>[s,Math.min(
+   i+1<starts.length?starts[i+1]:Infinity,
+   candidateStarts.find(c=>c>s)??Infinity)]);
+ };
+ // The earliest-delivered tickless receipt a room may
+ // spend: requested past the room's boundary, at or
+ // before its ran-past bound, and not issued inside a
+ // later implied room's interval.
+ const earliestReceiptFor=(boundary,roomTick,ranPastBoundSeq,include=null)=>{
+  const intervals=impliedIntervalsAfter(boundary,roomTick);
+  let best=null;
+  for(const t of stops){
+   if(!t.is503||t.tick!==null||t.seq<=boundary||t.seq>ranPastBoundSeq)continue;
+   if(used.has(t.seq)&&t!==include)continue;
+   if(intervals.some(([s,e])=>t.seq>=s&&t.seq<e))continue;
+   if(!best||(t.receiptSeq??Infinity)<(best.receiptSeq??Infinity)
+    ||((t.receiptSeq??Infinity)===(best.receiptSeq??Infinity)
+     &&t.seq<best.seq))best=t;
+  }
+  return best;
+ };
  // Where an implied or base room's interval closes: the start
  // of the first later room that ran past its final tick — a
  // candidate room whose eventual final exceeds it, or an
@@ -709,7 +794,7 @@ function adjudicate(ep){
      const bound=impliedBound(r.tick,r.boundary,r.key===null);
      boundSeq=bound===Infinity?Infinity:bound-1;
     }
-    spent=earliestTicklessReceipt(r.boundary,null,boundSeq);
+    spent=earliestReceiptFor(r.boundary,r.tick,boundSeq);
     if(spent){room=r;break;}
    }
    if(!room&&!lossConfirmsFor(chainKey,chainSet,latestSeq,
@@ -727,7 +812,7 @@ function adjudicate(ep){
      &&chainKey.startsWith('c:');
     const chainBound=chainCandidate?Infinity
      :impliedBound(chainTick,chainBoundary,chainKey===null);
-    const next=earliestTicklessReceipt(chainBoundary,null,
+    const next=earliestReceiptFor(chainBoundary,chainTick,
      chainBound===Infinity?Infinity:chainBound-1);
     if(next&&(confirmSeq===Infinity
      ||(next.receiptSeq??Infinity)<confirmSeq)){
@@ -937,8 +1022,20 @@ function adjudicate(ep){
     bound=Math.min(impliedBound(roomTick,room.boundary,room.key===null),
      finalReference>roomTick?roomStartSeq:Infinity);
    }
-   const spent=earliestTicklessReceipt(room.boundary,s,
-    bound===Infinity?Infinity:bound-1);
+   // As in bindTicklessReceipt, a receipt issued inside
+   // a later implied room's interval confirms that
+   // room's own stop, never this older room, however
+   // the deliveries were ordered — judged from the
+   // stops themselves, since the implied room may not
+   // be a spend room yet when this room is confirmed.
+   // A candidate predecessor keeps its unbounded
+   // predecessor bind: its interval closes at this
+   // room's start, and this room's own receipts are
+   // judged by the scan below, not spent here.
+   const spent=(room.pred&&roomCandidate)
+    ?earliestTicklessReceipt(room.boundary,s,Infinity)
+    :earliestReceiptFor(room.boundary,roomTick,
+     bound===Infinity?Infinity:bound-1,s);
    if(!spent){if(bound!==Infinity)continue;break;}
    used.add(spent.seq);
    if(spent===s)sSpentEarlier=true;
@@ -1103,7 +1200,7 @@ function adjudicate(ep){
       const fbBound=(typeof chainKeyNow==='string'
        &&chainKeyNow.startsWith('c:'))?Infinity
        :impliedBound(R,RBoundary,chainKeyNow===null);
-      const spent=earliestTicklessReceipt(RBoundary,null,
+      const spent=earliestReceiptFor(RBoundary,R,
        Math.min(c.seq,fbBound===Infinity?Infinity:fbBound-1));
       if(spent){RConfirmSeq=spent.receiptSeq??Infinity;used.add(spent.seq);}
      }
@@ -1740,7 +1837,8 @@ function recordStopHeader(seq,gen){
  // the body is read: record it now so a snapshot completing while the
  // body is still in flight cannot temporarily re-enable roles. The body
  // parse afterward only enriches this stop's tick evidence.
- confirmSeq=requestSeq;
+ const rSeq=nextReceiptSeq();
+ confirmSeq=rSeq;
  if(episode){
   // 503 confirmation is scoped to the room it was requested for: a
   // delayed 503 for the base room confirms the base stop at its
@@ -1753,8 +1851,8 @@ function recordStopHeader(seq,gen){
    episode.continuationTick=null;episode.continuationSeq=null;episode.continuationCandidate=null;}
   if(seq<=episode.startSeq){
    if(gen===episode.baseGen&&episode.baseConfirm503Seq===Infinity){
-    episode.baseConfirm503Seq=requestSeq;
-    episode.confirmed503=true;episode.confirm503Seq=requestSeq;
+    episode.baseConfirm503Seq=rSeq;
+    episode.confirmed503=true;episode.confirm503Seq=rSeq;
    }
    applyChain(false);return; // delayed stop for the ended room
   }
@@ -1763,7 +1861,7 @@ function recordStopHeader(seq,gen){
   // that room's start boundary, so a receipt delivered before the
   // replacement room recovers is spent for later rooms exactly as
   // one delivered after.
-  upsertStop(seq,null,'',{is503:true,gen,receiptSeq:requestSeq});
+  upsertStop(seq,null,'',{is503:true,gen,receiptSeq:rSeq});
   applyChain(false);
   return;
  }
@@ -1810,15 +1908,16 @@ function recordRoomEnd(httpStatus,data,seq,gen){
   if(end.last_tick>0&&end.reason==='lease_expired')candidate='Trial interrupted because a seat timed out.';
  }
  if(httpStatus!==503&&!candidate)return;
+ const rSeq=nextReceiptSeq();
  const tickEvidence=validTermination?end.last_tick
   :Number.isSafeInteger(data?.snapshot_tick)&&data.snapshot_tick>=0?data.snapshot_tick
   :Number.isSafeInteger(data?.tick)&&data.tick>=0?data.tick:null;
  if(episode){
-  confirmSeq=requestSeq;
+  confirmSeq=rSeq;
   if(httpStatus===503){
    if(seq<=episode.startSeq&&gen===episode.baseGen&&episode.baseConfirm503Seq===Infinity){
-    episode.baseConfirm503Seq=requestSeq;
-    episode.confirmed503=true;episode.confirm503Seq=requestSeq;
+    episode.baseConfirm503Seq=rSeq;
+    episode.confirmed503=true;episode.confirm503Seq=rSeq;
    }
    if(gen===latchedGeneration||gen===roomGeneration){
     episode.continuationTick=null;episode.continuationSeq=null;episode.continuationCandidate=null;}}
@@ -1840,7 +1939,7 @@ function recordRoomEnd(httpStatus,data,seq,gen){
    applyChain(false);
    return;
   }
-  upsertStop(seq,tickEvidence,candidate,httpStatus===503?{is503:true,gen,receiptSeq:requestSeq,bodySettled:true}:{gen,receiptSeq:requestSeq,bodySettled:true});
+  upsertStop(seq,tickEvidence,candidate,httpStatus===503?{is503:true,gen,receiptSeq:rSeq,bodySettled:true}:{gen,receiptSeq:rSeq,bodySettled:true});
   if(candidate&&tickEvidence!==null&&tickEvidence>=episode.baseRef)
    terminationMessage=candidate;
   applyChain(false);
@@ -1907,7 +2006,8 @@ async function request(path,method='GET',body,token,invite){
    // the replacement room. The superseded room's stop was
    // already confirmed by the recovery that replaced it.
    if(episode&&seq>episode.startSeq&&gen===roomGeneration){
-    confirmSeq=requestSeq;
+    const rSeq=nextReceiptSeq();
+    confirmSeq=rSeq;
     // Loss evidence binds to the room whose poll failed,
     // identified at the poll's issue, never at the failure's
     // delivery: a poll issued while a recovered room was live
@@ -1932,13 +2032,13 @@ async function request(path,method='GET',body,token,invite){
     // re-arms only its own record.
     let lossKey,lossStopSet;
     if(!roomEnded&&recovery&&seq>recovery.seq){
-     upsertStop(seq,lastLiveTick,'',{loss:true,gen,roomStart:recovery.seq,receiptSeq:requestSeq,bodySettled:true});
+     upsertStop(seq,lastLiveTick,'',{loss:true,gen,roomStart:recovery.seq,receiptSeq:rSeq,bodySettled:true});
      episode.continuationTick=lastLiveTick;
      episode.continuationSeq=recovery.seq;
      episode.continuationRoomKey='c:'+recovery.seq;
      lossKey='c:'+recovery.seq;lossStopSet=new Set(['loss:'+seq]);
     }else if(issueRoomStart!==null){
-     upsertStop(seq,issue.tick,'',{loss:true,gen,roomStart:issueRoomStart,receiptSeq:requestSeq,bodySettled:true});
+     upsertStop(seq,issue.tick,'',{loss:true,gen,roomStart:issueRoomStart,receiptSeq:rSeq,bodySettled:true});
      const out=adjudicate(episode);
      lossKey='c:'+issueRoomStart;
      lossStopSet=out.RRoomStart===issueRoomStart?new Set(out.RStopSet):new Set(['loss:'+seq]);
@@ -1962,6 +2062,7 @@ async function request(path,method='GET',body,token,invite){
     lossSinceLatch=true;
     applyChain(false);
    }else if(!episode&&!roomEnded&&recovery&&gen===roomGeneration&&seq>recovery.seq){
+    nextReceiptSeq();
     terminationMessage='';latchEnded(lastLiveTick,'loss');
     episode.continuationTick=lastLiveTick;
     episode.continuationSeq=recovery.seq;

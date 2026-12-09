@@ -4313,12 +4313,18 @@ async function assertLatchRaces(script) {
       'episode.stops.find(s => s.is503 && s.tick === null).receiptSeq',
       r.ctx);
     await r.issue('implied-503').answer(s503(7)); // implied room at 7
-    const impliedReceipt = vm.runInContext(
-      'episode.stops.find(s => s.is503 && s.tick === 7).receiptSeq',
-      r.ctx);
+    const impliedStop = JSON.parse(vm.runInContext(
+      'JSON.stringify(episode.stops.find(s => s.is503 && s.tick === 7))',
+      r.ctx));
+    // A ticked implied stop confirms at its request
+    // sequence (its tick evidence qualifies a candidate
+    // issued after the stop was requested, per the
+    // equal-stops orders above); its receipt sequence is
+    // the later delivery sequence and never governs here.
+    assert.ok(impliedStop.receiptSeq > impliedStop.seq);
     await r.world().answer(5); // C recovers past the implied room
     assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
-      impliedReceipt);
+      impliedStop.seq);
     assert.match(r.roomElements.status.textContent, /^Live/);
     await r.issue('C-term').answer(term(6)); // C ends at tick 6
     await r.issue('C-503').answer(s503()); // C's tickless 503
@@ -4443,12 +4449,15 @@ async function assertLatchRaces(script) {
       r.ctx);
     await r.issue('B-corrected-2').answer(term(12));
     await r.issue('implied-503').answer(s503(7)); // implied room at 7
-    const impliedReceipt = vm.runInContext(
-      'episode.stops.find(s => s.is503 && s.tick === 7).receiptSeq',
-      r.ctx);
+    const impliedStop = JSON.parse(vm.runInContext(
+      'JSON.stringify(episode.stops.find(s => s.is503 && s.tick === 7))',
+      r.ctx));
+    // Ticked implied stop: confirmation threshold is its
+    // request sequence, as in the r25 downward control.
+    assert.ok(impliedStop.receiptSeq > impliedStop.seq);
     await r.world().answer(5); // C recovers past the implied room
     assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
-      impliedReceipt);
+      impliedStop.seq);
     assert.match(r.roomElements.status.textContent, /^Live/);
     await r.issue('C-term').answer(term(6)); // C ends at tick 6
     await r.issue('C-503').answer(s503()); // C's tickless 503
@@ -4738,12 +4747,15 @@ async function assertLatchRaces(script) {
     assert.ok(rolesEnabled(r.roomElements));
   }
 
-  // Sol r28 tie control: two tickless receipts delivered
-  // back-to-back share one receipt sequence. The
-  // predecessor spend takes the lower request sequence
-  // and the other receipt confirms C at the shared
-  // sequence, so D's later snapshot recovers on it —
-  // the tie must not strand either room unconfirmed.
+  // Sol r28 tie control, superseded by r29 defect 1:
+  // two tickless receipts delivered back-to-back take
+  // distinct receipt sequences in delivery order, never
+  // one shared sequence broken by request order. Both
+  // polls were issued after C, so the earlier-delivered
+  // receipt (b) confirms X and the later-delivered one
+  // (a) confirms C at its own receipt sequence; D's
+  // later snapshot recovers on it — neither room is
+  // stranded unconfirmed.
   {
     const r = await probeRoom();
     await r.issue('A-end').answer(s503(10));
@@ -4752,13 +4764,14 @@ async function assertLatchRaces(script) {
     assert.match(r.roomElements.status.textContent, /^Ended/);
     const a = r.issue('C-503-a'), b = r.issue('C-503-b');
     await b.answer(s503());
-    await a.answer(s503()); // no request issued between: shared receiptSeq
+    await a.answer(s503()); // no request issued between the deliveries
     const tickless = JSON.parse(vm.runInContext(
       'JSON.stringify(episode.stops.filter(s => s.is503 && s.tick === null)' +
       '.sort((x, y) => x.seq - y.seq).map(s => [s.seq, s.receiptSeq]))',
       r.ctx));
     assert.equal(tickless.length, 2);
-    assert.equal(tickless[0][1], tickless[1][1], 'shared receipt sequence');
+    assert.ok(tickless[1][1] < tickless[0][1],
+      'back-to-back deliveries keep distinct receipt sequences');
     await r.world().answer(2); // D recovers past C
     assert.equal(vm.runInContext('adjudicate(episode).live.confirmSeq', r.ctx),
       tickless[0][1]);
@@ -5349,6 +5362,99 @@ async function assertLatchRaces(script) {
     await r.world().answer(1); // E recovers past D
     assert.match(r.roomElements.status.textContent, /^Live/);
     assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r29 defect 1: back-to-back tickless deliveries
+  // must not share a receipt sequence. Poll A is issued
+  // before C's snapshot and poll B after it; B's 503 is
+  // delivered before A's with no request issued between
+  // the deliveries. B's earlier receipt confirms X; A
+  // was issued before C, so C stays unconfirmed and the
+  // fresh tick-2 snapshot holds Ended. Pre-fix both
+  // receipts took the issue counter's current value, the
+  // request-order tie-break spent A on X and B on C, and
+  // the page went Live; inserting an unrelated request
+  // between the deliveries flipped it back to Ended.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(6)); // X implied room, unconfirmed
+    const a = r.issue('A'); // issued before C
+    await r.world().answer(3); // C snapshot held Ended behind X
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    const b = r.issue('B'); // issued after C
+    await b.answer(s503()); // B delivered first
+    await a.answer(s503()); // A delivered back-to-back, no request between
+    const tickless = JSON.parse(vm.runInContext(
+      'JSON.stringify(episode.stops.filter(s => s.is503 && s.tick === null)' +
+      '.sort((x, y) => x.seq - y.seq).map(s => [s.seq, s.receiptSeq]))',
+      r.ctx));
+    assert.equal(tickless.length, 2);
+    assert.ok(tickless[1][1] < tickless[0][1],
+      'back-to-back deliveries keep distinct receipt sequences');
+    await r.world().answer(2); // fresh snapshot: C never confirmed
+    assert.equal(vm.runInContext(
+      'String(adjudicate(episode).live.confirmSeq)', r.ctx), 'Infinity');
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+  }
+
+  // Sol r29 defect 2: a closed predecessor must not
+  // consume a later room's confirmation. C ends at tick
+  // 3 with a corrected final at tick 8, past X, and C's
+  // receipt confirms C; the page recovers into D. D ends
+  // at tick 2 and D's own tickless receipt confirms D —
+  // X closed at C's first snapshot even though C is
+  // already confirmed — so the tick-1 snapshot recovers.
+  // Pre-fix the later replay omitted confirmed C from
+  // the rooms that closed X, spent D's receipt on X,
+  // and the page stayed Ended.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(6)); // X implied room, unconfirmed
+    await r.world().answer(3); // C snapshot held Ended behind X
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    await r.issue('C-term').answer(term(3)); // C ends at tick 3
+    await r.issue('C-corrected').answer(term(8)); // C final tick 8, past X
+    await r.issue('C-503').answer(s503()); // confirms C
+    await r.world().answer(2); // D recovers past C
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.issue('D-term').answer(term(2)); // D ends, unconfirmed
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    await r.issue('D-503').answer(s503()); // confirms D, never X
+    await r.world().answer(1); // E recovers past D
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r29 defect 3: a successful continuation must not
+  // retroactively end a recovered room. X ends at tick
+  // 4; C's tickless receipt binds X at C's tick 3 and
+  // the next tick-3 snapshot recovers C Live. The same
+  // room's tick-5 snapshot, with no intervening stop or
+  // loss, keeps the page Live at tick 5: the snapshot
+  // was requested after the receipt was delivered, so
+  // it never raises the final tick that receipt is
+  // judged against. Pre-fix (fix32) replay used the
+  // tick-5 snapshot to close X's interval retroactively,
+  // reassigned the spent receipt as C's stop at tick 3,
+  // and flipped the page to Ended.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('X-term').answer(term(4)); // X implied room, unconfirmed
+    await r.world().answer(3); // C snapshot held Ended behind X
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    await r.issue('C-503').answer(s503()); // binds X at C's tick 3
+    await r.world().answer(3); // C recovers Live
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await r.world().answer(5); // same room continues past X's final tick
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    assert.equal(vm.runInContext('lastLiveTick', r.ctx), 5);
   }
 
   // Sol r24 helper-level gap (loss-only rival overlap): an
