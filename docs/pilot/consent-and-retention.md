@@ -226,7 +226,13 @@ mutates the process-global `tempfile.tempdir` or `TMPDIR`: the
 routing target is thread-scoped, so a build thread routes only its
 own calls, concurrent builds route to their own scratch, and an
 unrelated thread observes only the system defaults — it can never
-read another session's scratch through `tempfile` or `TMPDIR`. Raw
+read another session's scratch through `tempfile` or `TMPDIR`.
+Routing is fork-safe: an at-fork handler resets the routing target,
+the install lock, and the wrapper refcount in every child, so a
+child forked inside a routing section starts from system-default
+routing (never the parent's scratch), and a child forked while
+another thread holds the install lock never blocks on a lock owned
+by a thread that does not exist in the child. Raw
 copies occur only inside the serialized build (build lock held, §5
 lock ordering below); routing covers the in-process production
 calls where every raw copy on this path is made, and unrelated temp
@@ -252,25 +258,41 @@ wrappers install or remove) — so no lock inversion can deadlock a
 build against a fixture operation. The build lock is held for the
 whole build; the consent flock is held only for the gate/prepare
 phase and again for commit, and the builder runs outside the
-consent flock. Withdrawal therefore preempts an in-flight build: it
-persists its revocation to disk state write-ahead, before deleting
-anything (§7.1), while the builder is still running, and the
-commit re-reads consent from disk and
-**rechecks consent at commit**, so the publish aborts (`refused_revoked`) instead of
-racing the withdrawal to commit, and no active copy survives the
-withdrawal retry or the backup horizon. Release likewise re-reads
-consent from disk under the flock, so a persisted revocation
-refuses release even if the withdrawal's deletions are unfinished.
+consent flock. Withdrawal therefore preempts an in-flight build:
+before taking any lock it durably records a revocation marker —
+the marker file is created, written, and fsynced, with its
+directory fsynced — and only then persists its revocation and
+notifications to disk state write-ahead, before deleting anything
+(§7.1). Because the marker needs no flock, it lands while the
+builder is still running and also while a commit holds the flock;
+the commit re-reads consent from disk and
+**rechecks consent at commit**, and rechecks the marker at
+every journal phase (after
+verification, after each swap-phase journal write, and before the
+binding is applied), so a withdrawal arriving at any commit phase
+aborts the publish (`refused_revoked`) instead of racing the
+withdrawal to commit, and no active copy survives the withdrawal
+retry or the backup horizon. Release likewise re-reads consent
+and the marker from disk under the flock and rechecks the marker
+before recording a release, so a recorded revocation refuses
+release even if the withdrawal's deletions are unfinished.
 Both lock files are acquired with an inode check (the held fd's
 inode must still be the inode the path names, else release and
-retry), and pilot operations never sweep the lock files, so an
-external unlink-and-recreate cannot split the lock across two
-inodes. Recipients and sharing scopes are validated as opaque IDs
-before any state mutation: a recording ID, seat token, actor ID,
-session ID, token-shaped or path-like value refuses release
-(`refused_invalid_recipient`) and can never reach disk state, a
-receipt filename, or a notification; deletion accepts only the
-fixed scopes `raw`/`derived`.
+retry), re-verified when the critical section is entered so a
+replacement landing after acquisition is detected before any
+mutation; an unlink gap at `stat` is retried onto the current
+inode rather than raised. Pilot operations never sweep the lock
+files, so an external unlink-and-recreate cannot split the lock
+across two inodes. Recipients and sharing scopes are validated
+as opaque IDs before any state mutation: a recording ID, seat
+token, actor ID, session ID, token-shaped or path-like value
+refuses release (`refused_invalid_recipient`) and can never reach
+disk state, a receipt filename, or a notification. Validation is
+case-insensitive against known identifier shapes: uppercase
+64-hex tokens and uppercase session IDs refuse exactly like
+their lowercase forms, while a legitimate 64-character non-hex
+opaque ID remains acceptable. Deletion accepts only the fixed
+scopes `raw`/`derived`.
 The commit writes a publish journal with explicit swap-phase
 markers (`prepared`, `derived_swapped`, `backup_swapped`,
 `committed`), swaps the replacement artifact and its backup copy,
@@ -286,7 +308,15 @@ replacement (both stage directories and `derived.publish.tmp`
 present, no journal) and a journal that fails shape validation
 (unparseable, a JSON array, an incomplete committed record) both
 recover by sweeping the unjournaled leftovers under the prior
-binding, never by crashing before the deletion paths. The active
+binding, never by crashing before the deletion paths. Journal
+binding fields are validated before any binding is persisted or
+applied — labels must be the fixed neutral vocabulary, digests
+must cover exactly the four handoff files with SHA-256 hex
+values, and the trace digest must be SHA-256 hex — so a malformed
+`committed` journal (an actor ID as a label, a local path as a
+digest) is quarantined with the prior binding untouched. Deeply
+nested journal JSON (a 10,000-level array, which exhausts the
+decoder) is treated as malformed, never a crash before cleanup. The active
 artifact, backup, and binding therefore commit or recover together:
 a cleanup failure after the swaps leaves the committed binding in
 force with the superseded copies inventoried as leftovers, and the
@@ -413,12 +443,14 @@ deletion status.
   seats. The operator marks that seat **revoked** in the consent record
   (opaque ID, timestamp), the export gate (§5) refuses the session, and
   raw + derived operator-held copies are deleted under §7.2.
-  Withdrawal needs no reason. The revocation is persisted write-ahead,
-  before any file is deleted: a crash before that state replacement
-  deletes nothing, and a crash after it leaves a durable revocation
-  that every later gate, build commit, and release re-reads — a
-  withdrawal that began never leaves releasable consent behind, even
-  if its deletions were interrupted. Withdrawal preempts an in-flight
+  Withdrawal needs no reason. The revocation marker is recorded
+  write-ahead — created, written, and fsynced before the consent
+  state replacement and before any file is deleted — so a crash
+  before the state temp write, after it but before replacement,
+  or after replacement all leave the durable marker, and every
+  later gate, build commit, and release re-reads it: a withdrawal
+  that began never leaves releasable consent behind, even if its
+  deletions were interrupted. Withdrawal preempts an in-flight
   build the same way (§5).
 - **After release:** revocation stops all future distribution and
   triggers deletion of operator-held copies under §7.2. Copies already
@@ -597,7 +629,11 @@ production room machinery. No human data is involved.
    scratch; two fixtures building concurrently on one root keep
    every production temp directory in its own session's scratch,
    and the paired-pack staging directory lands in inventoried
-   scratch too. A byte-identical rebuild interrupted before any
+   scratch too. Routing is fork-safe: a child forked inside a
+   routing section gets system-default routing (not the parent's
+   scratch) while its own section still routes to its own scratch,
+   and a child forked while another thread holds the install lock
+   completes its first routing section without hanging. A byte-identical rebuild interrupted before any
    swap keeps the prior binding and both copies; interrupted just
    after the active copy moves aside, recovery restores it and
    keeps the untouched backup; release refuses when the bound
@@ -616,23 +652,37 @@ production room machinery. No human data is involved.
 10. **Write-ahead revocation, poisoned inputs, and journal
     recovery.** A crash during withdrawal deletion (after the
     write-ahead revocation) leaves fresh consent state refusing
-    release; a crash during the revocation persist itself deletes
-    nothing and the retry completes from a consistent state.
+    release; killing withdrawal at each state-persist cut (before
+    the temp write, after it but before replacement, after
+    replacement) still refuses release from a fresh fixture,
+    because the revocation marker lands first, and the retry
+    completes the deletion. A withdrawal arriving during commit
+    verification or at any journal phase (`prepared`,
+    `derived_swapped`, `backup_swapped`, `committed`) aborts the
+    publish with `refused_revoked`, never `derived_built`.
     Release refuses a recording ID, seat token, actor ID, session
     ID, token-shaped or path-like recipient before any state
-    mutation, poisoned sharing scopes refuse, and arbitrary
-    deletion scopes raise before reaching a receipt filename or
-    payload. Lock acquisition retries onto the current inode when
-    `.pilot.lock` is replaced between open and flock, and pilot
-    operations never sweep the lock files. A kill before the first
-    journal replacement leaves both stage directories and
-    `derived.publish.tmp`; release recovery sweeps them. A lone
-    `derived.scratch` from an interrupted first build reports
-    `retained` and expires at the derived deadline, and a scratch
-    replanted after withdrawal is never `active_deleted`. A
-    malformed journal (`[]`, `{}`, an incomplete committed record)
-    recovers by sweeping under the prior binding without crashing,
-    and withdrawal still reaches `fully_expired`.
+    mutation — including uppercase 64-hex tokens and uppercase
+    session IDs, case-insensitive like their lowercase forms,
+    while a 64-character non-hex opaque ID still releases —
+    poisoned sharing scopes refuse, and arbitrary deletion scopes
+    raise before reaching a receipt filename or payload. Lock
+    acquisition retries onto the current inode when `.pilot.lock`
+    is replaced between open and flock, an unlink gap at `stat`
+    retries instead of raising, a replacement after acquisition
+    is detected at section entry and queues on the replacement
+    holder, and pilot operations never sweep the lock files. A
+    kill before the first journal replacement leaves both stage
+    directories and `derived.publish.tmp`; release recovery sweeps
+    them. A lone `derived.scratch` from an interrupted first build
+    reports `retained` and expires at the derived deadline, and a
+    scratch replanted after withdrawal is never `active_deleted`.
+    A malformed journal (`[]`, `{}`, an incomplete committed
+    record, a 10,000-level nested array) recovers by sweeping
+    under the prior binding without crashing, a malformed
+    `committed` journal with an actor ID as a label and a local
+    path as a digest leaves the prior binding untouched, and
+    withdrawal still reaches `fully_expired`.
 
 The test also seeds a fake secret and identifying strings (participant
 name and label, voice transcript, location, account ID, seat token)
