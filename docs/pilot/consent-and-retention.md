@@ -148,10 +148,13 @@ uncommitted capture instead of completing the session: the session
 stays started and single-use, never completes, and no capture is
 bound. Removing the attempt owner marker from the backup (below)
 is setup, not completion: the completion gate re-reads the
-evidence after the owner marker is removed, as the literal last
-step before completion is marked, so a withdrawal that becomes
-visible at or after the marker removal still discards the
-uncommitted capture instead of completing the trial. Discarding is a scoped abort-discard exception to §5's
+evidence after the owner marker is removed, so a withdrawal that
+becomes visible at or after the marker removal still discards the
+uncommitted capture instead of completing the trial; the backup
+destination's identity is then re-verified after that evidence
+re-read, as the literal last check before completion is marked,
+so a backup substituted during the final evidence read fails
+closed instead of completing with a foreign backup bound. Discarding is a scoped abort-discard exception to §5's
 pending-evidence deletion ban: abort cleanup may remove only the
 in-progress capture created by the current start attempt — its
 recording tree, plus the raw backup copy that same attempt just
@@ -182,39 +185,56 @@ created after the attempt's ownership check, when the
 copy then fails in its source scan before destination
 creation — is preserved whatever the copy failure, as is
 a destination substituted for the attempt's afterwards.
-A partial copy inside an attempt-created destination may
-be discarded; files another writer later writes inside
-an attempt-created destination are within the operator
-trust boundary, since cooperating writers never write
-into another attempt's backup. Ownership is
+Deletion is entry-scoped: the attempt records the entries
+it creates inside the destination — the owner marker plus
+every entry the copy creates from the source tree — and
+abort cleanup removes only those attempt-created entries.
+A partial copy's entries may therefore be discarded,
+while foreign entries are preserved in place and reported
+whenever they were added, including an entry added to an
+adopted shell (below) after the emptiness check; a
+created directory that still holds foreign entries is
+preserved with them. Ownership is
 identity-bound: the attempt records the created
 directory's identity (its device and inode) at creation,
 writes the owner marker through the held directory
-descriptor, and treats the destination as its own only
-while the path still names the recorded identity and the
-marker token matches — a destination substituted after
-the identity is recorded names a different inode and is
-preserved even though it could receive the attempt's
-token, and a destination that was not empty at creation
-is never the attempt's, so a substitute carrying foreign
-content is preserved whenever it was swapped in. (A
-content-free empty shell swapped inside the single
+descriptor (the descriptor is closed on every exit path,
+including early backup failures), and treats the
+destination as its own only while the path still names
+the recorded identity and the marker token matches — a
+destination substituted after the identity is recorded
+names a different inode and is preserved even though it
+could receive the attempt's token, and emptiness is
+verified through the held descriptor immediately before
+the marker write, so a destination carrying foreign
+content at that point is never adopted. (A content-free
+empty shell swapped inside the single
 creation-to-identity-record window is indistinguishable
-from the attempt's own empty destination; it can only
-ever contain data this attempt wrote.) Removal
-re-verifies the identity immediately before deleting and
-removes through a rename quarantine: the tree is renamed
-to an attempt-unique trash name, its identity is
-verified again, and it is deleted only on a match; on a
-mismatch the tree is renamed back and preserved, and a
-deletion failure likewise restores the canonical path
-before the failure is reported. A backup substituted
-during abort cleanup itself is therefore preserved,
-never deleted by pathname on an earlier token read. A
-crash during quarantine removal can leave the
-attempt-unique trash tree beside the canonical path; it
-is never bound as a backup and the session remains
-uncompleted.
+from the attempt's own empty destination; entry-scoped
+deletion makes that bound safe, because a foreign entry
+added to such a shell afterwards is preserved and
+reported, never deleted with the attempt's entries.)
+Removal re-verifies the identity immediately before
+deleting and removes through a rename quarantine: the
+trash name is verified absent immediately before the
+rename — a pre-existing quarantine directory is never
+overwritten; another name is chosen, or the discard
+fails closed without renaming — the tree is renamed to
+that attempt-unique trash name, its identity is verified
+again, and its attempt-created entries are deleted only
+on a match; on a mismatch the tree is renamed back and
+preserved, and a deletion failure likewise restores the
+canonical path before the failure is reported. A failed
+restore surfaces its own error naming the tree's actual
+location (the tree remains at its quarantine name), and
+an occupied canonical path blocks the restore the same
+way rather than overwriting another writer's tree. A
+backup substituted during abort cleanup itself is
+therefore preserved, never deleted by pathname on an
+earlier token read. A crash during quarantine removal
+can leave the attempt-unique trash tree beside the
+canonical path; it is never bound as a backup and the
+session remains uncompleted.
 
 ## 4. Opaque session IDs and artifact naming
 
@@ -445,12 +465,20 @@ compares every evidence file's entry signature and
 cross-checks each held descriptor's identity against
 its path, and the closing directory listing binds each
 evidence name to the inode number the directory reports
-for it. An evidence inode replaced at any point during
-closing — including after its own check in the reverse
-scan, while another name is being checked — changes an
-entry signature, a held-identity cross-check, or a
-listed inode number and fails confirmation, because the
-replacement inode was never synced. Evidence
+for it. Inode zero means unknown and never matches: a
+listing entry or a held identity reporting zero fails
+confirmation closed, because no verified inode stands
+behind the match. Identity is then re-verified after
+the listing as the literal last observation, since a
+buffered listing can supply the old inode while the
+receipt is replaced before enumeration finishes. An
+evidence inode replaced at any point during closing —
+including after its own check in the reverse scan,
+while another name is being checked, or during the
+listing's enumeration — changes an entry signature, a
+held-identity cross-check, or a listed inode number and
+fails confirmation, because the replacement inode was
+never synced. Evidence
 paths must be regular files by lstat: a symlink at an
 evidence path fails confirmation as pending, and the
 comparison binds the directory entry itself through its

@@ -2292,6 +2292,15 @@ class ConsentFixture:
         changes an entry signature, a held-identity
         cross-check, or a listed inode and fails
         confirmation.
+
+        Round 21 (Sol r20B): inode zero means unknown
+        and never matches — a listing fallback and a
+        held identity both reporting zero confirmed an
+        unverified inode — and identity is re-verified
+        after the listing as the literal last
+        observation, because a buffered listing can
+        supply the old inode while the receipt is
+        replaced before enumeration finishes.
         """
         marker, witness, receipt = self._evidence_paths(session_id, role)
         held = {}
@@ -2355,6 +2364,12 @@ class ConsentFixture:
                 # substitution at any point during closing
                 # changes a signature, a cross-check, or a
                 # listed inode and fails confirmation.
+                # Round 21: inode zero is unknown and never
+                # matches, and identity is re-verified
+                # after the listing as the literal last
+                # observation, so a replacement landing
+                # while a buffered listing enumerates
+                # still fails.
                 def scan(order):
                     signatures = {}
                     for path in order:
@@ -2393,9 +2408,29 @@ class ConsentFixture:
                 for path in (marker, witness, receipt):
                     if (path.name in listed) != (path in presence):
                         return False
-                    if path in presence and (
-                            listed[path.name] != presence[path][1]):
-                        return False
+                    if path in presence:
+                        # Round 21 (Sol r20B defect 3): inode
+                        # zero means unknown, never a match —
+                        # a listing entry and a held identity
+                        # both reporting zero confirmed an
+                        # inode nobody verified. Unknown fails
+                        # closed.
+                        if listed[path.name] == 0 or presence[path][1] == 0:
+                            return False
+                        if listed[path.name] != presence[path][1]:
+                            return False
+                # Round 21: the listing is not the last word.
+                # A buffered listing can supply the old inode
+                # while the receipt is replaced before
+                # enumeration finishes, so identity is
+                # re-verified after the listing as the
+                # literal last observation: a replacement
+                # during enumeration changes an entry
+                # signature or a held-identity cross-check
+                # and fails confirmation.
+                closing = scan((marker, witness, receipt))
+                if closing != second or not matches(closing):
+                    return False
                 return True
 
             if not presence_unchanged():
@@ -2835,6 +2870,17 @@ class ConsentFixture:
     # identity is verified again, and it is deleted only
     # on a match — a mismatch restores the tree to the
     # canonical path and preserves it.
+    #
+    # Round 21 entry-scoped deletion (Sol r20B defect
+    # 1): identity alone cannot distinguish an adopted
+    # empty shell from this attempt's own destination,
+    # and a foreign entry added to that shell after the
+    # emptiness check was deleted with the tree. The
+    # proof therefore also records the entries this
+    # attempt creates (the marker plus the copied
+    # source entries), and discard removes only those
+    # entries: foreign entries are preserved in place
+    # and reported, whenever they were added.
     _BACKUP_OWNER_MARKER = ".opg-attempt-owner"
 
     def _write_backup_owner_marker(self, backup_fd, token):
@@ -2860,20 +2906,25 @@ class ConsentFixture:
     def _backup_owned_by_attempt(self, backup, proof):
         """Identity-bound ownership: recorded identity plus token.
 
-        ``proof`` is ``(identity, token, marker_removed)``:
-        the destination identity recorded at creation, the
-        attempt's owner token, and whether this attempt
-        itself already removed the marker (round 20: the
-        completion gate runs after marker removal, so an
-        abort from that gate discards on identity alone —
-        the quarantine removal re-verifies the identity
-        before deleting either way). A substituted
+        ``proof`` is ``(identity, token, marker_removed,
+        created_entries)``: the destination identity
+        recorded at creation, the attempt's owner token,
+        whether this attempt itself already removed the
+        marker (round 20: the completion gate runs after
+        marker removal, so an abort from that gate
+        discards on identity alone — the quarantine
+        removal re-verifies the identity before deleting
+        either way), and the set of entries this attempt
+        created inside the destination (round 21: the
+        owner marker plus every entry the copy creates
+        from the source tree), which scopes deletion to
+        attempt-created entries only. A substituted
         destination names a different inode and is never
         owned, whatever token it carries.
         """
         if proof is None:
             return False
-        identity, token, marker_removed = proof
+        identity, token, marker_removed, _created_entries = proof
         if self._backup_path_identity(backup) != identity:
             return False
         if marker_removed:
@@ -2883,6 +2934,105 @@ class ConsentFixture:
                     == token.encode())
         except OSError:
             return False
+
+    @staticmethod
+    def _quarantine_name(backup, token):
+        """An attempt-unique trash name verified absent.
+
+        Round 21 (Sol r20B defect 2): renaming onto a
+        pre-existing empty quarantine directory silently
+        replaced it. The trash name is therefore
+        verified absent immediately before the rename;
+        a name already present is never overwritten —
+        the next candidate is tried, and when no
+        candidate verifies absent the discard fails
+        closed without renaming.
+        """
+        base = f".opg-discard-{token[:16]}"
+        for suffix in ("", *(f"-{n}" for n in range(1, 33))):
+            candidate = backup.with_name(base + suffix)
+            try:
+                os.lstat(candidate)
+            except FileNotFoundError:
+                return candidate
+        raise OSError("no free quarantine name for raw backup discard")
+
+    @staticmethod
+    def _restore_quarantine(trash, backup, cause=None):
+        """Rename a quarantined tree back, surfacing failure.
+
+        Round 21: a failed restore was swallowed and only
+        the deletion error surfaced, hiding that the
+        tree remained under its quarantine name. A
+        restore failure now raises its own error naming
+        the tree's actual location, chained from the
+        failure that prompted the restore. An occupied
+        canonical path blocks the restore — renaming
+        back would overwrite another writer's tree — and
+        likewise reports the quarantine location.
+        """
+        try:
+            os.lstat(backup)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise OSError(
+                f"quarantine restore blocked; tree remains at "
+                f"{trash}: {error}") from (cause or error)
+        else:
+            raise OSError(
+                f"quarantine restore blocked; canonical path "
+                f"occupied; tree remains at {trash}") from cause
+        try:
+            os.rename(trash, backup)
+        except OSError as error:
+            raise OSError(
+                f"quarantine restore failed; tree remains at "
+                f"{trash}: {error}") from (cause or error)
+
+    @classmethod
+    def _remove_attempt_entries(cls, trash, created_entries):
+        """Remove only attempt-created entries; return foreign ones.
+
+        Round 21 (Sol r20B defect 1): deleting the whole
+        quarantined tree deleted a foreign sentinel
+        added to an adopted empty shell after the
+        emptiness check. Deletion is therefore
+        entry-scoped: entries this attempt created (the
+        owner marker and the copied source entries) are
+        removed deepest-first, created directories only
+        once empty, and every other entry is foreign —
+        preserved in place and returned for reporting.
+        """
+        entries = []
+        for root, dirs, files in os.walk(trash):
+            for name in dirs + files:
+                entries.append(Path(root) / name)
+        entries.sort(
+            key=lambda entry: len(entry.relative_to(trash).parts),
+            reverse=True)
+        for entry in entries:
+            rel = entry.relative_to(trash).as_posix()
+            if rel not in created_entries:
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                cls._remove_tree(entry)
+            else:
+                try:
+                    entry.rmdir()
+                except OSError:
+                    # A created directory still holding
+                    # foreign entries is preserved with
+                    # them; the foreign report below names
+                    # what remains.
+                    pass
+        foreign = []
+        for root, dirs, files in os.walk(trash):
+            for name in dirs + files:
+                rel = (Path(root) / name).relative_to(trash).as_posix()
+                if rel not in created_entries:
+                    foreign.append(rel)
+        return foreign
 
     def _discard_attempt_backup(self, backup, proof):
         """Remove an attempt-owned backup via rename quarantine.
@@ -2902,23 +3052,38 @@ class ConsentFixture:
         state never points at a quarantined tree. A tree
         that is not owned at re-verification is preserved
         untouched.
+
+        Round 21 (Sol r20B defects 1-2): the trash name
+        is verified absent before the rename and never
+        overwrites a pre-existing directory; deletion
+        is entry-scoped to the entries this attempt
+        created, so foreign entries inside an adopted
+        shell survive — the tree is restored to the
+        canonical path with its foreign content and the
+        preservation is reported; and a failed restore
+        surfaces its own error naming the tree's actual
+        location instead of being swallowed.
         """
         if not self._backup_owned_by_attempt(backup, proof):
             return
-        _identity, token, _marker_removed = proof
-        trash = backup.with_name(f".opg-discard-{token[:16]}")
+        _identity, token, _marker_removed, created_entries = proof
+        trash = self._quarantine_name(backup, token)
         os.rename(backup, trash)
         try:
             if not self._backup_owned_by_attempt(trash, proof):
-                os.rename(trash, backup)
+                self._restore_quarantine(trash, backup)
                 return
-            self._remove_tree(trash)
-        except OSError:
-            try:
-                os.rename(trash, backup)
-            except OSError:
-                pass
+            foreign = self._remove_attempt_entries(trash, created_entries)
+            if not foreign:
+                trash.rmdir()
+                return
+        except OSError as error:
+            self._restore_quarantine(trash, backup, error)
             raise
+        self._restore_quarantine(trash, backup)
+        raise OSError(
+            f"foreign entries preserved in raw backup at {backup}: "
+            f"{sorted(foreign)}")
 
     def _derived_backup_dir(self, session_id):
         return self.root / "backups" / session_id / "derived"
@@ -3203,10 +3368,11 @@ class ConsentFixture:
             # carries no matching marker and is preserved
             # whatever the copy failure. A partial copy
             # inside an attempt-created destination may be
-            # discarded; files another writer later writes
-            # inside it are within the operator trust
-            # boundary (cooperating writers never write
-            # into another attempt's backup). Round 20:
+            # discarded; round 21 scopes that discard to
+            # the entries this attempt created, so files
+            # another writer writes inside the destination
+            # are preserved and reported, never deleted
+            # with the attempt's entries. Round 20:
             # the proof also binds the created directory's
             # identity (recorded at creation, marker
             # written through the held descriptor), and
@@ -3233,11 +3399,13 @@ class ConsentFixture:
             # content-free empty shell swapped inside the
             # creation-to-identity-record window is
             # indistinguishable from this attempt's own
-            # empty destination and can only ever contain
-            # data this attempt wrote; any substitute
-            # carrying foreign content is caught by the
-            # emptiness check or a later identity
-            # verification.
+            # empty destination — but round 21 makes that
+            # bound safe: deletion is entry-scoped to
+            # the entries this attempt created, so a
+            # foreign entry added to such a shell after
+            # the emptiness check is preserved and
+            # reported, never deleted with the attempt's
+            # entries.
             owner_token = None
             backup_fd = None
             proof = None
@@ -3245,38 +3413,65 @@ class ConsentFixture:
                 backup.mkdir(parents=False, exist_ok=False)
             except OSError as copy_error:
                 return fail_backup(copy_error, None)
+            # Round 21 (Sol r20B defect 5): the held
+            # directory descriptor is closed by a finally
+            # spanning every exit path from its
+            # acquisition — the early copy-failure returns
+            # previously bypassed the close, which sat in
+            # a finally starting only at the completion
+            # block.
             try:
-                identity = self._backup_path_identity(backup)
-                if identity is None:
-                    raise OSError(
-                        "raw backup destination vanished at creation")
-                backup_fd = os.open(backup, os.O_RDONLY | os.O_DIRECTORY)
-                created = os.fstat(backup_fd)
-                if (created.st_dev, created.st_ino) != identity:
-                    raise OSError(
-                        "raw backup destination substituted at creation")
-                owner_token = hashlib.sha256(
-                    f"{session_id}|{os.getpid()}|{time.time_ns()}|{id(self)}"
-                    .encode()).hexdigest()
-                proof = (backup, (identity, owner_token, False))
-                if os.listdir(backup_fd):
-                    raise OSError(
-                        "raw backup destination not empty at creation")
-                self._write_backup_owner_marker(backup_fd, owner_token)
-                if not self._backup_owned_by_attempt(backup, proof[1]):
-                    raise OSError(
-                        "raw backup ownership lost before copy")
-                shutil.copytree(raw_active, backup, dirs_exist_ok=True)
-                if not self._backup_owned_by_attempt(backup, proof[1]):
-                    raise OSError(
-                        "raw backup ownership lost during copy")
-            except (OSError, shutil.Error) as copy_error:
-                discard_backup = (
-                    proof if proof is not None
-                    and self._backup_owned_by_attempt(backup, proof[1])
-                    else None)
-                return fail_backup(copy_error, discard_backup)
-            try:
+                try:
+                    identity = self._backup_path_identity(backup)
+                    if identity is None:
+                        raise OSError(
+                            "raw backup destination vanished at creation")
+                    backup_fd = os.open(backup, os.O_RDONLY | os.O_DIRECTORY)
+                    created = os.fstat(backup_fd)
+                    if (created.st_dev, created.st_ino) != identity:
+                        raise OSError(
+                            "raw backup destination substituted at creation")
+                    owner_token = hashlib.sha256(
+                        f"{session_id}|{os.getpid()}|{time.time_ns()}|{id(self)}"
+                        .encode()).hexdigest()
+                    created_entries = {self._BACKUP_OWNER_MARKER}
+                    proof = (backup, (identity, owner_token, False,
+                                      frozenset(created_entries)))
+                    # Emptiness is verified through the held
+                    # descriptor immediately before the
+                    # marker write (round 21): a destination
+                    # carrying foreign content at that point
+                    # is never adopted.
+                    if os.listdir(backup_fd):
+                        raise OSError(
+                            "raw backup destination not empty at creation")
+                    self._write_backup_owner_marker(backup_fd, owner_token)
+                    if not self._backup_owned_by_attempt(backup, proof[1]):
+                        raise OSError(
+                            "raw backup ownership lost before copy")
+                    # Round 21 entry-scoped ownership (Sol
+                    # r20B defect 1): record every entry the
+                    # copy creates from the source tree, so
+                    # abort discard removes only
+                    # attempt-created entries and preserves
+                    # foreign ones — including an entry
+                    # added to an adopted empty shell after
+                    # the emptiness check.
+                    for entry in raw_active.rglob("*"):
+                        created_entries.add(
+                            entry.relative_to(raw_active).as_posix())
+                    proof = (backup, (identity, owner_token, False,
+                                      frozenset(created_entries)))
+                    shutil.copytree(raw_active, backup, dirs_exist_ok=True)
+                    if not self._backup_owned_by_attempt(backup, proof[1]):
+                        raise OSError(
+                            "raw backup ownership lost during copy")
+                except (OSError, shutil.Error) as copy_error:
+                    discard_backup = (
+                        proof if proof is not None
+                        and self._backup_owned_by_attempt(backup, proof[1])
+                        else None)
+                    return fail_backup(copy_error, discard_backup)
                 inv["raw_active"], inv["raw_backup"] = raw_active, backup
                 # Round 17 completion gate: a marker can land
                 # after the post-runner check — at backup-copy
@@ -3311,7 +3506,8 @@ class ConsentFixture:
                         raise OSError(
                             "raw backup ownership lost before completion")
                     os.unlink(self._BACKUP_OWNER_MARKER, dir_fd=backup_fd)
-                    proof = (backup, (identity, owner_token, True))
+                    proof = (backup, (identity, owner_token, True,
+                                      frozenset(created_entries)))
                     if self._backup_path_identity(backup) != identity:
                         raise OSError(
                             "raw backup substituted during marker removal")
@@ -3322,24 +3518,40 @@ class ConsentFixture:
                     return fail_backup(copy_error, discard_backup)
                 # Round 20 completion gate after marker
                 # removal (Sol r19 defect 1): the evidence
-                # re-read runs after the marker unlink, as
-                # the literal last step before ``completed``
-                # is recorded. Evidence present here — a
-                # withdrawal that became visible at or after
-                # the unlink — aborts the uncommitted
-                # capture through the scoped discard (the
-                # identity-bound proof still authorizes the
-                # backup discard with the marker gone) and
-                # ``completed`` stays false. The destination
-                # identity is re-verified immediately before
-                # the gate, so a substitution landing during
-                # marker removal fails closed instead of
-                # completing on a foreign backup. Changes
-                # landing after these final observations are
-                # post-completion events: a later withdrawal
-                # is governed by §7 deletion of retained
-                # data, and a later substitution is outside
-                # the cooperating-writer model.
+                # re-read runs after the marker unlink.
+                # Evidence present here — a withdrawal that
+                # became visible at or after the unlink —
+                # aborts the uncommitted capture through
+                # the scoped discard (the identity-bound
+                # proof still authorizes the backup discard
+                # with the marker gone) and ``completed``
+                # stays false.
+                #
+                # Round 21 final gate ordering (Sol r20B
+                # defect 4): the destination identity is
+                # re-verified after the evidence re-read,
+                # as the literal last check before
+                # ``completed`` is recorded. The round-20
+                # order compared identity before the
+                # evidence read, so a backup substituted
+                # inside that read — after the last
+                # identity comparison — completed with a
+                # foreign backup bound. Now a substitution
+                # landing during or after the evidence
+                # read fails the identity re-verification
+                # and fails closed, preserving the
+                # substitute. Changes landing after these
+                # final observations (the evidence re-read
+                # followed by the identity
+                # re-verification) are post-completion
+                # events: a later withdrawal is governed
+                # by §7 deletion of retained data, and a
+                # later substitution is outside the
+                # cooperating-writer model.
+                if self._revoked_for_trial(record, session_id):
+                    self._abort_attempt_capture(
+                        session_id, inv, raw_active, proof)
+                    return "refused_revoked"
                 if self._backup_path_identity(backup) != identity:
                     discard_backup = (
                         proof if self._backup_owned_by_attempt(
@@ -3347,10 +3559,6 @@ class ConsentFixture:
                     return fail_backup(
                         OSError("raw backup substituted before completion"),
                         discard_backup)
-                if self._revoked_for_trial(record, session_id):
-                    self._abort_attempt_capture(
-                        session_id, inv, raw_active, proof)
-                    return "refused_revoked"
                 record["completed"] = True
                 return "trial_completed"
             finally:
@@ -9317,9 +9525,12 @@ class ConsentDryRunTest(unittest.TestCase):
             # rename quarantine, so the refusal lands on
             # the quarantined tree's deletion; the
             # canonical path is restored before the
-            # failure is reported.
-            if Path(path) == backup or Path(path).name.startswith(
-                    ".opg-discard-"):
+            # failure is reported. Round 21: deletion is
+            # entry-scoped, so the refusal lands on an
+            # entry inside the quarantined tree.
+            if Path(path) == backup or any(
+                    part.startswith(".opg-discard-")
+                    for part in Path(path).parts):
                 refused.append(True)
                 raise PermissionError("backup removal refused")
             return real_remove_tree(path)
@@ -9450,14 +9661,16 @@ class ConsentDryRunTest(unittest.TestCase):
         self._assert_attempt_bindings_cleared()
 
     def test_attempt_created_backup_partial_discarded_on_copy_failure(self):
-        # Round 19 variant: the attempt's exclusive
-        # creation succeeded, so a partial copy inside its
-        # own destination may be discarded on copy
-        # failure — including a file another writer wrote
-        # into the attempt-created destination during the
-        # copy, which is within the operator trust
-        # boundary (cooperating writers never write into
-        # another attempt's backup).
+        # Round 19 variant, round 21 contract: the
+        # attempt's exclusive creation succeeded, so the
+        # partial copy's own entries inside its
+        # destination are discarded on copy failure.
+        # Round 21 entry-scoped deletion supersedes the
+        # round-19 trust-boundary treatment of a file
+        # another writer wrote into the destination
+        # during the copy: that foreign entry is
+        # preserved in place and reported, never deleted
+        # with the attempt's entries (Sol r20B defect 1).
         self.consent_both_a()
         backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
 
@@ -9474,9 +9687,15 @@ class ConsentDryRunTest(unittest.TestCase):
                                copytree_partial_then_fails):
             with self.assertRaises(PermissionError):
                 self.fx.start_trial(SESSION_ID, runner)
-        self.assertFalse(backup.exists(),
-                         "attempt-created partial backup survived "
+        self.assertFalse((backup / "trace.jsonl").exists(),
+                         "attempt-created partial copy survived "
                          "its own abort")
+        self.assertFalse((backup / ".opg-attempt-owner").exists(),
+                         "attempt owner marker survived its abort")
+        self.assertEqual((backup / "other-writer.txt").read_bytes(),
+                         b"foreign",
+                         "foreign entry inside the attempt-created "
+                         "destination was deleted")
         self.assertFalse(
             (self.root / "pilot" / SESSION_ID / "recording").exists(),
             "aborted capture left its recording behind")
@@ -9797,6 +10016,426 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertTrue(
             self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
             "fresh confirmation covering the replacement did not confirm")
+
+    def test_adopted_shell_foreign_entry_preserved_on_copy_failure(self):
+        # Round 21 (Sol r20B defect 1): a content-free
+        # shell is substituted for the attempt's
+        # destination before the identity is recorded
+        # (indistinguishable from the attempt's own empty
+        # destination), a foreign sentinel is added after
+        # the emptiness check and before the marker
+        # creation, and the copy then fails. Deletion is
+        # entry-scoped to the entries this attempt
+        # created: the sentinel survives in place, the
+        # attempt's marker and partial copy are removed,
+        # and the failure is reported.
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        sentinel = backup / "foreign-sentinel.txt"
+        real_mkdir = Path.mkdir
+        real_write_marker = ConsentFixture._write_backup_owner_marker
+        swapped = []
+        planted = []
+
+        def mkdir_then_swap_shell(path_self, *args, **kwargs):
+            result = real_mkdir(path_self, *args, **kwargs)
+            if path_self == backup and not swapped:
+                swapped.append(True)
+                shutil.rmtree(backup)
+                os.makedirs(backup)
+            return result
+
+        def sentinel_then_write_marker(*args):
+            if not planted:
+                planted.append(True)
+                sentinel.write_bytes(b"foreign-bytes")
+            return real_write_marker(*args)
+
+        def copytree_partial_then_fails(src, dst, *args, **kwargs):
+            (Path(dst) / "trace.jsonl").write_bytes(b"partial-bytes")
+            raise PermissionError("copy refused mid-copy")
+
+        def runner(path):
+            return capture_inputs(path)
+
+        with mock.patch.object(Path, "mkdir", mkdir_then_swap_shell), \
+                mock.patch.object(ConsentFixture,
+                                  "_write_backup_owner_marker",
+                                  sentinel_then_write_marker), \
+                mock.patch.object(shutil, "copytree",
+                                  copytree_partial_then_fails):
+            with self.assertRaises(PermissionError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(swapped, "shell substitution not exercised")
+        self.assertTrue(planted, "sentinel injection not exercised")
+        self.assertEqual(sentinel.read_bytes(), b"foreign-bytes",
+                         "abort deleted a foreign entry from an "
+                         "adopted shell")
+        self.assertFalse((backup / ".opg-attempt-owner").exists(),
+                         "attempt owner marker survived abort")
+        self.assertFalse((backup / "trace.jsonl").exists(),
+                         "attempt partial copy survived abort")
+        self.assertFalse(
+            (self.root / "pilot" / SESSION_ID / "recording").exists(),
+            "aborted capture left its recording behind")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_quarantine_name_never_overwrites_existing_directory(self):
+        # Round 21 (Sol r20B defect 2): a pre-existing
+        # empty quarantine directory at the trash name
+        # was silently replaced by the quarantine rename.
+        # The trash name is verified absent immediately
+        # before the rename: a name already present is
+        # never overwritten — another name is chosen and
+        # the pre-existing directory survives untouched
+        # while the attempt's backup is still discarded.
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        trash = backup.with_name(".opg-discard-" + "b" * 16)
+        real_sha256 = hashlib.sha256
+
+        class FixedDigest:
+            def hexdigest(self):
+                return "b" * 64
+
+        def fixed_token_digest(data=b"", *args, **kwargs):
+            if isinstance(data, (bytes, bytearray)) and \
+                    bytes(data).startswith(SESSION_ID.encode()) and \
+                    bytes(data).count(b"|") == 3:
+                return FixedDigest()
+            return real_sha256(data, *args, **kwargs)
+
+        def copytree_partial_then_fails(src, dst, *args, **kwargs):
+            (Path(dst) / "trace.jsonl").write_bytes(b"partial-bytes")
+            raise PermissionError("copy refused mid-copy")
+
+        def runner(path):
+            return capture_inputs(path)
+
+        trash.parent.mkdir(parents=True, exist_ok=True)
+        trash.mkdir()
+        trash_identity = (trash.stat().st_dev, trash.stat().st_ino)
+        with mock.patch.object(hashlib, "sha256", fixed_token_digest), \
+                mock.patch.object(shutil, "copytree",
+                                  copytree_partial_then_fails):
+            with self.assertRaises(PermissionError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(trash.is_dir(),
+                        "quarantine rename overwrote the "
+                        "pre-existing trash directory")
+        self.assertEqual((trash.stat().st_dev, trash.stat().st_ino),
+                         trash_identity,
+                         "pre-existing trash directory was replaced")
+        self.assertFalse(backup.exists(),
+                         "attempt backup survived its discard")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_quarantine_restore_failure_surfaces_location(self):
+        # Round 21 (Sol r20B defect 2): when the
+        # quarantined tree's deletion and its rename-back
+        # both failed, only the deletion error surfaced
+        # and the tree's quarantine location was hidden.
+        # A failed restore now surfaces its own error
+        # naming the tree's actual location, chained
+        # from the deletion failure.
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        real_remove_tree = ConsentFixture._remove_tree
+        real_rename = os.rename
+        refused = []
+
+        def remove_tree_refusing_quarantine(path):
+            if any(part.startswith(".opg-discard-")
+                   for part in Path(path).parts):
+                refused.append(True)
+                raise PermissionError("deletion refused")
+            return real_remove_tree(path)
+
+        def rename_refusing_restore(src, dst, *args, **kwargs):
+            if Path(src).name.startswith(".opg-discard-") and \
+                    Path(dst) == backup:
+                raise PermissionError("restore refused")
+            return real_rename(src, dst, *args, **kwargs)
+
+        def copytree_partial_then_fails(src, dst, *args, **kwargs):
+            (Path(dst) / "trace.jsonl").write_bytes(b"partial-bytes")
+            raise PermissionError("copy refused mid-copy")
+
+        def runner(path):
+            return capture_inputs(path)
+
+        with mock.patch.object(ConsentFixture, "_remove_tree",
+                               staticmethod(remove_tree_refusing_quarantine)), \
+                mock.patch.object(os, "rename", rename_refusing_restore), \
+                mock.patch.object(shutil, "copytree",
+                                  copytree_partial_then_fails):
+            with self.assertRaises(PermissionError) as caught:
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(refused, "deletion refusal not exercised")
+        chain = []
+        seen = set()
+        error = caught.exception
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            chain.append(str(error))
+            error = error.__cause__ or error.__context__
+        self.assertTrue(
+            any("tree remains at" in message and ".opg-discard-" in message
+                for message in chain),
+            f"restore failure did not surface the tree location: {chain}")
+        self.assertFalse(backup.exists())
+        quarantined = [path for path in backup.parent.iterdir()
+                       if path.name.startswith(".opg-discard-")]
+        self.assertEqual(len(quarantined), 1)
+        self.assertEqual((quarantined[0] / "trace.jsonl").read_bytes(),
+                         b"partial-bytes")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
+
+    def test_closing_listing_unknown_inode_fails_confirmation(self):
+        # Round 21 (Sol r20B defect 3): the closing
+        # listing's inode-zero fallback matched a held
+        # identity also reporting zero, confirming an
+        # inode nobody verified. Inode zero means
+        # unknown and never matches: confirmation fails
+        # closed until a fresh confirmation verifies a
+        # real inode.
+        self.complete_trial()
+        self.fx._record_revocation_marker(SESSION_ID, "car")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        state_dir = self.root / "pilot" / "state"
+        receipt = state_dir / f"{SESSION_ID}.revoked-car.durable.synced"
+        real_signature = ConsentFixture._evidence_entry_signature
+        real_open = os.open
+        real_fstat = os.fstat
+        real_scandir = os.scandir
+        receipt_fds = set()
+
+        def zeroed_signature(path):
+            signature = real_signature(path)
+            if signature is not None and Path(path) == receipt:
+                signature = (signature[0], 0) + signature[2:]
+            return signature
+
+        def recording_open(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if Path(path) == receipt:
+                receipt_fds.add(fd)
+            return fd
+
+        def zeroed_fstat(fd):
+            result = real_fstat(fd)
+            if fd in receipt_fds:
+                return os.stat_result(
+                    (result.st_mode, 0, result.st_dev, result.st_nlink,
+                     result.st_uid, result.st_gid, result.st_size,
+                     result.st_atime, result.st_mtime, result.st_ctime))
+            return result
+
+        class ZeroedEntry:
+            def __init__(self, entry):
+                self._entry = entry
+                self.name = entry.name
+
+            def inode(self):
+                return 0 if self.name == receipt.name \
+                    else self._entry.inode()
+
+            def stat(self, follow_symlinks=True):
+                result = self._entry.stat(follow_symlinks=follow_symlinks)
+                if self.name == receipt.name:
+                    return os.stat_result(
+                        (result.st_mode, 0, result.st_dev, result.st_nlink,
+                         result.st_uid, result.st_gid, result.st_size,
+                         result.st_atime, result.st_mtime, result.st_ctime))
+                return result
+
+        def zeroed_scandir(path):
+            with real_scandir(path) as entries:
+                materialized = [ZeroedEntry(entry) for entry in entries]
+            return contextlib.nullcontext(iter(materialized))
+
+        with mock.patch.object(ConsentFixture, "_evidence_entry_signature",
+                               staticmethod(zeroed_signature)), \
+                mock.patch.object(os, "open", recording_open), \
+                mock.patch.object(os, "fstat", zeroed_fstat), \
+                mock.patch.object(os, "scandir", zeroed_scandir):
+            self.assertFalse(
+                self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+                "unknown (zero) inode still confirmed")
+        self.assertTrue(receipt_fds, "receipt descriptor not exercised")
+        self.assertTrue(
+            self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+            "fresh confirmation with a real inode did not confirm")
+
+    def test_receipt_replaced_during_closing_listing_fails_confirmation(self):
+        # Round 21 (Sol r20B defect 3): a buffered
+        # closing listing supplied the old receipt inode
+        # while the receipt was replaced before
+        # enumeration finished, and confirmation
+        # returned True. Identity is re-verified after
+        # the listing as the literal last observation,
+        # so the replacement fails confirmation.
+        self.complete_trial()
+        self.fx._record_revocation_marker(SESSION_ID, "car")
+        self.assertTrue(self.fx._role_revocation_durable(SESSION_ID, "car"))
+        state_dir = self.root / "pilot" / "state"
+        receipt = state_dir / f"{SESSION_ID}.revoked-car.durable.synced"
+        receipt_bytes = receipt.read_bytes()
+        old_ino = receipt.stat().st_ino
+        real_fsync_dir = ConsentFixture._fsync_dir
+        real_scandir = os.scandir
+        armed = []
+        replaced = []
+
+        def arming_fsync_dir(path):
+            result = real_fsync_dir(path)
+            if Path(path) == state_dir:
+                armed.append(True)
+            return result
+
+        def replacing_scandir(path):
+            with real_scandir(path) as entries:
+                materialized = list(entries)
+
+            def generate():
+                for entry in materialized:
+                    yield entry
+                    if armed and entry.name == receipt.name \
+                            and not replaced:
+                        replaced.append(True)
+                        staging = receipt.with_name(
+                            receipt.name + ".replacement")
+                        _write_private(staging, receipt_bytes)
+                        os.rename(staging, receipt)
+
+            return contextlib.nullcontext(generate())
+
+        with mock.patch.object(ConsentFixture, "_fsync_dir",
+                               staticmethod(arming_fsync_dir)), \
+                mock.patch.object(os, "scandir", replacing_scandir):
+            self.assertFalse(
+                self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+                "receipt replaced during the closing listing "
+                "still confirmed")
+        self.assertTrue(armed, "directory sync arming not exercised")
+        self.assertTrue(replaced, "receipt replacement not exercised")
+        self.assertNotEqual(receipt.stat().st_ino, old_ino)
+        self.assertTrue(
+            self.fx._role_revocation_durable_confirmed(SESSION_ID, "car"),
+            "fresh confirmation covering the replacement did not confirm")
+
+    def test_backup_substituted_during_final_evidence_read_refuses(self):
+        # Round 21 (Sol r20B defect 4): the backup is
+        # substituted inside the final evidence read,
+        # after the round-20 identity comparison and
+        # before completion is marked. The identity is
+        # re-verified after the evidence re-read as the
+        # literal last check, so the substitution fails
+        # closed instead of completing with a foreign
+        # backup bound.
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        sentinel = backup / "trace.jsonl"
+        real_revoked = ConsentFixture._revoked_for_trial
+        substituted = []
+
+        def substitute_during_final_read(fixture, record, session_id):
+            # The owner marker is gone only at the final
+            # gate (marker removal is setup before it), so
+            # its absence identifies the final evidence
+            # read.
+            if not substituted and backup.is_dir() and not (
+                    backup / ".opg-attempt-owner").exists():
+                substituted.append(True)
+                shutil.rmtree(backup)
+                os.makedirs(backup)
+                sentinel.write_bytes(b"foreign-bytes")
+            return real_revoked(fixture, record, session_id)
+
+        def runner(path):
+            return capture_inputs(path)
+
+        with mock.patch.object(ConsentFixture, "_revoked_for_trial",
+                               substitute_during_final_read):
+            with self.assertRaises(OSError):
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(substituted, "substitution injection not exercised")
+        self.assertEqual(sentinel.read_bytes(), b"foreign-bytes",
+                         "foreign backup was bound or discarded")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"],
+                         "substitution during the final evidence "
+                         "read still completed")
+        self.assertFalse(
+            (self.root / "pilot" / SESSION_ID / "recording").exists(),
+            "aborted capture left its recording behind")
+        self._assert_attempt_bindings_cleared()
+
+    def test_backup_descriptor_closed_on_early_backup_failures(self):
+        # Round 21 (Sol r20B defect 5): the held backup
+        # directory descriptor leaked on the early
+        # failure paths (pre-marker substitution and copy
+        # failure), whose returns bypassed the close in
+        # the completion block's finally. The descriptor
+        # is now closed by a finally spanning every exit
+        # path from its acquisition.
+        real_write_marker = ConsentFixture._write_backup_owner_marker
+        real_open = os.open
+        real_close = os.close
+
+        def runner(path):
+            return capture_inputs(path)
+
+        for suffix, mode in (("c", "substitute"), ("d", "copyfail")):
+            session_id = "opg-pilot-" + suffix * 32
+            self.fx.create_session(session_id)
+            for role in SEATS:
+                self.fx.record_consent_a(session_id, role, True)
+            backup = self.root / "pilot" / "backups" / session_id / "raw"
+            opened = []
+            closed = []
+
+            def recording_open(path, *args, **kwargs):
+                fd = real_open(path, *args, **kwargs)
+                if Path(path) == backup:
+                    opened.append(fd)
+                return fd
+
+            def recording_close(fd):
+                closed.append(fd)
+                return real_close(fd)
+
+            def substitute_then_write(*args):
+                shutil.rmtree(backup)
+                os.makedirs(backup)
+                return real_write_marker(*args)
+
+            def copytree_fails(src, dst, *args, **kwargs):
+                raise PermissionError("copy refused")
+
+            patches = [mock.patch.object(os, "open", recording_open),
+                       mock.patch.object(os, "close", recording_close)]
+            if mode == "substitute":
+                patches.append(mock.patch.object(
+                    ConsentFixture, "_write_backup_owner_marker",
+                    substitute_then_write))
+            else:
+                patches.append(mock.patch.object(
+                    shutil, "copytree", copytree_fails))
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                with self.assertRaises(OSError):
+                    self.fx.start_trial(session_id, runner)
+            self.assertTrue(opened,
+                            f"{mode}: backup descriptor not exercised")
+            self.assertTrue(
+                all(fd in closed for fd in opened),
+                f"{mode}: backup descriptor leaked on early failure")
+            self.assertFalse(self.fx.records[session_id]["completed"])
+            self._assert_attempt_bindings_cleared(session_id)
 
     def test_marker_removed_after_first_validation_fails_confirmation(self):
         # Round 18 (Sol r17 defect 3): the marker is
@@ -10361,6 +11000,15 @@ class DocumentTieInTest(unittest.TestCase):
                        "literal last observation",
                        "reverse order",
                        "backup destination is never",
+                       "entry-scoped",
+                       "foreign entries are preserved",
+                       "verified absent",
+                       "tree remains at",
+                       "Inode zero means unknown",
+                       "the listing as the literal last observation",
+                       "literal last check",
+                       "closed on every exit path",
+                       "substituted during the final evidence read",
                        "byte-identical rebuild leaves"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)
