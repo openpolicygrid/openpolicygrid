@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .carla_preflight import validate_config
+from .carla_preflight import MAX_BLUEPRINT_CHARS, validate_config
 
 SCHEMA = "opg.carla-episode.v1"
 STEP_SECONDS = 0.05
@@ -36,7 +36,7 @@ def _config(config):
         _exact(pose["location"], ("x", "y", "z"), role + " location")
     result = validate_config(config)
     for role in ("car", "walker"):
-        if len(result[role]["blueprint"]) > 160:
+        if len(result[role]["blueprint"]) > MAX_BLUEPRINT_CHARS:
             raise ValueError("Blueprint identifier is too long")
         pose = result[role]
         pose["yaw"] = pose["yaw"] or 0.0
@@ -111,6 +111,41 @@ def plan_digest(plan):
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def legacy_plan_digest(plan):
+    """Digest under the pre-canonicalization v1 normalization
+    (fix round 8, Sol r8 defect 8). Stored v1 plan/result pairs
+    were bound before yaw canonicalization: yaw was recorded
+    verbatim (e.g. -10.0), so revalidating under the canonical
+    rules changes the digest and orphaning those receipts.
+    Verification of stored pairs accepts this legacy digest;
+    new plans always bind plan_digest(). The legacy form keeps
+    every other validation (structure, geometry, bounds, goals)
+    and only restores the verbatim yaw."""
+    _exact(plan, ("schema", "adapter_config", "goals", "step_seconds", "horizon_ticks",
+                  "timeout_seconds"), "episode plan")
+    if plan["schema"] != SCHEMA or plan["step_seconds"] != STEP_SECONDS:
+        raise ValueError("Unsupported CARLA plan schema or timestep")
+    _exact(plan["goals"], ("car_x", "walker_y"), "goals")
+    normalized = compile_plan(plan["adapter_config"], car_goal_x=plan["goals"]["car_x"],
+                              walker_goal_y=plan["goals"]["walker_y"],
+                              ticks=plan["horizon_ticks"],
+                              timeout=plan["timeout_seconds"])
+    for role in ("car", "walker"):
+        normalized["adapter_config"][role]["yaw"] = _number(
+            plan["adapter_config"][role].get("yaw", 0), f"{role}.yaw")
+    canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def accepted_plan_digests(plan):
+    """Digests a stored v1 receipt may legitimately carry: the
+    canonical digest, plus the legacy pre-canonicalization
+    digest when it differs."""
+    digests = {plan_digest(plan)}
+    digests.add(legacy_plan_digest(plan))
+    return digests
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="explicit native map/road/placement JSON")
@@ -120,9 +155,22 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args(argv)
     try:
-        with args.config.open("rb") as stream:
-            plan = compile_plan(_load(stream), car_goal_x=args.car_goal_x, walker_goal_y=args.walker_goal_y,
-                                ticks=args.ticks, timeout=args.timeout)
+        # O_NONBLOCK + regular-file check (fix round 8): a FIFO
+        # config path must fail promptly, not block on open.
+        import os
+        import stat
+
+        fd = os.open(args.config, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("CARLA configuration must be a regular file")
+            with os.fdopen(fd, "rb") as stream:
+                fd = None
+                plan = compile_plan(_load(stream), car_goal_x=args.car_goal_x, walker_goal_y=args.walker_goal_y,
+                                    ticks=args.ticks, timeout=args.timeout)
+        finally:
+            if fd is not None:
+                os.close(fd)
     except OSError:
         parser.error("Could not read the local CARLA configuration")
     except (ValueError, TypeError) as exc:

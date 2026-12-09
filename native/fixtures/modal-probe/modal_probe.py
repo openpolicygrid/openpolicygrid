@@ -273,11 +273,20 @@ def _extraction_complete(marker_path=EXTRACTION_MARKER,
     except OSError:
         return False
     try:
+        # Fix round 8 (Sol r8 defect 5): lstat the marker first.
+        # A FIFO marker blocked open() forever and wedged every
+        # stage0 rerun; a non-regular marker is simply incomplete
+        # (invalidation removes it). Regular markers are read
+        # size-bounded (the pin is 64 hex chars + newline).
+        marker_stat = os.lstat(marker_path)
+        if not stat.S_ISREG(marker_stat.st_mode):
+            return False
+        if marker_stat.st_size > 4096:
+            return False
         # Read bytes (fix round 7, D-3): a non-UTF8 marker must
-        # read as incomplete, not raise UnicodeDecodeError and
-        # wedge every stage0 rerun on the surviving marker.
+        # read as incomplete, not raise UnicodeDecodeError.
         with open(marker_path, "rb") as f:
-            return f.read().strip() == expected_sha256.encode()
+            return f.read(4097).strip() == expected_sha256.encode()
     except OSError:
         return False
 
@@ -289,16 +298,28 @@ def _invalidate_marker(marker_path=EXTRACTION_MARKER):
     failed inventory can never leave a marker certifying an
     incomplete tree."""
     import os
+    import shutil
+    import stat
 
     ok = True
     for path in (marker_path, marker_path + ".tmp"):
         try:
-            os.remove(path)
+            # Fix round 8 (Sol r8 defect 5): malformed marker
+            # state must be removable. os.remove unlinks FIFOs,
+            # symlinks, and regular files without blocking; a
+            # directory at the marker path (which wedged every
+            # retry) is removed as a tree. The marker path is a
+            # fixed in-tree name, never operator-supplied.
+            if stat.S_ISDIR(os.lstat(path).st_mode):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
         except FileNotFoundError:
             pass
         except OSError:
             ok = False
-    return ok and not os.path.exists(marker_path)
+    return (ok and not os.path.lexists(marker_path)
+            and not os.path.lexists(marker_path + ".tmp"))
 
 
 def _contained(path, tree_root):
@@ -399,10 +420,15 @@ def _elf_x86_64_ok(path):
             # EI_VERSION=1.
             if header[4] != 2 or header[5] != 1 or header[6] != 1:
                 return False
-            (_etype, machine, _version, _entry, phoff, shoff,
+            (etype, machine, _version, entry, phoff, shoff,
              _flags, ehsize, phentsize, phnum, shentsize, shnum,
              _shstrndx) = struct.unpack_from("<HHIQQQIHHHHHH", header, 16)
+            # Fix round 8 (Sol r8 defects 1-2): the binary must be
+            # an executable image (ET_EXEC or ET_DYN), not a
+            # relocatable object, with a nonzero entry point.
             if machine != EM_X86_64 or ehsize != 64:
+                return False
+            if etype not in (2, 3) or entry == 0:
                 return False
 
             def read_at(offset, count):
@@ -430,16 +456,49 @@ def _elf_x86_64_ok(path):
             if ph_table is None:
                 return False
             loads = 0
+            entry_ok = False
             for i in range(phnum):
-                (ptype, _pflags, poffset, _vaddr, _paddr, pfilesz,
-                 _memsz, _align) = struct.unpack_from(
+                (ptype, pflags, poffset, vaddr, _paddr, pfilesz,
+                 memsz, align) = struct.unpack_from(
                      "<IIQQQQQQ", ph_table, i * phentsize)
                 if pfilesz > 0:
                     if poffset > size or pfilesz > size - poffset:
                         return False
-                    if ptype == 1:  # PT_LOAD
-                        loads += 1
-            if loads < 1:
+                if ptype == 1:  # PT_LOAD
+                    loads += 1
+                    # Load metadata must be coherent (defect 1):
+                    # memory extent covers the file extent, the
+                    # virtual extent cannot wrap past 2^64, and
+                    # vaddr/offset are congruent modulo p_align
+                    # (a zero-based PIE load satisfies this).
+                    if memsz < pfilesz:
+                        return False
+                    if vaddr > (1 << 64) - memsz:
+                        return False
+                    if align > 1:
+                        if align & (align - 1):
+                            return False
+                        if (vaddr - poffset) % align != 0:
+                            return False
+                    # The entry point must lie in the file-backed
+                    # extent of an executable load: an entry in
+                    # BSS (past p_filesz) or in a non-executable
+                    # segment cannot run.
+                    if (pflags & 1 and vaddr <= entry
+                            and entry - vaddr < pfilesz):
+                        entry_ok = True
+                elif ptype == 3:  # PT_INTERP
+                    # Interpreter record (defect 2): a nonempty
+                    # pathname terminated by a NUL at the end of
+                    # the segment, with no interior NUL.
+                    if pfilesz < 2:
+                        return False
+                    interp = read_at(poffset, pfilesz)
+                    if interp is None or not interp.endswith(b"\x00"):
+                        return False
+                    if b"\x00" in interp[:-1] or not interp[:-1]:
+                        return False
+            if loads < 1 or not entry_ok:
                 return False
             if shoff != 0:
                 if shentsize != 64 or shnum < 1:
@@ -448,6 +507,177 @@ def _elf_x86_64_ok(path):
                     return False
             return True
     except (OSError, struct.error):
+        return False
+
+
+EXPECTED_CARLA_VERSION = "0.9.16"
+SERVER_BINARY_NAME = "CarlaUE4-Linux-Shipping"
+
+
+def _launcher_ok(path, tree_root):
+    """True only if the launcher is a usable shell script for
+    the supported launch path (fix round 8, Sol r8 defect 3):
+    a regular single-link in-tree file the launch user can read
+    and execute (owner read+execute; the tree is chowned to the
+    launch user before launch), a shebang naming an existing
+    executable interpreter (directly, or via /usr/bin/env) with
+    no carriage return (a CRLF shebang makes the kernel look
+    for a nonexistent interpreter), and a non-comment command
+    line that actually invokes the server binary — a filename
+    mention in an echo/chmod/comment, or an `exit 0` stub,
+    does not certify."""
+    import os
+    import re
+    import shutil
+    import stat
+
+    if not _regular_file_ok(path, tree_root, MIN_LAUNCHER_BYTES,
+                            require_single_link=True):
+        return False
+    try:
+        mode = os.lstat(path).st_mode
+        if mode & 0o500 != 0o500:
+            return False
+        with open(path, "rb") as f:
+            raw = f.read(262144)
+    except OSError:
+        return False
+    lines = raw.split(b"\n")
+    if not lines or not lines[0].startswith(b"#!"):
+        return False
+    shebang = lines[0][2:]
+    if b"\r" in shebang:
+        return False
+    try:
+        tokens = shebang.decode("ascii").split()
+    except UnicodeDecodeError:
+        return False
+    if not tokens:
+        return False
+    interpreter = tokens[0]
+    if interpreter == "/usr/bin/env":
+        if len(tokens) < 2 or tokens[1] not in ("sh", "bash", "dash"):
+            return False
+        if shutil.which(tokens[1]) is None:
+            return False
+    else:
+        if not interpreter.startswith("/"):
+            return False
+        if os.path.basename(interpreter) not in ("sh", "bash", "dash"):
+            return False
+        if not (os.path.isfile(interpreter)
+                and os.access(interpreter, os.X_OK)):
+            return False
+    invoke = re.compile(
+        r"^(?:exec\s+)?[\"']?[^\s\"']*" + re.escape(SERVER_BINARY_NAME)
+        + r"[\"']?(?:\s|$)")
+    for line in lines[1:]:
+        try:
+            text = line.decode("ascii").strip()
+        except UnicodeDecodeError:
+            continue
+        if not text or text.startswith("#"):
+            continue
+        if invoke.match(text):
+            return True
+    return False
+
+
+def _umap_ok(path):
+    """True only if `path` carries a sane UE4 package header
+    (fix round 8, Sol r8 defect 4): the 4-byte magic alone let
+    a zero-padded file certify. Parses the package summary
+    prefix: legacy file version in [-9, -1], UE3/UE4 versions
+    in plausible ranges, a bounded custom-version table, a
+    total header size within the file, a bounded folder-name
+    string, and a positive name count with its offset inside
+    the file. Any short read or out-of-range field fails."""
+    import os
+    import struct
+
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    if len(head) < 28 or head[:4] != UMAP_MAGIC:
+        return False
+    try:
+        legacy, ue3_version, ue4_version, licensee = struct.unpack_from(
+            "<iiii", head, 4)
+        if not -9 <= legacy <= -1:
+            return False
+        if ue3_version < 0 or not 400 <= ue4_version <= 600 or licensee < 0:
+            return False
+        offset = 20
+        (custom_count,) = struct.unpack_from("<i", head, offset)
+        offset += 4
+        if not 0 <= custom_count <= 1024:
+            return False
+        offset += custom_count * 20  # GUID (16) + version (4) each
+        if offset + 8 > len(head):
+            return False
+        (total_header_size,) = struct.unpack_from("<i", head, offset)
+        offset += 4
+        if not 0 < total_header_size <= size:
+            return False
+        (folder_len,) = struct.unpack_from("<i", head, offset)
+        offset += 4
+        if not 0 <= folder_len <= 1024 or offset + folder_len > len(head):
+            return False
+        offset += folder_len
+        if offset + 12 > len(head):
+            return False
+        _flags, name_count, name_offset = struct.unpack_from(
+            "<Iii", head, offset)
+        if name_count <= 0 or not 0 <= name_offset < size:
+            return False
+        return True
+    except struct.error:
+        return False
+
+
+def _engine_payload_ok(carla_dir):
+    """True only if Engine/ carries runtime payload (fix round
+    8, Sol r8 defect 4): an empty Engine/ directory certified
+    before. Requires a Binaries or Content subdirectory with
+    at least one regular file beneath it (bounded walk)."""
+    import os
+
+    engine = os.path.join(carla_dir, "Engine")
+    if not _directory_ok(engine, carla_dir):
+        return False
+    for sub in ("Binaries", "Content"):
+        base = os.path.join(engine, sub)
+        if not _directory_ok(base, carla_dir):
+            continue
+        seen = 0
+        for _root, _dirs, files in os.walk(base):
+            seen += len(files)
+            if seen > 0:
+                return True
+            if seen > 10000:
+                break
+    return False
+
+
+def _version_ok(path, tree_root):
+    """True only if VERSION is a regular in-tree file whose
+    content is exactly the pinned CARLA version (fix round 8,
+    Sol r8 defect 4): presence alone let `9.9.9` certify."""
+    if not _regular_file_ok(path, tree_root, 1):
+        return False
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(1025)
+    except OSError:
+        return False
+    if len(raw) > 1024:
+        return False
+    try:
+        return raw.decode("ascii").strip() == EXPECTED_CARLA_VERSION
+    except UnicodeDecodeError:
         return False
 
 
@@ -503,12 +733,7 @@ def _inventory_tree(carla_dir=CARLA_DIR,
 
     launcher = os.path.join(carla_dir, "CarlaUE4.sh")
     sizes["launcher"] = _size(launcher)
-    launcher_ok = _regular_file_ok(
-        launcher, carla_dir, MIN_LAUNCHER_BYTES,
-        require_exec=True, require_single_link=True)
-    if launcher_ok:
-        launcher_ok = _prefix(launcher, 2) == b"#!"
-    checks["launcher"] = launcher_ok
+    checks["launcher"] = _launcher_ok(launcher, carla_dir)
 
     binary = os.path.join(carla_dir, SERVER_BINARY_REL)
     sizes["server_binary"] = _size(binary)
@@ -551,17 +776,16 @@ def _inventory_tree(carla_dir=CARLA_DIR,
             sizes[name] = _size(path)
             if (_regular_file_ok(path, carla_dir, MIN_MAP_BYTES,
                                  require_single_link=True)
-                    and _prefix(path, len(UMAP_MAGIC)) == UMAP_MAGIC):
+                    and _umap_ok(path)):
                 map_files.append(name)
     checks["maps_nonempty"] = len(map_files) > 0
     checks["expected_maps"] = all(m in map_files
                                   for m in expected_map_files)
 
-    checks["engine_dir"] = _directory_ok(
-        os.path.join(carla_dir, "Engine"), carla_dir)
+    checks["engine_dir"] = _engine_payload_ok(carla_dir)
     version = os.path.join(carla_dir, "VERSION")
     sizes["version"] = _size(version)
-    checks["version_file"] = _regular_file_ok(version, carla_dir, 1)
+    checks["version_file"] = _version_ok(version, carla_dir)
 
     return {
         "ok": all(checks.values()),
@@ -651,26 +875,35 @@ def stage0():
 
     R = {"stage": 0, "steps": {}}
     R["steps"]["env"] = _run("uname -srm; python3 --version; df -h /vol | tail -1")
-    if os.path.exists(TARBALL):
-        _h = _run(f"sha256sum {TARBALL}", timeout=600)
-        _ok = _tarball_hash_ok(_h)
+    # Fix round 8 (Sol r8 defect 6): a persisted partial tarball
+    # must reach recovery. The r7 cached-file branch rejected a
+    # partial and left it in place forever, because the resume
+    # command only ran when the pathname was absent. Now: a
+    # hash-verified cache is used as-is; a mismatched cache is
+    # resumed (curl -C - appends to the partial); if the result
+    # still mismatches at full size, the bytes are corrupt, so
+    # the file is deleted and downloaded fresh once. The final
+    # sha256 gate below still refuses extraction on mismatch.
+    def _download(resume):
+        cmd = (f"curl -L --retry 5 --retry-delay 5 "
+               f"{'-C - ' if resume else ''}-o {TARBALL} {CARLA_URL} "
+               f"&& ls -l {TARBALL}")
+        step = _run(cmd, timeout=1150)
+        volume.commit()
+        step["volume_committed"] = True
+        return step
+
+    if os.path.exists(TARBALL) and _tarball_hash_ok(
+            _run(f"sha256sum {TARBALL}", timeout=600)):
         R["steps"]["download"] = {"skipped": "tarball already on volume",
                                   "bytes": os.path.getsize(TARBALL),
-                                  "sha256_verified": _ok, "hash_step": _h}
-        if not _ok:
-            R["fatal"] = "cached tarball sha256 mismatch; refusing to use it"
-            print(json.dumps(R, indent=2))
-            return R
+                                  "sha256_verified": True}
     else:
-        # Append-resume the persisted partial (7.0 GB survived the first
-        # attempt's timeout); commit immediately so a later timeout cannot
-        # lose fetched bytes. aria2 remains the fallback for a cold volume.
-        R["steps"]["download"] = _run(
-            f"curl -L --retry 5 --retry-delay 5 -C - -o {TARBALL} {CARLA_URL} "
-            f"&& ls -l {TARBALL}",
-            timeout=1150)
-        volume.commit()
-        R["steps"]["download"]["volume_committed"] = True
+        R["steps"]["download"] = _download(resume=True)
+        if not _tarball_hash_ok(_run(f"sha256sum {TARBALL}", timeout=600)):
+            if os.path.exists(TARBALL) and os.path.getsize(TARBALL) >= EXPECTED_TARBALL_SIZE:
+                _run(f"rm -f {TARBALL}")
+                R["steps"]["download_redownload"] = _download(resume=False)
     R["steps"]["sha256"] = _run(f"sha256sum {TARBALL}", timeout=600)
     if not _tarball_hash_ok(R["steps"]["sha256"]):
         R["fatal"] = "tarball sha256 mismatch after download; refusing to extract"
@@ -1438,8 +1671,15 @@ def _survey_junction(world, cmap, bps, map_short):
 # import-path check, off-container reachability (Q5), exit-status shutdown.
 # ---------------------------------------------------------------------------
 
-coord = (modal.Dict.from_name("opg-t21-fix-coord", create_if_missing=True)
-         if modal is not None else None)
+try:
+    coord = (modal.Dict.from_name("opg-t21-fix-coord", create_if_missing=True)
+             if modal is not None else None)
+except Exception:
+    # Fix round 8 (Sol r8 defect 12): SDK construction beyond
+    # App/Volume/Image (Dict.from_name here) must not crash
+    # module import or --offline-check; degrade to no coord.
+    # fix_round records off_container as not received without it.
+    coord = None
 
 # Exact planned transforms from the surveyed anchor (config a4e724c0…).
 CAR_PLANNED = {"x": 132.9597930908203, "y": 1.9531891345977783, "z": 0.0,
@@ -2369,7 +2609,7 @@ def _survey2_client(R):
             plan = json.loads(p.stdout)
             P["plan"] = plan
             P["plan_digest"] = hashlib.sha256(
-                json.dumps(plan, sort_keys=True).encode()).hexdigest()
+                json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
             with open("/tmp/episode-plan.json", "w") as f:
                 json.dump(plan, f)
             p2 = subprocess.run(
@@ -2937,7 +3177,7 @@ def _survey3_map(map_name, full_if_unsignalized, force_junction=None):
             plan = json.loads(p.stdout)
             P["plan"] = plan
             P["plan_digest"] = hashlib.sha256(
-                json.dumps(plan, sort_keys=True).encode()).hexdigest()
+                json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
             with open("/tmp/episode-plan.json", "w") as f:
                 json.dump(plan, f)
             p2 = subprocess.run(
@@ -3539,7 +3779,7 @@ def _survey4_client(R):
             plan = json.loads(p.stdout)
             P["plan"] = plan
             P["plan_digest"] = hashlib.sha256(
-                json.dumps(plan, sort_keys=True).encode()).hexdigest()
+                json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
             with open("/tmp/episode-plan.json", "w") as f:
                 json.dump(plan, f)
             p2 = subprocess.run(
@@ -4175,7 +4415,7 @@ def _survey5_client(R):
             plan = json.loads(p.stdout)
             P["plan"] = plan
             P["plan_digest"] = hashlib.sha256(
-                json.dumps(plan, sort_keys=True).encode()).hexdigest()
+                json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
             with open("/tmp/episode-plan.json", "w") as f:
                 json.dump(plan, f)
             p2 = subprocess.run(
@@ -4325,19 +4565,53 @@ def _offline_checks():
         import hashlib
         import struct
 
-        def fake_elf(total=MIN_BINARY_BYTES, machine=EM_X86_64):
+        def fake_elf(total=MIN_BINARY_BYTES, machine=EM_X86_64,
+                     etype=2, entry=0x400000, pflags=5, filesz=None,
+                     memsz=None, vaddr=0x400000, offset=0, align=0x1000,
+                     interp=None):
+            # Fix round 8: parametrized so each Sol r8 ELF defect
+            # (ET_REL, non-exec entry segment, BSS entry,
+            # memsz<filesz, vaddr/offset incongruence, virtual
+            # wrap, unterminated PT_INTERP) is one mutation.
+            if filesz is None:
+                filesz = total
+            if memsz is None:
+                memsz = filesz
             phoff = 64
             shoff = total - 64
+            phnum = 2 if interp is not None else 1
             ident = ELF_MAGIC + bytes([2, 1, 1, 0]) + b"\x00" * 8
             ehdr = ident + struct.pack(
-                "<HHIQQQIHHHHHH", 2, machine, 1, 0x400000,
-                phoff, shoff, 0, 64, 56, 1, 64, 1, 0)
-            phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, 0x400000,
-                               0x400000, total, total, 0x1000)
+                "<HHIQQQIHHHHHH", etype, machine, 1, entry,
+                phoff, shoff, 0, 64, 56, phnum, 64, 1, 0)
+            phdr = struct.pack("<IIQQQQQQ", 1, pflags, offset, vaddr,
+                               vaddr, filesz, memsz, align)
             body = bytearray(total)
             body[:len(ehdr)] = ehdr
             body[phoff:phoff + len(phdr)] = phdr
+            if interp is not None:
+                interp_off = phoff + 2 * 56
+                body[interp_off:interp_off + len(interp)] = interp
+                phdr2 = struct.pack("<IIQQQQQQ", 3, 4, interp_off,
+                                    vaddr + interp_off, vaddr + interp_off,
+                                    len(interp), len(interp), 1)
+                body[phoff + 56:phoff + 112] = phdr2
             return bytes(body)
+
+        def fake_umap():
+            # Sane UE4 package summary prefix (fix round 8):
+            # legacy -7, UE3 864, UE4 522, no custom versions,
+            # folder "/Game", one name at the header end.
+            folder = b"/Game\x00"
+            header_len = 4 + 16 + 4 + 4 + 4 + len(folder) + 4 + 4 + 4
+            head = UMAP_MAGIC + struct.pack(
+                "<iiii", -7, 864, 522, 0)
+            head += struct.pack("<i", 0)  # custom version count
+            head += struct.pack("<i", header_len)
+            head += struct.pack("<i", len(folder)) + folder
+            head += struct.pack("<Iii", 0, 1, header_len)
+            assert len(head) == header_len
+            return head + b"\x00" * (MIN_MAP_BYTES - len(head))
 
         def make_tree(root, wheel_bytes=b"fake wheel bytes",
                       maps=("Town01.umap", "Town02.umap"),
@@ -4359,8 +4633,7 @@ def _offline_checks():
             os.makedirs(maps_dir, exist_ok=True)
             for name in maps:
                 with open(os.path.join(maps_dir, name), "wb") as f:
-                    f.write(UMAP_MAGIC
-                            + b"\x00" * (MIN_MAP_BYTES - len(UMAP_MAGIC)))
+                    f.write(fake_umap())
             if launcher:
                 launcher_path = os.path.join(root, "CarlaUE4.sh")
                 with open(launcher_path, "w") as f:
@@ -4368,7 +4641,11 @@ def _offline_checks():
                             "exec ./CarlaUE4/Binaries/Linux/"
                             "CarlaUE4-Linux-Shipping \"$@\"\n")
                 os.chmod(launcher_path, 0o755)
-            os.makedirs(os.path.join(root, "Engine"), exist_ok=True)
+            # Fix round 8: Engine/ must carry runtime payload.
+            engine_bin = os.path.join(root, "Engine", "Binaries", "Linux")
+            os.makedirs(engine_bin, exist_ok=True)
+            with open(os.path.join(engine_bin, "libfake-runtime.so"), "wb") as f:
+                f.write(b"\x7fELF fake runtime payload\n" * 16)
             with open(os.path.join(root, "VERSION"), "w") as f:
                 f.write("0.9.16\n")
             return hashlib.sha256(wheel_bytes).hexdigest()
@@ -4471,8 +4748,8 @@ def _offline_checks():
                            _write_bytes(ELF_MAGIC + b"\x00" * MIN_BINARY_BYTES)),
                   _chmod(os.path.join(r, SERVER_BINARY_REL), 0o755))))
         check("inventory: missing Engine directory fails",
-              not mutate_tree("no-engine-tree", lambda r: os.rmdir(
-                  os.path.join(r, "Engine"))))
+              not mutate_tree("no-engine-tree", lambda r: __import__(
+                  "shutil").rmtree(os.path.join(r, "Engine"))))
         check("inventory: missing VERSION file fails",
               not mutate_tree("no-version-tree", lambda r: os.remove(
                   os.path.join(r, "VERSION"))))
@@ -4499,6 +4776,105 @@ def _offline_checks():
               not mutate_tree("hardlink-binary-tree", lambda r: _replace(
                   os.path.join(r, SERVER_BINARY_REL),
                   lambda p: os.link(_ext_binary, p))))
+
+        # Fix round 8 (Sol r8 defects 1-4): ELF load/entry
+        # metadata, PT_INTERP, launcher usability, Engine
+        # payload, VERSION content, .umap header sanity.
+        def _elf_tree(name, data):
+            return not mutate_tree(name, lambda r: (
+                _replace(os.path.join(r, SERVER_BINARY_REL),
+                         _write_bytes(data)),
+                _chmod(os.path.join(r, SERVER_BINARY_REL), 0o755)))
+
+        check("inventory: ET_REL binary fails",
+              _elf_tree("etrel-elf-tree", fake_elf(etype=1)))
+        check("inventory: non-executable entry segment fails",
+              _elf_tree("noexec-seg-elf-tree", fake_elf(pflags=4)))
+        check("inventory: BSS entry fails",
+              _elf_tree("bss-entry-elf-tree", fake_elf(
+                  entry=0x401800, filesz=0x1000, memsz=0x2000)))
+        check("inventory: memsz<filesz fails",
+              _elf_tree("memsz-elf-tree", fake_elf(
+                  filesz=0x2000, memsz=0x1000)))
+        check("inventory: vaddr/offset incongruence fails",
+              _elf_tree("incongruent-elf-tree", fake_elf(
+                  vaddr=0x400123, offset=0, align=0x1000)))
+        check("inventory: virtual extent wrap fails",
+              _elf_tree("wrap-elf-tree", fake_elf(
+                  vaddr=(1 << 64) - 0x800, filesz=0x1000,
+                  memsz=0x1000, entry=(1 << 64) - 0x800, align=1)))
+        check("inventory: unterminated PT_INTERP fails",
+              _elf_tree("interp-elf-tree", fake_elf(
+                  interp=b"/lib64/ld-linux-x86-64.so.2")))
+        check("inventory: terminated PT_INTERP passes",
+              mutate_tree("interp-ok-elf-tree", lambda r: (
+                  _replace(os.path.join(r, SERVER_BINARY_REL),
+                           _write_bytes(fake_elf(
+                               interp=b"/lib64/ld-linux-x86-64.so.2\x00"))),
+                  _chmod(os.path.join(r, SERVER_BINARY_REL), 0o755))))
+
+        def _launcher_tree(name, data, mode=0o755):
+            return not mutate_tree(name, lambda r: (
+                _replace(os.path.join(r, "CarlaUE4.sh"),
+                         _write_bytes(data)),
+                _chmod(os.path.join(r, "CarlaUE4.sh"), mode)))
+
+        _invoke = (b"exec ./CarlaUE4/Binaries/Linux/"
+                   b"CarlaUE4-Linux-Shipping \"$@\"\n")
+        check("inventory: missing-interpreter launcher fails",
+              _launcher_tree("badinterp-launcher-tree",
+                             b"#!/missing/interpreter\n" + _invoke
+                             + b"#" * 64))
+        check("inventory: CRLF shebang launcher fails",
+              _launcher_tree("crlf-launcher-tree",
+                             b"#!/bin/sh\r\n" + _invoke + b"#" * 64))
+        check("inventory: exec-only (0111) launcher fails",
+              _launcher_tree("exec-only-launcher-tree",
+                             b"#!/bin/sh\n" + _invoke + b"#" * 64,
+                             mode=0o111))
+        check("inventory: exit-0 stub launcher fails",
+              _launcher_tree("stub-launcher-tree",
+                             b"#!/bin/sh\nexit 0\n" + b"#" * 64))
+        check("inventory: filename-mention-only launcher fails",
+              _launcher_tree("mention-launcher-tree",
+                             b"#!/bin/sh\necho CarlaUE4-Linux-Shipping\n"
+                             + b"#" * 64))
+        check("inventory: empty Engine directory fails",
+              not mutate_tree("empty-engine-tree", lambda r: os.remove(
+                  os.path.join(r, "Engine", "Binaries", "Linux",
+                               "libfake-runtime.so"))))
+        check("inventory: wrong VERSION content fails",
+              not mutate_tree("bad-version-tree", lambda r: _replace(
+                  os.path.join(r, "VERSION"), _write_bytes(b"9.9.9\n"))))
+        check("inventory: magic+zero .umap header fails",
+              not mutate_tree("zeroed-umap-tree", lambda r: _replace(
+                  os.path.join(r, MAPS_REL, "Town01.umap"),
+                  _write_bytes(UMAP_MAGIC
+                               + b"\x00" * (MIN_MAP_BYTES - 4)))))
+
+        # Fix round 8 (defect 5): malformed marker state is
+        # bounded — FIFO reads incomplete and invalidates
+        # without blocking; a directory marker invalidates.
+        _launcher = os.path.join(good, "CarlaUE4.sh")
+        _fifo_marker = os.path.join(td, "fifo-marker")
+        os.mkfifo(_fifo_marker)
+        check("marker: FIFO marker incomplete, no block",
+              _extraction_complete(_fifo_marker, _launcher) is False)
+        check("marker: FIFO marker invalidates",
+              _invalidate_marker(_fifo_marker)
+              and not os.path.lexists(_fifo_marker))
+        _dir_marker = os.path.join(td, "dir-marker")
+        os.mkdir(_dir_marker)
+        with open(os.path.join(_dir_marker, "junk"), "w") as f:
+            f.write("x")
+        check("marker: directory marker invalidates",
+              _invalidate_marker(_dir_marker)
+              and not os.path.lexists(_dir_marker))
+        _big_marker = os.path.join(td, "big-marker")
+        with open(_big_marker, "wb") as f:
+            f.write(EXPECTED_TARBALL_SHA256.encode() + b"\n" + b"x" * 8192)
+        check("marker: oversize marker incomplete",
+              _extraction_complete(_big_marker, _launcher) is False)
 
         # The r7 garbage-plausible repro at validate level:
         # 64B non-shebang launcher, ELF-magic+2MB zeros binary,
@@ -4650,6 +5026,36 @@ def _offline_checks():
                  "class App:\n"
                  "    def __init__(self, *a, **k):\n"
                  "        raise RuntimeError('App failed')\n"),
+                # Fix round 8 (defect 12): App/Volume/Image and
+                # decorators succeed but Dict.from_name raises.
+                ("dictraise",
+                 "class _Fn:\n"
+                 "    def function(self, *a, **k):\n"
+                 "        return lambda f: f\n"
+                 "    def local_entrypoint(self, *a, **k):\n"
+                 "        return lambda f: f\n"
+                 "class App(_Fn):\n"
+                 "    def __init__(self, *a, **k):\n"
+                 "        pass\n"
+                 "class _Vol:\n"
+                 "    @staticmethod\n"
+                 "    def from_name(*a, **k):\n"
+                 "        return object()\n"
+                 "Volume = _Vol\n"
+                 "class _Img:\n"
+                 "    @staticmethod\n"
+                 "    def from_registry(*a, **k):\n"
+                 "        return _Img()\n"
+                 "    def apt_install(self, *a, **k):\n"
+                 "        return self\n"
+                 "    def add_local_dir(self, *a, **k):\n"
+                 "        return self\n"
+                 "Image = _Img\n"
+                 "class _Dict:\n"
+                 "    @staticmethod\n"
+                 "    def from_name(*a, **k):\n"
+                 "        raise RuntimeError('Dict failed')\n"
+                 "Dict = _Dict\n"),
             ):
                 _fake = os.path.join(_td, _name)
                 os.mkdir(_fake)
@@ -4709,6 +5115,16 @@ def _offline_checks():
           < _stage0.index("rm -rf"))
     check("source: Modal SDK import guarded for offline runs",
           "except ImportError:" in src)
+    _stage0_body = _stage0[:_stage0.index("\n@app.function")]
+    _producer_src = src[:src.index("def _offline_checks")]
+    check("source: stage0 resumes a mismatched cached tarball "
+          "(fix round 8, defect 6)",
+          "download_redownload" in _stage0_body
+          and "cached tarball sha256 mismatch" not in _stage0_body)
+    check("source: plan digests use canonical separators "
+          "(fix round 8, defect 9)",
+          "json.dumps(plan, sort_keys=True).encode()" not in _producer_src
+          and 'separators=(",", ":")' in _producer_src)
 
     failed = [n for n, ok in checks if not ok]
     print(f"offline checks: {len(checks) - len(failed)}/{len(checks)} pass")

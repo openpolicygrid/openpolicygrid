@@ -31,12 +31,22 @@ for T25–T28 native claims.
   invalidated before any re-extraction deletion, fix round 6;
   the inventory validates artifact structure (complete x86-64
   ELF, shebang + execute bits, package magic, Engine/VERSION,
-  single-link), fix round 7);
+  single-link), fix round 7; the inventory validates ELF
+  load/entry metadata, launcher usability, Engine payload,
+  VERSION content, and `.umap` package headers, malformed
+  markers cannot wedge stage0, and a partial tarball resumes
+  instead of stranding, fix round 8);
   no size-trust cache, no PyPI fallback) or
   fatal-returning (see the
   probe integrity note in §6). If the principal
   declines the exception, the probe moves out of the card diff and this
-  receipt stands as the evidence record.
+  receipt stands as the evidence record. **Sol r8 ruling:
+  ACCEPT-WITH-CONDITIONS** — `opg/carla_preflight.py`,
+  `opg/carla_plan.py`, `opg/carla_episode_check.py`, and the
+  `tests/test_carla_*.py` files are approved T21 scope for the
+  survey's preflight/plan contract, conditional on preserving
+  verification of existing v1 plan receipts (legacy digest
+  acceptance, fix round 8) and clearing the r8 blockers.
 - Fix-round runs (Sol r1 ACCEPT-WITH-FIXES, 2026-12-09): exact-transform
   probe `ap-0BjzyUDO6v4ac0DUos8tO2`; signal-status survey
   `ap-iGs54R0bJPnS7mnLGDNCZb` (Town02 + Town01 restart race, §4);
@@ -283,7 +293,7 @@ z+0.5 m attempts are superseded):
                                  "sustained_ticks": 120, "z_range_m": 0.0,
                                  "settled_transform": {"location": {"x": 43.38066864013672, "y": -6.030542850494385, "z": 1.055799961090088},
                                                        "rotation": {"pitch": 0.0, "roll": 0.0, "yaw": 89.99998474121094}}}},
-  "plan_reference": {"plan_digest": "dc97e44c4b25f5daf417aecab77520695f4c103dff4ed89a602b91a77467d526",
+  "plan_reference": {"plan_digest": "3c6e10a44fb151fa8242ef5994ca5d477893d49f9bb5228dc32db1bf6341d48a",
                      "crosswalk_config_sha256": "be8b87ac6887a7b69271dfbb410da8fc08774fecfa2ae74f5d65875d5f1f7d98"},
   "review": {"reviewer_role": "native map lead",
              "host_boundary": "Surveyed on an ephemeral Modal T4 container (gVisor), owner-designated test host 2026-12-09; not an authorized dedicated host. Re-survey or re-confirm on the dedicated host before T24 qualification.",
@@ -307,8 +317,14 @@ Against the road-3 mid-block config (`be8b87ac…`):
   **needs_review** (Town01 OpenDRIVE has no crosswalk polygons — the
   derived-stripe substitution flagged in §4 is the open review item).
 - `opg carla-plan` → exit 0; plan digest
-  `dc97e44c4b25f5daf417aecab77520695f4c103dff4ed89a602b91a77467d526`
+  `3c6e10a44fb151fa8242ef5994ca5d477893d49f9bb5228dc32db1bf6341d48a`
   (horizon 120 ticks, step 0.05 s, goals car_x 54.8807 / walker_y 8.9695).
+  Correction (fix round 8, Sol r8 defect 9): the survey
+  producer originally hashed the plan with default JSON
+  separators, recording `dc97e44c…`; the canonical
+  `plan_digest()` value above (`3c6e10a4…`) is the verifiable
+  reference for the unchanged recorded plan, and the producer
+  now emits canonical separators.
 - `opg carla-prepare episode-plan.json --inspect-local --port 2000
   --timeout 3` → exit 1, `needs_review`, same two dispositions.
 - Walkable clearance inspected separately from metadata: §4

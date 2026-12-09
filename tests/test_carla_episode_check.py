@@ -39,6 +39,24 @@ class EpisodeCheckTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_episode(PLAN, wrapper)
 
+    def test_legacy_v1_yaw_receipt_still_verifies(self):
+        # Fix round 8 (Sol r8 defect 8): a stored v1 plan/result
+        # pair bound before yaw canonicalization (verbatim yaw
+        # -10.0, legacy digest) must keep verifying.
+        from opg.carla_plan import legacy_plan_digest
+
+        stored = deepcopy(PLAN)
+        stored["adapter_config"]["car"]["yaw"] = -10.0
+        episode = deepcopy(self.episode)
+        episode["plan_sha256"] = legacy_plan_digest(stored)
+        self.assertNotEqual(episode["plan_sha256"], self.episode["plan_sha256"])
+        report = check_episode(stored, episode)
+        self.assertEqual(report["status"], "internally_consistent")
+        # A digest matching neither binding still fails.
+        episode["plan_sha256"] = "b" * 64
+        with self.assertRaises(ValueError):
+            check_episode(stored, episode)
+
     def test_mismatches_refused(self):
         mutations = (
             lambda e: e.update(plan_sha256="a" * 64),
