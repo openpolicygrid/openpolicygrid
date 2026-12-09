@@ -9,7 +9,7 @@ import re
 import stat
 
 from .carla_episode import SCHEMA as EPISODE_SCHEMA, _at_goal
-from .carla_plan import load_plan, plan_digest, validate_plan, _unique, _constant
+from .carla_plan import accepted_plan_digests, load_plan, plan_digest, validate_plan, _unique, _constant
 from .server import LIMITS
 
 SCHEMA = "opg.carla-episode-check.v1"
@@ -102,8 +102,17 @@ def _unwrap(plan, digest, result):
 
 def check_episode(plan, result):
     """Validate exact plan and episode bindings; do not attest to their origin."""
+    # Fix round 8 (Sol r8 defect 8): a stored v1 pair bound
+    # before yaw canonicalization carries the legacy digest;
+    # accept either binding so those receipts keep verifying.
+    accepted = accepted_plan_digests(plan)
     plan = validate_plan(plan)
     digest = plan_digest(plan)
+    recorded = result.get("plan_sha256") if type(result) is dict else None
+    if recorded is None and type(result) is dict and type(result.get("episode")) is dict:
+        recorded = result["episode"].get("plan_sha256")
+    if recorded in accepted:
+        digest = recorded
     wrapped = type(result) is dict and result.get("schema") == SESSION_SCHEMA
     episode = _unwrap(plan, digest, result)
     _keys(episode, ("schema", "status", "plan_sha256", "backend", "priming_native_frame",

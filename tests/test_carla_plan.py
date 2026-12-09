@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from opg.carla_plan import compile_plan, load_plan, plan_digest, validate_plan
+from opg.carla_plan import (accepted_plan_digests, compile_plan, legacy_plan_digest,
+                            load_plan, plan_digest, validate_plan)
 
 
 def config_fixture():
@@ -75,6 +76,56 @@ class CarlaPlanTest(unittest.TestCase):
         config = config_fixture()
         config["car"]["yaw"] = -10
         self.assertEqual(make_plan(config)["adapter_config"]["car"]["yaw"], 350.0)
+
+    def test_yaw_decimal_equivalents_and_wrap_idempotence(self):
+        # Fix round 8 (Sol r8 defect 7): float modulo made 360.1
+        # differ from 0.1 and -1e-20 normalize to 360.0.
+        digests = {}
+        for yaw in (0.1, 360.1, 720.1):
+            config = config_fixture()
+            config["car"]["yaw"] = yaw
+            plan = make_plan(config)
+            digests[yaw] = plan_digest(plan)
+            self.assertEqual(plan["adapter_config"]["car"]["yaw"], 0.1)
+        self.assertEqual(len(set(digests.values())), 1)
+        for yaw in (-1e-20, 360.0, -360.0, 359.9999999999999):
+            config = config_fixture()
+            config["car"]["yaw"] = yaw
+            plan = make_plan(config)
+            self.assertEqual(plan["adapter_config"]["car"]["yaw"], 0.0)
+            self.assertEqual(plan_digest(plan), plan_digest(make_plan()))
+            # Idempotent: revalidating the canonical plan is stable.
+            self.assertEqual(validate_plan(plan), plan)
+
+    def test_legacy_v1_digest_preserved_for_stored_yaw(self):
+        # Fix round 8 (Sol r8 defect 8): a stored v1 plan with
+        # verbatim yaw -10.0 keeps its pre-canonicalization
+        # digest as an accepted binding.
+        config = config_fixture()
+        config["car"]["yaw"] = -10.0
+        plan = make_plan(config)
+        self.assertEqual(plan["adapter_config"]["car"]["yaw"], 350.0)
+        stored = json.loads(json.dumps(plan))
+        stored["adapter_config"]["car"]["yaw"] = -10.0
+        legacy = legacy_plan_digest(stored)
+        self.assertNotEqual(legacy, plan_digest(stored))
+        self.assertEqual(accepted_plan_digests(stored),
+                         {plan_digest(stored), legacy})
+        # The legacy digest is exactly the old verbatim-yaw hash.
+        old_form = json.loads(json.dumps(plan))
+        old_form["adapter_config"]["car"]["yaw"] = -10.0
+        expected = __import__("hashlib").sha256(json.dumps(
+            old_form, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.assertEqual(legacy, expected)
+
+    def test_blueprint_length_limit_matches_preflight(self):
+        # Fix round 8 (Sol r8 defect 10): 161-char blueprint
+        # rejected by both validators.
+        config = config_fixture()
+        config["car"]["blueprint"] = "vehicle." + "x" * 153
+        self.assertEqual(len(config["car"]["blueprint"]), 161)
+        with self.assertRaises(ValueError):
+            make_plan(config)
 
     def test_cli_compiles_without_echoing_input_path(self):
         with tempfile.TemporaryDirectory() as tmp:

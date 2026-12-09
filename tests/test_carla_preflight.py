@@ -230,6 +230,31 @@ class PreflightTest(unittest.TestCase):
             done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(done.returncode, 2)
 
+    def test_blueprint_length_limit_matches_plan(self):
+        # Fix round 8 (Sol r8 defect 10): preflight previously
+        # returned offline_valid for a 161-char blueprint the
+        # planner rejects.
+        config = copy.deepcopy(CONFIG)
+        config["car"]["blueprint"] = "vehicle." + "x" * 153
+        self.assertEqual(len(config["car"]["blueprint"]), 161)
+        self.assertEqual(preflight(config)["status"], "failed")
+        config["car"]["blueprint"] = "vehicle." + "x" * 152
+        self.assertEqual(preflight(config)["status"], "offline_valid")
+
+    def test_cli_fifo_config_fails_promptly(self):
+        # Fix round 8 (Sol r8 defect 11): a FIFO config path
+        # must fail structured, not block on open/read.
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            fifo = Path(td) / "config.fifo"
+            os.mkfifo(fifo)
+            done = subprocess.run(
+                [sys.executable, "-m", "opg.carla_preflight", str(fifo)],
+                cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 2)
+            self.assertEqual(json.loads(done.stdout)["status"], "failed")
+
     def test_cli_offline_with_real_process_and_failure_exit(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "config.json"

@@ -50,16 +50,31 @@ def _angle(a, b):
 
 
 def _canonical_yaw(value, field):
-    """Normalize yaw to [0, 360) so equivalent headings (360 vs 0,
-    720.5 vs 0.5) produce one canonical config and plan digest
-    (fix round 7, D-5). -0.0 normalizes to +0.0."""
-    yaw = _number(value, field) % 360.0
-    return yaw if yaw else 0.0
+    """Normalize yaw to [0, 360) decimal-exactly (fix round 8,
+    Sol r8 defect 7). Float modulo made 360.1 normalize to
+    0.10000000000002274 (a different digest from 0.1) and
+    -1e-20 to 360.0, which revalidated to 0.0. Decimal
+    arithmetic on the shortest-repr decimal string makes
+    decimal-equivalent headings identical, snaps values within
+    1e-12 of the wrap to 0.0, and is idempotent: applying it
+    to its own output returns the same value."""
+    from decimal import Decimal
+
+    yaw = Decimal(str(_number(value, field))) % Decimal(360)
+    if yaw < 0:
+        yaw += Decimal(360)
+    if yaw == 0 or yaw >= Decimal(360) - Decimal("1e-12"):
+        return 0.0
+    return float(yaw)
+
+
+MAX_BLUEPRINT_CHARS = 160
 
 
 def _blueprint(value, role):
     prefix = "vehicle" if role == "car" else "walker.pedestrian"
-    if not isinstance(value, str) or not re.fullmatch(re.escape(prefix) + r"\.[A-Za-z0-9_.-]+", value):
+    if (not isinstance(value, str) or len(value) > MAX_BLUEPRINT_CHARS
+            or not re.fullmatch(re.escape(prefix) + r"\.[A-Za-z0-9_.-]+", value)):
         raise ConfigError(f"{role}.blueprint must identify a {prefix}.* blueprint")
     return value
 
@@ -350,9 +365,23 @@ def _load_config(path):
     """Bounded strict JSON load matching carla_plan (fix round 7,
     D-6): at most 32 KiB of UTF-8, duplicate keys and nonstandard
     number constants rejected, so the preflight CLI cannot accept
-    inputs the plan contract rejects."""
-    with path.open("rb") as stream:
-        raw = stream.read(MAX_JSON_BYTES + 1)
+    inputs the plan contract rejects. Fix round 8 (Sol r8
+    defect 11): the file is opened O_NONBLOCK and must be a
+    regular file by fstat, so a FIFO (with or without a writer)
+    fails promptly instead of blocking the CLI on open/read."""
+    import os
+    import stat
+
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("CARLA configuration must be a regular file")
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            raw = stream.read(MAX_JSON_BYTES + 1)
+    finally:
+        if fd is not None:
+            os.close(fd)
     if len(raw) > MAX_JSON_BYTES:
         raise ValueError("CARLA configuration exceeds 32 KiB")
     try:
