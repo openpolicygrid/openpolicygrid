@@ -10466,7 +10466,7 @@ class NativeSupervisorTest(unittest.TestCase):
             return real_fsync(fd)
 
         def confirming_seal(instance, gen, att, box=None,
-                            dir_fd=None):
+                            dir_fd=None, publish_guard=None):
             tmp = link + ".flip"
             os.symlink(dir_b, tmp)
             os.replace(tmp, link)
@@ -10532,6 +10532,364 @@ class NativeSupervisorTest(unittest.TestCase):
         fresh = self.supervisor()
         self.assertEqual(fresh.status()["state"], "idle")
         self.clean_run(fresh)
+
+
+    # -- Sol round 36 (parts A+B) regressions ---------------------------
+
+    def test_fallback_sync_must_cover_recovered_landing(self):
+        # Sol r36 A1: a sync completing in the shared
+        # fallback box before the marker rename lands
+        # must not prove the landing durable: the
+        # fallback skips its confirming fsync only on
+        # a completion covering the landing sequence,
+        # never on the bare durable bit.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        outcome = {
+            "state": "landed", "generation": generation,
+            "attempt": attempt, "committed_generation": 0,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "",
+            "committed": False}
+        real_replace = os.replace
+        real_fsync = os.fsync
+        import errno
+        import stat as stat_module
+        state = {"pre_synced": False}
+
+        def fsync(fd):
+            if state["pre_synced"] and stat_module.S_ISDIR(
+                    os.fstat(fd).st_mode):
+                raise OSError(
+                    errno.EIO, "dir fsync EIO (injected)")
+            return real_fsync(fd)
+
+        def replace(src, dst, *args, **kwargs):
+            if str(dst).endswith(".quarantine.json") \
+                    and not state["pre_synced"]:
+                # A same-thread sync completes in the
+                # shared box before the rename lands.
+                NativeSupervisor._fsync_dir(
+                    os.path.dirname(self.state_path))
+                state["pre_synced"] = True
+            return real_replace(src, dst, *args, **kwargs)
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(os, "fsync", fsync), \
+                    mock.patch.object(os, "replace", replace):
+                result = supervisor \
+                    ._fail_closed_after_unproven_commit(
+                        generation, attempt, "idle", "",
+                        outcome, denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertTrue(state["pre_synced"])
+        # The pre-landing sync proves no denial: the
+        # classification settles on the grant side
+        # (the trio re-asserts over the undurable
+        # marker and the durable seal governs), and
+        # no durable denial is recorded from the
+        # sync that preceded the landing.
+        self.assertTrue(result)
+        self.assertFalse(outcome.get("denial_durable"))
+        self.assertFalse(
+            NativeSupervisor._denial_fsync_proven(outcome))
+        fresh = self.supervisor()
+        self.assertEqual(fresh.status()["state"], "idle")
+        self.clean_run(fresh)
+
+    def test_foreign_write_landing_not_paired_with_local_sync(self):
+        # Sol r36 A2: a marker rename landing in a
+        # replacement directory B (raising after the
+        # rename) must not pair with a confirming
+        # fsync of the stamped directory A: the
+        # landing is uncertain for A, and A — whose
+        # trio still stands — records no durable
+        # denial.
+        dir_a, dir_b, link = self._flip_dirs()
+        self.clean_run(self._flip_supervisor(dir_a))
+        supervisor = self._flip_supervisor(link)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        outcome = {
+            "state": "landed", "generation": generation,
+            "attempt": attempt, "committed_generation": 0,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "",
+            "committed": False,
+            "record_dir_identity": self._identity_of(dir_a)}
+        real_replace = os.replace
+        real_unlink = os.unlink
+        real_stat = os.stat
+        import errno
+
+        def flip(target):
+            tmp = link + ".flip"
+            os.symlink(target, tmp)
+            os.replace(tmp, link)
+
+        def replace(src, dst, *args, **kwargs):
+            if str(dst).endswith(".quarantine.json") \
+                    and not replace.done:
+                replace.done = True
+                result = real_replace(src, dst, *args, **kwargs)
+                flip(dir_a)
+                raise OSError(
+                    errno.EIO, "replace EIO after landing")
+            return real_replace(src, dst, *args, **kwargs)
+        replace.done = False
+
+        stat_fail = {"on": False}
+
+        def unlink(path, *args, **kwargs):
+            if str(path).endswith(".commit.json"):
+                # The write handler's landing proof
+                # has run by now; marker stats fail
+                # only for the fallback's sampling.
+                stat_fail["on"] = True
+                raise OSError(
+                    errno.EIO, "commit unlink EIO (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        def stat(path, *args, **kwargs):
+            if stat_fail["on"] and str(path).endswith(
+                    ".quarantine.json"):
+                raise OSError(
+                    errno.EIO, "marker stat EIO (injected)")
+            return real_stat(path, *args, **kwargs)
+
+        flip(dir_b)
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(os, "replace", replace), \
+                    mock.patch.object(os, "unlink", unlink), \
+                    mock.patch.object(os, "stat", stat), \
+                    mock.patch.object(
+                        supervisor, "_load_state",
+                        side_effect=OSError(
+                            "read EIO (injected)")):
+                result = supervisor \
+                    ._fail_closed_after_unproven_commit(
+                        generation, attempt, "idle", "",
+                        outcome, denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertTrue(replace.done)
+        self.assertFalse(result)
+        self.assertFalse(outcome.get("denial_durable"))
+        self.assertFalse(
+            NativeSupervisor._denial_fsync_proven(outcome))
+        # A's trio was never touched: a fresh
+        # supervisor on A still grants.
+        fresh = self._flip_supervisor(dir_a)
+        self.assertEqual(fresh.status()["state"], "idle")
+
+    def test_seal_retry_does_not_publish_replacement_classification(self):
+        # Sol r36 A3: with the decision stamped for A,
+        # a retry pinning replacement B must not
+        # publish B's seal classification into A's
+        # outcome.
+        dir_a, dir_b, link = self._flip_dirs()
+        self.clean_run(self._flip_supervisor(dir_a))
+        supervisor = self._flip_supervisor(link)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        # B holds a sealed commit bound to the same
+        # generation and attempt.
+        with open(os.path.join(
+                dir_a, "state.json.commit.json"), "rb") as stream:
+            commit_bytes = stream.read()
+        with open(os.path.join(
+                dir_b, "state.json.commit.json"), "wb") as stream:
+            stream.write(commit_bytes)
+        tmp = link + ".flip"
+        os.symlink(dir_b, tmp)
+        os.replace(tmp, link)
+        outcome = {
+            "state": "unknown",
+            "record_dir_identity": self._identity_of(dir_a)}
+        seal_state = supervisor._classify_seal_with_retries(
+            outcome, generation, attempt)
+        self.assertEqual(seal_state, "unknown")
+        self.assertEqual(outcome["state"], "unknown")
+
+    def test_replaced_load_is_unreadable_not_readable_denial(self):
+        # Sol r36 A4: a load whose final identity
+        # check finds the path replaced returns
+        # quarantined, but it describes no single
+        # directory: it must read as unreadable so
+        # re-assertion retries instead of crediting
+        # readable denial over the pinned grant.
+        dir_a, dir_b, link = self._flip_dirs()
+        self.clean_run(self._flip_supervisor(dir_a))
+        supervisor = self._flip_supervisor(link)
+        pin = NativeSupervisor._pin_dir(link)
+        real_read_state = supervisor._read_state_record
+
+        def flipping_read_state(*args, **kwargs):
+            tmp = link + ".flip"
+            os.symlink(dir_b, tmp)
+            os.replace(tmp, link)
+            return real_read_state(*args, **kwargs)
+
+        try:
+            with mock.patch.object(
+                    supervisor, "_read_state_record",
+                    flipping_read_state):
+                visible_state, _detail = supervisor._load_state(
+                    dir_fd=pin["fd"])
+        finally:
+            NativeSupervisor._unpin_dir(pin)
+        self.assertEqual(visible_state, "quarantined")
+        self.assertTrue(supervisor._records_unreadable)
+
+    def test_preseal_recovery_syncs_read_directory_only(self):
+        # Sol r36 A5: the unsealed-commit recovery
+        # reads and syncs through one pin: a path
+        # flip between the confirmation read and
+        # the confirming fsync must not sync the
+        # replacement.
+        dir_a, dir_b, link = self._flip_dirs()
+        supervisor = self._flip_supervisor(link)
+        with supervisor.acquire_lease(horizon_ticks=4) as lease:
+            with self.assertRaises(TimeoutError):
+                lease.run(
+                    self.world.make_runner(
+                        failure=TimeoutError("deadline")),
+                    timeout_seconds=30, expected_ticks=5)
+        self.assertEqual(supervisor.status()["state"],
+                         "quarantined")
+        real_fsync = os.fsync
+        real_write_commit = supervisor._write_commit_record
+        real_read_commit = supervisor._read_commit_record
+        import errno
+        import stat as stat_module
+        state = {"fail_dirs": False, "flipped": False,
+                 "written": False}
+        synced = []
+
+        def fsync(fd):
+            if stat_module.S_ISDIR(os.fstat(fd).st_mode):
+                stat_result = os.fstat(fd)
+                synced.append(
+                    (stat_result.st_dev, stat_result.st_ino))
+                if state["fail_dirs"]:
+                    raise OSError(
+                        errno.EIO, "dir fsync EIO (injected)")
+            return real_fsync(fd)
+
+        def write_commit(*args, **kwargs):
+            state["fail_dirs"] = True
+            try:
+                return real_write_commit(*args, **kwargs)
+            finally:
+                state["fail_dirs"] = False
+                state["written"] = True
+
+        def read_commit(*args, **kwargs):
+            result = real_read_commit(*args, **kwargs)
+            if state["written"] and not state["flipped"]:
+                state["flipped"] = True
+                tmp = link + ".flip"
+                os.symlink(dir_b, tmp)
+                os.replace(tmp, link)
+            return result
+
+        with mock.patch.object(os, "fsync", fsync), \
+                mock.patch.object(
+                    supervisor, "_write_commit_record",
+                    write_commit), \
+                mock.patch.object(
+                    supervisor, "_read_commit_record",
+                    read_commit), \
+                mock.patch.object(
+                    supervisor, "_decide_reset_failure",
+                    return_value=False):
+            with self.assertRaises(SupervisorError):
+                supervisor.operator_reset(
+                    "preseal recovery probe")
+        self.assertTrue(state["flipped"])
+        self.assertIn(self._identity_of(dir_a), synced)
+        self.assertNotIn(self._identity_of(dir_b), synced)
+
+    def test_seal_classification_survives_interrupt_after_recording(self):
+        # Sol r36 B1: a classification recorded in
+        # shared state stays authoritative when an
+        # interrupt lands before the retry helper
+        # receives the result; the helper must not
+        # substitute "unknown" and exhaust.
+        supervisor = self.supervisor()
+        self.clean_run(supervisor)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        outcome = {
+            "state": "unknown",
+            "record_dir_identity": self._identity_of(
+                os.path.dirname(self.state_path))}
+        real_confirm = NativeSupervisor._confirm_seal
+
+        def confirming_then_interrupt(instance, gen, att,
+                                      box=None, dir_fd=None,
+                                      publish_guard=None):
+            real_confirm(instance, gen, att, box,
+                         dir_fd=dir_fd)
+            raise KeyboardInterrupt(
+                "interrupt after recording (injected)")
+
+        with mock.patch.object(
+                NativeSupervisor, "_confirm_seal",
+                confirming_then_interrupt):
+            seal_state = supervisor \
+                ._classify_seal_with_retries(
+                    outcome, generation, attempt)
+        self.assertEqual(seal_state, "landed")
+        self.assertEqual(outcome["state"], "landed")
+
+    def test_interrupted_reassertion_checks_directory_before_commit(self):
+        # Sol r36 B2: an interrupted re-assertion
+        # whose record path has left the pinned
+        # directory must apply the same identity
+        # check as normal return before accepting
+        # the recorded commit.
+        dir_a, dir_b, link = self._flip_dirs()
+        self.clean_run(self._flip_supervisor(dir_a))
+        supervisor = self._flip_supervisor(link)
+        generation = supervisor._generation
+        attempt = supervisor._attempt
+        outcome = {
+            "state": "landed", "generation": generation,
+            "attempt": attempt, "committed_generation": 0,
+            "committed_attempt": attempt,
+            "target_state": "idle", "target_detail": "",
+            "committed": False,
+            "record_dir_identity": self._identity_of(dir_a)}
+
+        def departing_reassert(*args, **kwargs):
+            tmp = link + ".flip"
+            os.symlink(dir_b, tmp)
+            os.replace(tmp, link)
+            outcome["committed"] = True
+            raise KeyboardInterrupt(
+                "interrupt after commit recording")
+
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome
+        try:
+            with mock.patch.object(
+                    supervisor, "_reassert_sealed_commit",
+                    departing_reassert):
+                result = supervisor._reassert_recorded(
+                    generation, attempt, "idle", "",
+                    outcome, denial_unknown=False)
+        finally:
+            sink_local.box = None
+        self.assertFalse(result)
+        self.assertFalse(outcome["committed"])
 
 
 if __name__ == "__main__":

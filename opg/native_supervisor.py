@@ -1618,7 +1618,19 @@ class NativeSupervisor:
             # it. The inspected identity names the directory
             # now at the path, so a quarantine persistence
             # that follows still lands its denial where
-            # replay follows.
+            # replay follows. The load is unreadable,
+            # not readable denial: its quarantined
+            # result describes no single directory, so
+            # a caller crediting it as verified denial
+            # (and fsyncing the pinned directory on
+            # that credit) could record durable denial
+            # over a directory holding a sealed grant.
+            # Marking it unreadable routes every
+            # consumer to its retry/fail-closed path.
+            self._records_unreadable = True
+            self._unreadable_records = frozenset(
+                set(self._unreadable_records)
+                | {"replaced"})
             return "quarantined", \
                 "record directory replaced during load; failing closed"
         # A transient read error fails closed and, for reset,
@@ -2404,9 +2416,13 @@ class NativeSupervisor:
             # replaced directory can never be counted
             # as covered by a sync of its replacement
             # (see _record_denial_fsync_completion).
+            seq = box.get("mutation_seq", 0) + 1
+            mutation_seqs = dict(
+                box.get("mutation_seqs") or {})
+            mutation_seqs[key] = seq
             update = {"landed": True,
-                      "mutation_seq":
-                          box.get("mutation_seq", 0) + 1}
+                      "mutation_seq": seq,
+                      "mutation_seqs": mutation_seqs}
             if cls._identity_proven(dir_identity):
                 mutation_dirs = dict(
                     box.get("mutation_dirs") or {})
@@ -2474,6 +2490,106 @@ class NativeSupervisor:
             return True
         return bool(box.get("landed")) \
             and identity in mutation_dirs.values()
+
+    @classmethod
+    def _box_completion_seq(cls, box, identity):
+        """Mutation sequence a box's fsync completion covers.
+
+        The sequence stamped for ``identity`` when a sync
+        of that directory completed (see _fsync_dir): the
+        completion persisted every landing whose sequence
+        it reaches and no landing after it. Zero when no
+        completion for the directory is recorded.
+        """
+        if box is None or not cls._identity_proven(identity):
+            return 0
+        seqs = box.get("durable_mutation_seqs") or {}
+        return seqs.get(identity, 0)
+
+    @classmethod
+    def _box_completion_covers_landings(cls, box, identity):
+        """Whether a completion covers every recorded landing.
+
+        True only when a sync of ``identity`` completed
+        and its stamped sequence reaches the box's
+        current mutation sequence — every landing
+        recorded (or recovered, see the fallback's
+        recovered-landing sequence) up to now. A bare
+        ``durable`` bit from a sync that completed
+        before a later landing covers nothing about
+        that landing and never counts here.
+        """
+        if box is None or not box.get("durable"):
+            return False
+        return cls._box_completion_seq(box, identity) \
+            >= box.get("mutation_seq", 0)
+
+    @classmethod
+    def _mutation_landed_in_dir(cls, box, op, path, identity):
+        """Whether this mutation landed in one directory.
+
+        The per-mutation record must read landed with
+        its recorded landing directory equal to the
+        proven ``identity``: a landing recorded in a
+        directory the path has since left proves
+        nothing about the directory replay follows,
+        however its ranked state stands.
+        """
+        if box is None or not cls._identity_proven(identity):
+            return False
+        mutation_dirs = box.get("mutation_dirs") or {}
+        return any(
+            state == "landed"
+            and mutation_dirs.get(key) == identity
+            for key, state
+            in box.get("mutations", {}).items()
+            if key[0] == op and key[1] == path.name)
+
+    @classmethod
+    def _box_denial_completion_covers(cls, box):
+        """Whether a box's completion covered a denial landing.
+
+        A landed mutation in the synced directory whose
+        landing sequence the completion reaches, or —
+        for a landing whose per-mutation record an
+        interrupt preempted, leaving only the widening
+        aggregate and its directory — a completion
+        reaching the box's whole mutation sequence. A
+        sync that completed before the landing it is
+        asked to cover persisted the pre-landing state
+        and covers no denial.
+        """
+        if box is None or not box.get("durable"):
+            return False
+        identity = box.get("fsync_dir_identity")
+        if not cls._identity_proven(identity):
+            return False
+        if "durable_mutation_seqs" not in box:
+            # The completion's sequence stamp itself
+            # was preempted (it runs on the statements
+            # after the durable bit): every landing
+            # recorded in the box then preceded the
+            # fsync — classification precedes a
+            # mutation's own fsync — so the landed
+            # record in the synced directory is the
+            # coverage proof. A landing recovered
+            # later carries no record here and is
+            # never covered by this fallback.
+            return cls._box_landed_in_dir(box, identity)
+        covered_seq = cls._box_completion_seq(box, identity)
+        if not covered_seq:
+            return False
+        mutation_dirs = box.get("mutation_dirs") or {}
+        mutation_seqs = box.get("mutation_seqs") or {}
+        if any(state == "landed"
+               and mutation_dirs.get(key) == identity
+               and mutation_seqs.get(key, 0) <= covered_seq
+               for key, state
+               in box.get("mutations", {}).items()):
+            return True
+        return bool(box.get("landed")) \
+            and identity in mutation_dirs.values() \
+            and covered_seq >= box.get("mutation_seq", 0)
 
     @classmethod
     def _mutation_proven_not_landed(cls, box, op, path):
@@ -2833,6 +2949,17 @@ class NativeSupervisor:
             if state == "landed"
             and mutation_dirs.get((op, name, _attempt))
             == synced_identity)
+        if not covered and cls._box_denial_completion_covers(
+                box):
+            # A landing whose per-mutation record an
+            # interrupt preempted left only the widening
+            # aggregate and its directory in the box;
+            # this fsync ran after that landing (the
+            # aggregate's sequence is stamped into the
+            # box before the mutation's own fsync), so
+            # the completion covers it exactly like a
+            # per-mutation record.
+            covered = ["aggregate"]
         if not covered and not box.get(
                 "denial_confirmed_visible"):
             return
@@ -3123,8 +3250,7 @@ class NativeSupervisor:
         return any(
             box.get("durable")
             and cls._box_dir_matches(sink, box) and (
-                cls._box_landed_in_dir(
-                    box, box.get("fsync_dir_identity"))
+                cls._box_denial_completion_covers(box)
                 or box.get("denial_confirmed_visible"))
             for box in boxes)
 
@@ -3653,9 +3779,29 @@ class NativeSupervisor:
                         cls._record_mutation_classification(
                             durability_box, mutation_key, "landed",
                             dir_identity=pin_identity)
-                        cls._record_landed_mutation(
-                            cls._grant_avenue_of(payload_dict),
-                            dir_identity=pin_identity)
+                        if cls._pin_path_identity_matches(
+                                pin, path.parent):
+                            cls._record_landed_mutation(
+                                cls._grant_avenue_of(
+                                    payload_dict),
+                                dir_identity=pin_identity)
+                        else:
+                            # The rename landed in the
+                            # pinned directory, but the
+                            # record path no longer names
+                            # it: for the directory replay
+                            # follows the landing is
+                            # uncertain, exactly like the
+                            # success path's post-fsync
+                            # recheck. Recording it landed
+                            # for replay would let a later
+                            # sync of the replacement count
+                            # this foreign landing as
+                            # covered denial there.
+                            cls._downgrade_mutation_to_uncertain(
+                                durability_box, mutation_key)
+                            cls._record_uncertain_mutation(
+                                mutation_key)
                     else:
                         try:
                             tmp_stat_after = os.stat(
@@ -4717,7 +4863,7 @@ class NativeSupervisor:
                 pass
 
     def _confirm_seal(self, generation, attempt, seal_box=None,
-                      dir_fd=None):
+                      dir_fd=None, publish_guard=None):
         """Classify the seal rename from the commit record.
 
         Returns "landed" when a sealed commit record bound to
@@ -4734,26 +4880,51 @@ class NativeSupervisor:
         ``seal_box`` (when supplied) before every return, so
         an interrupt at this call's return boundary cannot
         lose a classification the re-read already proved.
+        A conclusive classification publishes only while
+        ``publish_guard`` (when supplied) still holds —
+        the pinned directory the reads described is
+        still the decision's directory at the record
+        path — so a classification read from a
+        replacement directory can never be recorded
+        into the decision's outcome as this directory's
+        seal state; a failed guard leaves the
+        classification inconclusive instead.
         """
         classification = "unknown"
-        try:
-            for _ in range(3):
-                try:
-                    status, seen_generation, seen_attempt, sealed = \
-                        self._read_commit_record(dir_fd=dir_fd)
-                except BaseException:
-                    continue
-                if status == "ok" and seen_generation == generation \
-                        and seen_attempt == attempt:
-                    classification = "landed" if sealed else "not_landed"
-                    return classification
-                if status == "ok":
-                    classification = "not_landed"
-                    return classification
-            return classification
-        finally:
-            if seal_box is not None:
+        for _ in range(3):
+            try:
+                status, seen_generation, seen_attempt, sealed = \
+                    self._read_commit_record(dir_fd=dir_fd)
+            except BaseException:
+                continue
+            if status == "ok" and seen_generation == generation \
+                    and seen_attempt == attempt:
+                classification = "landed" if sealed else "not_landed"
+                break
+            if status == "ok":
+                classification = "not_landed"
+                break
+        if classification != "unknown" \
+                and publish_guard is not None:
+            try:
+                guard_holds = bool(publish_guard())
+            except BaseException:
+                guard_holds = False
+            if not guard_holds:
+                classification = "unknown"
+        if seal_box is not None:
+            # A conclusive classification already
+            # recorded in shared state is never
+            # overwritten by an inconclusive one: an
+            # interrupt at a later call's return must
+            # not erase the proof an earlier re-read
+            # established (see
+            # _classify_seal_with_retries).
+            if classification != "unknown" \
+                    or seal_box.get("state") not in (
+                        "landed", "not_landed"):
                 seal_box["state"] = classification
+        return classification
 
     def _seal_commit_record(self, generation, attempt, seal_box=None):
         """Seal the commit record; classify the outcome.
@@ -4839,7 +5010,10 @@ class NativeSupervisor:
                 try:
                     confirmed = self._confirm_seal(
                         generation, attempt, seal_box,
-                        dir_fd=pin["fd"])
+                        dir_fd=pin["fd"],
+                        publish_guard=lambda: type(self)
+                        ._pin_path_identity_matches(
+                            pin, self._state_path.parent))
                 except BaseException:
                     type(self)._unpin_dir(pin)
                     raise
@@ -5084,14 +5258,34 @@ class NativeSupervisor:
             # during the fsync.
             pin = type(self)._pin_dir(self._state_path.parent)
             try:
+                pin_identity = type(self)._dir_identity(
+                    pin["fd"], self._state_path.parent)
                 for _ in range(3):
-                    if denial_box["durable"]:
+                    # Skip the confirming fsync only when
+                    # a completion provably covers every
+                    # landing recorded so far: a bare
+                    # durable bit from a sync that
+                    # completed before a later landing
+                    # (or before an interrupted mutation
+                    # whose landing the destination-state
+                    # recovery below may still prove)
+                    # persisted the pre-landing state and
+                    # covers nothing about it.
+                    if type(self) \
+                            ._box_completion_covers_landings(
+                                denial_box, pin_identity) \
+                            and not marker_interrupted \
+                            and not unlink_interrupted \
+                            and not denial_box.get(
+                                "uncertain"):
                         break
                     try:
                         self._fsync_dir(self._state_path.parent)
                         break
                     except BaseException:
-                        if denial_box["durable"]:
+                        if type(self) \
+                                ._box_completion_covers_landings(
+                                    denial_box, pin_identity):
                             break
             finally:
                 type(self)._unpin_dir(pin)
@@ -5187,13 +5381,94 @@ class NativeSupervisor:
             # state is classified by re-read, and an
             # unreadable classification stays pending
             # for a retry whose stats can settle it.
+            # A recorded landing counts only in the
+            # directory it landed in: the ranked state
+            # alone drops the landing directory, so a
+            # marker rename that landed in a replaced
+            # directory would pair with this
+            # directory's confirming fsync and record
+            # durable denial where the commit record
+            # may still stand. The destination terms
+            # above are already bound to the stamped
+            # directory by _decision_dest_identity.
+            fold_identity = outcome_box.get(
+                "record_dir_identity") \
+                if outcome_box is not None else None
+            if not cls._identity_proven(fold_identity):
+                fold_identity = \
+                    self._current_record_dir_identity()
             landed = bool(
                 marker_visible
                 or commit_identity is None
-                or (marker_state == "landed"
+                or (cls._mutation_landed_in_dir(
+                        denial_box, "write",
+                        self._quarantine_marker_path,
+                        fold_identity)
                     and marker_identity is not None)
-                or (unlink_state == "landed"
+                or (cls._mutation_landed_in_dir(
+                        denial_box, "unlink",
+                        self._commit_record_path,
+                        fold_identity)
                     and not isinstance(commit_identity, tuple)))
+            # A landing recovered from destination
+            # state — the marker standing, the commit
+            # record absent — whose classification an
+            # interrupt preempted carries no sequence
+            # yet: stamp it one now, at recovery, so
+            # only a sync completing after this
+            # sequence can prove it durable. A sync
+            # that completed before the mutation
+            # landed persisted the pre-landing state,
+            # however its durable bit stands.
+            recovered_landing = bool(
+                (marker_visible
+                 and marker_state != "landed")
+                or (commit_identity is None
+                    and unlink_state != "landed"))
+            if recovered_landing:
+                denial_box["mutation_seq"] = \
+                    denial_box.get("mutation_seq", 0) + 1
+                denial_box["recovered_landing_seq"] = \
+                    denial_box["mutation_seq"]
+                # The recovered sequence postdates any
+                # completion stamped before recovery:
+                # run the confirming fsync again so a
+                # completion covering the recovered
+                # landing can still prove it durable
+                # in this invocation, instead of
+                # leaving the proof to a retry.
+                if not cls._box_completion_covers_landings(
+                        denial_box, fold_identity):
+                    try:
+                        recovery_pin = cls._pin_dir(
+                            self._state_path.parent)
+                    except BaseException:
+                        recovery_pin = None
+                    if recovery_pin is not None:
+                        try:
+                            recovery_identity = \
+                                cls._dir_identity(
+                                    recovery_pin["fd"],
+                                    self._state_path.parent)
+                            for _ in range(3):
+                                if cls \
+                                        ._box_completion_covers_landings(
+                                            denial_box,
+                                            recovery_identity):
+                                    break
+                                try:
+                                    self._fsync_dir(
+                                        self._state_path
+                                        .parent)
+                                    break
+                                except BaseException:
+                                    if cls \
+                                            ._box_completion_covers_landings(
+                                                denial_box,
+                                                recovery_identity):
+                                        break
+                        finally:
+                            cls._unpin_dir(recovery_pin)
             unresolved = bool(
                 marker_unresolved or unlink_unresolved)
             if not landed and not unresolved:
@@ -5296,16 +5571,28 @@ class NativeSupervisor:
                 or (denial_box.get("durable")
                     and not cls._identity_proven(
                         box_identity)))
+            # Durability is sequence-bound, never the
+            # bare durable bit: the completion must
+            # reach every landing sequence recorded
+            # or recovered in this box, so a sync
+            # that completed before a landing — the
+            # landing recovered from destination
+            # state above included — proves nothing
+            # about it.
             if outcome_box is not None:
                 sync_proven = bool(
                     denial_box.get("durable")) \
                     and cls._box_dir_matches(
                         outcome_box, denial_box) \
+                    and cls._box_completion_covers_landings(
+                        denial_box, box_identity) \
                     and inspected_identity == pinned_identity
             else:
                 sync_proven = bool(
                     denial_box.get("durable")) \
                     and cls._identity_proven(box_identity) \
+                    and cls._box_completion_covers_landings(
+                        denial_box, box_identity) \
                     and box_identity == inspected_identity
             # Record the sync facts in shared state on
             # every exit, before any classification line
@@ -5452,11 +5739,15 @@ class NativeSupervisor:
                 denial_box.get("durable")) \
                 and cls._box_dir_matches(
                     outcome_box, denial_box) \
+                and cls._box_completion_covers_landings(
+                    denial_box, box_identity) \
                 and inspected_identity == pinned_identity
         else:
             sync_proven = bool(
                 denial_box.get("durable")) \
                 and cls._identity_proven(box_identity) \
+                and cls._box_completion_covers_landings(
+                    denial_box, box_identity) \
                 and box_identity == inspected_identity
         if identity_disagrees:
             # No durability conclusion may join sync
@@ -7093,6 +7384,30 @@ class NativeSupervisor:
                 return result
             except BaseException as exc:
                 if outcome_box is not None:
+                    if type(self)._identity_proven(
+                            outcome_box.get(
+                                "record_dir_identity")) \
+                            and self._current_record_dir_identity() \
+                            != outcome_box.get(
+                                "record_dir_identity"):
+                        # The directory replay follows
+                        # is no longer the pinned one:
+                        # a commit recorded for the
+                        # pinned directory — however
+                        # completely — cannot stand
+                        # here, on the interrupt path
+                        # exactly as on normal return.
+                        # Clear the recording and let
+                        # the fallback classification
+                        # decide in the inspected
+                        # directory.
+                        outcome_box["committed"] = False
+                        return self \
+                            ._fail_closed_after_unproven_commit(
+                                generation, attempt,
+                                target_state, target_detail,
+                                outcome_box,
+                                denial_unknown=True)
                     if self._commit_recorded(outcome_box):
                         return True
                     grant_box = type(self) \
@@ -7217,7 +7532,23 @@ class NativeSupervisor:
         exhaust. Only exhaustion leaves "unknown".
         """
         rename_box = outcome_box.get("seal_rename_box")
+        stamped = outcome_box.get("record_dir_identity")
         for _round in range(3):
+            # A conclusive classification recorded in
+            # shared state is authoritative: a round
+            # that recorded "landed" or "not_landed"
+            # and was then interrupted before its
+            # caller received the result must not be
+            # substituted with "unknown" here — the
+            # durable record already decided, and
+            # raising over it would diverge from
+            # replay. Conclusive states publish only
+            # under the identity guard below, so the
+            # recorded state always describes the
+            # decision's directory.
+            recorded = outcome_box.get("state")
+            if recorded in ("landed", "not_landed"):
+                return recorded
             if rename_box is not None \
                     and type(self)._box_landed(rename_box) \
                     and self._box_sync_proven(
@@ -7231,15 +7562,37 @@ class NativeSupervisor:
             except BaseException:
                 continue
             try:
+                pin_identity = type(self)._dir_identity(
+                    pin["fd"], self._state_path.parent)
+                if type(self)._identity_proven(stamped) \
+                        and pin_identity != stamped:
+                    # The pin names a replacement: its
+                    # commit record classifies that
+                    # directory's seal, never this
+                    # decision's. Inconclusive; retry.
+                    continue
                 seal_state = self._confirm_seal(
                     generation, attempt, outcome_box,
-                    dir_fd=pin["fd"])
+                    dir_fd=pin["fd"],
+                    publish_guard=lambda: type(self)
+                    ._pin_path_identity_matches(
+                        pin, self._state_path.parent)
+                    and type(self)._dir_identity(
+                        pin["fd"],
+                        self._state_path.parent)
+                    == pin_identity)
             except BaseException:
+                recorded = outcome_box.get("state")
+                if recorded in ("landed", "not_landed"):
+                    return recorded
                 seal_state = "unknown"
             finally:
                 type(self)._unpin_dir(pin)
             if seal_state != "unknown":
                 return seal_state
+        recorded = outcome_box.get("state")
+        if recorded in ("landed", "not_landed"):
+            return recorded
         return "unknown"
 
     def _decide_reset_failure_inner(self, outcome_box):
@@ -7613,19 +7966,38 @@ class NativeSupervisor:
                     # validate this one. If the confirming fsync
                     # also fails, the failure propagates and
                     # restore re-asserts denial.
-                    commit_status, commit_generation, commit_attempt, _ = \
-                        self._read_commit_record()
-                    if commit_status != "ok" \
-                            or commit_generation != new_generation \
-                            or commit_attempt != attempt:
-                        raise
-                    # Pin the record directory so the
-                    # confirming fsync syncs the
-                    # directory the commit record was
-                    # just read from.
+                    # Pin the record directory before
+                    # the confirmation read: the read
+                    # and the confirming fsync must
+                    # describe one directory. A read by
+                    # pathname followed by a pin could
+                    # confirm the commit in one
+                    # directory and sync its
+                    # replacement, proceeding past the
+                    # durability step on evidence from
+                    # two directories.
                     pin = type(self)._pin_dir(
                         self._state_path.parent)
                     try:
+                        if not type(self) \
+                                ._pin_matches_expected(
+                                    pin,
+                                    self._state_path.parent):
+                            raise
+                        commit_status, commit_generation, \
+                            commit_attempt, _ = \
+                            self._read_commit_record(
+                                dir_fd=pin["fd"])
+                        if commit_status != "ok" \
+                                or commit_generation \
+                                != new_generation \
+                                or commit_attempt != attempt:
+                            raise
+                        if not type(self) \
+                                ._pin_path_identity_matches(
+                                    pin,
+                                    self._state_path.parent):
+                            raise
                         self._fsync_dir(self._state_path.parent)
                     finally:
                         type(self)._unpin_dir(pin)

@@ -377,7 +377,34 @@ Transitions to quarantine:
   is also bound to the mutations it followed: each completion
   records the mutation sequence it covers, so a mutation sharing
   a durability box with an earlier one can never inherit the
-  earlier mutation's sync — an unlink whose own syncs failed
+  earlier mutation's sync — an unlink whose own syncs failed.
+  The binding covers landings recovered from destination
+  evidence rather than from a mutation's own completion: a
+  landing whose classification an interrupt preempted is
+  sequenced when the fallback recovers it, and only a
+  completion recorded after that sequence — never the bare
+  durable bit an earlier sync left behind — proves it durable.
+  A landing also counts only in the directory it landed in: a
+  write whose rename landed in one directory and then raised
+  rechecks the record path before recording, and a mismatch
+  downgrades the mutation to uncertain instead of pairing the
+  foreign landing with a later sync of the directory replay
+  follows. A load that finds the record directory replaced
+  mid-read reports the records unreadable, distinct from a
+  readable denial, so no caller credits durable denial from
+  a load that never read the directory it denies over.
+  Seal classification is guarded the same way: a retry round
+  whose pin names a replacement publishes nothing, a conclusive
+  classification is written only while the record path still
+  names the decision's directory, and a classification already
+  recorded in shared state survives an interrupt that
+  preempts its delivery — the retry helper reads the recorded
+  state instead of substituting an unknown. An interrupted
+  re-assertion likewise applies the current-directory check
+  before accepting a commit recorded before the replacement,
+  and pre-seal commit recovery pins the directory before its
+  confirmation read and syncs only the pinned descriptor
+  while the path still names it
   reports not durable even when a preceding write synced the
   same directory. Error returns perform the same
   directory-identity recheck as success returns: an unlink that
