@@ -3348,6 +3348,28 @@ class ConsentFixture:
         window, even one reporting the same device
         and inode, is preserved and reported rather
         than removed.
+
+        Round 26 (Sol r25 defects 1-2): removal
+        consumes ownership. A successfully removed
+        entry leaves the owned set, so a foreign
+        entry recreated at the just-removed path is
+        named in the final report instead of being
+        skipped as owned (which surfaced as a bare
+        ``ENOTEMPTY`` from the quarantine root when
+        it was the only leftover). A verified file
+        is removed by a nonrecursive unlink —
+        through the held parent directory descriptor
+        when the parent is held — never by a
+        pathname dispatch that re-checks the type
+        after verification: a directory substituted
+        for the verified file fails the unlink
+        closed and is preserved with its subtree,
+        instead of being recursively deleted on the
+        strength of the earlier verification. A
+        genuine deletion failure (for example a
+        permission refusal) still propagates, so the
+        caller restores the tree and surfaces the
+        original error.
         """
         def verified(entry):
             rel = entry.relative_to(trash).as_posix()
@@ -3413,16 +3435,25 @@ class ConsentFixture:
                             | os.O_NOFOLLOW)
                     except OSError:
                         continue
+                    # Round 26 (Sol r25 observation):
+                    # register the descriptor for
+                    # cleanup in the same step as its
+                    # open, before verification, so an
+                    # unexpected failure during
+                    # verification cannot leak it past
+                    # the finally that closes held_dirs.
+                    held_dirs[rel] = dir_fd
                     try:
                         if cls._entry_signature(
                                 os.fstat(dir_fd)) != (
                                     created_entries[rel][0]):
+                            del held_dirs[rel]
                             os.close(dir_fd)
                             continue
                     except OSError:
+                        del held_dirs[rel]
                         os.close(dir_fd)
                         continue
-                    held_dirs[rel] = dir_fd
                 owned[rel] = entry_stat
             removed = set()
             for entry in entries:
@@ -3438,8 +3469,48 @@ class ConsentFixture:
                     # from the foreign report.
                     owned.pop(rel, None)
                     continue
-                cls._remove_tree(entry)
+                # Round 26 (Sol r25 defect 2): remove
+                # the verified file with a nonrecursive
+                # unlink, through the held parent
+                # descriptor when the parent directory
+                # is held. The round-25 pathname
+                # dispatch re-checked the entry type
+                # after verification and recursively
+                # deleted a directory substituted for
+                # the verified file; an unlink of a
+                # directory fails closed instead, and
+                # the substituted subtree is preserved
+                # and reported. A genuine deletion
+                # failure still propagates so the
+                # caller restores the tree and
+                # surfaces the original error.
+                parent_rel = entry.parent.relative_to(
+                    trash).as_posix()
+                parent_fd = held_dirs.get(parent_rel)
+                try:
+                    if parent_fd is not None:
+                        os.unlink(entry.name, dir_fd=parent_fd)
+                    else:
+                        os.unlink(entry)
+                except (IsADirectoryError,
+                        FileNotFoundError):
+                    # The path no longer names the
+                    # verified regular file (replaced
+                    # by a directory, or already gone):
+                    # nothing attempt-owned was
+                    # removed here. A directory
+                    # replacement is preserved and
+                    # reported; a vanished entry is
+                    # simply absent from the report.
+                    owned.pop(rel, None)
+                    continue
                 removed.add(rel)
+                # Round 26 (Sol r25 defect 1):
+                # removal consumes ownership, so a
+                # foreign entry recreated at this
+                # path is named by the final walk
+                # instead of skipped as owned.
+                owned.pop(rel, None)
             for entry in entries:
                 rel = entry.relative_to(trash).as_posix()
                 if rel not in owned or rel in removed:
@@ -3474,6 +3545,13 @@ class ConsentFixture:
                         try:
                             entry.rmdir()
                             removed.add(rel)
+                            # Round 26 (Sol r25 defect
+                            # 1): removal consumes
+                            # ownership for directories
+                            # too, so a directory
+                            # recreated at this path is
+                            # named by the final walk.
+                            owned.pop(rel, None)
                             preserved = False
                         except OSError:
                             # A created directory still
@@ -3562,8 +3640,24 @@ class ConsentFixture:
                 return
             foreign = self._remove_attempt_entries(trash, created_entries)
             if not foreign:
-                trash.rmdir()
-                return
+                try:
+                    trash.rmdir()
+                    return
+                except OSError:
+                    # Round 26 (Sol r25 defect 1): an
+                    # entry recreated after the final
+                    # walk must still be named, never
+                    # surfaced as a bare ENOTEMPTY from
+                    # the quarantine root. Re-walk and
+                    # report what remains through the
+                    # same preserved-entries error.
+                    foreign = sorted(
+                        entry.relative_to(trash).as_posix()
+                        for root, dirs, files in os.walk(trash)
+                        for entry in [Path(root) / name
+                                      for name in dirs + files])
+                    if not foreign:
+                        raise
         except OSError as error:
             self._restore_quarantine(trash, backup, error)
             raise
@@ -4176,12 +4270,25 @@ class ConsentFixture:
                                         # never recorded as
                                         # attempt-created.
                                     else:
+                                        sample_error = None
                                         try:
                                             dir_signature = (
                                                 self._entry_signature(
                                                     os.lstat(destination)))
-                                        except OSError:
+                                        except OSError as error:
+                                            # Round 26 (Sol r25
+                                            # observation): keep
+                                            # the sampling
+                                            # failure so the
+                                            # fail-closed error
+                                            # below names it
+                                            # instead of
+                                            # reporting a
+                                            # replacement that
+                                            # may never have
+                                            # happened.
                                             dir_signature = None
+                                            sample_error = error
                                         created_entries[rel] = (
                                             dir_signature, None)
                                         dir_fd = os.open(
@@ -4222,6 +4329,15 @@ class ConsentFixture:
                                                     dir_signature[1]):
                                             os.close(dir_fd)
                                             del created_entries[rel]
+                                            if sample_error is not None:
+                                                raise OSError(
+                                                    "raw backup entry "
+                                                    "could not be "
+                                                    "sampled after "
+                                                    "creation: "
+                                                    f"{rel}: "
+                                                    f"{sample_error}"
+                                                ) from sample_error
                                             raise OSError(
                                                 "raw backup entry "
                                                 "replaced during "
@@ -10544,7 +10660,7 @@ class ConsentDryRunTest(unittest.TestCase):
         self.consent_both_a()
         backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
         real_copytree = shutil.copytree
-        real_remove_tree = ConsentFixture._remove_tree
+        real_unlink = os.unlink
         planted = []
         refused = []
 
@@ -10554,27 +10670,36 @@ class ConsentDryRunTest(unittest.TestCase):
                 self._plant_pending_marker(SESSION_ID, "walker")
             return real_copytree(src, dst, *args, **kwargs)
 
-        def remove_tree_refusing_backup(path):
+        def unlink_refusing_backup(path, *args, **kwargs):
             # Round 20: backup removal deletes through a
             # rename quarantine, so the refusal lands on
             # the quarantined tree's deletion; the
             # canonical path is restored before the
             # failure is reported. Round 21: deletion is
             # entry-scoped, so the refusal lands on an
-            # entry inside the quarantined tree.
-            if Path(path) == backup or any(
+            # entry inside the quarantined tree. Round
+            # 26: a verified entry is removed by a
+            # nonrecursive unlink, so the refusal lands
+            # on os.unlink (resolved through dir_fd when
+            # the held parent descriptor is used).
+            target = Path(path)
+            dir_fd = kwargs.get("dir_fd")
+            if dir_fd is not None and not target.is_absolute():
+                target = Path(os.readlink(
+                    f"/proc/self/fd/{dir_fd}")) / target
+            if target == backup or any(
                     part.startswith(".opg-discard-")
-                    for part in Path(path).parts):
+                    for part in target.parts):
                 refused.append(True)
                 raise PermissionError("backup removal refused")
-            return real_remove_tree(path)
+            return real_unlink(path, *args, **kwargs)
 
         def runner(path):
             return capture_inputs(path)
 
         with mock.patch.object(shutil, "copytree", copytree_with_marker), \
-                mock.patch.object(ConsentFixture, "_remove_tree",
-                                  staticmethod(remove_tree_refusing_backup)):
+                mock.patch.object(os, "unlink",
+                                  unlink_refusing_backup):
             with self.assertRaises(PermissionError):
                 self.fx.start_trial(SESSION_ID, runner)
         self.assertTrue(planted, "copy-entry marker injection not exercised")
@@ -11176,16 +11301,25 @@ class ConsentDryRunTest(unittest.TestCase):
         # from the deletion failure.
         self.consent_both_a()
         backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
-        real_remove_tree = ConsentFixture._remove_tree
+        real_unlink = os.unlink
         real_rename_noreplace = ConsentFixture._rename_noreplace
         refused = []
 
-        def remove_tree_refusing_quarantine(path):
+        def unlink_refusing_quarantine(path, *args, **kwargs):
+            # Round 26: entry deletion is a nonrecursive
+            # unlink, so the refusal lands on os.unlink
+            # (resolved through dir_fd when the held
+            # parent descriptor is used).
+            target = Path(path)
+            dir_fd = kwargs.get("dir_fd")
+            if dir_fd is not None and not target.is_absolute():
+                target = Path(os.readlink(
+                    f"/proc/self/fd/{dir_fd}")) / target
             if any(part.startswith(".opg-discard-")
-                   for part in Path(path).parts):
+                   for part in target.parts):
                 refused.append(True)
                 raise PermissionError("deletion refused")
-            return real_remove_tree(path)
+            return real_unlink(path, *args, **kwargs)
 
         def rename_refusing_restore(src, dst):
             # Round 22: the restore move is the atomic
@@ -11202,8 +11336,8 @@ class ConsentDryRunTest(unittest.TestCase):
         def runner(path):
             return capture_inputs(path)
 
-        with mock.patch.object(ConsentFixture, "_remove_tree",
-                               staticmethod(remove_tree_refusing_quarantine)), \
+        with mock.patch.object(os, "unlink",
+                               unlink_refusing_quarantine), \
                 mock.patch.object(ConsentFixture, "_rename_noreplace",
                                   classmethod(
                                       lambda cls, src, dst:
@@ -11633,17 +11767,26 @@ class ConsentDryRunTest(unittest.TestCase):
         # location, and the quarantined tree survives.
         self.consent_both_a()
         backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
-        real_remove_tree = ConsentFixture._remove_tree
+        real_unlink = os.unlink
         real_lstat = os.lstat
         refused = []
         planted = []
 
-        def remove_tree_refusing_quarantine(path):
+        def unlink_refusing_quarantine(path, *args, **kwargs):
+            # Round 26: entry deletion is a nonrecursive
+            # unlink, so the refusal lands on os.unlink
+            # (resolved through dir_fd when the held
+            # parent descriptor is used).
+            target = Path(path)
+            dir_fd = kwargs.get("dir_fd")
+            if dir_fd is not None and not target.is_absolute():
+                target = Path(os.readlink(
+                    f"/proc/self/fd/{dir_fd}")) / target
             if any(part.startswith(".opg-discard-")
-                   for part in Path(path).parts):
+                   for part in target.parts):
                 refused.append(True)
                 raise PermissionError("deletion refused")
-            return real_remove_tree(path)
+            return real_unlink(path, *args, **kwargs)
 
         def plant_creator():
             if not planted:
@@ -11667,8 +11810,7 @@ class ConsentDryRunTest(unittest.TestCase):
             return capture_inputs(path)
 
         patches = [mock.patch.object(
-                       ConsentFixture, "_remove_tree",
-                       staticmethod(remove_tree_refusing_quarantine)),
+                       os, "unlink", unlink_refusing_quarantine),
                    mock.patch.object(os, "lstat", lstat_racing_creator),
                    mock.patch.object(shutil, "copytree",
                                      copytree_partial_then_fails)]
@@ -12964,14 +13106,23 @@ class ConsentDryRunTest(unittest.TestCase):
                 hashlib.sha256(b"nested-bytes").hexdigest()),
         }
         original_identity = (nested.stat().st_dev, nested.stat().st_ino)
-        real_remove = ConsentFixture._remove_tree
+        real_unlink = os.unlink
         real_lstat = os.lstat
         replaced = []
         replacement_identity = []
 
-        def remove_then_replace(entry):
-            result = real_remove(entry)
-            if Path(entry).name == "extra.txt" and not replaced:
+        def unlink_then_replace(path, *args, **kwargs):
+            # Round 26: the verified child is removed by
+            # a nonrecursive unlink through the held
+            # parent descriptor, so the replacement
+            # lands after that unlink.
+            result = real_unlink(path, *args, **kwargs)
+            target = Path(path)
+            dir_fd = kwargs.get("dir_fd")
+            if dir_fd is not None and not target.is_absolute():
+                target = Path(os.readlink(
+                    f"/proc/self/fd/{dir_fd}")) / target
+            if target == extra and not replaced:
                 replaced.append(True)
                 nested.rmdir()
                 nested.mkdir()
@@ -12992,8 +13143,8 @@ class ConsentDryRunTest(unittest.TestCase):
                 return fake
             return result
 
-        with mock.patch.object(ConsentFixture, "_remove_tree",
-                               staticmethod(remove_then_replace)), \
+        with mock.patch.object(os, "unlink",
+                               unlink_then_replace), \
                 mock.patch.object(os, "lstat",
                                   lstat_with_recycled_inode):
             foreign = ConsentFixture._remove_attempt_entries(
@@ -13009,6 +13160,172 @@ class ConsentDryRunTest(unittest.TestCase):
                          "recycled directory was substituted")
         self.assertFalse(extra.exists(),
                          "attempt-created child survived cleanup")
+
+    def test_recreated_at_removed_path_reported_as_foreign(self):
+        # Round 26 (Sol r25 defect 1): a foreign entry
+        # recreated at a path cleanup just removed was
+        # skipped by the final walk because the path
+        # stayed in the owned set — the report named
+        # only the parent (nested case) or nothing at
+        # all (top-level case, surfacing as a bare
+        # ENOTEMPTY from the quarantine root). Removal
+        # now consumes ownership, so the recreated
+        # entry is named.
+        real_unlink = os.unlink
+        for label, nested_case in (("top", False), ("nested", True)):
+            trash = self.root / f"recreated-{label}-trash"
+            trash.mkdir()
+            if nested_case:
+                parent = trash / "nested"
+                parent.mkdir()
+            else:
+                parent = trash
+            target = parent / "trace.jsonl"
+            target.write_bytes(b"attempt-bytes")
+            created_entries = {
+                target.relative_to(trash).as_posix(): (
+                    ConsentFixture._entry_signature(
+                        os.lstat(target)),
+                    hashlib.sha256(b"attempt-bytes").hexdigest()),
+            }
+            if nested_case:
+                created_entries["nested"] = (
+                    ConsentFixture._entry_signature(
+                        os.lstat(parent)), None)
+            recreated = []
+
+            def unlink_then_recreate(path, *args, **kwargs):
+                result = real_unlink(path, *args, **kwargs)
+                resolved = Path(path)
+                dir_fd = kwargs.get("dir_fd")
+                if dir_fd is not None and not resolved.is_absolute():
+                    resolved = Path(os.readlink(
+                        f"/proc/self/fd/{dir_fd}")) / resolved
+                if resolved == target and not recreated:
+                    recreated.append(True)
+                    target.write_bytes(b"recreated-foreign-bytes")
+                return result
+
+            with mock.patch.object(os, "unlink",
+                                   unlink_then_recreate):
+                foreign = ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+            self.assertTrue(recreated,
+                            "recreation after removal not exercised")
+            self.assertIn(
+                target.relative_to(trash).as_posix(), foreign,
+                "entry recreated at a removed path omitted "
+                "from the foreign report")
+            if nested_case:
+                self.assertIn("nested", foreign)
+            self.assertEqual(target.read_bytes(),
+                             b"recreated-foreign-bytes",
+                             "cleanup deleted the recreated entry")
+
+    def test_verified_file_replaced_by_directory_preserved(self):
+        # Round 26 (Sol r25 defect 2): trace.jsonl
+        # verifies in cleanup's second phase and is
+        # replaced by a directory holding a child
+        # before removal. The round-25 pathname
+        # dispatch re-checked the type after
+        # verification and recursively deleted the
+        # substituted subtree. Removal is now a
+        # nonrecursive unlink, which fails closed on
+        # a directory: the subtree is preserved and
+        # reported.
+        trash = self.root / "dir-swap-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        real_digest = ConsentFixture._descriptor_digest
+        digest_calls = []
+        swapped = []
+
+        def digest_then_swap_dir(fd):
+            result = real_digest(fd)
+            digest_calls.append(True)
+            if len(digest_calls) == 2 and not swapped:
+                # Second-phase verification has read the
+                # verified file's digest; substitute a
+                # directory before removal runs.
+                swapped.append(True)
+                target.unlink()
+                target.mkdir()
+                (target / "child.txt").write_bytes(
+                    b"foreign-child-bytes")
+            return result
+
+        with mock.patch.object(ConsentFixture, "_descriptor_digest",
+                               staticmethod(digest_then_swap_dir)):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(swapped, "directory substitution not exercised")
+        self.assertEqual((target / "child.txt").read_bytes(),
+                         b"foreign-child-bytes",
+                         "cleanup recursively deleted the "
+                         "directory substituted for a verified file")
+        self.assertEqual(sorted(foreign),
+                         ["trace.jsonl", "trace.jsonl/child.txt"],
+                         "substituted directory omitted from "
+                         "the foreign report")
+
+    def test_quarantine_root_recreation_named_in_error(self):
+        # Round 26 (Sol r25 defect 1, caller arm): an
+        # entry recreated after cleanup's final walk,
+        # while the quarantine root is being removed,
+        # must be named in the preserved-entries error
+        # — never surfaced as a bare ENOTEMPTY.
+        self.consent_both_a()
+        backup = self.root / "pilot" / "backups" / SESSION_ID / "raw"
+        real_rmdir = Path.rmdir
+        recreated = []
+
+        def rmdir_then_recreate(path_self, *args, **kwargs):
+            if path_self.name.startswith(".opg-discard-") \
+                    and not recreated:
+                recreated.append(True)
+                (path_self / "trace.jsonl").write_bytes(
+                    b"recreated-after-walk")
+                raise OSError(errno.ENOTEMPTY,
+                              "Directory not empty")
+            return real_rmdir(path_self, *args, **kwargs)
+
+        def copytree_partial_then_fails(src, dst, *args, **kwargs):
+            (Path(dst) / "trace.jsonl").write_bytes(b"partial-bytes")
+            raise PermissionError("copy refused mid-copy")
+
+        def runner(path):
+            return capture_inputs(path)
+
+        with mock.patch.object(Path, "rmdir", rmdir_then_recreate), \
+                mock.patch.object(shutil, "copytree",
+                                  copytree_partial_then_fails):
+            with self.assertRaises(OSError) as caught:
+                self.fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(recreated, "post-walk recreation not exercised")
+        chain = []
+        seen = set()
+        error = caught.exception
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            chain.append(str(error))
+            error = error.__cause__ or error.__context__
+        self.assertTrue(
+            any("foreign entries preserved" in entry
+                and "trace.jsonl" in entry for entry in chain),
+            "quarantine-root recreation surfaced as a bare "
+            f"ENOTEMPTY instead of naming the entry: {chain}")
+        self.assertEqual((backup / "trace.jsonl").read_bytes(),
+                         b"recreated-after-walk",
+                         "recreated entry not restored with the "
+                         "preserved backup")
+        self.assertFalse(self.fx.records[SESSION_ID]["completed"])
+        self._assert_attempt_bindings_cleared()
 
     def test_consent_record_holds_opaque_per_seat_fields_only(self):
         record = self.fx.records[SESSION_ID]
@@ -13152,6 +13469,11 @@ class DocumentTieInTest(unittest.TestCase):
                        "withdrawal cutoff",
                        "identity sample taken immediately after",
                        "post-completion withdrawal",
+                       "Removal consumes\nownership",
+                       "recreated at the\njust-removed path",
+                       "nonrecursive unlink",
+                       "directory\nsubstituted for the verified file",
+                       "preserved with its subtree",
                        "byte-identical rebuild leaves"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)

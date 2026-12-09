@@ -248,7 +248,24 @@ full-signature equality between the path and the
 held descriptor — so an entry replaced between the
 verification and removal phases is preserved and
 named in the report, never removed and never
-silently omitted from it. The copy itself fails closed when a fill
+silently omitted from it. Removal consumes
+ownership: a successfully removed entry leaves the
+owned set, so a foreign entry recreated at the
+just-removed path is named in the report rather
+than skipped as owned, and a failure to remove the
+emptied quarantine root likewise names whatever
+entries remain instead of surfacing as a bare
+not-empty error. A verified file is removed by a
+nonrecursive unlink — through the held parent
+directory descriptor when the parent is held —
+never by a pathname dispatch that re-checks the
+entry type after verification, so a directory
+substituted for the verified file fails the unlink
+closed and is preserved with its subtree instead
+of being recursively deleted on the strength of
+the earlier verification; a genuine deletion
+failure still propagates, restoring the tree
+before the original error is reported. The copy itself fails closed when a fill
 or the post-copy sweep observes such a replacement,
 so a foreign file renamed over a placeholder is
 neither overwritten by the copy nor deleted by the
