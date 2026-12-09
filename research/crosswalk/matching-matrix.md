@@ -434,7 +434,19 @@ distinctly from both present shapes in the canonical
 body, the full-globals token, and both fingerprint
 branches, with the resolution kind classified by the
 captured dict (genuine, custom dict, or custom
-module).
+module). Presence is key membership over the stored
+pairs, never identity of the retrieved value against
+a fixture sentinel: a policy capturing the fixture
+globals can store the sentinel object itself under
+`__builtins__`, and a value-identity test then reads
+a present entry as absent while execution observes
+it present — a present entry of any shape other
+than module or exact dict refuses. The same
+membership rule binds module `__name__` (absent,
+which raises `AttributeError` at runtime, distinct
+from a stored `None`) and class-dict `__dict__` /
+`__repr__` entries (a stored non-descriptor reads as
+present, not as a missing slot).
 Genuine builtins
 bind each referenced name the globals do not store in
 canonical sorted-name order, so reordering the genuine

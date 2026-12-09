@@ -741,6 +741,14 @@ def _class_dict(cls):
     return _TYPE_DICT_GET(cls)
 
 
+# Retained only so the sentinel-collision regression can
+# store the exact object Sol's r15 probe stored: identity
+# derivation must never compare a policy-controlled value
+# against this (or any fixture sentinel) to mean "absent" —
+# a policy capturing the fixture globals can store the
+# identical object, so presence comes from container
+# membership (``_dict_find``/``_proxy_find``), never from
+# value identity.
 _MISSING = object()
 
 
@@ -773,6 +781,39 @@ def _dict_get(mapping, key, default=None):
         if type(stored_key) is str and stored_key == key:
             return stored_value
     return default
+
+
+def _dict_find(mapping, key):
+    """``(found, stored_value)`` for a plain ``str`` key,
+    read by scanning base-class items iteration like
+    ``_dict_get``. Presence is container membership over
+    the stored pairs, never identity of the retrieved
+    value against a fixture sentinel: a policy capturing
+    the fixture globals can store the identical sentinel
+    object under the key, and a value-identity test then
+    reads a present entry as absent (Sol r15). The scan
+    matches only exact ``str`` keys by C-level text
+    equality, so no stored key callback runs (a
+    ``dict.__contains__`` lookup could invoke a stored
+    ``str`` subclass key's ``__eq__`` on a hash match)."""
+    for stored_key, stored_value in dict.items(mapping):
+        if type(stored_key) is str and stored_key == key:
+            return True, stored_value
+    return False, None
+
+
+def _proxy_find(proxy, key):
+    """``(found, stored_value)`` for a plain ``str`` key in
+    a mappingproxy, by stored-pair scan of the wrapped
+    dict — the membership-based counterpart of
+    ``_proxy_get`` for sites where a stored value identical
+    to a fixture sentinel must read as present, not absent
+    (Sol r15)."""
+    underlying = _proxy_underlying_dict(proxy)
+    for stored_key, stored_value in dict.items(underlying):
+        if type(stored_key) is str and stored_key == key:
+            return True, stored_value
+    return False, None
 
 
 def _proxy_underlying_dict(proxy):
@@ -1158,8 +1199,8 @@ def _raw_instance_dict(value):
     derivation refuses instead of executing it."""
     for klass in _mro_of(type(value)):
         class_dict = _class_dict(klass)
-        entry = _proxy_get(class_dict, "__dict__", _MISSING)
-        if entry is _MISSING:
+        found, entry = _proxy_find(class_dict, "__dict__")
+        if not found:
             continue
         if type(entry) is not types.GetSetDescriptorType:
             raise _IdentityRefusal(
@@ -1362,8 +1403,8 @@ def _safe_c_repr(value):
     intervening_python = False
     for klass in _mro_of(type(value)):
         class_dict = _class_dict(klass)
-        entry = _proxy_get(class_dict, "__repr__", _MISSING)
-        if entry is _MISSING:
+        found, entry = _proxy_find(class_dict, "__repr__")
+        if not found:
             if not _genuine_stdlib_class(klass):
                 intervening_python = True
             continue
@@ -1503,16 +1544,19 @@ def _classify_builtins(globals_dict, fn=None):
     so an absent entry classifies by its captured dict
     (genuine, custom dict, or custom module) with shape
     ``"absent"`` bound distinctly from both present
-    shapes (Sol r14)."""
-    entry = _MISSING
-    for key, value in dict.items(globals_dict):
-        if type(key) is str and key == "__builtins__":
-            entry = value
-            break
+    shapes (Sol r14). Presence is key membership over the
+    stored pairs (``_dict_find``), never identity of the
+    retrieved value against a fixture sentinel: a policy
+    capturing the fixture globals stored the sentinel
+    itself under ``__builtins__`` and read as absent while
+    execution observed the entry present (Sol r15). A
+    present entry of any other shape refuses through
+    ``_builtins_entry_dict``."""
+    found, entry = _dict_find(globals_dict, "__builtins__")
     captured_entry = fn.__builtins__ if fn is not None else None
     captured_dict = _builtins_entry_dict(
         captured_entry, "captured") if fn is not None else None
-    if entry is _MISSING:
+    if not found:
         if captured_dict is None or captured_dict is \
                 _GENUINE_BUILTINS_DICT:
             return ("genuine", _GENUINE_BUILTINS_MODULE,
@@ -1862,8 +1906,16 @@ def _make_frame(value, mode):
             if key not in excluded:
                 member_pairs.append((key, member_value))
         member_keys = [key for key, _ in member_pairs]
-        children = [("value", _dict_get(module_dict, "__name__"),
-                     "normal")]
+        # ``__name__`` binds by membership, not by a
+        # None-default read: an absent ``__name__``
+        # raises AttributeError at runtime while a stored
+        # None returns None, so the two states bind
+        # distinctly (Sol r15 sentinel audit).
+        name_found, module_name = _dict_find(module_dict,
+                                             "__name__")
+        children = [("value", module_name, "normal")
+                    if name_found
+                    else ("token", {"absent": "__name__"})]
         children += [("value", member_value, member_mode)
                      for _, member_value in member_pairs]
         return ("frame", children, {"member_keys": member_keys})
@@ -2779,9 +2831,13 @@ def _fingerprint_value(value, seen, cache, mode="normal"):
             if key not in excluded:
                 members.append(
                     [key, _fingerprint_value(member, seen, cache)])
-        name = _dict_get(module_dict, "__name__")
+        # Membership, not a None-default read: absent
+        # ``__name__`` (AttributeError at runtime) binds
+        # distinctly from a stored None (Sol r15 audit).
+        name_found, name = _dict_find(module_dict, "__name__")
         return {"module": name if type(name) is str
-                else {"non_str": _qualname(name)},
+                else {"non_str": _qualname(name)}
+                if name_found else {"absent": "__name__"},
                 "members": members}
     if _is_instance_of(value, type):
         if _cached_genuine(cache, "stdlib_class", value,
@@ -6897,6 +6953,146 @@ class IdentityTest(unittest.TestCase):
                             _canonical_value(frozenset({2})))
         self.assertEqual(_canonical_value(frozenset()),
                          _canonical_value(frozenset()))
+
+    def test_stored_sentinel_builtins_entry_refuses(self):
+        # Sol r15 counterexample: _classify_builtins
+        # treated a stored __builtins__ value identical
+        # to the fixture's _MISSING sentinel as absent.
+        # Both policies capture the fixture globals (so
+        # the sentinel is reachable and storable); one
+        # deletes the entry, the other stores _MISSING
+        # under it. Execution observes present vs absent
+        # (0.75 vs 0.25), yet the identities and
+        # fingerprints matched and the pair evaluated.
+        # Presence now comes from key membership: a
+        # present entry of invalid shape refuses.
+        def entry_policy(mode):
+            namespace = {"__builtins__":
+                         _GENUINE_BUILTINS_MODULE,
+                         "g": {"_MISSING": _MISSING}}
+            # ``act`` is created while the genuine entry
+            # is present, so it captures the genuine
+            # builtins dict; a lambda created after the
+            # store would capture the sentinel itself as
+            # its builtins and fail to resolve names.
+            exec("def act(obs):\n"
+                 " return {'dx':0,'dy':1,"
+                 "'speed': (0.75 if '__builtins__' in "
+                 "globals() else 0.25) "
+                 "if obs.tick == 13 else .5}\n"
+                 "def factory(ctx):\n"
+                 " return act",
+                 namespace)
+            if mode == "deleted":
+                del namespace["__builtins__"]
+            else:
+                # The exact object Sol stored, reached
+                # through the captured fixture globals.
+                namespace["__builtins__"] = \
+                    namespace["g"]["_MISSING"]
+            return LocalPolicy("same", namespace["factory"]), \
+                namespace
+
+        deleted, deleted_ns = entry_policy("deleted")
+        stored, stored_ns = entry_policy("stored")
+        self.assertIs(stored_ns["__builtins__"], _MISSING)
+        self.assertEqual(
+            _classify_builtins(deleted_ns, deleted.factory)[2],
+            "absent")
+        with self.assertRaises(_IdentityRefusal):
+            _classify_builtins(stored_ns, stored.factory)
+        self.assertIsNotNone(_function_digest(deleted.factory))
+        self.assertIsNone(_function_digest(stored.factory))
+        self.assertIsNotNone(_identity_fingerprint(
+            deleted.factory, deleted.factory))
+        self.assertIsNone(_identity_fingerprint(
+            stored.factory, stored.factory))
+        identities = [_executed_counterpart_identity(policy,
+                                                     "walker")
+                      for policy in (deleted, stored)]
+        self.assertTrue(_is_digest(identities[0]["code_digest"]))
+        self.assertFalse(_is_digest(identities[1]["code_digest"]))
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, deleted, key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, stored, key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.75)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertIsNone(verdict["contrast"])
+        # Stored versus stored: both present-invalid,
+        # both refuse; no evaluable pair.
+        stored_again, stored_again_ns = entry_policy("stored")
+        with self.assertRaises(_IdentityRefusal):
+            _classify_builtins(stored_again_ns,
+                               stored_again.factory)
+        self.assertIsNone(_function_digest(stored_again.factory))
+        stored_key = pair_key(
+            scenario=scenario,
+            counterpart=_executed_counterpart_identity(
+                stored, "walker"))
+        stored_baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, stored_key,
+            execute_arm(scenario, STOP_CAR, stored,
+                        key=stored_key))
+        stored_candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, stored_key,
+            execute_arm(scenario, FAST_CAR, stored_again,
+                        key=stored_key))
+        self.assertEqual(
+            evaluate_pair(stored_baseline,
+                          stored_candidate)["status"],
+            "non_evaluable")
+        # Genuine absent versus absent still evaluates.
+        deleted_again, _ = entry_policy("deleted")
+        absent_key = pair_key(scenario=scenario,
+                              counterpart=identities[0])
+        absent_baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, absent_key,
+            execute_arm(scenario, STOP_CAR, deleted,
+                        key=absent_key))
+        absent_candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, absent_key,
+            execute_arm(scenario, FAST_CAR, deleted_again,
+                        key=absent_key))
+        self.assertEqual(
+            evaluate_pair(absent_baseline,
+                          absent_candidate)["status"],
+            "evaluable")
+
+    def test_module_name_absent_vs_none_binds(self):
+        # Sol r15 sentinel audit: module __name__ bound
+        # through a None-default read, so an absent
+        # __name__ (AttributeError at runtime) matched a
+        # stored None. Membership now binds the two
+        # states distinctly in both identity paths.
+        def named_module(store_none):
+            module = types.ModuleType("policy_mod")
+            module.RATE = 0.25
+            if store_none:
+                module.__dict__["__name__"] = None
+            else:
+                del module.__dict__["__name__"]
+            return module
+
+        absent = named_module(False)
+        stored_none = named_module(True)
+        with self.assertRaises(AttributeError):
+            absent.__name__
+        self.assertIsNone(stored_none.__name__)
+        self.assertNotEqual(
+            _digest(_canonical_value(absent)),
+            _digest(_canonical_value(stored_none)))
+        self.assertNotEqual(
+            _fingerprint_value(absent, {}, {}),
+            _fingerprint_value(stored_none, {}, {}))
 
     def test_singleton_set_history_refuses(self):
         # Sol r13B S1 counterexample: a fresh {1} and a
