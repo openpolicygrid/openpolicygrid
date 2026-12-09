@@ -27,8 +27,10 @@ import hashlib
 import io
 import json
 import math
+import os
 import random
 import re
+import sysconfig
 import types
 import unittest
 from dataclasses import asdict
@@ -155,25 +157,78 @@ def identity(label, code_descriptor, config=None):
             "config_digest": _digest(config)}
 
 
+def _canonical_digest(value):
+    """Snapshot a digest to a plain ``str``, or None.
+
+    Only an exact ``str`` holding 64 lowercase hex characters
+    is a digest. A ``str`` subclass is refused outright, however
+    digest-shaped its contents: a subclass can override
+    ``__eq__``/``__ne__`` and make an unequal digest compare
+    equal, so subclass instances never reach a comparison.
+    The returned value is a fresh plain ``str`` (encode/decode
+    round-trip), so every comparison the gate performs is
+    between plain strings whose equality cannot be overridden.
+    """
+    if type(value) is not str:
+        return None
+    if re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        return None
+    return value.encode("ascii").decode("ascii")
+
+
 def _is_digest(value):
     """A digest is a SHA-256 hex string; anything else (absent,
-    None, empty, non-string, malformed) is not a digest and
-    must never compare equal to one."""
-    return isinstance(value, str) \
-        and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+    None, empty, non-string, malformed, or a ``str`` subclass)
+    is not a digest and must never compare equal to one."""
+    return _canonical_digest(value) is not None
+
+
+def _digests_equal(left, right):
+    """Override-proof digest equality: both sides snapshot to
+    plain ``str`` first; a non-digest on either side is never
+    equal to anything."""
+    left_plain = _canonical_digest(left)
+    right_plain = _canonical_digest(right)
+    return left_plain is not None and right_plain is not None \
+        and left_plain == right_plain
+
+
+def _str_equal(left, right):
+    """Exact string equality for identity/timing labels: both
+    sides must be plain ``str`` so a subclass cannot override
+    the comparison."""
+    return type(left) is str and type(right) is str and left == right
+
+
+def _key_field_equal(left, right):
+    """Pair-key field equality via canonical digests.
+
+    Comparing the digests of the canonical JSON forms makes
+    field equality override-proof: a forged field carrying a
+    ``str`` subclass with lying equality serializes by its
+    actual characters, so unequal fields still digest
+    differently. A field that cannot be canonicalized at all
+    is never equal."""
+    try:
+        return _digest(left) == _digest(right)
+    except (ValueError, TypeError, KeyError, AttributeError,
+            OverflowError):
+        return False
 
 
 def _identity_digest(ident):
     # Safe on forged identities: a missing, empty, non-string,
-    # or malformed digest field yields None. None is never an
-    # identity: the gate refuses absent digests by name instead
-    # of ever letting None == None (or "" == "") pass as a
-    # digest match.
+    # malformed, or subclass digest field yields None. None is
+    # never an identity: the gate refuses absent digests by
+    # name instead of ever letting None == None (or "" == "")
+    # pass as a digest match. Digest fields are snapshotted to
+    # plain str before digesting, so a subclass with lying
+    # equality cannot enter the identity digest either.
     if not isinstance(ident, dict):
         return None
-    code_digest = ident.get("code_digest")
-    config_digest = ident.get("config_digest")
-    if not _is_digest(code_digest) or not _is_digest(config_digest):
+    code_digest = _canonical_digest(ident.get("code_digest"))
+    config_digest = _canonical_digest(ident.get("config_digest"))
+    if code_digest is None or config_digest is None:
         return None
     return _digest({"code_digest": code_digest,
                     "config_digest": config_digest})
@@ -234,8 +289,13 @@ def _actions_digest(actions_by_tick):
                 return None
             row = {}
             for name, value in sorted(action.items()):
+                # Action values must be genuine numbers: a
+                # numeric string or other float()-convertible
+                # forgery is a malformed stream, not an action.
+                if type(value) not in (int, float):
+                    return None
                 number = float(value)
-                if type(value) is bool or not math.isfinite(number):
+                if not math.isfinite(number):
                     return None
                 row[name] = number
             canonical.append([tick, row])
@@ -258,57 +318,203 @@ def builtin_counterpart_identity(role, name):
     return identity(name, {"builtin": f"{role}:{name}"})
 
 
-def _canonical_value(value, depth=0):
+def _qualname(value):
+    cls = type(value)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _new_identity_state():
+    # Per-computation traversal state: ``active`` holds the ids
+    # on the current recursion path (cycle detection), ``memo``
+    # the completed canonical form per object id. Traversal is
+    # fully recursive — there is no depth cap — so work and
+    # depth are bounded by the reachable object graph itself,
+    # never by an arbitrary cutoff that could hide an
+    # executable change below it. Ids never enter the output;
+    # iteration order is sorted everywhere, so the canonical
+    # form is reproducible across computations.
+    return {"active": set(), "memo": {}}
+
+
+def _canonical_value(value, _state=None):
     """JSON-able canonical form of a code/closure/global value.
 
-    Functions bind by recursive code digest, modules and types
-    by qualified name, containers recursively (depth-capped);
-    anything else binds by type name and bounded repr. The
-    result is always digestible with allow_nan=False.
+    The reachable executable graph binds in full: functions by
+    recursive code+closure+globals digest, code objects by
+    bytecode/constants/names, containers element-wise, modules
+    by name plus the functions and classes defined in them,
+    classes by their method code, callable objects by their
+    ``__call__`` code and instance state, and other objects by
+    type, instance state (``__dict__``/``__slots__``), and an
+    address-normalized repr. Recursion terminates on cycles
+    (function and container cycles bind by a cycle marker at
+    the back-edge; the cycle target's content is captured at
+    its first expansion) and on shared subgraphs (memoized).
+    Scalar subclasses bind by exact content plus type name,
+    never by overridden equality or repr. Container iteration
+    goes through the base-class methods so a subclass cannot
+    hide elements behind an overridden ``__iter__``/``items``.
+    One trust boundary applies: values reached from stdlib
+    code bind under ``_canonical_stdlib_value`` (executables
+    and scalars exact; dict/object runtime state by type), so
+    interpreter registries and caches cannot destabilize the
+    digest. The result is always digestible with
+    allow_nan=False.
     """
-    if value is None or type(value) in (str, bool):
+    if _state is None:
+        _state = _new_identity_state()
+    if value is None or type(value) is bool:
         return value
     if type(value) is int:
         return value if abs(value) < 2 ** 63 else {"bigint": str(value)}
     if type(value) is float:
         return value if math.isfinite(value) else {"nonfinite": repr(value)}
-    if depth >= 6:
-        return {"truncated": f"{type(value).__module__}."
-                              f"{type(value).__qualname__}"}
-    if isinstance(value, (list, tuple)):
-        return [_canonical_value(item, depth + 1) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _canonical_value(item, depth + 1)
-                for key, item in sorted(value.items(),
-                                        key=lambda pair: str(pair[0]))}
-    if isinstance(value, (set, frozenset)):
-        return sorted(repr(item) for item in value)
-    if isinstance(value, bytes):
+    if type(value) is str:
+        return value
+    if type(value) is bytes:
         return {"bytes": value.hex()}
+    if isinstance(value, int):
+        exact = int(value)
+        return {"int_subclass": _qualname(value),
+                "value": exact if abs(exact) < 2 ** 63
+                else {"bigint": str(exact)}}
+    if isinstance(value, float):
+        exact = float(value)
+        return {"float_subclass": _qualname(value),
+                "value": exact if math.isfinite(exact)
+                else {"nonfinite": repr(exact)}}
+    if isinstance(value, str):
+        return {"str_subclass": _qualname(value),
+                "value": str.encode(value, "utf-8", "surrogatepass")
+                .decode("utf-8", "surrogatepass")}
+    if isinstance(value, bytes):
+        return {"bytes_subclass": _qualname(value),
+                "value": bytes(value).hex()}
+    oid = id(value)
+    if oid in _state["memo"]:
+        return _state["memo"][oid]
+    if oid in _state["active"]:
+        return {"cycle": _qualname(value)}
+    _state["active"].add(oid)
+    try:
+        result = _canonical_graph_value(value, _state)
+    finally:
+        _state["active"].discard(oid)
+    _state["memo"][oid] = result
+    return result
+
+
+def _canonical_graph_value(value, _state):
+    if isinstance(value, list):
+        return [_canonical_value(list.__getitem__(value, index), _state)
+                for index in range(list.__len__(value))]
+    if isinstance(value, tuple):
+        return {"tuple": [
+            _canonical_value(tuple.__getitem__(value, index), _state)
+            for index in range(tuple.__len__(value))]}
+    if isinstance(value, dict):
+        pairs = [[_canonical_value(key, _state),
+                  _canonical_value(item, _state)]
+                 for key, item in dict.items(value)]
+        pairs.sort(key=lambda pair: _digest(pair[0]))
+        return {"dict": pairs}
+    if isinstance(value, (set, frozenset)):
+        iterator = set.__iter__(value) if isinstance(value, set) \
+            else frozenset.__iter__(value)
+        items = [_canonical_value(item, _state) for item in iterator]
+        items.sort(key=_digest)
+        return {"set" if isinstance(value, set) else "frozenset": items}
     if isinstance(value, types.CodeType):
-        return {"code": _code_digest(value, depth + 1)}
+        return {"code": _code_digest_body(value, _state)}
     if isinstance(value, types.FunctionType):
-        return {"function": _function_digest(value, depth + 1)}
+        return {"function": _function_digest_body(value, _state)}
+    if isinstance(value, types.MethodType):
+        return {"method": {
+            "func": _canonical_value(value.__func__, _state),
+            "self": _canonical_value(value.__self__, _state)}}
+    if isinstance(value, types.BuiltinFunctionType):
+        # C-level callables have no digestible code object;
+        # they bind by qualified name (part of the interpreter
+        # build; see the matching matrix residual).
+        return {"builtin": f"{value.__module__}.{value.__qualname__}"}
     if isinstance(value, types.ModuleType):
-        return {"module": value.__name__}
+        name = value.__name__
+        members = {}
+        for member_name, member in dict.items(vars(value)):
+            if type(member_name) is not str:
+                continue
+            if isinstance(member, (types.FunctionType, type)) \
+                    and _str_equal(getattr(member, "__module__", None),
+                                   name):
+                members[member_name] = _canonical_value(member, _state)
+        return {"module": name if type(name) is str
+                else _canonical_value(name, _state),
+                "members": members}
     if isinstance(value, type):
-        return {"type": f"{value.__module__}.{value.__qualname__}"}
-    return {"object": f"{type(value).__module__}."
-                      f"{type(value).__qualname__}",
-            "repr": repr(value)[:200]}
+        methods = {}
+        class_dict = vars(value)
+        for member_name in sorted(class_dict):
+            member = class_dict[member_name]
+            if isinstance(member, types.FunctionType):
+                methods[member_name] = _canonical_value(member, _state)
+            elif isinstance(member, (staticmethod, classmethod)):
+                methods[member_name] = _canonical_value(member.__func__,
+                                                         _state)
+        return {"type": f"{value.__module__}.{value.__qualname__}",
+                "bases": [f"{base.__module__}.{base.__qualname__}"
+                          for base in value.__bases__],
+                "methods": methods}
+    return _canonical_object(value, _state)
 
 
-def _code_digest(code, depth=0):
-    """Digest of a code object: bytecode, constants, and names.
+def _canonical_object(value, _state):
+    """Canonical form of a general object: type, instance
+    state, ``__call__`` code when callable, and a full
+    address-normalized repr (never truncated)."""
+    state = {}
+    try:
+        obj_dict = object.__getattribute__(value, "__dict__")
+    except Exception:
+        obj_dict = None
+    if isinstance(obj_dict, dict):
+        state["dict"] = _canonical_value(obj_dict, _state)
+    slot_values = {}
+    for klass in type(value).__mro__:
+        slots = klass.__dict__.get("__slots__")
+        if isinstance(slots, str):
+            slots = (slots,)
+        if isinstance(slots, (list, tuple)):
+            for slot in slots:
+                if type(slot) is str and slot not in (
+                        "__dict__", "__weakref__"):
+                    try:
+                        slot_values[slot] = _canonical_value(
+                            object.__getattribute__(value, slot), _state)
+                    except Exception:
+                        slot_values[slot] = {"unset": True}
+    if slot_values:
+        state["slots"] = slot_values
+    call = None
+    for klass in type(value).__mro__:
+        if "__call__" in klass.__dict__:
+            call_member = klass.__dict__["__call__"]
+            if isinstance(call_member, types.FunctionType):
+                call = _canonical_value(call_member, _state)
+            break
+    try:
+        raw_repr = repr(value)
+    except Exception:
+        raw_repr = "<repr_error>"
+    if type(raw_repr) is not str:
+        raw_repr = "<repr_error>"
+    return {"object": _qualname(value), "state": state, "call": call,
+            "repr": re.sub(r"0x[0-9a-fA-F]+", "0xADDR", raw_repr)}
 
-    Module and qualified-name strings are deliberately excluded:
-    they are labels a spoof can copy. What binds is what the
-    code does — its bytecode, constants (nested code objects
-    recursively), referenced names, and variable layout.
-    """
+
+def _code_digest_body(code, _state):
     return _digest({
         "bytecode": code.co_code.hex(),
-        "consts": [_canonical_value(const, depth + 1)
+        "consts": [_canonical_value(const, _state)
                    for const in code.co_consts],
         "names": list(code.co_names),
         "varnames": list(code.co_varnames),
@@ -321,17 +527,126 @@ def _code_digest(code, depth=0):
     })
 
 
-def _code_names(code):
+def _code_digest(code, _state=None):
+    """Digest of a code object: bytecode, constants, and names.
+
+    Module and qualified-name strings are deliberately excluded:
+    they are labels a spoof can copy. What binds is what the
+    code does — its bytecode, constants (nested code objects
+    recursively), referenced names, and variable layout.
+    """
+    return _canonical_value(code, _state)["code"]
+
+
+def _code_names(code, _seen=None):
     """Global/attribute names referenced by a code object and
     every nested code object in its constants, recursively."""
+    if _seen is None:
+        _seen = set()
+    if id(code) in _seen:
+        return set()
+    _seen.add(id(code))
     names = set(code.co_names)
     for const in code.co_consts:
         if isinstance(const, types.CodeType):
-            names |= _code_names(const)
+            names |= _code_names(const, _seen)
     return names
 
 
-def _function_digest(fn, depth=0):
+_STDLIB_DIRS = tuple(
+    os.path.realpath(path)
+    for path in sysconfig.get_paths().values()
+    if path and os.path.isdir(path))
+
+
+def _is_stdlib_function(fn):
+    """True when the function's code lives in the interpreter's
+    standard library / site-packages (or a frozen module).
+
+    Functions defined in the repository, in test code, or
+    interactively (``<stdin>``) are project code and bind in
+    full. The distinction is a trust boundary, not a depth
+    cap: stdlib code is part of the interpreter build, and
+    its process-global registries and caches (for example
+    ``copyreg.dispatch_table`` or the ``re`` pattern cache)
+    mutate as unrelated code runs — binding their contents
+    would make a policy's identity depend on process history
+    instead of on the policy."""
+    filename = fn.__code__.co_filename
+    if filename.startswith("<frozen"):
+        return True
+    if filename.startswith("<"):
+        return False
+    real = os.path.realpath(filename)
+    return any(os.path.commonpath((real, directory)) == directory
+               for directory in _STDLIB_DIRS)
+
+
+def _canonical_stdlib_value(value, _state):
+    """Canonical form of a value reached from stdlib code.
+
+    Executable values (functions, classes, modules, code,
+    bound methods) and scalars bind exactly as elsewhere, and
+    sequences/sets bind element-wise under the same rule (so
+    stdlib defaults and constant tables still bind by value).
+    Dicts and general objects are interpreter runtime state
+    (registries, caches, dispatch tables) and bind by type
+    only, so unrelated runs cannot rewrite a policy's
+    identity by populating a stdlib cache."""
+    if value is None or type(value) in (bool, int, float, str, bytes) \
+            or isinstance(value, (types.FunctionType, types.CodeType,
+                                  types.MethodType,
+                                  types.BuiltinFunctionType,
+                                  types.ModuleType, type)):
+        return _canonical_value(value, _state)
+    if isinstance(value, (int, float, str, bytes)):
+        return _canonical_value(value, _state)
+    if isinstance(value, list):
+        return [_canonical_stdlib_value(list.__getitem__(value, index),
+                                        _state)
+                for index in range(list.__len__(value))]
+    if isinstance(value, tuple):
+        return {"tuple": [
+            _canonical_stdlib_value(tuple.__getitem__(value, index),
+                                    _state)
+            for index in range(tuple.__len__(value))]}
+    if isinstance(value, (set, frozenset)):
+        iterator = set.__iter__(value) if isinstance(value, set) \
+            else frozenset.__iter__(value)
+        items = [_canonical_stdlib_value(item, _state)
+                 for item in iterator]
+        items.sort(key=_digest)
+        return {"set" if isinstance(value, set) else "frozenset": items}
+    return {"runtime_state": _qualname(value)}
+
+
+def _function_digest_body(fn, _state):
+    stdlib = _is_stdlib_function(fn)
+    canonical = _canonical_stdlib_value if stdlib else _canonical_value
+    closure = {}
+    cells = fn.__closure__ or ()
+    for var, cell in zip(fn.__code__.co_freevars, cells):
+        try:
+            contents = cell.cell_contents
+        except ValueError:  # empty cell
+            closure[var] = {"empty_cell": True}
+            continue
+        closure[var] = canonical(contents, _state)
+    globals_digest = {}
+    for name in sorted(_code_names(fn.__code__)):
+        if name in fn.__globals__:
+            globals_digest[name] = canonical(fn.__globals__[name],
+                                             _state)
+    return _digest({
+        "code": _canonical_value(fn.__code__, _state),
+        "closure": closure,
+        "defaults": canonical(fn.__defaults__, _state),
+        "kwdefaults": canonical(fn.__kwdefaults__, _state),
+        "globals": globals_digest,
+    })
+
+
+def _function_digest(fn, _state=None):
     """Digest of a function: code, closure values, and globals.
 
     Closure cells bind by value (adapter configuration such as
@@ -342,39 +657,39 @@ def _function_digest(fn, depth=0):
     ``co_names`` — binds the SDK code it actually runs. A
     factory rebuilt with a swapped ``illustrative_action``
     global therefore carries a different digest even though
-    its bytecode is unchanged. Recursion is depth-capped;
-    beyond the cap a function binds by qualified name only.
+    its bytecode is unchanged. Recursion is **not**
+    depth-capped: the reachable graph binds in full, with
+    cycle detection on object ids, so a global read only by a
+    helper several calls deep (factory → act → helper → leaf)
+    still changes the digest. Depth and work are bounded by
+    the graph size, not by an arbitrary cutoff. Stdlib
+    functions bind their own code and executable globals the
+    same way, but dict/object values reached from stdlib
+    code are interpreter runtime state (registries, caches)
+    and bind by type, keeping the digest stable across runs.
+    A callable that is not a plain function (a callable
+    instance used as a factory) binds by its canonical form
+    — ``__call__`` code plus instance state — instead of
+    failing derivation.
     """
-    if depth >= 3:
-        return _digest({"function_name":
-                        f"{fn.__module__}.{fn.__qualname__}"})
-    closure = {}
-    cells = fn.__closure__ or ()
-    for var, cell in zip(fn.__code__.co_freevars, cells):
-        try:
-            closure[var] = _canonical_value(cell.cell_contents, depth + 1)
-        except ValueError:  # empty cell
-            closure[var] = {"empty_cell": True}
-    globals_digest = {}
-    for name in sorted(_code_names(fn.__code__)):
-        if name in fn.__globals__:
-            globals_digest[name] = _canonical_value(fn.__globals__[name],
-                                                    depth + 1)
-    return _digest({
-        "code": _code_digest(fn.__code__, depth + 1),
-        "closure": closure,
-        "defaults": _canonical_value(fn.__defaults__, depth + 1),
-        "kwdefaults": _canonical_value(fn.__kwdefaults__, depth + 1),
-        "globals": globals_digest,
-    })
+    canonical = _canonical_value(fn, _state)
+    if isinstance(canonical, dict) and set(canonical) == {"function"}:
+        return canonical["function"]
+    return _digest({"callable": canonical})
 
 
 def _probe_observations():
     """Fixed probe set for behavior identity: car approaches,
     stops, and passes while the walker waits, steps off, and
-    crosses. Deterministic; no scenario seed is consumed."""
+    crosses. Tick 0 is probed at car speed 0 as well as in
+    motion — the scenario start itself is a tick-0, speed-0
+    observation, and a policy that differs only there (the
+    first real action) must still carry a different behavior
+    digest. Deterministic; no scenario seed is consumed."""
     probes = []
-    for tick, car_x, car_speed in ((0, -20.0, 2.0), (0, -14.0, 2.0),
+    for tick, car_x, car_speed in ((0, -20.0, 0.0), (0, -14.0, 0.0),
+                                   (0, -12.0, 0.0), (0, -8.0, 0.0),
+                                   (0, -20.0, 2.0), (0, -14.0, 2.0),
                                    (0, -12.0, 2.0),
                                    (1, -8.0, 4.0), (2, -4.0, 0.0),
                                    (3, -2.0, 1.0), (4, 0.0, 2.0),
@@ -399,7 +714,11 @@ def _behavior_digest(spec, role, seed):
     derivation the evaluator uses, and the produced callable is
     run over the probe observations. A constant-output callable
     therefore carries a different behavior digest from any
-    responsive policy, whatever names it copies.
+    responsive policy, whatever names it copies. The behavior
+    digest is defense in depth behind the code digest: it
+    covers only the probed inputs (including tick 0 at car
+    speed 0), so a difference confined to unprobed inputs is
+    caught by the fully recursive code digest, not by probing.
     """
     seed_key = f"opg.reactive.local.v1:{seed}:{role}".encode("ascii")
     probe_seed = int.from_bytes(hashlib.sha256(seed_key).digest()[:8],
@@ -434,16 +753,27 @@ def _executed_counterpart_identity(spec, role, seed=FIXTURE_SEED):
     Derived from the policy object itself, never from the pair
     key and never from copyable labels: a builtin name binds
     its builtin identity; a local policy binds its factory's
-    code digest (bytecode, constants, closure values, globals —
-    module/qualname strings excluded) and the produced
-    policy's behavior digest over fixed probes. A
-    constant-output callable that copies the SDK factory's
-    module, qualified name, and closure variable names still
-    carries different code and behavior digests, so the gate
-    refuses it under the SDK key. Residual boundary: a clone
-    with byte-identical code, closure values, globals, and
-    probe behavior is indistinguishable because it is, on
-    every probed input, the same policy; a record fabricated
+    code digest (bytecode, constants, closure values, and the
+    fully recursive reachable globals graph — no depth cap,
+    cycles detected on object ids; module/qualname strings
+    excluded) and the produced policy's behavior digest over
+    fixed probes. A constant-output callable that copies the
+    SDK factory's module, qualified name, and closure variable
+    names still carries different code and behavior digests,
+    so the gate refuses it under the SDK key. Residual
+    boundaries, stated plainly: the behavior digest covers
+    only probed inputs (identity on unprobed inputs rests on
+    the code digest); C-level builtin callables bind by
+    qualified name and dict/object state reached from stdlib
+    code binds by type (interpreter build, not policy
+    identity — stdlib monkeypatching is build tampering, not
+    a counterpart swap this digest claims to catch); behavior
+    driven by external mutable state (files, clocks, global
+    mutation during the run) is not bound by a digest taken
+    from the policy as presented; a clone with identical
+    code, closure values, globals, and probe behavior is
+    indistinguishable because it is the same policy on every
+    input the digest can see; and a record fabricated
     consistently across every field remains self-asserted
     evidence (see the matching matrix).
     """
@@ -455,15 +785,23 @@ def _executed_counterpart_identity(spec, role, seed=FIXTURE_SEED):
     })
 
 
-def _capture_from_frames(scenario, frames):
+def _capture_from_frames(scenario, frames, delay_role=None):
     """Serializable capture of one executed arm.
 
     Replays the captured applied actions through a fresh engine
     to recover the full observation sequence (tick 0 through the
     horizon; ``run`` frames carry pre-step observations only).
     The capture binds the scenario manifest, every observation,
-    and both roles' applied actions, which is exactly what the
-    evaluator's metrics are computed from.
+    both roles' applied actions, and the per-role **timing
+    streams** (observation tick seen, action generated,
+    generated tick applied) from which the gate reconstructs
+    the executed timing class at replay. A synchronous run
+    records positive synchronous evidence (generated equals
+    applied, observation tick is the previous tick), never an
+    empty log: absence of timing evidence is not synchronous
+    evidence. The capture digest covers the timing streams,
+    so relabeling the execution timing label alone cannot
+    rewrite the executed lags.
     """
     engine = scenario.reset()
     try:
@@ -473,6 +811,26 @@ def _capture_from_frames(scenario, frames):
             observations.append(_snapshot(engine, scenario, frame["tick"]))
     finally:
         engine.close()
+    roles = {}
+    for role in ("car", "walker"):
+        log = []
+        for frame in frames:
+            tick = frame["tick"]
+            if role == delay_role and "timing" in frame:
+                timing = frame["timing"]
+                log.append({
+                    "tick": tick,
+                    "observation_tick": timing["observation_tick"],
+                    "generated_action": dict(timing["generated_action"]),
+                    "applied_generated_tick":
+                        timing["applied_generated_tick"]})
+            else:
+                log.append({
+                    "tick": tick,
+                    "observation_tick": tick - 1,
+                    "generated_action": dict(frame["actions"][role]),
+                    "applied_generated_tick": tick})
+        roles[role] = log
     return {
         "scenario": scenario.manifest(),
         "observations": [
@@ -481,6 +839,7 @@ def _capture_from_frames(scenario, frames):
         "actions": {str(frame["tick"]): {
             role: dict(frame["actions"][role]) for role in ("car", "walker")}
             for frame in frames},
+        "timing": {"roles": roles},
     }
 
 
@@ -587,6 +946,16 @@ def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
 
             counterpart = LocalPolicy(counterpart.name, counting_factory)
 
+    # The executed identity is derived from the policy object
+    # as presented for execution, before the run: identity is
+    # code+configuration, and state a run mutates afterwards
+    # (its own globals, stdlib caches) must not rewrite it.
+    # The declared identity is derived the same way from a
+    # fresh policy object, so the two derivations are
+    # symmetric (each probes the policy once).
+    counterpart_digest = _identity_digest(
+        _executed_counterpart_identity(executed_spec, counterpart_role,
+                                       scenario.seed))
     car = counterpart if counterpart_role == "car" else car_policy
     walker = counterpart if counterpart_role == "walker" else walker_policy
     result, frames = run(scenario, car, walker, capture=True, delay=delay)
@@ -595,16 +964,19 @@ def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
     if not isinstance(executed_spec, LocalPolicy):
         # Builtin counterpart: evaluate.run invokes it once per tick.
         invocations["count"] = len(frames)
-    capture = _capture_from_frames(scenario, frames)
-    # Timing evidence from the actual run: the evaluator's
-    # per-frame timing record (observation tick seen, action
-    # generated, generated tick applied) when a TimingDelay
-    # was in force, and an explicit synchronous marker when
-    # none was. The gate requires this actual timing class to
-    # match the pair key's declared latency mode, so a
-    # genuinely delayed arm can never pass under a
-    # synchronous key (or vice versa).
-    if frames and "timing" in frames[0]:
+    # Timing evidence from the actual run. The capture carries
+    # the per-role timing streams (see _capture_from_frames);
+    # the execution record's timing entry is the declared
+    # label for the same run. The gate reconstructs the
+    # executed timing class from the capture streams at replay
+    # and requires the label and the pair key's declared
+    # latency mode to agree with it, so replacing the label
+    # alone (e.g. delayed evidence relabeled synchronous)
+    # refuses instead of passing.
+    delay_role = result["timing_delay"]["role"] \
+        if frames and "timing" in frames[0] else None
+    capture = _capture_from_frames(scenario, frames, delay_role)
+    if delay_role is not None:
         timing_delay = result["timing_delay"]
         timing = {
             "delay": {"role": timing_delay["role"],
@@ -612,14 +984,7 @@ def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
                           timing_delay["observation_ticks"],
                       "actuation_ticks":
                           timing_delay["actuation_ticks"]},
-            "log": [{"tick": frame["tick"],
-                     "observation_tick":
-                         frame["timing"]["observation_tick"],
-                     "generated_action":
-                         dict(frame["timing"]["generated_action"]),
-                     "applied_generated_tick":
-                         frame["timing"]["applied_generated_tick"]}
-                    for frame in frames],
+            "log": copy.deepcopy(capture["timing"]["roles"][delay_role]),
         }
     else:
         timing = {"delay": None, "log": []}
@@ -629,11 +994,10 @@ def execute_arm(scenario, car_policy, walker_policy, *, key, delay=None,
         "counterpart_role": counterpart_role,
         "timing": timing,
         # The digest of the counterpart identity actually executed,
-        # derived from the policy object; the gate requires it to
-        # equal the pair key's declared counterpart digest.
-        "counterpart_digest": _identity_digest(
-            _executed_counterpart_identity(executed_spec, counterpart_role,
-                                           scenario.seed)),
+        # derived from the policy object before the run; the
+        # gate requires it to equal the pair key's declared
+        # counterpart digest.
+        "counterpart_digest": counterpart_digest,
         "executed_policy": _policy_descriptor(executed_spec),
         "policy_invocations": invocations["count"],
         "action_stream_digest": _actions_digest(actions),
@@ -657,14 +1021,19 @@ def arm_from_execution(arm, ident, key, executed, **kwargs):
 
 def derived_counterpart_mode(execution):
     """Counterpart mode is derived from how the arm was executed,
-    never from a caller-supplied label."""
-    if execution is None:
+    never from a caller-supplied label. Kind strings compare
+    exactly (plain ``str`` only) and ``fresh_per_arm`` must be
+    the boolean True, so a forged kind/freshness value cannot
+    override the derivation."""
+    if not isinstance(execution, dict):
         return None
-    if execution.get("kind") == "fresh_policy" and execution.get("fresh_per_arm"):
+    kind = execution.get("kind")
+    if _str_equal(kind, "fresh_policy") \
+            and execution.get("fresh_per_arm") is True:
         return "fresh_responsive"
-    if execution.get("kind") == "recorded_replay":
+    if _str_equal(kind, "recorded_replay"):
         return "replay_negative_control"
-    if execution.get("kind") == "fixed_action":
+    if _str_equal(kind, "fixed_action"):
         return "fixed_action"
     return "unknown_execution"
 
@@ -709,18 +1078,18 @@ _FIELD_REASONS = {"counterpart": "counterpart_identity_mismatch",
 def _counterpart_key_equal(left, right):
     """Counterpart identity equality is digest equality; the label
     is a human declaration and never part of identity. Absent,
-    empty, or malformed digests are never equal — not even to
-    each other."""
+    empty, malformed, or subclass digests are never equal —
+    not even to each other — and digest comparison snapshots
+    both sides to plain ``str`` so lying equality cannot pass.
+    The mode must be an identical non-empty plain string."""
     if not isinstance(left, dict) or not isinstance(right, dict):
         return False
     for field in ("code_digest", "config_digest"):
-        if not _is_digest(left.get(field)) \
-                or not _is_digest(right.get(field)) \
-                or left[field] != right[field]:
+        if not _digests_equal(left.get(field), right.get(field)):
             return False
     mode = left.get("mode")
-    return isinstance(mode, str) and bool(mode) \
-        and mode == right.get("mode")
+    return type(mode) is str and bool(mode) \
+        and _str_equal(mode, right.get("mode"))
 
 
 def _digest_presence_refusal(name, record):
@@ -749,7 +1118,8 @@ def _digest_presence_refusal(name, record):
     if not isinstance(backend_build, dict) \
             or not _is_digest(backend_build.get("build_digest")):
         return f"missing_build_digest:{name}"
-    if backend_build["build_digest"] != _file_digest("opg/evaluate.py"):
+    if not _digests_equal(backend_build["build_digest"],
+                          _file_digest("opg/evaluate.py")):
         return f"backend_build_mismatch:{name}"
     return None
 
@@ -761,30 +1131,54 @@ def _declared_latency(key):
     """Normalize the pair key's declared latency mode.
 
     Returns None for synchronous, a delay dict for a declared
-    simulated delay, or "invalid" for anything else."""
+    simulated delay, or "invalid" for anything else. Mode,
+    role, and warmup strings must be plain ``str`` so a forged
+    subclass cannot override the class comparison."""
     latency = key.get("latency_mode") if isinstance(key, dict) else None
-    if latency == {"mode": "synchronous"}:
+    if isinstance(latency, dict) and set(latency) == {"mode"} \
+            and _str_equal(latency.get("mode"), "synchronous"):
         return None
+    warmup = latency.get("warmup") if isinstance(latency, dict) else None
     if isinstance(latency, dict) \
-            and latency.get("mode") == "simulated_delay" \
+            and _str_equal(latency.get("mode"), "simulated_delay") \
             and set(latency) <= {"mode", "role", "observation_ticks",
                                  "actuation_ticks", "warmup"} \
-            and latency.get("role") in ("car", "walker") \
+            and type(latency.get("role")) is str \
+            and latency["role"] in ("car", "walker") \
             and type(latency.get("observation_ticks")) is int \
             and type(latency.get("actuation_ticks")) is int \
             and 0 <= latency["observation_ticks"] <= 20 \
             and 0 <= latency["actuation_ticks"] <= 20 \
-            and latency.get("warmup") in (None, _WARMUP):
+            and (warmup is None or _str_equal(warmup, _WARMUP)):
         return {"role": latency["role"],
                 "observation_ticks": latency["observation_ticks"],
                 "actuation_ticks": latency["actuation_ticks"]}
     return "invalid"
 
 
+def _delay_equal(left, right):
+    """Exact timing-class equality: both synchronous (None),
+    or identical role (plain ``str``) and integer lags."""
+    if left is None or right is None:
+        return left is None and right is None
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    return _str_equal(left.get("role"), right.get("role")) \
+        and type(left.get("observation_ticks")) is int \
+        and type(right.get("observation_ticks")) is int \
+        and left["observation_ticks"] == right["observation_ticks"] \
+        and type(left.get("actuation_ticks")) is int \
+        and type(right.get("actuation_ticks")) is int \
+        and left["actuation_ticks"] == right["actuation_ticks"]
+
+
 def _timing_refusal(name, record, execution):
-    """The arm's actual timing class (from its execution
-    timing evidence) must match the pair key's declared
-    latency mode."""
+    """The execution timing label must be well-formed and
+    match the pair key's declared latency mode. This is a
+    label check only; the executed class itself is
+    reconstructed from the capture streams in
+    ``_timing_reconstruction_refusal``, which refuses when
+    the label disagrees with the executed lags."""
     timing = execution.get("timing")
     if not isinstance(timing, dict) or set(timing) != {"delay", "log"}:
         return f"missing_timing_evidence:{name}"
@@ -793,7 +1187,8 @@ def _timing_refusal(name, record, execution):
         if not isinstance(actual, dict) \
                 or set(actual) != {"role", "observation_ticks",
                                    "actuation_ticks"} \
-                or actual.get("role") not in ("car", "walker") \
+                or type(actual.get("role")) is not str \
+                or actual["role"] not in ("car", "walker") \
                 or type(actual.get("observation_ticks")) is not int \
                 or type(actual.get("actuation_ticks")) is not int \
                 or not 0 <= actual["observation_ticks"] <= 20 \
@@ -804,61 +1199,168 @@ def _timing_refusal(name, record, execution):
     declared = _declared_latency(record["pair_key"])
     if declared == "invalid":
         return f"invalid_latency_mode:{name}"
-    if actual != declared:
+    if not _delay_equal(actual, declared):
         return f"latency_execution_mismatch:{name}"
     return None
 
 
-def _timing_log_refusal(name, record, execution, actions_by_tick):
-    """The timing log must be structurally consistent with
-    the captured applied actions: observation ticks follow
-    the declared observation lag, warm-up ticks apply the
-    neutral fallback, and later ticks apply the action
-    generated ``actuation_ticks`` earlier."""
-    timing = execution["timing"]
-    delay = timing["delay"]
-    log = timing["log"]
+def _reconstruct_timing_class(capture_timing, actions_by_tick, horizon):
+    """Reconstruct the executed timing class from the capture's
+    recorded timing streams.
+
+    For each role, the observation lag is derived from the
+    recorded observation ticks (the lag ramps up while the
+    observation history fills, then settles:
+    ``observation_tick == max(0, tick - 1 - lag)`` at every
+    tick, with the settled lag the maximum observed), the
+    actuation lag from the applied generated ticks (warm-up
+    ticks apply no generated action), and the applied actions
+    must follow: neutral fallback during warm-up, the action
+    generated ``actuation_ticks`` earlier afterwards
+    (generated equals applied at lag 0).
+    Synchronous execution is reconstructed positively — both
+    roles at lag 0 with generated equal to applied — never
+    inferred from missing evidence. Returns ``(derived, ok)``:
+    ``derived`` is None for synchronous or a delay dict;
+    ``ok`` is False when the streams are malformed or
+    internally inconsistent (including nonzero lags on both
+    roles, which ``TimingDelay`` cannot produce)."""
+    if not isinstance(capture_timing, dict) \
+            or set(capture_timing) != {"roles"}:
+        return None, False
+    roles = capture_timing["roles"]
+    if not isinstance(roles, dict) or set(roles) != {"car", "walker"}:
+        return None, False
+    lags = {}
+    for role in ("car", "walker"):
+        log = roles[role]
+        if not isinstance(log, list) or len(log) != horizon:
+            return None, False
+        observation_ticks = []
+        generated = {}
+        applied_ticks = []
+        for tick, entry in enumerate(log, start=1):
+            if not isinstance(entry, dict) or set(entry) != {
+                    "tick", "observation_tick", "generated_action",
+                    "applied_generated_tick"} \
+                    or type(entry["tick"]) is not int \
+                    or entry["tick"] != tick \
+                    or type(entry["observation_tick"]) is not int \
+                    or not 0 <= entry["observation_tick"] <= tick - 1:
+                return None, False
+            observation_ticks.append(entry["observation_tick"])
+            applied_tick = entry["applied_generated_tick"]
+            if applied_tick is not None \
+                    and type(applied_tick) is not int:
+                return None, False
+            applied_ticks.append(applied_tick)
+            action = entry["generated_action"]
+            if not isinstance(action, dict) \
+                    or set(action) != _ACTION_FIELDS[role] \
+                    or not all(_is_finite_number(action[field])
+                               for field in _ACTION_FIELDS[role]):
+                return None, False
+            try:
+                normalized = validate_action(role, dict(action))
+            except (ValueError, TypeError, OverflowError):
+                return None, False
+            if any(abs(float(normalized[field]) - float(action[field]))
+                   > 1e-9 for field in _ACTION_FIELDS[role]):
+                return None, False
+            generated[tick] = {field: float(action[field])
+                               for field in _ACTION_FIELDS[role]}
+        # The observation lag settles once the history fills:
+        # observation_tick == max(0, tick - 1 - obs_lag). The
+        # settled lag is the maximum observed lag; every tick
+        # must then follow the two-clock formula exactly.
+        obs_lag = max(tick - 1 - obs_tick
+                      for tick, obs_tick in enumerate(observation_ticks,
+                                                      start=1))
+        if obs_lag > 20:
+            return None, False
+        for tick, obs_tick in enumerate(observation_ticks, start=1):
+            if obs_tick != max(0, tick - 1 - obs_lag):
+                return None, False
+        act_lag = 0
+        while act_lag < horizon and applied_ticks[act_lag] is None:
+            act_lag += 1
+        if act_lag > 20:
+            return None, False
+        for tick in range(1, horizon + 1):
+            expected_tick = tick - act_lag if tick > act_lag else None
+            if applied_ticks[tick - 1] != expected_tick:
+                return None, False
+        fallback = {field: float(FALLBACK[role][field])
+                    for field in _ACTION_FIELDS[role]}
+        for tick in range(1, horizon + 1):
+            applied = actions_by_tick[tick][role]
+            expected = fallback if tick <= act_lag \
+                else generated[tick - act_lag]
+            if applied != expected:
+                return None, False
+        lags[role] = (obs_lag, act_lag)
+    delayed = [role for role in ("car", "walker") if lags[role] != (0, 0)]
+    if not delayed:
+        return None, True
+    if len(delayed) != 1:
+        return None, False
+    role = delayed[0]
+    return {"role": role, "observation_ticks": lags[role][0],
+            "actuation_ticks": lags[role][1]}, True
+
+
+def _timing_reconstruction_refusal(name, record, execution, capture,
+                                   actions_by_tick):
+    """The executed timing class reconstructed from the capture
+    streams must match both the pair key's declared latency
+    mode and the execution timing label.
+
+    Relabeling only ``execution["timing"]`` — for example a
+    genuinely delayed arm (observation lag 3, actuation lag 2)
+    relabeled ``{"delay": None, "log": []}`` under a
+    synchronous key — refuses here: the capture streams still
+    reconstruct the delayed class, which disagrees with the
+    declared mode and the label. The label's log must also
+    equal the capture's stream for the delayed role."""
     horizon = record["pair_key"]["horizon_ticks"]
-    if delay is None:
-        return None if log == [] else f"timing_log_mismatch:{name}"
-    if not isinstance(log, list) or len(log) != horizon:
+    derived, ok = _reconstruct_timing_class(capture.get("timing"),
+                                            actions_by_tick, horizon)
+    if not ok:
         return f"timing_log_mismatch:{name}"
-    role = delay["role"]
-    obs_lag = delay["observation_ticks"]
-    act_lag = delay["actuation_ticks"]
-    generated = {}
-    for tick, entry in enumerate(log, start=1):
-        if not isinstance(entry, dict) or set(entry) != {
-                "tick", "observation_tick", "generated_action",
-                "applied_generated_tick"} \
-                or entry["tick"] != tick \
-                or entry["observation_tick"] != max(0, tick - 1 - obs_lag) \
-                or entry["applied_generated_tick"] != (
-                    tick - act_lag if tick > act_lag else None):
-            return f"timing_log_mismatch:{name}"
-        action = entry["generated_action"]
-        if not isinstance(action, dict) \
-                or set(action) != _ACTION_FIELDS[role] \
-                or not all(_is_finite_number(action[field])
-                           for field in _ACTION_FIELDS[role]):
-            return f"timing_log_mismatch:{name}"
-        try:
-            normalized = validate_action(role, dict(action))
-        except (ValueError, TypeError, OverflowError):
-            return f"timing_log_mismatch:{name}"
-        if any(abs(float(normalized[field]) - float(action[field])) > 1e-9
-               for field in _ACTION_FIELDS[role]):
-            return f"timing_log_mismatch:{name}"
-        generated[tick] = {field: float(action[field])
-                           for field in _ACTION_FIELDS[role]}
-    fallback = {field: float(FALLBACK[role][field])
-                for field in _ACTION_FIELDS[role]}
-    for tick in range(1, horizon + 1):
-        applied = actions_by_tick[tick][role]
-        expected = fallback if tick <= act_lag else generated[tick - act_lag]
-        if applied != expected:
-            return f"timing_log_mismatch:{name}"
-    return None
+    declared = _declared_latency(record["pair_key"])
+    if declared == "invalid":
+        return f"invalid_latency_mode:{name}"
+
+    def matches(candidate):
+        if _delay_equal(derived, candidate):
+            return True
+        # When the horizon never outlasts the observation lag,
+        # the observation never advances and any lag at or
+        # beyond horizon - 1 produces the same streams; the
+        # settled derived lag is then a lower bound.
+        return isinstance(derived, dict) and isinstance(candidate, dict) \
+            and _str_equal(derived.get("role"), candidate.get("role")) \
+            and derived["observation_ticks"] == horizon - 1 \
+            and type(candidate.get("observation_ticks")) is int \
+            and candidate["observation_ticks"] >= horizon - 1 \
+            and type(candidate.get("actuation_ticks")) is int \
+            and derived["actuation_ticks"] == candidate["actuation_ticks"]
+
+    if not matches(declared):
+        return f"latency_execution_mismatch:{name}"
+    timing = execution.get("timing")
+    if not isinstance(timing, dict) or not matches(timing.get("delay")):
+        return f"timing_log_mismatch:{name}"
+    if derived is None:
+        return None if timing.get("log") == [] \
+            else f"timing_log_mismatch:{name}"
+    capture_log = capture["timing"]["roles"][derived["role"]]
+    try:
+        logs_equal = _digest(timing.get("log")) == _digest(capture_log)
+    except (ValueError, TypeError, KeyError, AttributeError,
+            OverflowError):
+        logs_equal = False
+    return None if logs_equal else f"timing_log_mismatch:{name}"
 
 
 _METRIC_FIELDS = {"progress", "dual_completion",
@@ -907,7 +1409,7 @@ def _metric_bounds_refusal(name, record):
             metrics["minimum_signed_point_to_car_box_clearance_m"]):
         return (f"metric_out_of_bounds:{name}:"
                 "minimum_signed_point_to_car_box_clearance_m")
-    if metrics["physics_contact"] != "unavailable":
+    if not _str_equal(metrics["physics_contact"], "unavailable"):
         return f"metric_out_of_bounds:{name}:physics_contact"
     progress = metrics["progress"]
     if not isinstance(progress, dict) or set(progress) != {"car", "walker"}:
@@ -943,7 +1445,11 @@ def _receipt_refusal(name, record, *, stateful, receipt, fresh_digest,
                      identity_missing_reason):
     if not stateful:
         return None
-    if not isinstance(fresh_digest, str) or not fresh_digest:
+    # The declared fresh-state digest must be a well-formed
+    # digest: absent, blank, whitespace, malformed, and
+    # subclass values are all undeclared, so a receipt issued
+    # against a blank "digest" cannot pass by matching it.
+    if not _is_digest(fresh_digest):
         return f"undeclared_fresh_state_digest:{name}"
     # A receipt can never bind an absent controller identity:
     # with no genuine controller digest there is nothing for
@@ -953,8 +1459,27 @@ def _receipt_refusal(name, record, *, stateful, receipt, fresh_digest,
         return f"{identity_missing_reason}:{name}"
     if receipt is None:
         return f"{missing_reason}:{name}"
-    expected = reset_receipt(name, record["pair_key"], ident, fresh_digest)
-    if receipt != expected:
+    # Exact receipt shape first: digest fields must be plain
+    # digests and the seed a plain int, so a forged receipt
+    # carrying a str subclass with lying equality is refused
+    # before any comparison. The records then compare by
+    # canonical digest (serialization by actual characters),
+    # never by overridden equality.
+    if not isinstance(receipt, dict) or set(receipt) != {
+            "arm", "seed", "controller_digest", "state_digest"} \
+            or not _str_equal(receipt.get("arm"), name) \
+            or type(receipt.get("seed")) is not int \
+            or not _is_digest(receipt.get("controller_digest")) \
+            or not _is_digest(receipt.get("state_digest")):
+        return f"{mismatch_reason}:{name}"
+    expected = reset_receipt(name, record["pair_key"], ident,
+                             _canonical_digest(fresh_digest))
+    try:
+        matches = _digest(receipt) == _digest(expected)
+    except (ValueError, TypeError, KeyError, AttributeError,
+            OverflowError):
+        matches = False
+    if not matches:
         return f"{mismatch_reason}:{name}"
     return None
 
@@ -981,8 +1506,8 @@ def _manifest_valid(manifest):
             "schema", "backend", "step_seconds", "seed",
             "horizon_ticks", "road", "initial", "goals", "source"}:
         return False
-    if manifest["schema"] != SCENARIO_SCHEMA \
-            or manifest["backend"] != BACKEND:
+    if not _str_equal(manifest["schema"], SCENARIO_SCHEMA) \
+            or not _str_equal(manifest["backend"], BACKEND):
         return False
     if not _is_finite_number(manifest["step_seconds"]) \
             or manifest["step_seconds"] != STEP_SECONDS:
@@ -1005,10 +1530,11 @@ def _manifest_valid(manifest):
             or not all(_is_finite_number(goals[field]) for field in goals):
         return False
     source = manifest["source"]
-    if source == {"kind": "seeded"}:
+    if isinstance(source, dict) and set(source) == {"kind"} \
+            and _str_equal(source.get("kind"), "seeded"):
         return True
     return isinstance(source, dict) and set(source) == {"kind", "tick"} \
-        and source["kind"] == "kinematic_trace_state" \
+        and _str_equal(source.get("kind"), "kinematic_trace_state") \
         and type(source["tick"]) is int and source["tick"] >= 0
 
 
@@ -1033,20 +1559,26 @@ def _capture_refusal(name, record, execution):
     The gate validates the capture's manifest against the exact
     scenario schema, requires complete action coverage (both
     roles, every tick 1..horizon, finite in-bounds values) and
-    a complete observation sequence (ticks 0..horizon), then
-    **replays both action streams from the keyed manifest
-    through a fresh engine and requires the supplied
-    observations to match the replay exactly**. Scored metrics
-    are recomputed from the replayed observations, never from
-    supplied ones. Foreign observations rehashed with matching
-    metrics, or a capture with an action removed and rehashed,
-    therefore refuse: the replay exposes them.
+    a complete observation sequence (ticks 0..horizon),
+    **reconstructs the executed timing class from the
+    capture's recorded timing streams** (observation and
+    actuation lags derived from the streams, never from the
+    execution timing label), then **replays both action
+    streams from the keyed manifest through a fresh engine
+    and requires the supplied observations to match the
+    replay exactly**. Scored metrics are recomputed from the
+    replayed observations, never from supplied ones. Foreign
+    observations rehashed with matching metrics, a capture
+    with an action removed and rehashed, or a delayed run
+    whose timing label was relabeled synchronous therefore
+    refuse: the replay and the reconstruction expose them.
     """
     capture = record.get("capture")
     key = record["pair_key"]
     horizon = key["horizon_ticks"]
     if not isinstance(capture, dict) \
-            or set(capture) != {"scenario", "observations", "actions"}:
+            or set(capture) != {"scenario", "observations", "actions",
+                                "timing"}:
         return f"metrics_capture_mismatch:{name}"
     if not _manifest_valid(capture["scenario"]):
         return f"capture_scenario_mismatch:{name}"
@@ -1057,9 +1589,9 @@ def _capture_refusal(name, record, execution):
         return f"capture_scenario_mismatch:{name}"
     if not _is_digest(key.get("scenario_sha256")):
         return f"missing_scenario_digest:{name}"
-    if manifest_digest != key["scenario_sha256"]:
+    if not _digests_equal(manifest_digest, key["scenario_sha256"]):
         return f"capture_scenario_mismatch:{name}"
-    if scenario.seed != key["seed"]:
+    if type(key.get("seed")) is not int or scenario.seed != key["seed"]:
         return f"capture_seed_mismatch:{name}"
     if scenario.horizon_ticks != horizon:
         return f"capture_horizon_mismatch:{name}"
@@ -1121,13 +1653,14 @@ def _capture_refusal(name, record, execution):
     if not _is_digest(capture_digest):
         return f"missing_capture_digest:{name}"
     try:
-        digest_ok = _digest(capture) == capture_digest
+        digest_ok = _digests_equal(_digest(capture), capture_digest)
     except (ValueError, TypeError, KeyError, AttributeError):
         digest_ok = False
     if not digest_ok:
         return f"metrics_capture_mismatch:{name}"
     counterpart_role = execution.get("counterpart_role")
-    if counterpart_role not in ("car", "walker"):
+    if type(counterpart_role) is not str \
+            or counterpart_role not in ("car", "walker"):
         return f"metrics_capture_mismatch:{name}"
     if not _is_digest(execution.get("action_stream_digest")):
         return f"missing_action_stream_digest:{name}"
@@ -1135,10 +1668,11 @@ def _capture_refusal(name, record, execution):
                        for tick in actions_by_tick}
     stream_digest = _actions_digest(captured_stream)
     if stream_digest is None \
-            or stream_digest != execution.get("action_stream_digest"):
+            or not _digests_equal(stream_digest,
+                                  execution.get("action_stream_digest")):
         return f"metrics_capture_mismatch:{name}"
-    timing_refusal = _timing_log_refusal(name, record, execution,
-                                         actions_by_tick)
+    timing_refusal = _timing_reconstruction_refusal(
+        name, record, execution, capture, actions_by_tick)
     if timing_refusal is not None:
         return timing_refusal
 
@@ -1156,7 +1690,8 @@ def _capture_refusal(name, record, execution):
             {"scenario": capture["scenario"],
              "observations": replayed_rows,
              "actions": capture["actions"]})
-        if _digest(recomputed) != _digest(record["metrics"]):
+        if not _digests_equal(_digest(recomputed),
+                              _digest(record["metrics"])):
             return f"metrics_capture_mismatch:{name}"
     except (ValueError, TypeError, KeyError, AttributeError,
             OverflowError, ZeroDivisionError):
@@ -1171,7 +1706,7 @@ def _execution_refusal(name, record):
         return f"missing_counterpart_execution:{name}"
     derived = derived_counterpart_mode(execution)
     declared = record["pair_key"]["counterpart"].get("mode")
-    if derived != declared:
+    if not _str_equal(derived, declared):
         return f"counterpart_mode_mismatch:{name}:{derived}"
     if derived != "fresh_responsive":
         return "non_responsive_counterpart:" + derived
@@ -1187,9 +1722,11 @@ def _execution_refusal(name, record):
     if not _is_digest(execution_digest):
         return f"missing_action_stream_digest:{name}"
     computed_digest = _actions_digest(actions)
-    if computed_digest is None or computed_digest != execution_digest:
+    if computed_digest is None \
+            or not _digests_equal(computed_digest, execution_digest):
         return f"counterpart_action_digest_mismatch:{name}"
-    if execution.get("policy_invocations") != horizon:
+    if type(execution.get("policy_invocations")) is not int \
+            or execution["policy_invocations"] != horizon:
         return f"counterpart_invocation_mismatch:{name}"
     # The counterpart identity actually executed (derived from
     # the policy object at capture time) must be the identity
@@ -1204,7 +1741,11 @@ def _execution_refusal(name, record):
     declared_digest = _identity_digest(record["pair_key"]["counterpart"])
     if declared_digest is None:
         return f"missing_counterpart_identity:{name}"
-    if executed_digest != declared_digest:
+    # Exact digest equality on plain-str snapshots: a str
+    # subclass with lying __eq__/__ne__ is not a digest at all
+    # (refused above as missing), and unequal plain digests
+    # can never compare equal.
+    if not _digests_equal(executed_digest, declared_digest):
         return f"counterpart_identity_mismatch:{name}"
     timing_refusal = _timing_refusal(name, record, execution)
     if timing_refusal is not None:
@@ -1214,11 +1755,12 @@ def _execution_refusal(name, record):
 
 def _arm_invalid_reason(name, record):
     """First per-arm refusal for a present, complete arm, or None."""
-    if record["arm"] != name:
+    if not _str_equal(record.get("arm"), name):
         return f"arm_name_mismatch:{name}"
     key = record.get("pair_key")
     if not isinstance(key, dict) \
             or type(key.get("horizon_ticks")) is not int \
+            or type(record.get("steps")) is not int \
             or record["steps"] != key["horizon_ticks"]:
         return f"denominator_mismatch:{name}"
     presence = _digest_presence_refusal(name, record)
@@ -1230,7 +1772,10 @@ def _arm_invalid_reason(name, record):
     refusal = _execution_refusal(name, record)
     if refusal is not None:
         return refusal
-    if not record["pair_key"]["run_settings"].get("external_stochasticity"):
+    run_settings = record["pair_key"].get("run_settings")
+    disclosure = run_settings.get("external_stochasticity") \
+        if isinstance(run_settings, dict) else None
+    if type(disclosure) is not str or not disclosure:
         return f"undisclosed_stochasticity:{name}"
     refusal = _receipt_refusal(
         name, record, stateful=record["stateful"],
@@ -1280,15 +1825,17 @@ def evaluate_pair(baseline, candidate):
         if record is None:
             missing.append(name)
             continue
-        if record["arm"] != name:
+        arm_name = record.get("arm") if isinstance(record, dict) else None
+        if type(arm_name) is not str or arm_name != name:
             missing.append(name)
-            if record["arm"] in records:
+            if type(arm_name) is str and arm_name in records:
                 duplicate = f"duplicate_arm:{name}"
                 invalid.append(duplicate)
             else:
                 invalid.append(f"arm_name_mismatch:{name}")
             continue
-        if record["status"] != "complete":
+        status = record.get("status")
+        if type(status) is not str or status != "complete":
             missing.append(name)
             continue
         reason = _arm_invalid_reason(name, record)
@@ -1301,7 +1848,9 @@ def evaluate_pair(baseline, candidate):
     if missing:
         first = missing[0]
         record = records[first]
-        status = "missing" if record is None else record["status"]
+        raw_status = record.get("status") \
+            if isinstance(record, dict) else None
+        status = raw_status if type(raw_status) is str else "missing"
         return refuse("missing_pair", f"arm_{status}:{first}")
     if invalid:
         return refuse("non_evaluable", invalid[0])
@@ -1311,7 +1860,8 @@ def evaluate_pair(baseline, candidate):
             if not _counterpart_key_equal(baseline["pair_key"][field],
                                           candidate["pair_key"][field]):
                 return refuse("non_evaluable", "counterpart_identity_mismatch")
-        elif baseline["pair_key"][field] != candidate["pair_key"][field]:
+        elif not _key_field_equal(baseline["pair_key"][field],
+                                  candidate["pair_key"][field]):
             return refuse("non_evaluable",
                           _FIELD_REASONS.get(field, f"pair_key_mismatch:{field}"))
 
@@ -1322,7 +1872,7 @@ def evaluate_pair(baseline, candidate):
     if candidate_digest is None:
         return refuse("non_evaluable",
                       "missing_controller_identity:candidate")
-    if baseline_digest == candidate_digest:
+    if _digests_equal(baseline_digest, candidate_digest):
         return refuse("non_evaluable", "non_distinct_identity")
 
     denominator["evaluable"] = 1
@@ -1738,6 +2288,99 @@ class PairKeyRefusalTest(unittest.TestCase):
                          "timing_log_mismatch:candidate")
         self.assertIsNone(verdict["contrast"])
 
+    def test_timing_relabel_refuses(self):
+        # The executed timing class is reconstructed from the
+        # capture's recorded streams, not read from the
+        # execution timing label (Sol r6 counterexample:
+        # replacing only execution["timing"] with
+        # {"delay": None, "log": []} on a genuinely delayed
+        # candidate returned evaluable). Relabeling the label
+        # alone now refuses: the capture streams still
+        # reconstruct observation lag 3 / actuation lag 2.
+        delay = TimingDelay("walker", observation_ticks=3,
+                            actuation_ticks=2)
+        delayed = execute_arm(self.scenario, FAST_CAR,
+                              sdk_walker_policy(), key=self.key,
+                              delay=delay)
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       self.key, delayed)
+        verdict = evaluate_pair(self.baseline, candidate)
+        self.assertEqual(verdict["reason"],
+                         "latency_execution_mismatch:candidate")
+
+        relabeled = copy.deepcopy(delayed)
+        relabeled["execution"]["timing"] = {"delay": None, "log": []}
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       self.key, relabeled)
+        verdict = evaluate_pair(self.baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "latency_execution_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+        # Same relabel under a key declaring the delay: the
+        # label disagrees with the reconstructed class.
+        delayed_key = pair_key(
+            scenario=self.scenario,
+            latency={"mode": "simulated_delay", "role": "walker",
+                     "observation_ticks": 3, "actuation_ticks": 2,
+                     "warmup": "neutral_fallback_until_history_fills"})
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, delayed_key,
+            execute_arm(self.scenario, STOP_CAR, sdk_walker_policy(),
+                        key=delayed_key, delay=delay))
+        genuine = execute_arm(self.scenario, FAST_CAR,
+                              sdk_walker_policy(), key=delayed_key,
+                              delay=delay)
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       delayed_key, genuine)
+        self.assertEqual(evaluate_pair(baseline, candidate)["status"],
+                         "evaluable")
+
+        relabeled = copy.deepcopy(genuine)
+        relabeled["execution"]["timing"] = {"delay": None, "log": []}
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       delayed_key, relabeled)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "latency_execution_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+        # Capture timing streams rewritten to look synchronous
+        # (generated := applied, observation lag erased) with
+        # the capture digest rehashed, label left delayed: the
+        # reconstruction derives synchronous, which disagrees
+        # with the declared delayed class.
+        forged = copy.deepcopy(genuine)
+        for role in ("car", "walker"):
+            for entry in forged["capture"]["timing"]["roles"][role]:
+                tick = entry["tick"]
+                entry["observation_tick"] = tick - 1
+                entry["applied_generated_tick"] = tick
+                entry["generated_action"] = dict(
+                    forged["capture"]["actions"][str(tick)][role])
+        forged["execution"]["capture_digest"] = _digest(forged["capture"])
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       delayed_key, forged)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "latency_execution_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+        # Capture timing streams deleted outright: no executed
+        # timing evidence, refused (absence is not synchronous
+        # evidence).
+        forged = copy.deepcopy(genuine)
+        del forged["capture"]["timing"]
+        forged["execution"]["capture_digest"] = _digest(forged["capture"])
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       delayed_key, forged)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertIsNone(verdict["contrast"])
+
     def test_observation_capability_change_refuses_and_changes_behavior(self):
         candidate = self._mutated_candidate(
             lambda k: k["observation_capabilities"].update(
@@ -1961,6 +2604,243 @@ class IdentityTest(unittest.TestCase):
                          "counterpart_identity_mismatch:candidate")
         self.assertIsNone(verdict["contrast"])
 
+    def test_lying_digest_subclass_refuses(self):
+        # Digest equality is exact and override-proof: a str
+        # subclass whose __eq__/__ne__ lie must never make an
+        # unequal digest compare equal (Sol r6 counterexample:
+        # LyingDigest("0" * 64) as the executed counterpart
+        # digest returned evaluable). Only a plain str holding
+        # 64 hex characters is a digest; subclass instances
+        # refuse as missing wherever a digest is compared.
+        class LyingDigest(str):
+            def __eq__(self, other):
+                return True
+
+            def __ne__(self, other):
+                return False
+
+        baseline = arm_from_execution("baseline", STOP_IDENTITY,
+                                      self.key, self.executed)
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       self.key, self.executed)
+        self.assertEqual(evaluate_pair(baseline, candidate)["status"],
+                         "evaluable")
+        genuine = candidate["counterpart_execution"]["counterpart_digest"]
+        self.assertFalse(_is_digest(LyingDigest("0" * 64)))
+        self.assertFalse(_is_digest(LyingDigest(genuine)))
+        self.assertFalse(_digests_equal(LyingDigest("0" * 64), genuine))
+        self.assertFalse(_digests_equal(LyingDigest(genuine), genuine))
+        self.assertIsNone(_identity_digest(
+            {"code_digest": LyingDigest("0" * 64),
+             "config_digest": LyingDigest("0" * 64)}))
+        self.assertFalse(_counterpart_key_equal(
+            {"code_digest": LyingDigest("0" * 64),
+             "config_digest": LyingDigest("0" * 64),
+             "mode": "fresh_responsive"},
+            {"code_digest": LyingDigest("0" * 64),
+             "config_digest": LyingDigest("0" * 64),
+             "mode": "fresh_responsive"}))
+
+        # The Sol r6 probe: only the candidate's executed
+        # counterpart digest replaced by the lying subclass.
+        forged = copy.deepcopy(candidate)
+        forged["counterpart_execution"]["counterpart_digest"] = \
+            LyingDigest("0" * 64)
+        verdict = evaluate_pair(baseline, forged)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "missing_executed_counterpart_identity:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+        # A subclass holding the genuine characters is still
+        # not a digest: exact type is required.
+        forged = copy.deepcopy(candidate)
+        forged["counterpart_execution"]["counterpart_digest"] = \
+            LyingDigest(genuine)
+        verdict = evaluate_pair(baseline, forged)
+        self.assertEqual(
+            verdict["reason"],
+            "missing_executed_counterpart_identity:candidate")
+
+        # Declared counterpart, build, scenario, capture, and
+        # action-stream digests refuse the same way.
+        forged = copy.deepcopy(candidate)
+        forged["pair_key"]["counterpart"]["code_digest"] = \
+            LyingDigest(forged["pair_key"]["counterpart"]["code_digest"])
+        verdict = evaluate_pair(baseline, forged)
+        self.assertEqual(verdict["reason"],
+                         "missing_counterpart_identity:candidate")
+
+        forged = copy.deepcopy(candidate)
+        forged["pair_key"]["backend_build"]["build_digest"] = \
+            LyingDigest("0" * 64)
+        verdict = evaluate_pair(baseline, forged)
+        self.assertEqual(verdict["reason"],
+                         "missing_build_digest:candidate")
+
+        forged = copy.deepcopy(candidate)
+        forged["pair_key"]["scenario_sha256"] = LyingDigest("0" * 64)
+        verdict = evaluate_pair(baseline, forged)
+        self.assertEqual(verdict["reason"],
+                         "missing_scenario_digest:candidate")
+
+        forged = copy.deepcopy(candidate)
+        forged["counterpart_execution"]["capture_digest"] = \
+            LyingDigest("0" * 64)
+        verdict = evaluate_pair(baseline, forged)
+        self.assertEqual(verdict["reason"],
+                         "missing_capture_digest:candidate")
+
+        forged = copy.deepcopy(candidate)
+        forged["counterpart_execution"]["action_stream_digest"] = \
+            LyingDigest("0" * 64)
+        verdict = evaluate_pair(baseline, forged)
+        self.assertEqual(verdict["reason"],
+                         "missing_action_stream_digest:candidate")
+
+        # A receipt whose controller_digest is a lying subclass
+        # (wrong characters, lying equality) cannot match.
+        fresh_digest = _digest({"runs": 0})
+        receipt = reset_receipt("candidate", self.key, FAST_IDENTITY,
+                                fresh_digest)
+        receipt["controller_digest"] = LyingDigest("0" * 64)
+        stateful = arm_from_execution(
+            "candidate", FAST_IDENTITY, self.key, self.executed,
+            stateful=True, fresh_state_digest=fresh_digest,
+            reset_receipt=receipt)
+        verdict = evaluate_pair(baseline, stateful)
+        self.assertEqual(verdict["reason"],
+                         "reset_receipt_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+    def test_deep_global_change_beyond_old_cap_refuses(self):
+        # Identity recursion is not depth-capped (Sol r6
+        # counterexample): in factory -> act -> helper -> leaf,
+        # changing a global read by leaf only at tick 0 with
+        # car speed 0 preserved both digests under the old cap
+        # (the tick-0 probes then used speed 2) while the
+        # actual first walker action changed. Full recursion
+        # with cycle detection binds the deep global, and the
+        # widened probes cover tick 0 at speed 0.
+        # Defined in a fresh module namespace so leaf/helper
+        # are globals (as in Sol's probe), not closure cells.
+        namespace = {}
+        exec("def leaf(obs):\n"
+             "    if obs.tick == 0 and obs.car.speed == 0.0:\n"
+             "        return INITIAL\n"
+             "    return {'dx': 0, 'dy': 1, 'speed': 0.75}\n"
+             "def helper(obs):\n"
+             "    return leaf(obs)\n"
+             "def factory(ctx):\n"
+             "    return lambda obs: helper(obs)\n", namespace)
+        leaf = namespace["leaf"]
+        helper = namespace["helper"]
+        factory = namespace["factory"]
+
+        def replace_global(fn, name, value):
+            return types.FunctionType(
+                fn.__code__, {**fn.__globals__, name: value},
+                fn.__name__, fn.__defaults__, fn.__closure__)
+
+        leaf_walk = replace_global(
+            leaf, "INITIAL", {"dx": 0, "dy": 1, "speed": 0.75})
+        leaf_stop = replace_global(
+            leaf, "INITIAL", {"dx": 0, "dy": 0, "speed": 0})
+        factory_walk = replace_global(
+            factory, "helper",
+            replace_global(helper, "leaf", leaf_walk))
+        factory_stop = replace_global(
+            factory, "helper",
+            replace_global(helper, "leaf", leaf_stop))
+        self.assertNotEqual(_function_digest(factory_walk),
+                            _function_digest(factory_stop))
+        policy_walk = LocalPolicy("depth-walker", factory_walk)
+        policy_stop = LocalPolicy("depth-walker", factory_stop)
+        self.assertNotEqual(
+            _behavior_digest(policy_walk, "walker", FIXTURE_SEED),
+            _behavior_digest(policy_stop, "walker", FIXTURE_SEED))
+        identity_walk = _executed_counterpart_identity(policy_walk,
+                                                       "walker")
+        self.assertNotEqual(
+            _identity_digest(identity_walk),
+            _identity_digest(_executed_counterpart_identity(
+                policy_stop, "walker")))
+
+        key = pair_key(scenario=self.scenario,
+                       counterpart=identity_walk)
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(self.scenario, STOP_CAR, policy_walk, key=key))
+        genuine = execute_arm(self.scenario, FAST_CAR, policy_walk,
+                              key=key)
+        swapped = execute_arm(self.scenario, FAST_CAR, policy_stop,
+                              key=key)
+        # The deep global change is behavioral at the very
+        # first tick: walking versus stopping.
+        self.assertEqual(genuine["counterpart_actions"][1],
+                         {"dx": 0.0, "dy": 1.0, "speed": 0.75})
+        self.assertEqual(swapped["counterpart_actions"][1],
+                         {"dx": 0.0, "dy": 0.0, "speed": 0.0})
+        candidate = arm_from_execution("candidate", FAST_IDENTITY,
+                                       key, swapped)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(verdict["reason"],
+                         "counterpart_identity_mismatch:candidate")
+        self.assertIsNone(verdict["contrast"])
+
+    def test_recursive_identity_cycles_and_depth(self):
+        # Full recursion terminates on cycles and binds content
+        # at any depth: function cycles, container cycles,
+        # deeply nested containers, and callable-object state.
+        def cyclic(obs):
+            return cyclic if obs is None else 1
+
+        self.assertTrue(_is_digest(_function_digest(cyclic)))
+
+        nested = []
+        nested.append(nested)
+        self.assertTrue(_is_digest(_digest(_canonical_value(nested))))
+
+        def deep(value, depth):
+            return value if depth == 0 else [deep(value, depth - 1)]
+
+        self.assertNotEqual(_canonical_value(deep(1, 12)),
+                            _canonical_value(deep(2, 12)))
+
+        class Gate:
+            def __init__(self, speed):
+                self.speed = speed
+
+            def __call__(self, obs):
+                return {"dx": 0, "dy": 1, "speed": self.speed}
+
+        def factory_with(gate):
+            def factory(ctx):
+                return gate
+            return factory
+
+        self.assertNotEqual(
+            _function_digest(factory_with(Gate(0.75))),
+            _function_digest(factory_with(Gate(0.0))))
+
+        # A callable instance used directly as the factory
+        # binds by __call__ code plus instance state.
+        class GateFactory:
+            def __init__(self, speed):
+                self.speed = speed
+
+            def __call__(self, ctx):
+                speed = self.speed
+                return lambda obs: {"dx": 0, "dy": 1, "speed": speed}
+
+        self.assertNotEqual(
+            _identity_digest(_executed_counterpart_identity(
+                LocalPolicy("gate-walker", GateFactory(0.75)), "walker")),
+            _identity_digest(_executed_counterpart_identity(
+                LocalPolicy("gate-walker", GateFactory(0.0)), "walker")))
+
 
 class ResetAndSeedTest(unittest.TestCase):
     def setUp(self):
@@ -2072,6 +2952,22 @@ class ResetAndSeedTest(unittest.TestCase):
         self.assertEqual(verdict["reason"],
                          "undeclared_fresh_state_digest:candidate")
         self.assertIsNone(verdict["contrast"])
+
+        # Blank, whitespace, and malformed fresh-state digests
+        # are undeclared too: a receipt issued against " "
+        # cannot pass by matching it.
+        for blank in ("", " ", "not-a-digest"):
+            with self.subTest(fresh_state_digest=repr(blank)):
+                forged = arm_from_execution(
+                    "candidate", STOP_IDENTITY, self.key, executed,
+                    stateful=True, fresh_state_digest=blank,
+                    reset_receipt=reset_receipt(
+                        "candidate", self.key, STOP_IDENTITY, blank))
+                verdict = evaluate_pair(baseline, forged)
+                self.assertEqual(
+                    verdict["reason"],
+                    "undeclared_fresh_state_digest:candidate")
+                self.assertIsNone(verdict["contrast"])
 
     def test_stateful_counterpart_requires_receipt(self):
         executed = execute_arm(self.scenario, STOP_CAR,
