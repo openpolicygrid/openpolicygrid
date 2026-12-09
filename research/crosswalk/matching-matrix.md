@@ -128,7 +128,16 @@ and identity is executable, not nominal:
   `dict`/`list` subclass overriding `items()`/`get()`/
   `__iter__` cannot make validation read stored values while
   hashing reads presented ones (or vice versa): validation
-  and hashing always read the same stored values. Snapshot
+  and hashing always read the same stored values. Keys
+  canonicalize to plain scalars under a depth bound, and a
+  snapshot **refuses as malformed** — never collapsing two
+  stored entries into one — when two input keys canonicalize
+  to the same plain key (a plain `state_digest` key and a
+  `str`-subclass key with the same text but a different hash
+  coexisting in one receipt), when a key's hash raises or
+  changed after insertion, or when a key is nested past the
+  bound (a 1,200-deep tuple key); every such refusal is a
+  verdict, never an exception escaping the gate. Snapshot
   and canonical-JSON encoding are iterative, so deeply
   nested or cyclic forged records refuse cleanly instead of
   raising `RecursionError`.
@@ -178,7 +187,11 @@ later card with `opg/` write scope.
   before shape validation and digest comparison, so a
   receipt subclass storing wrong digests while presenting
   expected fields through overridden `items()`/`get()`
-  refuses as a mismatch.
+  refuses as a mismatch, and a receipt carrying both a
+  plain key and a subclass key with the same text but a
+  different hash — storing different digests under each —
+  refuses as malformed instead of collapsing to the
+  expected digest.
 
   Receipts are **self-asserted records checked for field
   consistency only**. No mechanism in this gate verifies that a
@@ -253,23 +266,36 @@ for a builtin, its builtin identity. The code digest traversal
 is **iterative and not depth-capped**: the reachable executable
 graph binds in full (functions, containers element-wise,
 **every module member value** — a self-referential module
-binds its members at the first expansion and only the
-back-edge is a cycle marker — **every class member**,
-including property getters by their `fget`/`fset`/`fdel`
-code, descriptors, and plain class attributes, and objects
-by type form plus raw instance state), with cycle detection
-on object ids on every path, so a global read only by a
-helper several calls deep (factory → act → helper → leaf)
-still changes the digest; depth and work are bounded by the
-graph size, not by an arbitrary cutoff or the Python
-recursion limit that could hide an executable change or
-raise on a deep container. Traversal **never executes policy
-code**: instance state is read through genuine
-`getset`/member descriptors called directly (bypassing
-`__getattribute__` overrides), a Python `__repr__` is never
-called, and state that cannot be read without running a
-user descriptor (for example a `__dict__` property) refuses
-the identity outright instead of being derived by executing
+binds its members at the first expansion and a back-edge
+binds a cycle token carrying its back-reference distance,
+so aliasing topologies that differ (a self-loop `y → y`
+versus a 2-cycle `a → b → a`, distinguished by a walker
+branching on `G[0][0] is G`) carry different identities —
+**every class member**, including property getters by
+their `fget`/`fset`/`fdel` code, descriptors, and plain
+class attributes, and objects by type form plus raw
+instance state), with cycle detection on object ids on
+every path, so a global read only by a helper several calls
+deep (factory → act → helper → leaf) still changes the
+digest; depth and work are bounded by the graph size, not
+by an arbitrary cutoff or the Python recursion limit that
+could hide an executable change or raise on a deep
+container. Traversal **never executes policy code**:
+instance state is read through genuine descriptors called
+directly (bypassing `__getattribute__` overrides) — member
+descriptors, which read C storage directly, and an
+allowlist of getsets verified as pure stored-value reads
+on genuine stdlib classes (`re.Pattern.groupindex`,
+datetime fields, exception state, cell contents); any
+other getset **refuses the identity unread**, because a C
+getter may delegate to Python attributes of stored
+sub-objects (`io.TextIOWrapper.name` reads `buffer.name`,
+which a `BytesIO` subclass can define as a counting
+property — derivation leaves the counter at 0 and the
+identity null). A Python `__repr__` is never called, and
+state that cannot be read without running a user
+descriptor (for example a `__dict__` property) refuses the
+identity outright instead of being derived by executing
 it. One trust boundary applies: dict/object values reached
 from **genuine** stdlib globals — a function's globals dict
 that is its stdlib module's own dict (interpreter registries
@@ -280,9 +306,20 @@ policy's identity. A **cloned** stdlib function whose
 globals are a policy-local copy (a separate lookup table,
 or code compiled under a forged `<frozen ...>` filename) is
 policy code: its tables bind in full, so two clones with
-different injected tables carry different identities. The executed identity is derived from the
-policy as presented, before the run, symmetrically with the
-declared identity. The probe set includes tick 0 at car speed
+different injected tables carry different identities. The executed identity is derived **after
+both factories have initialized**, immediately before the
+run steps — inside the last factory the runner invokes, the
+moment it returns its constructed callable — and
+**re-derived after the run**, with a post-run change
+recording the post-run digest: a changed-role factory that
+mutates the counterpart's module during its own
+initialization (after any pre-run hashing, before the
+counterpart starts), or a mutation during the run itself,
+therefore records a digest that refuses against the
+declared identity instead of passing under a stale one.
+The declared identity is derived the same way from the
+declared factory (initialize, then derive), so the
+derivations are symmetric. The probe set includes tick 0 at car speed
 0 (the scenario start itself) as defense in depth; identity
 on unprobed inputs rests on the code digest. The capture also
 carries the **timing streams** of the run: per role, the
@@ -365,12 +402,17 @@ by type, so stdlib monkeypatching is interpreter-build
 tampering this digest does not claim to catch (cloned
 stdlib functions with policy-local globals are not
 monkeypatching and bind in full); opaque C objects bind by
-their C-level descriptors and, where no other state is
-readable, a C-level repr, while state readable only by
-executing policy code refuses the identity; behavior driven by external
-mutable state (files, clocks, global mutation during the
-run) is not bound by a digest taken from the policy as
-presented; a clone with identical code, closure values,
+their member descriptors and allowlisted pure getsets and,
+where no other state is readable, a C-level repr, while a
+getset that may delegate to Python attributes — or any
+state readable only by executing policy code — refuses the
+identity unread; the executed identity is derived after
+initialization and re-derived after the run, so mutation
+of the reachable graph between hashing and execution or
+during the run refuses, while behavior driven by external
+mutable state outside the reachable graph (files, clocks)
+is not bound, and a mutation undone before the run ends
+leaves no post-run trace; a clone with identical code, closure values,
 globals, and probe behavior is indistinguishable because it
 is the same policy on every input the digest can see; and a
 record fabricated consistently across every field — capture
@@ -515,7 +557,7 @@ order (the order fixes the reported reason when several fail):
 | --- | --- | --- |
 | 1 | Missing slots collected first (absent or non-complete arms), then present arms validated; both arms distinctly named | `missing_pair` (`arm_missing:<arm>` / `arm_error:<arm>`), all missing slots in the denominator with present-arm invalidity in `invalid`; a record claiming the other slot's name leaves its slot missing and refuses `duplicate_arm:<slot>` (foreign names: `arm_name_mismatch:<slot>`) |
 | 2 | Each arm record matches the exact record schema (records are snapshotted to plain structures at gate entry, so subclass overrides cannot split validation from hashing); each arm's steps equal its pair-key horizon; every digest the gate compares is present and well-formed (plain-`str` SHA-256 hex; subclass digests refuse as missing) — controller identity, counterpart code+config, scenario, build (bound to the actual `opg/evaluate.py` bytes) — and metrics satisfy the evaluator schema bounds (real fields, mirroring `policy_compare._metrics`; safe numeric conversion — huge integers and deeply nested forgeries refuse, never raise) | `malformed_arm_record:<arm>` / `denominator_mismatch:<arm>` / `missing_controller_identity:<arm>` / `missing_counterpart_identity:<arm>` / `missing_scenario_digest:<arm>` / `missing_build_digest:<arm>` / `backend_build_mismatch:<arm>` / `metric_out_of_bounds:<arm>:<field>` |
-| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest present and recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (iterative full-graph factory code incl. nested-code and deep-helper globals, module member values, property getter code, and cloned-stdlib lookup tables + probe behavior incl. tick 0 at car speed 0, derived from the policy object as presented without executing its descriptors) present and exactly equals the key's declared digest, executed timing class **uniquely reconstructed from the capture timing streams** (every compatible observation/actuation lag setting enumerated; exactly one class must be compatible — boundary streams admitting several settings refuse — and synchronous is reconstructed positively at lag 0) matches both the declared latency mode and the execution timing label, capture digest present and recomputes, the capture manifest matches the exact scenario schema and the key, action coverage is complete (both roles, every tick, applied form), both action streams replay from the keyed manifest to exactly the supplied observations, and the scored metrics recompute exactly from the replayed observations | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `missing_action_stream_digest:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `missing_executed_counterpart_identity:<arm>` / `counterpart_identity_mismatch:<arm>` / `missing_timing_evidence:<arm>` / `invalid_latency_mode:<arm>` / `latency_execution_mismatch:<arm>` / `latency_class_not_established:<arm>` / `timing_log_mismatch:<arm>` / `missing_capture_digest:<arm>` / `capture_replay_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
+| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest present and recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (iterative full-graph factory code incl. nested-code and deep-helper globals, module member values, property getter code, cloned-stdlib lookup tables, and cycle tokens carrying back-reference distance so aliasing topologies differ + probe behavior incl. tick 0 at car speed 0, derived after both factories initialize and re-derived after the run — a post-run change records the post-run digest — without executing policy descriptors: member descriptors and allowlisted pure getsets read, any other getset refuses the identity unread) present and exactly equals the key's declared digest, executed timing class **uniquely reconstructed from the capture timing streams** (every compatible observation/actuation lag setting enumerated; exactly one class must be compatible — boundary streams admitting several settings refuse — and synchronous is reconstructed positively at lag 0) matches both the declared latency mode and the execution timing label, capture digest present and recomputes, the capture manifest matches the exact scenario schema and the key, action coverage is complete (both roles, every tick, applied form), both action streams replay from the keyed manifest to exactly the supplied observations, and the scored metrics recompute exactly from the replayed observations | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `missing_action_stream_digest:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `missing_executed_counterpart_identity:<arm>` / `counterpart_identity_mismatch:<arm>` / `missing_timing_evidence:<arm>` / `invalid_latency_mode:<arm>` / `latency_execution_mismatch:<arm>` / `latency_class_not_established:<arm>` / `timing_log_mismatch:<arm>` / `missing_capture_digest:<arm>` / `capture_replay_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
 | 4 | External stochasticity disclosed in both keys | `undisclosed_stochasticity:<arm>` |
 | 5 | Stateful controllers and stateful counterparts declare a well-formed fresh-state digest and present a matching reset/reseed receipt (exact receipt shape; digest fields plain digests; receipt snapshotted through base-class access so validation and hashing read the same stored values) | `undeclared_fresh_state_digest:<arm>` / `missing_reset_receipt:<arm>` / `reset_receipt_mismatch:<arm>` / `missing_counterpart_reset_receipt:<arm>` / `counterpart_reset_receipt_mismatch:<arm>` |
 | 6 | Pair keys identical, field by field (counterpart compared on code+config digests and mode, never label) | `counterpart_identity_mismatch`, `latency_mode_mismatch`, `observation_capability_mismatch`, or `pair_key_mismatch:<field>` — a changed counterpart version or timing class refuses the contrast outright |
@@ -679,12 +721,28 @@ cloned `html.unescape` functions with separate lookup
 tables — each refused on executed identity with recorded
 actions differing at an unprobed tick; container subclasses
 hiding stored values behind overridden `items()`/`__iter__`
-bound by stored content); iterative, non-mutating identity
+bound by stored content); cycle topology bound by
+back-reference distance (graphs `a → b → a` and `x → y → y`
+carrying different identities, a walker branching on
+`G[0][0] is G` refused with step-14 speeds differing);
+snapshot key discipline (a receipt storing a wrong digest
+under a plain key and the expected digest under a
+same-text subclass key with a different hash refused as
+malformed instead of collapsing, a hash-raising key and a
+1,200-deep tuple key refusing without exceptions escaping
+the gate); iterative, non-mutating identity
 traversal (a 600-deep container deriving without
 `RecursionError`, a self-referential container terminating
 on the stdlib sequence path, a `__dict__`-property counter
-never incremented with the identity refused instead, and a
-counting `__repr__` never invoked); actual
+never incremented with the identity refused instead, a
+counting `__repr__` never invoked, and a
+`TextIOWrapper` over a counting `BytesIO` subclass refused
+unread with the property counter at 0); executed identity
+bound after initialization (a changed-role factory adding
+`SPEED` to the counterpart's module during initialization,
+and a mutation during the run itself, each refused with
+step-14 speeds differing under the declared digest);
+actual
 timing class reconstructed from the capture streams (a
 delayed execution under a synchronous key refused, a
 declared delayed pair admitted, deleted or tampered timing
