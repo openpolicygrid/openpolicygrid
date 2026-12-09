@@ -474,7 +474,7 @@ function adjudicate(ep){
  // receipt when it is a 503, else a 503 issued for that room (at or
  // after its first snapshot) reporting the same final tick, else a
  // tickless 503 issued for that room whose body has not arrived yet.
- const confirmFor=(s,roomStartSeq,predConfirmSeq,predBoundary,predKey,predStopSet,latestSeq)=>{
+ const confirmFor=(s,roomStartSeq,predConfirmSeq,predBoundary,predKey,predStopSet,latestSeq,reference)=>{
   // Confirmation is monotonic per room: the earliest qualifying 503
   // receipt governs, so a repeat 503 for the same room never revokes
   // a confirmation an earlier receipt already granted. A tickless
@@ -494,20 +494,48 @@ function adjudicate(ep){
   // rooms (captured before a late snapshot split them)
   // confirms neither, so the predecessor stays unconfirmed
   // and a tickless receipt binds predecessor-first instead of
-  // confirming the ending room on ambiguous evidence.
+  // confirming the ending room on ambiguous evidence. The
+  // rival set is the ending room's eventual stop set: its
+  // ending stop plus its own loss stops that join as repeat
+  // reports, so a record intersecting the room only through
+  // a loss-join token still spans both rooms.
+  const rivalSet=new Set([stopToken(s)]);
+  for(const t of stops)if(t.loss&&t.roomStart===roomStartSeq
+   &&t.tick!==null&&t.tick<=reference)rivalSet.add(stopToken(t));
   const predUnconfirmed=predConfirmSeq===Infinity
    &&!lossConfirmsFor(predKey,predStopSet,latestSeq,
-    [{key:'c:'+roomStartSeq,set:new Set([stopToken(s)])}]);
+    [{key:'c:'+roomStartSeq,set:rivalSet}]);
   if(s.tick===null&&predUnconfirmed&&s.seq>predBoundary)return Infinity;
+  // A receipt confirms this room only inside this room's
+  // interval: requested after its first snapshot and before
+  // the next room starts. The next room starts at the first
+  // later candidate that can only recover past this room's
+  // reference (a tick-0 snapshot, or a snapshot below the
+  // reference requested after this stop), or at an implied
+  // room's stop below the reference requested after this
+  // stop. A receipt at or after that boundary was issued
+  // for the later room: consuming it here would spend the
+  // later room's own confirmation on this room and leave
+  // the later room unconfirmed. Predecessor-first spending
+  // above is not bounded this way: while the predecessor is
+  // unconfirmed the receipt binds that earlier room first,
+  // whichever later room it was requested after.
+  let nextStartSeq=Infinity;
+  for(const c2 of ep.candidates)if(c2.seq>s.seq
+   &&(c2.tick===0||c2.tick<reference)&&c2.seq<nextStartSeq)
+   nextStartSeq=c2.seq;
+  for(const t of stops)if(!t.loss&&t.tick!==null&&t.seq>s.seq
+   &&t.tick<reference&&t.seq<nextStartSeq)nextStartSeq=t.seq;
   let best=Infinity;
   for(const t of stops){
    if(!t.is503||t.seq<=roomStartSeq)continue;
    if(t.tick===null){
     if(used.has(t.seq))continue; // spent on an earlier room
     if(predUnconfirmed&&t.seq>predBoundary){used.add(t.seq);continue;}
+    if(t.seq>=nextStartSeq)continue; // issued for a later room
     best=Math.min(best,t.receiptSeq??Infinity);
     used.add(t.seq); // consumed as this room's confirmation report
-   }else if(t===s||t.tick===s.tick){
+   }else if(t===s||(t.tick===s.tick&&t.seq<nextStartSeq)){
     best=Math.min(best,t.receiptSeq??Infinity);
     used.add(t.seq); // consumed as this room's confirmation report
    }
@@ -528,7 +556,7 @@ function adjudicate(ep){
   // reject the predecessor's migrated loss record — spending a
   // tickless 503 on an already-confirmed predecessor instead of
   // confirming the room it ends.
-  const confirmSeq=confirmFor(s,roomStartSeq,predConfirmSeq,predBoundary,predKey,predStopSet,latestSeq);
+  const confirmSeq=confirmFor(s,roomStartSeq,predConfirmSeq,predBoundary,predKey,predStopSet,latestSeq,reference);
   R=reference;RPredStopSet=new Set(predStopSet);RPredKey=predKey;RStopSet=new Set([stopToken(s)]);
   RConfirmSeq=confirmSeq;
   if(roomStartSeq>=0){RBoundary=roomStartSeq;RFromRoomEnd=true;RRoomStart=roomStartSeq;}
