@@ -145,8 +145,9 @@ merge, or authorization to push, publish, or deploy.
   T11 fix10 body-enrichment recovery `05c6ad0` +
   T11 fix11 per-room confirmation `d8818fa` +
   T11 fix12 monotonic confirmation `7d9a830` +
-  T11 fix13 adjudication-time eligibility `8a8955b`; receipt
-  renewed after fix13 per the renewal rule below; receipt commit is the
+  T11 fix13 adjudication-time eligibility `8a8955b` +
+  T11 fix14 implied-stop boundary `5856439`; receipt
+  renewed after fix14 per the renewal rule below; receipt commit is the
   commit carrying this renewal). The receipt commit
   itself changes only `tests/test_release_inventory.py` and release
   docs, none of which are in the inventory selector or the archive,
@@ -156,18 +157,18 @@ merge, or authorization to push, publish, or deploy.
   `tests/browser_controls_harness.cjs`. All other 345 pinned paths
   are byte-identical to the pin.
 - Current source inventory: 347 files, SHA-256
-  `90dc70dbc78e3c8b5b6cb71e31ce1397446d2fd039966e732be7c687b90f0725`.
+  `7e4e81e0f8973cb43222d6daecf71cc73666b738c7a685643fa30f5fd9d869c2`.
 - Historical inventory (pin blobs): SHA-256
   `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4`.
 - Current archive: SHA-256
-  `604056b8b5fce7ac040f4bdfbd38c2e23d7677f20f0456dd976a69b6a931d1bc`,
-  451661 bytes, 54 members, member-inventory SHA-256
-  `25d2e6a87db2e6ec1be599a63d41fd1228d29a92adaa614607bee9c276c8398b`.
+  `39b936b7877cd92fe0dd9235698e716fac8f51fb4a2297567e49b3b3abef6692`,
+  456864 bytes, 54 members, member-inventory SHA-256
+  `a17d3da7f0d9d1946f1503dfcaf70071ec1de7bed2a000435be2c5f659b63200`.
   Two clean builds byte-identical (`cmp` clean).
 - Historical archive (rebuilt from a `git archive` export of the
   pin with the pinned builder): SHA-256
   `d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b`.
-- Environment: Linux x86_64, Python 3.12.3, 2026-12-09T12:48Z.
+- Environment: Linux x86_64, Python 3.12.3, 2026-12-09T13:52Z.
 - Verification: `tests/test_release_inventory.py` asserts both
   receipts (historical blob inventory + historical archive rebuild;
   current inventory + current archive/member digests + changed-path
