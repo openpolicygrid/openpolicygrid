@@ -1,0 +1,126 @@
+# T01 source receipt — pinned baseline verified
+
+Status: in review (acceptance authority: Codex Sol/Astra). This receipt
+records verification evidence only. It is not a release, a merge, or
+authorization to push, publish, or deploy.
+
+## Base and plan
+
+- Base revision (pinned source): `729c849361b89388fab8581ec97c3824b7505e4f`
+  (`preview-v0.75`, source PR #1; "Add OpenPolicyGrid v0.75 local research preview").
+- Plan revision: `13d031b55d7017c7120fa0b0e2b346c7e97c992e`
+  (`plan/astra-blueprint-v1`, docs/plan only on top of the pin).
+- Branch: `work/T01-source` (build worktree). Verify worktree: detached HEAD at the pin.
+- `main` (`d52eb12…`) was not used as source.
+- Remote parity: VERIFIED 2026-12-08 — `git ls-remote` for
+  `refs/heads/preview-v0.75` returned exactly the pinned SHA above;
+  `refs/heads/plan/astra-blueprint-v1` returned the plan SHA above.
+- Verified at: 2026-12-09T06:05Z (2026-12-08 evening, US/Pacific).
+
+## Checkouts
+
+Two fresh Git worktrees from the pin, created from the plan checkout:
+
+- build: `work/T01-source` at the pin.
+- verify: detached HEAD at the pin.
+
+Both worktrees: HEAD equal to the pin before verification; working tree
+clean before verification (`git status --porcelain=v1
+--untracked-files=all --ignored` empty); working tree clean again after
+verification (same check empty). No runtime file was edited in either
+checkout during verification.
+
+## Inventory selector
+
+Tracked files at the pin (`git ls-tree -rz <pin>`) were reviewed before
+hashing. Included:
+
+- direct `opg/*.py` files,
+- `opg/index.html`,
+- all tracked files under `tests/`, `tools/`, and `examples/`,
+- intended docs: root-level `*.md` files and `LICENSE`
+  (the pin has no `docs/` tree).
+
+Excluded, by selector and recorded here: root PNGs (`banner.png`,
+`logo.png`), `.gitignore`, `pyproject.toml` (version evidence recorded
+separately below), the plan documents (not present at the pin), this
+receipt, caches, private captures, sessions, credentials, binaries, and
+generated outputs. No unsafe candidate required an extra exclusion
+beyond the selector above. Each included file was checked to be a
+regular non-symlink blob whose working-tree bytes hash (Git blob SHA-1)
+to the blob recorded at the pin.
+
+Digest method: per-file SHA-256 of file bytes, lines
+`<sha256>  <path>` sorted by path; inventory digest is the SHA-256 of
+that inventory file.
+
+## Results (both passes)
+
+Environment: Linux x86_64, CPU-only VM, Python 3.12.3
+(`PYTHONPATH`/`PYTHONHOME` unset, `PYTHONDONTWRITEBYTECODE=1`).
+
+| Check | build pass | verify pass |
+|---|---|---|
+| HEAD = pin | yes | yes |
+| Clean tree before / after | yes / yes | yes / yes |
+| Inventory files | 347 | 347 |
+| Inventory SHA-256 | `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4` | `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4` |
+| Inventories byte-identical (`cmp`) | yes | yes |
+| Version (`tools.build_portable.read_version`) | `0.75.0` | `0.75.0` |
+| Roles (`opg.server.protocol()["roles"]`) | `['car', 'walker']` | `['car', 'walker']` |
+| Source CLI diagnostic `python3 -m opg --version` | `opg (uninstalled source checkout)`, exit 0 | `opg (uninstalled source checkout)`, exit 0 |
+| Test invocation | `python3 -m unittest discover -s tests -p test_portable_build.py -v` | same |
+| Tests | Ran 7 tests in 14.582s — OK, exit 0 | Ran 7 tests in 14.643s — OK, exit 0 |
+| Skips | 0 (no skip reasons; POSIX smoke ran in full) | 0 |
+
+The 7 portable-build tests, all passing in both passes:
+`test_archive_reports_on_recorded_paired_trial`,
+`test_archive_strict_two_seat_timeout_and_verification`,
+`test_practice_runs_both_children_and_saves_staging_receipt`,
+`test_practice_runs_bundled_peer_without_source_checkout`,
+`test_reproducible_members_and_version`,
+`test_serves_embedded_page_and_room_readers`,
+`test_unavailable_commands_and_carla_abbreviations_rejected`.
+
+## Artifact scope
+
+- Files changed by T01: `docs/release/source-receipt.md` only (this file).
+- Raw evidence (full unittest logs, both inventory files, the check
+  script) is kept in private scratch outside the repository and is not
+  part of the source inventory.
+- No portable `.pyz` artifact is published by T01; the tests build
+  archives only inside their own temporary directories.
+
+## Builder note (honest constraint)
+
+Codex Sol assigned the build pass to the OpenCode builder. OpenCode
+(v1.18.33) is installed with a credential and lists
+`opencode/gpt-6.2-sol`, but `opencode run` hung after instance init
+with no output across four attempts (two models, with and without
+proxy variables, `--pure` mode). Per the Codex preflight rule, Muse
+executed both passes with the identical Codex-specified check script
+and recorded the builder constraint here rather than claiming OpenCode
+ran. The two-checkout evidence does not depend on builder identity;
+OpenCode availability should be re-proven before it is assigned a
+later card.
+
+## Known gaps / not tested
+
+- Only the portable-build test file was run (T01 scope). The wider test
+  suite, browser end-to-end, native CARLA, human trials, and any
+  hosted behavior were NOT tested and are not claimed.
+- Verification ran on one Linux x86_64 CPU VM with Python 3.12.3.
+  Other platforms/Python versions are unverified by this receipt.
+- The source CLI reports an uninstalled checkout; version evidence
+  rests on `pyproject.toml` / `read_version` and the portable archive
+  version test, as the plan directs.
+- Acceptance, local integration into `integration/astra-preview`, and
+  any push/PR remain separate steps under Codex/owner authority.
+
+## Return
+
+{base revision: 729c849361b89388fab8581ec97c3824b7505e4f, files changed:
+docs/release/source-receipt.md, test invocation:
+python3 -m unittest discover -s tests -p test_portable_build.py -v
+(7 passed, 0 skipped, exit 0, both passes), artifact scope: receipt
+only, raw logs private, known gaps: as above}
