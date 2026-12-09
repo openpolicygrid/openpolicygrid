@@ -14,16 +14,26 @@ never hidden. Run with:
   MODAL_PROFILE=realkhagendra modal run modal_probe.py::stage0_main
   MODAL_PROFILE=realkhagendra modal run modal_probe.py::survey5_main
 
-Only stage0_main (fetch + hash-gated extract; no install, no launch)
-and survey5_main (final survey runner) are live entry points. Both
-verify the pinned tarball SHA-256 before extraction and survey5
-verifies the pinned wheel SHA-256 before install, failing closed on
-mismatch or a missing wheel. The legacy runners (stage1, fix_round,
-survey2-4, prep_permissions) are retained for the record only: their
-entry points were removed in T21 fix round 2 (Sol r2), and stage1 —
-whose wheel-verification failure was recorded without gating
-execution and which extracted the tarball unverified — additionally
-returns a retired fatal before any use.
+Registered entry points (Modal registers every @app.function as
+directly invocable -- `modal run modal_probe.py::<name>` -- whether
+or not a local wrapper exists; T21 fix round 3, Sol r3):
+- Live local entrypoints: stage0_main (fetch; tarball SHA-256
+  verified before extraction, extraction failure fatal; no install,
+  no launch) and survey5_main (final survey runner).
+- Directly callable GPU runners fix_round, survey2, survey3,
+  survey4, survey5: superseded intermediates except survey5, but
+  still executable if invoked directly. Each verifies the pinned
+  tarball SHA-256 before extraction, requires successful extraction,
+  verifies the pinned wheel SHA-256 before install, and requires
+  successful install and non-root setup before launching CARLA --
+  all fail-closed.
+- Directly callable but retired (fatal return before any use;
+  bodies retained unreachable for the record): stage1
+  (unverified-artifact launch path, fix round 2), prep_permissions
+  (mutated the cached tree without pin checks, fix round 3), vol_ls
+  and off_container_probe (no-artifact utilities retired in fix
+  round 3 so every registered function is pin-gated fail-closed or
+  fatal-returning).
 """
 
 import json
@@ -82,6 +92,14 @@ def _run(cmd, timeout=600, cwd=None):
 
 @app.function(image=image, volumes={VOL: volume}, timeout=300, cpu=1.0, memory=2048)
 def vol_ls():
+    # RETIRED (T21 fix round 3, Sol r3): read-only volume inventory
+    # with no artifact use; retired so every registered function is
+    # either pin-gated fail-closed or fatal-returning. stage0
+    # reports volume state. Body below is unreachable record.
+    R = {"fatal": "vol_ls retired (T21 fix round 3): use stage0_main"}
+    print(json.dumps(R, indent=2))
+    return R
+
     R = _run(f"ls -la {VOL} 2>&1; du -sh {VOL}/* 2>/dev/null; df -h {VOL} | tail -1")
     print(json.dumps(R, indent=2))
     return R
@@ -126,6 +144,13 @@ def stage0():
             timeout=1100)
     else:
         R["steps"]["extract"] = {"skipped": "already extracted"}
+    if R["steps"]["extract"].get("exit", 0) != 0:
+        # Extraction failure is fatal (T21 fix round 3, Sol r3): do
+        # not inventory or commit a partial tree, which the
+        # already-extracted check above would otherwise trust.
+        R["fatal"] = "tarball extraction failed; refusing to use a partial tree"
+        print(json.dumps(R, indent=2))
+        return R
     R["steps"]["wheels"] = _run(
         f"ls -l {CARLA_DIR}/PythonAPI/carla/dist/ 2>/dev/null; "
         f"sha256sum {CARLA_DIR}/PythonAPI/carla/dist/*.whl 2>/dev/null | head")
@@ -631,6 +656,20 @@ def _survey(world, cmap, bps, map_short):
 def prep_permissions():
     """One-time: hand the CARLA tree to uid 1000 so the non-root server
     user (UE4 refuses root) can execute it from the Volume."""
+    # RETIRED (T21 fix round 3, Sol r3): this function remained
+    # directly callable after its local wrapper was removed and
+    # chowned/chmodded the cached CARLA tree and committed the
+    # volume without verifying either pin. It now returns a fatal
+    # before any mutation; the body below is unreachable record.
+    # Permission setup for launches happens inside the pin-gated GPU
+    # runners (nonroot_setup) on their fresh extraction.
+    R = {"steps": {},
+         "fatal": "prep_permissions retired (T21 fix round 3): "
+                  "mutated cached artifacts without pin verification; "
+                  "use stage0_main/survey5_main"}
+    print(json.dumps(R, indent=2))
+    return R
+
     R = {"steps": {}}
     R["steps"]["chown"] = _run(
         f"chown -R 1000:1000 {CARLA_DIR} && "
@@ -642,10 +681,11 @@ def prep_permissions():
     return R
 
 
-# prep_main and stage1_main entry points removed in T21 fix round 2
-# (Sol r2): prep_permissions was a one-time legacy permission fix, and
-# stage1 could launch CARLA from unverified artifacts (see the retired
-# guard at the top of stage1). Both functions remain for the record.
+# prep_main and stage1_main local wrappers removed in T21 fix round 2
+# (Sol r2). Removing a wrapper does not unregister the @app.function
+# (Sol r3), so stage1 (round 2) and prep_permissions (round 3) each
+# return a retired fatal before any use; see the guards at their
+# tops. Both bodies remain as unreachable record.
 
 
 @app.local_entrypoint()
@@ -833,6 +873,18 @@ STRIPE_HALF = 1.5
 @app.function(image=image, timeout=300, cpu=1.0, memory=2048)
 def off_container_probe():
     """Q5: from a separate container, try to reach the server container."""
+    # RETIRED (T21 fix round 3, Sol r3): the Q5 off-container
+    # evidence is already recorded (map-survey.md section 2) and
+    # its pairing wrapper (fix_main) was removed in fix round 2, so
+    # no live flow calls this. Retired so every registered function
+    # is pin-gated fail-closed or fatal-returning; body below is
+    # unreachable record. fix_round, if invoked directly, records
+    # off_container as not received.
+    out = {"fatal": "off_container_probe retired (T21 fix round 3): "
+                    "Q5 evidence recorded; no live pairing remains"}
+    print(json.dumps(out, indent=2))
+    return out
+
     import socket as _sock
 
     ready = coord.get("ready") or {}
@@ -886,6 +938,10 @@ def fix_round():
         "CarlaUE4 Engine CarlaUE4.sh VERSION PythonAPI && "
         f"ls {local_dir} && du -sh {local_dir}",
         timeout=1000)
+    if R["steps"]["local_copy"]["exit"] != 0:
+        R["fatal"] = "tarball extraction failed; refusing to install or launch"
+        print(json.dumps(R, indent=2))
+        return R
     # Fix 3: verify exact wheel hash; missing wheel is fatal (no fallback).
     R["steps"]["wheel_hash"] = _run(
         f"WHL={local_dir}/PythonAPI/carla/dist/{WHEEL_NAME}; "
@@ -900,12 +956,20 @@ def fix_round():
         f"python3 -m pip install -q {local_dir}/PythonAPI/carla/dist/{WHEEL_NAME} && "
         "python3 -c \"import carla; print('carla import ok')\"",
         timeout=600)
+    if R["steps"]["client_install"]["exit"] != 0:
+        R["fatal"] = "client install failed; refusing to launch"
+        print(json.dumps(R, indent=2))
+        return R
     R["steps"]["nonroot_setup"] = _run(
         "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
         f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
         f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
         "chmod 700 /tmp/xdg; id carla",
         timeout=900)
+    if R["steps"]["nonroot_setup"]["exit"] != 0:
+        R["fatal"] = "non-root server setup failed; refusing to launch"
+        print(json.dumps(R, indent=2))
+        return R
 
     log_path = "/tmp/carla_server_fix.log"
     log_f = open(log_path, "w")
@@ -1216,7 +1280,9 @@ def _fix_probe_client(R):
 
 # fix_main entry point removed in T21 fix round 2 (Sol r2): fix_round
 # is a superseded intermediate runner (its tarball/wheel gates were
-# already fail-closed); the function remains for the record. The final
+# already fail-closed; extraction/install/nonroot exit gates
+# added in fix round 3, Sol r3); the function remains for the
+# record. The final
 # runner is survey5_main.
 
 
@@ -1261,6 +1327,10 @@ def survey2():
         f"mkdir -p {local_dir} && tar -xzf {TARBALL} -C {local_dir} "
         "CarlaUE4 Engine CarlaUE4.sh VERSION PythonAPI && ls " + local_dir,
         timeout=1000)
+    if R["steps"]["local_copy"]["exit"] != 0:
+        R["fatal"] = "tarball extraction failed; refusing to install or launch"
+        print(json.dumps(R, indent=2))
+        return R
     R["steps"]["wheel_hash"] = _run(
         f"WHL={local_dir}/PythonAPI/carla/dist/{WHEEL_NAME}; "
         "test -f \"$WHL\" || { echo missing_wheel; exit 3; }; "
@@ -1274,12 +1344,20 @@ def survey2():
         f"python3 -m pip install -q {local_dir}/PythonAPI/carla/dist/{WHEEL_NAME} && "
         "python3 -c \"import carla; print('carla import ok')\"",
         timeout=600)
+    if R["steps"]["client_install"]["exit"] != 0:
+        R["fatal"] = "client install failed; refusing to launch"
+        print(json.dumps(R, indent=2))
+        return R
     R["steps"]["nonroot_setup"] = _run(
         "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
         f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
         f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
         "chmod 700 /tmp/xdg; id carla",
         timeout=900)
+    if R["steps"]["nonroot_setup"]["exit"] != 0:
+        R["fatal"] = "non-root server setup failed; refusing to launch"
+        print(json.dumps(R, indent=2))
+        return R
     log_path = "/tmp/carla_server_survey2.log"
     log_f = open(log_path, "w")
     os.chmod(log_path, 0o666)
@@ -1737,7 +1815,9 @@ def _survey2_client(R):
 
 # survey2_main entry point removed in T21 fix round 2 (Sol r2):
 # survey2 is a superseded intermediate runner (its tarball/wheel gates
-# were already fail-closed); the function remains for the record. The
+# were already fail-closed; extraction/install/nonroot exit
+# gates added in fix round 3, Sol r3); the function remains for
+# the record. The
 # final runner is survey5_main.
 
 
@@ -1779,6 +1859,10 @@ def survey3():
         f"mkdir -p {local_dir} && tar -xzf {TARBALL} -C {local_dir} "
         "CarlaUE4 Engine CarlaUE4.sh VERSION PythonAPI && ls " + local_dir,
         timeout=1000)
+    if R["steps"]["local_copy"]["exit"] != 0:
+        R["fatal"] = "tarball extraction failed; refusing to install or launch"
+        print(json.dumps(R, indent=2))
+        return R
     R["steps"]["wheel_hash"] = _run(
         f"WHL={local_dir}/PythonAPI/carla/dist/{WHEEL_NAME}; "
         "test -f \"$WHL\" || { echo missing_wheel; exit 3; }; "
@@ -1792,12 +1876,20 @@ def survey3():
         f"python3 -m pip install -q {local_dir}/PythonAPI/carla/dist/{WHEEL_NAME} && "
         "python3 -c \"import carla; print('carla import ok')\"",
         timeout=600)
+    if R["steps"]["client_install"]["exit"] != 0:
+        R["fatal"] = "client install failed; refusing to launch"
+        print(json.dumps(R, indent=2))
+        return R
     R["steps"]["nonroot_setup"] = _run(
         "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
         f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
         f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
         "chmod 700 /tmp/xdg; id carla",
         timeout=900)
+    if R["steps"]["nonroot_setup"]["exit"] != 0:
+        R["fatal"] = "non-root server setup failed; refusing to launch"
+        print(json.dumps(R, indent=2))
+        return R
 
     env = dict(os.environ, HOME="/home/carla", XDG_RUNTIME_DIR="/tmp/xdg",
                VK_ICD_FILENAMES=icd)
@@ -2293,7 +2385,9 @@ def _survey3_map(map_name, full_if_unsignalized, force_junction=None):
 
 # survey3_main entry point removed in T21 fix round 2 (Sol r2):
 # survey3 is a superseded intermediate runner (its tarball/wheel gates
-# were already fail-closed); the function remains for the record. The
+# were already fail-closed; extraction/install/nonroot exit
+# gates added in fix round 3, Sol r3); the function remains for
+# the record. The
 # final runner is survey5_main.
 
 # ---------------------------------------------------------------------------
@@ -2332,6 +2426,10 @@ def survey4():
         f"mkdir -p {local_dir} && tar -xzf {TARBALL} -C {local_dir} "
         "CarlaUE4 Engine CarlaUE4.sh VERSION PythonAPI && ls " + local_dir,
         timeout=1000)
+    if R["steps"]["local_copy"]["exit"] != 0:
+        R["fatal"] = "tarball extraction failed; refusing to install or launch"
+        print(json.dumps(R, indent=2))
+        return R
     R["steps"]["wheel_hash"] = _run(
         f"WHL={local_dir}/PythonAPI/carla/dist/{WHEEL_NAME}; "
         "test -f \"$WHL\" || { echo missing_wheel; exit 3; }; "
@@ -2345,12 +2443,20 @@ def survey4():
         f"python3 -m pip install -q {local_dir}/PythonAPI/carla/dist/{WHEEL_NAME} && "
         "python3 -c \"import carla; print('carla import ok')\"",
         timeout=600)
+    if R["steps"]["client_install"]["exit"] != 0:
+        R["fatal"] = "client install failed; refusing to launch"
+        print(json.dumps(R, indent=2))
+        return R
     R["steps"]["nonroot_setup"] = _run(
         "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
         f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
         f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
         "chmod 700 /tmp/xdg; id carla",
         timeout=900)
+    if R["steps"]["nonroot_setup"]["exit"] != 0:
+        R["fatal"] = "non-root server setup failed; refusing to launch"
+        print(json.dumps(R, indent=2))
+        return R
     log_path = "/tmp/carla_server_survey4.log"
     log_f = open(log_path, "w")
     os.chmod(log_path, 0o666)
@@ -2884,7 +2990,9 @@ def _survey4_client(R):
 
 # survey4_main entry point removed in T21 fix round 2 (Sol r2):
 # survey4 is a superseded intermediate runner (its tarball/wheel gates
-# were already fail-closed); the function remains for the record. The
+# were already fail-closed; extraction/install/nonroot exit
+# gates added in fix round 3, Sol r3); the function remains for
+# the record. The
 # final runner is survey5_main.
 
 # ---------------------------------------------------------------------------
@@ -2923,6 +3031,10 @@ def survey5():
         f"mkdir -p {local_dir} && tar -xzf {TARBALL} -C {local_dir} "
         "CarlaUE4 Engine CarlaUE4.sh VERSION PythonAPI && ls " + local_dir,
         timeout=1000)
+    if R["steps"]["local_copy"]["exit"] != 0:
+        R["fatal"] = "tarball extraction failed; refusing to install or launch"
+        print(json.dumps(R, indent=2))
+        return R
     R["steps"]["wheel_hash"] = _run(
         f"WHL={local_dir}/PythonAPI/carla/dist/{WHEEL_NAME}; "
         "test -f \"$WHL\" || { echo missing_wheel; exit 3; }; "
@@ -2936,12 +3048,20 @@ def survey5():
         f"python3 -m pip install -q {local_dir}/PythonAPI/carla/dist/{WHEEL_NAME} && "
         "python3 -c \"import carla; print('carla import ok')\"",
         timeout=600)
+    if R["steps"]["client_install"]["exit"] != 0:
+        R["fatal"] = "client install failed; refusing to launch"
+        print(json.dumps(R, indent=2))
+        return R
     R["steps"]["nonroot_setup"] = _run(
         "id carla 2>/dev/null || useradd -m -s /bin/bash carla; "
         f"mkdir -p {local_dir}/CarlaUE4/Saved {local_dir}/Engine/DerivedDataCache /tmp/xdg; "
         f"chown -R carla:carla {local_dir} /tmp/xdg /home/carla; "
         "chmod 700 /tmp/xdg; id carla",
         timeout=900)
+    if R["steps"]["nonroot_setup"]["exit"] != 0:
+        R["fatal"] = "non-root server setup failed; refusing to launch"
+        print(json.dumps(R, indent=2))
+        return R
     log_path = "/tmp/carla_server_survey5.log"
     log_f = open(log_path, "w")
     os.chmod(log_path, 0o666)
