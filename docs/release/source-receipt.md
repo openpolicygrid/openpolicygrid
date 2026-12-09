@@ -133,7 +133,7 @@ Git blob bytes at the pin; this current receipt binds the working
 tree after intentional pinned-file changes. It is not a release, a
 merge, or authorization to push, publish, or deploy.
 
-- Source commit: `9778b88` (integration candidate: T11 human UI
+- Source commit: `05c6ad0` (integration candidate: T11 human UI
   `e41c707` + T11 fix `695f084` + T11 fix2 replay anchors
   `4814908` + T11 fix3 clean playback/ended states `9d0e22b` +
   T11 fix4 fresh-room latch `7003b76` +
@@ -141,8 +141,9 @@ merge, or authorization to push, publish, or deploy.
   T11 fix6 high-water latch sequences `ea87891` +
   T11 fix7 replacement-room stop adjudication `2791168` +
   T11 fix8 order-independent stop adjudication `f9e1d16` +
-  T11 fix9 set-based chain adjudication `9778b88`; receipt
-  renewed after fix9 per the renewal rule below; receipt commit is the
+  T11 fix9 set-based chain adjudication `9778b88` +
+  T11 fix10 body-enrichment recovery `05c6ad0`; receipt
+  renewed after fix10 per the renewal rule below; receipt commit is the
   commit carrying this renewal). The receipt commit
   itself changes only `tests/test_release_inventory.py` and release
   docs, none of which are in the inventory selector or the archive,
@@ -152,18 +153,18 @@ merge, or authorization to push, publish, or deploy.
   `tests/browser_controls_harness.cjs`. All other 345 pinned paths
   are byte-identical to the pin.
 - Current source inventory: 347 files, SHA-256
-  `7380c26d0396b0183b4986964fbc9994c047820f56e6325c2c9e1c69bf1ae5c1`.
+  `10f8484f68ff6285b9e823f08bfbda6a4034d0327f9931f970e22595b8153cae`.
 - Historical inventory (pin blobs): SHA-256
   `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4`.
 - Current archive: SHA-256
-  `a603b41b79bd101153be39f6e02437f39473cb7aa3a9ee23fdb838c3a3a0bf8c`,
-  435179 bytes, 54 members, member-inventory SHA-256
-  `8b72ed10f7bae34b322f02f6389adeec6d9aee0fea102fcbb819f7e6ec0bdd94`.
+  `68923ee19fc2c4f41b02affea1cca18b24047ffc71723250053f6946dfa1cfe2`,
+  439463 bytes, 54 members, member-inventory SHA-256
+  `502b077326856a2151eaabf5896a9289b2bb482b08c2f9292a764d5907b5c709`.
   Two clean builds byte-identical (`cmp` clean).
 - Historical archive (rebuilt from a `git archive` export of the
   pin with the pinned builder): SHA-256
   `d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b`.
-- Environment: Linux x86_64, Python 3.12.3, 2026-12-09T12:36Z.
+- Environment: Linux x86_64, Python 3.12.3, 2026-12-09T12:48Z.
 - Verification: `tests/test_release_inventory.py` asserts both
   receipts (historical blob inventory + historical archive rebuild;
   current inventory + current archive/member digests + changed-path
