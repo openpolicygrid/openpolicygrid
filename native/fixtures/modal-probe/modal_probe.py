@@ -46,10 +46,15 @@ import time
 # decorators degrade to identity, so the module still imports and
 # the offline mock checks can exercise the pure helpers. Live
 # entry points remain unusable without the SDK (stage0 fails
-# closed on that state).
+# closed on that state). Fix round 7 (D-8): the guard catches any
+# ImportError (a present-but-broken SDK may raise a plain
+# ImportError, not ModuleNotFoundError) and SDK object
+# construction is deferred behind a try, so a broken SDK (e.g.
+# modal.App raising) can never crash the offline check with a
+# traceback; it degrades to the same inert stubs.
 try:
     import modal
-except ModuleNotFoundError:
+except ImportError:
     modal = None
 
 CARLA_URL = "https://carla-releases.s3.us-east-005.backblazeb2.com/Linux/CARLA_0.9.16.tar.gz"
@@ -64,22 +69,28 @@ EXPECTED_WHEEL_SHA256 = "ace4724791470bf8f8d8a504043acea33c00ba80f209b4cd552a7cd
 WHEEL_NAME = "carla-0.9.16-cp311-cp311-manylinux_2_31_x86_64.whl"
 
 if modal is not None:
-    app = modal.App("opg-t21-carla-probe")
-    volume = modal.Volume.from_name("opg-carla-0916", create_if_missing=True)
+    try:
+        app = modal.App("opg-t21-carla-probe")
+        volume = modal.Volume.from_name("opg-carla-0916", create_if_missing=True)
 
-    image = (
-        modal.Image.from_registry("ubuntu:22.04", add_python="3.11")
-        .apt_install(
-            "curl", "ca-certificates", "tar", "gzip", "aria2",
-            "libvulkan1", "vulkan-tools", "mesa-vulkan-drivers",
-            "libgl1", "libegl1", "libx11-6", "libxext6", "libxi6",
-            "libxrandr2", "libxcursor1", "libxinerama1",
-            "libpng16-16", "libjpeg-turbo8", "libtiff5",
-            "libsdl2-2.0-0", "libomp5", "iproute2", "procps",
+        image = (
+            modal.Image.from_registry("ubuntu:22.04", add_python="3.11")
+            .apt_install(
+                "curl", "ca-certificates", "tar", "gzip", "aria2",
+                "libvulkan1", "vulkan-tools", "mesa-vulkan-drivers",
+                "libgl1", "libegl1", "libx11-6", "libxext6", "libxi6",
+                "libxrandr2", "libxcursor1", "libxinerama1",
+                "libpng16-16", "libjpeg-turbo8", "libtiff5",
+                "libsdl2-2.0-0", "libomp5", "iproute2", "procps",
+            )
+            .add_local_dir("../../../opg", "/root/opg")
         )
-        .add_local_dir("../../../opg", "/root/opg")
-    )
-else:
+    except Exception:
+        # Present-but-broken SDK (fix round 7, D-8): never let SDK
+        # construction crash module import or the offline check.
+        modal = None
+
+if modal is None:
     # Offline stub (fix round 5): identity decorators so the module
     # imports without the Modal SDK for `--offline-check`. Nothing
     # here can reach Modal; live stages require the real SDK.
@@ -186,6 +197,20 @@ def _nonroot_setup_cmd(local_dir):
 # the marker certifying a partially deleted tree. stage0 now
 # invalidates the marker (and tmp marker) BEFORE the destructive
 # step and aborts if invalidation fails.
+#
+# Defects (r7): the r6 size floors still accepted truncated or
+# garbage artifacts at plausible sizes (ELF magic + padding,
+# zero-filled maps, non-shebang non-executable launcher), never
+# checked Engine/, VERSION, or execute bits, and could not see
+# hardlinks. The inventory now validates structure (complete
+# x86-64 ELF parse with segment bounds, launcher shebang +
+# execute bits, .umap package magic, Engine/ + VERSION present,
+# st_nlink == 1) with floors raised toward documented real
+# sizes; see the MIN_* comment below for why structural
+# validation replaces per-file hash pins. A non-UTF8 marker no
+# longer wedges stage0 (bytes read), inventory filesystem
+# errors fail closed instead of raising, and tarball hash gates
+# require exit 0 plus an exact first-field match.
 EXTRACTION_MARKER = f"{CARLA_DIR}/.opg-extraction-complete"
 SERVER_BINARY_REL = "CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping"
 MAPS_REL = "CarlaUE4/Content/Carla/Maps"
@@ -198,10 +223,33 @@ EXPECTED_MAP_FILES = ("Town01.umap", "Town02.umap")
 # magnitude above these floors (launcher script, >100 MB server
 # binary, multi-MB cooked .umap packages), so the floors reject
 # truncated/placeholder files without false-failing a real tree.
+#
+# Fix round 7 (D-1): floors alone accepted garbage at plausible
+# sizes (ELF magic + zero padding, zero-filled maps, a non-shebang
+# launcher) and truncated real binaries, renewing the marker for
+# an incomplete tree. No per-file SHA-256 or exact size for the
+# server binary, maps, or launcher is recorded in this repo (only
+# the tarball and wheel pins above), and inventing pins would be
+# fabrication, so the inventory now validates structure instead:
+# the binary must parse as a complete 64-bit x86-64 ELF (program
+# headers and every segment's file extent within EOF, section
+# header table within EOF when present), the launcher must carry
+# a shebang, launcher and binary must be executable, each .umap
+# must carry the UE4 package magic, and the Engine/ directory
+# and VERSION file must be present. A truncated extraction cannot
+# satisfy the ELF segment bounds, which is the partial-extraction
+# failure this inventory exists to detect; the tarball SHA-256
+# pin remains the content guarantee for a complete extraction.
+# Floors are raised toward the documented real sizes (>100 MB
+# binary, multi-MB maps) as a secondary guard. What remains
+# unpinned: exact per-file hashes/sizes for binary, maps, and
+# launcher (record them from a verified tree to pin later).
 MIN_LAUNCHER_BYTES = 64
-MIN_BINARY_BYTES = 1024 * 1024
-MIN_MAP_BYTES = 64 * 1024
+MIN_BINARY_BYTES = 8 * 1024 * 1024
+MIN_MAP_BYTES = 1024 * 1024
 ELF_MAGIC = b"\x7fELF"
+EM_X86_64 = 62
+UMAP_MAGIC = b"\xc1\x83\x2a\x9e"  # UE4 package tag 0x9E2A83C1, little-endian
 
 
 def _extraction_complete(marker_path=EXTRACTION_MARKER,
@@ -225,8 +273,11 @@ def _extraction_complete(marker_path=EXTRACTION_MARKER,
     except OSError:
         return False
     try:
-        with open(marker_path) as f:
-            return f.read().strip() == expected_sha256
+        # Read bytes (fix round 7, D-3): a non-UTF8 marker must
+        # read as incomplete, not raise UnicodeDecodeError and
+        # wedge every stage0 rerun on the surviving marker.
+        with open(marker_path, "rb") as f:
+            return f.read().strip() == expected_sha256.encode()
     except OSError:
         return False
 
@@ -250,14 +301,42 @@ def _invalidate_marker(marker_path=EXTRACTION_MARKER):
     return ok and not os.path.exists(marker_path)
 
 
-def _regular_file_ok(path, tree_root, min_bytes):
+def _contained(path, tree_root):
+    """True only if `path` resolves inside `tree_root` (realpath
+    containment, fix round 6): symlinked parent directories that
+    escape the tree fail, including sibling-prefix escapes."""
+    import os
+
+    root_real = os.path.realpath(tree_root)
+    path_real = os.path.realpath(path)
+    try:
+        return os.path.commonpath([path_real, root_real]) == root_real
+    except ValueError:
+        return False
+
+
+def _regular_file_ok(path, tree_root, min_bytes, require_exec=False,
+                     require_single_link=False):
     """True only if `path` is a regular file inside `tree_root`
     of at least `min_bytes` (fix round 6, Sol r6). lstat rejects
     symlinks at the final component (S_ISREG is False for a link,
     however plausible its target), and the realpath containment
     check rejects paths that escape the tree through a symlinked
     parent directory. A zero-byte or placeholder file fails the
-    size floor. Any filesystem error fails closed."""
+    size floor. Any filesystem error fails closed.
+
+    Fix round 7: `require_exec` additionally demands an execute
+    bit (launcher and server binary), and `require_single_link`
+    rejects st_nlink > 1 (D-2): lstat/realpath cannot see a
+    hardlink's origin, so a hardlink to an external file would
+    otherwise pass as an in-tree artifact. A genuine `tar -xzf`
+    extraction yields st_nlink == 1 for these artifacts: tar
+    only creates nlink > 1 for entries archived as hardlinks,
+    and the launcher, shipping binary, and Town01/Town02 maps
+    are unique payloads with no duplicate-inode partner in the
+    CARLA distribution. If a future tarball archived one as a
+    hardlink entry this fails closed (loudly) rather than
+    passing silently."""
     import os
     import stat
 
@@ -269,28 +348,139 @@ def _regular_file_ok(path, tree_root, min_bytes):
         return False
     if st.st_size < min_bytes:
         return False
-    root_real = os.path.realpath(tree_root)
-    path_real = os.path.realpath(path)
-    try:
-        return os.path.commonpath([path_real, root_real]) == root_real
-    except ValueError:
+    if require_exec and not (st.st_mode & 0o111):
         return False
+    if require_single_link and st.st_nlink > 1:
+        return False
+    return _contained(path, tree_root)
+
+
+def _directory_ok(path, tree_root):
+    """True only if `path` is a real directory inside `tree_root`
+    (fix round 7, D-1): lstat rejects a symlinked directory at
+    the final component, containment rejects escapes."""
+    import os
+    import stat
+
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    return _contained(path, tree_root)
+
+
+def _elf_x86_64_ok(path):
+    """True only if `path` is a structurally complete 64-bit
+    little-endian x86-64 ELF executable (fix round 7, D-1).
+
+    Parses the ELF header, program header table, and section
+    header table (including extended phnum/shnum numbering) and
+    requires every table and every program segment's file extent
+    to lie within EOF, with at least one PT_LOAD segment. A
+    truncated binary fails the segment bounds; ELF magic plus
+    padding fails the machine/header checks; a wrong-architecture
+    ELF fails e_machine. Any read or parse error fails closed.
+    This detects partial extraction; it does not authenticate
+    content (the tarball SHA-256 pin does that)."""
+    import os
+    import struct
+
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            header = f.read(64)
+            if len(header) < 64:
+                return False
+            if header[:4] != ELF_MAGIC:
+                return False
+            # EI_CLASS=2 (64-bit), EI_DATA=1 (little-endian),
+            # EI_VERSION=1.
+            if header[4] != 2 or header[5] != 1 or header[6] != 1:
+                return False
+            (_etype, machine, _version, _entry, phoff, shoff,
+             _flags, ehsize, phentsize, phnum, shentsize, shnum,
+             _shstrndx) = struct.unpack_from("<HHIQQQIHHHHHH", header, 16)
+            if machine != EM_X86_64 or ehsize != 64:
+                return False
+
+            def read_at(offset, count):
+                if offset < 0 or count < 0 or offset + count > size:
+                    return None
+                f.seek(offset)
+                data = f.read(count)
+                return data if len(data) == count else None
+
+            # Extended numbering: real counts live in section
+            # header 0 (sh_size for shnum, sh_info for phnum).
+            first_shdr = None
+            if shoff != 0 and (shnum == 0 or phnum == 0xFFFF):
+                raw = read_at(shoff, 64)
+                if raw is None:
+                    return False
+                first_shdr = struct.unpack_from("<IIQQQQIIQQ", raw, 0)
+                if shnum == 0:
+                    shnum = first_shdr[5]
+                if phnum == 0xFFFF:
+                    phnum = first_shdr[6]
+            if phnum < 1 or phentsize != 56:
+                return False
+            ph_table = read_at(phoff, phnum * phentsize)
+            if ph_table is None:
+                return False
+            loads = 0
+            for i in range(phnum):
+                (ptype, _pflags, poffset, _vaddr, _paddr, pfilesz,
+                 _memsz, _align) = struct.unpack_from(
+                     "<IIQQQQQQ", ph_table, i * phentsize)
+                if pfilesz > 0:
+                    if poffset > size or pfilesz > size - poffset:
+                        return False
+                    if ptype == 1:  # PT_LOAD
+                        loads += 1
+            if loads < 1:
+                return False
+            if shoff != 0:
+                if shentsize != 64 or shnum < 1:
+                    return False
+                if read_at(shoff, shnum * shentsize) is None:
+                    return False
+            return True
+    except (OSError, struct.error):
+        return False
+
+
+def _tarball_hash_ok(step, expected_sha256=EXPECTED_TARBALL_SHA256):
+    """True only if a sha256sum step exited 0 and its first
+    output field equals the pinned tarball hash (fix round 7,
+    D-9). Substring matching accepted a failed sha256sum whose
+    stdout merely contained the pin."""
+    if step.get("exit") != 0:
+        return False
+    fields = step.get("stdout", "").split()
+    return bool(fields) and fields[0] == expected_sha256
 
 
 def _inventory_tree(carla_dir=CARLA_DIR,
                     expected_wheel_sha256=EXPECTED_WHEEL_SHA256,
                     expected_map_files=EXPECTED_MAP_FILES):
-    """Inventory an extracted CARLA tree (fix rounds 5-6). Checks,
+    """Inventory an extracted CARLA tree (fix rounds 5-7). Checks,
     in one pass: the CarlaUE4.sh launcher; the server binary; the
-    pinned PythonAPI wheel; and the Maps directory containing
-    every expected .umap file. Every checked artifact must be a
-    regular file inside the tree by lstat + realpath containment
-    (symlinks rejected, fix round 6), the launcher/binary/maps
-    must meet minimum plausible sizes, the binary must carry ELF
-    magic, and the wheel must match its pinned SHA-256. Returns
-    a details dict with per-check results; "ok" is True only if
-    every check passes. Pure filesystem reads, so the offline
-    checks exercise this directly against fake trees."""
+    pinned PythonAPI wheel; the Maps directory containing every
+    expected .umap file; the Engine/ directory; and the VERSION
+    file. Every checked artifact must be a regular file inside
+    the tree by lstat + realpath containment (symlinks rejected,
+    fix round 6) with a single link (hardlinks rejected, D-2),
+    the launcher/binary/maps must meet minimum plausible sizes,
+    the launcher must carry a shebang and an execute bit, the
+    binary must be executable and parse as a complete x86-64
+    ELF, each .umap must carry the UE4 package magic (D-1), and
+    the wheel must match its pinned SHA-256. Filesystem errors
+    fail the affected check instead of propagating (D-4).
+    Returns a details dict with per-check results; "ok" is True
+    only if every check passes. Pure filesystem reads, so the
+    offline checks exercise this directly against fake trees."""
     import hashlib
     import os
     import stat
@@ -304,31 +494,43 @@ def _inventory_tree(carla_dir=CARLA_DIR,
         except OSError:
             return None
 
+    def _prefix(path, count):
+        try:
+            with open(path, "rb") as f:
+                return f.read(count)
+        except OSError:
+            return None
+
     launcher = os.path.join(carla_dir, "CarlaUE4.sh")
     sizes["launcher"] = _size(launcher)
-    checks["launcher"] = _regular_file_ok(
-        launcher, carla_dir, MIN_LAUNCHER_BYTES)
+    launcher_ok = _regular_file_ok(
+        launcher, carla_dir, MIN_LAUNCHER_BYTES,
+        require_exec=True, require_single_link=True)
+    if launcher_ok:
+        launcher_ok = _prefix(launcher, 2) == b"#!"
+    checks["launcher"] = launcher_ok
 
     binary = os.path.join(carla_dir, SERVER_BINARY_REL)
     sizes["server_binary"] = _size(binary)
-    binary_ok = _regular_file_ok(binary, carla_dir, MIN_BINARY_BYTES)
+    binary_ok = _regular_file_ok(
+        binary, carla_dir, MIN_BINARY_BYTES,
+        require_exec=True, require_single_link=True)
     if binary_ok:
-        try:
-            with open(binary, "rb") as f:
-                binary_ok = f.read(len(ELF_MAGIC)) == ELF_MAGIC
-        except OSError:
-            binary_ok = False
+        binary_ok = _elf_x86_64_ok(binary)
     checks["server_binary"] = binary_ok
 
     wheel = os.path.join(carla_dir, "PythonAPI", "carla", "dist",
                          WHEEL_NAME)
     wheel_sha256 = None
     if _regular_file_ok(wheel, carla_dir, 1):
-        h = hashlib.sha256()
-        with open(wheel, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        wheel_sha256 = h.hexdigest()
+        try:
+            h = hashlib.sha256()
+            with open(wheel, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            wheel_sha256 = h.hexdigest()
+        except OSError:
+            wheel_sha256 = None
     checks["wheel_sha256"] = wheel_sha256 == expected_wheel_sha256
 
     maps_dir = os.path.join(carla_dir, MAPS_REL)
@@ -338,16 +540,28 @@ def _inventory_tree(carla_dir=CARLA_DIR,
     except OSError:
         maps_is_dir = False
     if maps_is_dir:
-        for name in sorted(os.listdir(maps_dir)):
+        try:
+            entries = sorted(os.listdir(maps_dir))
+        except OSError:
+            entries = []
+        for name in entries:
             if not name.endswith(".umap"):
                 continue
             path = os.path.join(maps_dir, name)
             sizes[name] = _size(path)
-            if _regular_file_ok(path, carla_dir, MIN_MAP_BYTES):
+            if (_regular_file_ok(path, carla_dir, MIN_MAP_BYTES,
+                                 require_single_link=True)
+                    and _prefix(path, len(UMAP_MAGIC)) == UMAP_MAGIC):
                 map_files.append(name)
     checks["maps_nonempty"] = len(map_files) > 0
     checks["expected_maps"] = all(m in map_files
                                   for m in expected_map_files)
+
+    checks["engine_dir"] = _directory_ok(
+        os.path.join(carla_dir, "Engine"), carla_dir)
+    version = os.path.join(carla_dir, "VERSION")
+    sizes["version"] = _size(version)
+    checks["version_file"] = _regular_file_ok(version, carla_dir, 1)
 
     return {
         "ok": all(checks.values()),
@@ -377,8 +591,14 @@ def _validate_and_mark_tree(carla_dir=CARLA_DIR,
         details["fatal"] = "could not invalidate pre-existing marker"
         return False, details
 
-    details["inventory"] = _inventory_tree(
-        carla_dir, expected_wheel_sha256=expected_wheel_sha256)
+    try:
+        details["inventory"] = _inventory_tree(
+            carla_dir, expected_wheel_sha256=expected_wheel_sha256)
+    except OSError as e:
+        # Fail closed with a fatal record, never a traceback
+        # (fix round 7, D-4). The marker is already invalidated.
+        details["fatal"] = f"extraction inventory error: {e}"
+        return False, details
     if not details["inventory"]["ok"]:
         details["fatal"] = ("extraction inventory failed; marker "
                             "invalidated, no completion marker remains")
@@ -433,7 +653,7 @@ def stage0():
     R["steps"]["env"] = _run("uname -srm; python3 --version; df -h /vol | tail -1")
     if os.path.exists(TARBALL):
         _h = _run(f"sha256sum {TARBALL}", timeout=600)
-        _ok = EXPECTED_TARBALL_SHA256 in _h["stdout"]
+        _ok = _tarball_hash_ok(_h)
         R["steps"]["download"] = {"skipped": "tarball already on volume",
                                   "bytes": os.path.getsize(TARBALL),
                                   "sha256_verified": _ok, "hash_step": _h}
@@ -452,7 +672,7 @@ def stage0():
         volume.commit()
         R["steps"]["download"]["volume_committed"] = True
     R["steps"]["sha256"] = _run(f"sha256sum {TARBALL}", timeout=600)
-    if EXPECTED_TARBALL_SHA256 not in R["steps"]["sha256"]["stdout"]:
+    if not _tarball_hash_ok(R["steps"]["sha256"]):
         R["fatal"] = "tarball sha256 mismatch after download; refusing to extract"
         volume.commit()
         print(json.dumps(R, indent=2))
@@ -501,12 +721,15 @@ def stage0():
         R["fatal"] = "tarball extraction failed; refusing to use a partial tree"
         print(json.dumps(R, indent=2))
         return R
-    # Completeness proof (fix rounds 4-6): invalidate any
+    # Completeness proof (fix rounds 4-7): invalidate any
     # pre-existing marker BEFORE inventory on every path (cached
     # tree included), run the strengthened inventory (launcher,
     # server binary, pinned wheel SHA-256, Maps with the expected
-    # .umap files — each a regular in-tree file by lstat with a
-    # minimum plausible size, ELF magic on the binary), and write
+    # .umap files, Engine/, VERSION — each a regular single-link
+    # in-tree file by lstat with a minimum plausible size; the
+    # binary must parse as a complete x86-64 ELF, the launcher
+    # must carry a shebang, launcher/binary must be executable,
+    # and each map must carry the UE4 package magic), and write
     # the marker only after that inventory passes. A failed
     # inventory is fatal and leaves NO marker, so the next run
     # deletes and re-extracts the tree instead of trusting it.
@@ -1286,7 +1509,7 @@ def fix_round():
 
     # Fix 3: verify tarball hash before any use; fail hard on mismatch.
     R["steps"]["tarball_hash"] = _run(f"sha256sum {TARBALL}", timeout=600)
-    if EXPECTED_TARBALL_SHA256 not in R["steps"]["tarball_hash"]["stdout"]:
+    if not _tarball_hash_ok(R["steps"]["tarball_hash"]):
         R["fatal"] = "tarball sha256 mismatch; refusing to extract"
         print(json.dumps(R, indent=2))
         return R
@@ -1676,7 +1899,7 @@ def survey2():
          "> /tmp/vkicd/nvidia_icd.json")
     icd = "/tmp/vkicd/nvidia_icd.json"
     R["steps"]["tarball_hash"] = _run(f"sha256sum {TARBALL}", timeout=600)
-    if EXPECTED_TARBALL_SHA256 not in R["steps"]["tarball_hash"]["stdout"]:
+    if not _tarball_hash_ok(R["steps"]["tarball_hash"]):
         R["fatal"] = "tarball sha256 mismatch; refusing to extract"
         print(json.dumps(R, indent=2))
         return R
@@ -2207,7 +2430,7 @@ def survey3():
          "> /tmp/vkicd/nvidia_icd.json")
     icd = "/tmp/vkicd/nvidia_icd.json"
     R["steps"]["tarball_hash"] = _run(f"sha256sum {TARBALL}", timeout=600)
-    if EXPECTED_TARBALL_SHA256 not in R["steps"]["tarball_hash"]["stdout"]:
+    if not _tarball_hash_ok(R["steps"]["tarball_hash"]):
         R["fatal"] = "tarball sha256 mismatch; refusing to extract"
         print(json.dumps(R, indent=2))
         return R
@@ -2773,7 +2996,7 @@ def survey4():
          "> /tmp/vkicd/nvidia_icd.json")
     icd = "/tmp/vkicd/nvidia_icd.json"
     R["steps"]["tarball_hash"] = _run(f"sha256sum {TARBALL}", timeout=600)
-    if EXPECTED_TARBALL_SHA256 not in R["steps"]["tarball_hash"]["stdout"]:
+    if not _tarball_hash_ok(R["steps"]["tarball_hash"]):
         R["fatal"] = "tarball sha256 mismatch; refusing to extract"
         print(json.dumps(R, indent=2))
         return R
@@ -3377,7 +3600,7 @@ def survey5():
          "> /tmp/vkicd/nvidia_icd.json")
     icd = "/tmp/vkicd/nvidia_icd.json"
     R["steps"]["tarball_hash"] = _run(f"sha256sum {TARBALL}", timeout=600)
-    if EXPECTED_TARBALL_SHA256 not in R["steps"]["tarball_hash"]["stdout"]:
+    if not _tarball_hash_ok(R["steps"]["tarball_hash"]):
         R["fatal"] = "tarball sha256 mismatch; refusing to extract"
         print(json.dumps(R, indent=2))
         return R
@@ -4008,7 +4231,16 @@ def survey5_main():
 # the exact r6 repro tree (binary symlinked outside the tree,
 # zero-byte launcher/maps, pinned wheel, current-hash marker)
 # loses its marker; (6) source order keeps marker invalidation
-# before the re-extraction rm -rf. Also scans this file's source
+# before the re-extraction rm -rf. Proves the r7 fixes: (7) the
+# structural inventory rejects garbage at plausible sizes, a
+# truncated ELF, a wrong-architecture ELF, missing Engine/ or
+# VERSION, non-executable or non-shebang launcher/binary, maps
+# without the package magic, and a hardlinked binary; (8) a
+# non-UTF8 marker reads as incomplete and inventory filesystem
+# errors fail closed; (9) the tarball hash gate requires exit 0
+# and an exact first-field match; (10) a present-but-broken
+# Modal SDK (plain ImportError, App raising) still lets
+# --offline-check pass. Also scans this file's source
 # so the semicolon setup form, the CarlaUE4.sh-only trust, and the
 # marker-retention path cannot creep back into a runner.
 def _offline_checks():
@@ -4085,10 +4317,27 @@ def _offline_checks():
               not _extraction_complete(marker, launcher))
 
         # Strengthened inventory + marker invalidation (fix
-        # rounds 5-6, Sol r5-r6) against fake extracted trees.
-        # Fake artifacts carry plausible sizes (above the r6
-        # floors) so the complete tree still passes.
+        # rounds 5-7, Sol r5-r7) against fake extracted trees.
+        # Fake artifacts are structurally valid (complete x86-64
+        # ELF, package-magic maps, shebang launcher, execute
+        # bits, Engine/ + VERSION) so the complete tree passes
+        # the r7 structural inventory.
         import hashlib
+        import struct
+
+        def fake_elf(total=MIN_BINARY_BYTES, machine=EM_X86_64):
+            phoff = 64
+            shoff = total - 64
+            ident = ELF_MAGIC + bytes([2, 1, 1, 0]) + b"\x00" * 8
+            ehdr = ident + struct.pack(
+                "<HHIQQQIHHHHHH", 2, machine, 1, 0x400000,
+                phoff, shoff, 0, 64, 56, 1, 64, 1, 0)
+            phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, 0x400000,
+                               0x400000, total, total, 0x1000)
+            body = bytearray(total)
+            body[:len(ehdr)] = ehdr
+            body[phoff:phoff + len(phdr)] = phdr
+            return bytes(body)
 
         def make_tree(root, wheel_bytes=b"fake wheel bytes",
                       maps=("Town01.umap", "Town02.umap"),
@@ -4102,19 +4351,26 @@ def _offline_checks():
                 os.makedirs(os.path.join(
                     root, "CarlaUE4", "Binaries", "Linux"),
                     exist_ok=True)
-                with open(os.path.join(root, SERVER_BINARY_REL),
-                          "wb") as f:
-                    f.write(ELF_MAGIC + b"\x00" * MIN_BINARY_BYTES)
+                binary_path = os.path.join(root, SERVER_BINARY_REL)
+                with open(binary_path, "wb") as f:
+                    f.write(fake_elf())
+                os.chmod(binary_path, 0o755)
             maps_dir = os.path.join(root, MAPS_REL)
             os.makedirs(maps_dir, exist_ok=True)
             for name in maps:
                 with open(os.path.join(maps_dir, name), "wb") as f:
-                    f.write(b"\x00" * MIN_MAP_BYTES)
+                    f.write(UMAP_MAGIC
+                            + b"\x00" * (MIN_MAP_BYTES - len(UMAP_MAGIC)))
             if launcher:
-                with open(os.path.join(root, "CarlaUE4.sh"), "w") as f:
+                launcher_path = os.path.join(root, "CarlaUE4.sh")
+                with open(launcher_path, "w") as f:
                     f.write("#!/bin/sh\n# fake CarlaUE4 launcher\n"
                             "exec ./CarlaUE4/Binaries/Linux/"
                             "CarlaUE4-Linux-Shipping \"$@\"\n")
+                os.chmod(launcher_path, 0o755)
+            os.makedirs(os.path.join(root, "Engine"), exist_ok=True)
+            with open(os.path.join(root, "VERSION"), "w") as f:
+                f.write("0.9.16\n")
             return hashlib.sha256(wheel_bytes).hexdigest()
 
         good = os.path.join(td, "good-tree")
@@ -4193,6 +4449,127 @@ def _offline_checks():
               not mutate_tree("empty-binary-tree", lambda r: _replace(
                   os.path.join(r, SERVER_BINARY_REL), _write_empty)))
 
+        # Fix round 7 (D-1/D-2) structural cases: garbage at
+        # plausible sizes, truncation, wrong architecture,
+        # missing Engine/VERSION, exec/shebang/magic, hardlinks.
+        def _chmod(path, mode):
+            os.chmod(path, mode)
+
+        check("inventory: truncated ELF (segment bounds) fails",
+              not mutate_tree("truncated-elf-tree", lambda r: (
+                  _replace(os.path.join(r, SERVER_BINARY_REL),
+                           _write_bytes(fake_elf()[:2 * 1024 * 1024])),
+                  _chmod(os.path.join(r, SERVER_BINARY_REL), 0o755))))
+        check("inventory: wrong-architecture ELF fails",
+              not mutate_tree("wrongarch-elf-tree", lambda r: (
+                  _replace(os.path.join(r, SERVER_BINARY_REL),
+                           _write_bytes(fake_elf(machine=0x28))),
+                  _chmod(os.path.join(r, SERVER_BINARY_REL), 0o755))))
+        check("inventory: ELF magic + padding fails",
+              not mutate_tree("padded-elf-tree", lambda r: (
+                  _replace(os.path.join(r, SERVER_BINARY_REL),
+                           _write_bytes(ELF_MAGIC + b"\x00" * MIN_BINARY_BYTES)),
+                  _chmod(os.path.join(r, SERVER_BINARY_REL), 0o755))))
+        check("inventory: missing Engine directory fails",
+              not mutate_tree("no-engine-tree", lambda r: os.rmdir(
+                  os.path.join(r, "Engine"))))
+        check("inventory: missing VERSION file fails",
+              not mutate_tree("no-version-tree", lambda r: os.remove(
+                  os.path.join(r, "VERSION"))))
+        check("inventory: non-executable launcher fails",
+              not mutate_tree("noexec-launcher-tree", lambda r: _chmod(
+                  os.path.join(r, "CarlaUE4.sh"), 0o644)))
+        check("inventory: non-executable server binary fails",
+              not mutate_tree("noexec-binary-tree", lambda r: _chmod(
+                  os.path.join(r, SERVER_BINARY_REL), 0o644)))
+        check("inventory: non-shebang launcher fails",
+              not mutate_tree("noshebang-launcher-tree", lambda r: (
+                  _replace(os.path.join(r, "CarlaUE4.sh"),
+                           _write_bytes(b"echo hi\n" + b"#" * 100)),
+                  _chmod(os.path.join(r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: map without package magic fails",
+              not mutate_tree("badmagic-map-tree", lambda r: _replace(
+                  os.path.join(r, MAPS_REL, "Town01.umap"),
+                  _write_bytes(b"\x00" * MIN_MAP_BYTES))))
+        _ext_binary = os.path.join(td, "external-binary")
+        with open(_ext_binary, "wb") as f:
+            f.write(fake_elf())
+        os.chmod(_ext_binary, 0o755)
+        check("inventory: hardlinked server binary fails",
+              not mutate_tree("hardlink-binary-tree", lambda r: _replace(
+                  os.path.join(r, SERVER_BINARY_REL),
+                  lambda p: os.link(_ext_binary, p))))
+
+        # The r7 garbage-plausible repro at validate level:
+        # 64B non-shebang launcher, ELF-magic+2MB zeros binary,
+        # 100KB zero maps, no exec bits. Validation must fail
+        # AND leave no marker.
+        r7 = os.path.join(td, "r7-tree")
+        r7_sha = make_tree(r7)
+        _replace(os.path.join(r7, "CarlaUE4.sh"),
+                 _write_bytes(b"X" * 64))
+        _chmod(os.path.join(r7, "CarlaUE4.sh"), 0o644)
+        _replace(os.path.join(r7, SERVER_BINARY_REL),
+                 _write_bytes(ELF_MAGIC + b"\x00" * (2 * 1024 * 1024)))
+        _chmod(os.path.join(r7, SERVER_BINARY_REL), 0o644)
+        for _m in EXPECTED_MAP_FILES:
+            _replace(os.path.join(r7, MAPS_REL, _m),
+                     _write_bytes(b"\x00" * (100 * 1024)))
+        r7_marker = os.path.join(r7, ".opg-extraction-complete")
+        with open(r7_marker, "w") as f:
+            f.write(EXPECTED_TARBALL_SHA256 + "\n")
+        ok, _details = _validate_and_mark_tree(
+            r7, r7_marker, expected_wheel_sha256=r7_sha)
+        check("validate: r7 garbage-plausible tree loses its marker",
+              not ok and not os.path.exists(r7_marker)
+              and not os.path.exists(r7_marker + ".tmp"))
+
+        # Fix round 7 (D-3): a non-UTF8 marker reads as
+        # incomplete instead of raising.
+        _bad_marker = os.path.join(td, "binary-marker")
+        with open(_bad_marker, "wb") as f:
+            f.write(b"\xff\xfe\x00binarygarbage")
+        _launcher = os.path.join(good, "CarlaUE4.sh")
+        check("marker: non-UTF8 marker incomplete, no raise",
+              _extraction_complete(_bad_marker, _launcher) is False)
+
+        # Fix round 7 (D-4): inventory filesystem errors fail
+        # closed (check False) instead of propagating.
+        from unittest.mock import patch as _patch
+
+        _wheel = os.path.join(good, "PythonAPI", "carla", "dist",
+                              WHEEL_NAME)
+        _real_open = open
+
+        def _flaky_open(path, *a, **k):
+            if str(path) == _wheel:
+                raise PermissionError("mocked unreadable wheel")
+            return _real_open(path, *a, **k)
+
+        with _patch("builtins.open", _flaky_open):
+            _inv = _inventory_tree(good, good_wheel_sha)
+        check("inventory: unreadable wheel fails closed",
+              _inv["ok"] is False and _inv["checks"]["wheel_sha256"] is False)
+        with _patch("os.listdir",
+                    side_effect=PermissionError("mocked listdir")):
+            _inv = _inventory_tree(good, good_wheel_sha)
+        check("inventory: listdir failure fails closed",
+              _inv["ok"] is False and _inv["checks"]["expected_maps"] is False)
+
+        # Fix round 7 (D-9): tarball hash gate semantics.
+        check("hash gate: exit 0 + pin first field passes",
+              _tarball_hash_ok({"exit": 0, "stdout":
+                                EXPECTED_TARBALL_SHA256 + "  /vol/x"}))
+        check("hash gate: exit 1 with pin in stdout fails",
+              not _tarball_hash_ok({"exit": 1, "stdout":
+                                    EXPECTED_TARBALL_SHA256 + "  /vol/x"}))
+        check("hash gate: pin not in first field fails",
+              not _tarball_hash_ok({"exit": 0, "stdout":
+                                    "0" * 64 + " " + EXPECTED_TARBALL_SHA256}))
+        check("hash gate: timeout exit fails",
+              not _tarball_hash_ok({"exit": "timeout", "stdout":
+                                    EXPECTED_TARBALL_SHA256}))
+
         # The exact r6 repro at validate level: pinned wheel,
         # binary symlinked outside the tree, zero-byte launcher
         # and maps, current-hash marker present. Validation must
@@ -4257,6 +4634,37 @@ def _offline_checks():
         check("validate: damaged certified tree loses its marker",
               not ok and not os.path.exists(good_marker))
 
+    # Fix round 7 (D-8): a present-but-broken Modal SDK must not
+    # crash --offline-check. Re-run this file as a subprocess
+    # with fake `modal` modules (plain ImportError at import;
+    # App construction raising) and require exit 0. The child
+    # skips its own subprocess checks via OPG_T21_OFFLINE_CHILD.
+    if not os.environ.get("OPG_T21_OFFLINE_CHILD"):
+        import sys as _sys
+
+        with tempfile.TemporaryDirectory() as _td:
+            for _name, _body in (
+                ("importerror",
+                 'raise ImportError("modal present but broken")\n'),
+                ("appraise",
+                 "class App:\n"
+                 "    def __init__(self, *a, **k):\n"
+                 "        raise RuntimeError('App failed')\n"),
+            ):
+                _fake = os.path.join(_td, _name)
+                os.mkdir(_fake)
+                with open(os.path.join(_fake, "modal.py"), "w") as f:
+                    f.write(_body)
+                _env = dict(os.environ, PYTHONPATH=_fake,
+                            OPG_T21_OFFLINE_CHILD="1")
+                _p = subprocess.run(
+                    [_sys.executable, os.path.abspath(__file__),
+                     "--offline-check"],
+                    capture_output=True, text=True, env=_env,
+                    timeout=600)
+                check(f"sdk: broken modal ({_name}) offline-check "
+                      "still passes", _p.returncode == 0)
+
     # Source scan: every runner uses the fail-closed builder, the
     # semicolon form is gone, stage0 gates on the marker, the r5
     # invalidation ordering holds (invalidate -> inventory ->
@@ -4287,12 +4695,20 @@ def _offline_checks():
           and "stat.S_ISREG" in src and "ELF_MAGIC" in src
           and "MIN_BINARY_BYTES" in src and "MIN_MAP_BYTES" in src
           and "MIN_LAUNCHER_BYTES" in src)
+    check("source: r7 structural inventory (ELF parse, package "
+          "magic, single-link, Engine/VERSION)",
+          "_elf_x86_64_ok" in src and "EM_X86_64" in src
+          and "UMAP_MAGIC" in src and "st_nlink" in src
+          and '"engine_dir"' in src and '"version_file"' in src)
+    check("source: tarball hash gates use exact-match helper",
+          "_tarball_hash_ok" in src
+          and ("EXPECTED_TARBALL_SHA256" + " in ") not in src)
     _stage0 = src[src.index("def stage0():"):]
     check("source: marker invalidated before re-extraction rm -rf",
           _stage0.index('"marker_invalidated_before_extract"')
           < _stage0.index("rm -rf"))
     check("source: Modal SDK import guarded for offline runs",
-          "except ModuleNotFoundError:" in src)
+          "except ImportError:" in src)
 
     failed = [n for n, ok in checks if not ok]
     print(f"offline checks: {len(checks) - len(failed)}/{len(checks)} pass")

@@ -52,6 +52,30 @@ class CarlaPlanTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_plan(io.BytesIO(data))
 
+    def test_yaw_is_canonicalized_modulo_360_for_digest(self):
+        # Fix round 7 (D-5): equivalent yaws must digest identically.
+        base = make_plan()
+        for yaw in (360, 360.0, -0.0, 720):
+            with self.subTest(yaw=yaw):
+                config = config_fixture()
+                config["car"]["yaw"] = yaw
+                self.assertEqual(plan_digest(make_plan(config)), plan_digest(base))
+                self.assertEqual(make_plan(config)["adapter_config"]["car"]["yaw"], 0.0)
+        config = config_fixture()
+        config["car"]["yaw"] = 720.5
+        other = config_fixture()
+        other["car"]["yaw"] = 0.5
+        self.assertEqual(plan_digest(make_plan(config)), plan_digest(make_plan(other)))
+        config = config_fixture()
+        config["walker"]["yaw"] = 450
+        self.assertEqual(make_plan(config)["adapter_config"]["walker"]["yaw"], 90.0)
+        config = config_fixture()
+        config["walker"]["yaw"] = -90
+        self.assertEqual(make_plan(config)["adapter_config"]["walker"]["yaw"], 270.0)
+        config = config_fixture()
+        config["car"]["yaw"] = -10
+        self.assertEqual(make_plan(config)["adapter_config"]["car"]["yaw"], 350.0)
+
     def test_cli_compiles_without_echoing_input_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "private-placement.json")

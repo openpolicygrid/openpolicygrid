@@ -14,6 +14,7 @@ HEADING_TOLERANCE_DEG = 20.0
 CROSSWALK_ELEVATION_TOLERANCE_M = 2.0
 CAR_SPAWN_Z_TOLERANCE_M = (-0.5, 2.0)
 LOCATION_FIELDS = {"x", "y", "z"}
+MAX_JSON_BYTES = 32768
 LIMITATIONS = [
     "No actors were spawned, no world ticks issued, and no settings changed.",
     "Map metadata cannot establish spawn clearance, collision behavior, or tick ownership.",
@@ -48,6 +49,14 @@ def _angle(a, b):
     return abs((a - b + 180) % 360 - 180)
 
 
+def _canonical_yaw(value, field):
+    """Normalize yaw to [0, 360) so equivalent headings (360 vs 0,
+    720.5 vs 0.5) produce one canonical config and plan digest
+    (fix round 7, D-5). -0.0 normalizes to +0.0."""
+    yaw = _number(value, field) % 360.0
+    return yaw if yaw else 0.0
+
+
 def _blueprint(value, role):
     prefix = "vehicle" if role == "car" else "walker.pedestrian"
     if not isinstance(value, str) or not re.fullmatch(re.escape(prefix) + r"\.[A-Za-z0-9_.-]+", value):
@@ -56,23 +65,35 @@ def _blueprint(value, role):
 
 
 def validate_config(raw):
-    """Validate OPG's +x car / +y pedestrian reference geometry without importing CARLA."""
+    """Validate OPG's +x car / +y pedestrian reference geometry without importing CARLA.
+
+    Field sets are exact (fix round 7, D-6): unknown fields and
+    "."/".." or over-long map names are rejected here so preflight
+    and the plan compiler enforce one contract.
+    """
     source = _object(raw, "configuration")
+    if set(source) != {"map", "road", "car", "walker"}:
+        raise ConfigError("configuration requires exactly map, road, car, and walker")
     name = source.get("map")
-    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+    if (not isinstance(name, str) or len(name) > 120 or name in (".", "..")
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+", name)):
         raise ConfigError("map must be a short CARLA map name, not an asset path")
     geometry = _object(source.get("road"), "road")
+    if set(geometry) != {"crossing_x", "center_y", "crossing_half_width", "half_width"}:
+        raise ConfigError("road requires exactly crossing_x, center_y, crossing_half_width, and half_width")
     road = {key: _number(geometry.get(key), f"road.{key}", positive=key.endswith("width"))
             for key in ("crossing_x", "center_y", "crossing_half_width", "half_width")}
     config = dict(map=name, road=road)
     for role in ("car", "walker"):
         actor = _object(source.get(role), role)
+        if set(actor) not in ({"blueprint", "location"}, {"blueprint", "location", "yaw"}):
+            raise ConfigError(f"{role} requires blueprint and location, with optional yaw")
         coordinates = _object(actor.get("location"), f"{role}.location")
         if set(coordinates) != LOCATION_FIELDS:
             raise ConfigError(f"{role}.location requires exactly x, y, and z")
         config[role] = dict(blueprint=_blueprint(actor.get("blueprint"), role),
                             location={k: _number(coordinates[k], f"{role}.location.{k}") for k in "xyz"},
-                            yaw=_number(actor.get("yaw", 0), f"{role}.yaw"))
+                            yaw=_canonical_yaw(actor.get("yaw", 0), f"{role}.yaw"))
     cx, cy, hw, cw = (road[k] for k in ("crossing_x", "center_y", "half_width", "crossing_half_width"))
     car = config["car"]["location"]
     walk = config["walker"]["location"]
@@ -159,7 +180,11 @@ def _inspect_world(config, carla_module, world, record):
                f"Configured car yaw and driving-lane yaw differ by {yaw_gap:.1f} degrees.")
         low, high = CAR_SPAWN_Z_TOLERANCE_M
         ground_z = car_waypoint.transform.location.z
-        if not math.isfinite(ground_z):
+        try:
+            finite_ground = math.isfinite(ground_z)
+        except OverflowError:
+            finite_ground = False
+        if not finite_ground:
             record("car_spawn_elevation", "needs_review", "Driving-lane waypoint has no finite elevation.")
         else:
             height_delta = car["location"]["z"] - ground_z
@@ -200,7 +225,7 @@ def inspect_bound_world(raw, *, carla_module, client, world):
     try:
         if _inspect_versions(client, record):
             _inspect_world(config, carla_module, world, record)
-    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+    except (AttributeError, OSError, OverflowError, RuntimeError, TypeError, ValueError):
         record("carla_inspection", "failed", "Read-only inspection of the supplied CARLA handles failed.")
     return _report("live", checks)
 
@@ -240,7 +265,7 @@ def _contains_xy(polygon, px, py):
 def _inspect_crosswalks(map_, config, approach, record):
     try:
         polygons = _crosswalk_polygons(map_.get_crosswalks())
-    except (AttributeError, TypeError, ValueError, RuntimeError):
+    except (AttributeError, OverflowError, TypeError, ValueError, RuntimeError):
         record("crosswalk_metadata", "needs_review", "No usable CARLA crosswalk polygons; inspect the crossing visually.")
         return
     if not polygons:
@@ -303,9 +328,38 @@ def preflight(raw, *, host=None, port=2000, timeout=3.0, carla_module=None):
         else:
             try:
                 _inspection(config, host, port, timeout, carla_module, record)
-            except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            except (AttributeError, OSError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
                 record("carla_inspection", "failed", f"Read-only CARLA inspection could not complete: {exc}")
     return _report(mode, checks)
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _constant(_):
+    raise ValueError("Nonstandard JSON number")
+
+
+def _load_config(path):
+    """Bounded strict JSON load matching carla_plan (fix round 7,
+    D-6): at most 32 KiB of UTF-8, duplicate keys and nonstandard
+    number constants rejected, so the preflight CLI cannot accept
+    inputs the plan contract rejects."""
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_JSON_BYTES + 1)
+    if len(raw) > MAX_JSON_BYTES:
+        raise ValueError("CARLA configuration exceeds 32 KiB")
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique,
+                          parse_constant=_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("Expected bounded UTF-8 JSON") from exc
 
 
 def main(argv=None):
@@ -318,7 +372,7 @@ def main(argv=None):
     if args.host is None and (args.port is not None or args.timeout is not None):
         parser.error("--port and --timeout require an explicit --host")
     try:
-        raw = json.loads(args.config.read_text(encoding="utf-8"))
+        raw = _load_config(args.config)
     except (OSError, ValueError) as exc:
         report = _report("offline" if args.host is None else "live",
                          [dict(check="config", status="failed", detail=f"Cannot read configuration: {exc}")])
