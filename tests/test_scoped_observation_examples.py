@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 from pathlib import Path
 import re
 import unittest
@@ -9,7 +10,7 @@ import unittest
 from opg.engine import ToyEngine
 from opg.live_start import SCHEMA as LIVE_START_SCHEMA
 from opg.policy_input import VECTOR_ORDER, observation_vector
-from opg.policy_wire import MAX_WIRE_INT, PolicyWireError, _request
+from opg.policy_wire import MAX_WIRE_INT, PolicyWire, PolicyWireError, _request
 from opg.server import Room, handlers
 
 
@@ -118,6 +119,25 @@ class ScopedObservationExamplesTest(unittest.TestCase):
                 self.assertEqual(observation, {"tick": 0, "ego": None, "nearby": []})
                 with self.assertRaises(PolicyWireError):
                     _request(role, 1, observation)
+
+    @unittest.skipUnless(os.name == "posix", "wire uses POSIX pipes")
+    def test_missing_ego_with_valid_road_writes_no_policy_request_bytes(self):
+        to_wire, send = os.pipe()
+        recv, from_wire = os.pipe()
+        for fd in (to_wire, send, recv, from_wire):
+            self.addCleanup(os.close, fd)
+        observation = {
+            "tick": 1,
+            "ego": None,
+            "nearby": [],
+            "road": {"half_width": 4, "crossing_x": 0, "crossing_half_width": 1.6},
+        }
+        with PolicyWire("car", to_wire, from_wire, timeout=1) as bridge:
+            with self.assertRaises(PolicyWireError):
+                bridge.decide(observation)
+        os.set_blocking(recv, False)
+        with self.assertRaises(BlockingIOError):
+            os.read(recv, 1)
 
 
 if __name__ == "__main__":

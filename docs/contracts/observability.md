@@ -10,6 +10,13 @@ controllers. The room and its adapters supply the reported positions directly.
 | Human schematic | The browser draws a top-down view from scoped state for the seated operator or from `/world` for the local spectator. Keep the schematic, its pixels, and the spectator feed out of the agent stream. |
 | Optional future sensors | Disabled in v1. RGB, LiDAR, learned pose estimates, and occlusion modelling each require separate capability, version, and calibration gates. |
 
+The local `/world` route exposes the broader room snapshot to permitted
+local same-origin requests without a seat token. The stdio allowlist
+constrains the policy request payload; it does not make `/world`
+unavailable on the workstation. Keeping the spectator feed out of a study
+controller's inputs is therefore an operator rule, not a payload-schema
+guarantee.
+
 ## Scope and coordinates
 
 Both roles use the same map axes. Position `x` and `y` are in metres. The road
