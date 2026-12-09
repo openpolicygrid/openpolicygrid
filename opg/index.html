@@ -526,6 +526,102 @@ function adjudicate(ep){
   }
   return best;
  };
+ // A candidate room's eventual final tick: its ending stop's
+ // tick (the smallest qualifying ticked report, as the
+ // candidate loop's end search selects), or its last
+ // continuation tick when no ticked report ends it, raised by
+ // its own corrected-final reports exactly as confirmFor
+ // attributes them. Binding bounds for earlier implied rooms
+ // are judged against this eventual tick, not the provisional
+ // reference replay had reached when the receipt was scanned:
+ // a room that eventually ran past an implied predecessor's
+ // final tick closes that predecessor at its own start,
+ // however the receipts were timed.
+ const eventualCandidateFinal=(startSeq,startTick)=>{
+  let endStop=null;
+  for(const t of stops){
+   if(t.tick===null||t.seq<=startSeq||t.tick<startTick)continue;
+   if(t.loss&&t.roomStart!==startSeq)continue;
+   if(!endStop||t.tick<endStop.tick
+    ||(t.tick===endStop.tick&&t.seq<endStop.seq))endStop=t;
+  }
+  let ref,fromSeq;
+  if(endStop){ref=endStop.tick;fromSeq=endStop.seq;}
+  else{ref=startTick;fromSeq=startSeq;
+   for(const c2 of sortedCandidates){
+    if(c2.seq<=startSeq)continue;
+    if(c2.tick>=ref)ref=c2.tick;else break;
+   }}
+  for(const t of [...stops].sort((a,b)=>a.seq-b.seq)){
+   if(t.seq<=fromSeq||t.tick===null)continue;
+   if(t.loss){if(t.roomStart===startSeq&&t.tick>ref)ref=t.tick;continue;}
+   if(t.tick<=ref)continue;
+   const cNext=sortedCandidates.find(c2=>c2.seq>t.seq);
+   if(!cNext||t.tick>cNext.tick)ref=t.tick;
+  }
+  return ref;
+ };
+ // The chain-end room's eventual final tick for binding
+ // bounds: a candidate room's eventual final (above); an
+ // implied or base room's tick raised by its own
+ // corrected-final reports replay attributes to it — a stop
+ // above the base reference, or above its tick preceding a
+ // candidate at or above its tick — never by a stop that
+ // ends a later candidate room.
+ const chainEventualFinal=(chainKey,chainBoundary,chainTick)=>{
+  if(typeof chainKey==='string'&&chainKey.startsWith('c:')){
+   const startSeq=+chainKey.slice(2);
+   const c0=sortedCandidates.find(c2=>c2.seq===startSeq);
+   return eventualCandidateFinal(startSeq,c0?c0.tick:chainTick);
+  }
+  let T=chainTick;
+  for(const t of [...stops].sort((a,b)=>a.seq-b.seq)){
+   if(t.loss||t.tick===null||t.seq<=chainBoundary||t.tick<=T)continue;
+   const cNext=sortedCandidates.find(c2=>c2.seq>t.seq);
+   if(!cNext||t.tick<=cNext.tick)continue;
+   if(t.tick>ep.baseRef||cNext.tick>=T)T=t.tick;
+  }
+  return T;
+ };
+ // Where an implied or base room's interval closes: the start
+ // of the first later room that ran past its final tick — a
+ // candidate room whose eventual final exceeds it, or an
+ // implied room above it — scanning later rooms in chain
+ // order, not only the immediate next room: a room that
+ // recovered below the final tick closes nothing, but the
+ // room after it may still run past it. The room's own
+ // corrected-final reports raise its final tick instead of
+ // closing it. Returns the closing room's start sequence, or
+ // Infinity when no later room ran past the final tick.
+ const impliedBound=(T0,boundary,isBase)=>{
+  let T=T0,Rsim=T0;
+  const events=[
+   ...sortedCandidates.filter(c2=>c2.seq>boundary).map(c2=>({seq:c2.seq,cand:c2})),
+   ...stops.filter(t=>!t.loss&&t.tick!==null&&t.seq>boundary).map(t=>({seq:t.seq,stop:t})),
+  ].sort((a,b)=>a.seq-b.seq);
+  for(const ev of events){
+   if(ev.cand){
+    const c2=ev.cand;
+    if(c2.tick===0||c2.tick<Rsim){
+     const f=eventualCandidateFinal(c2.seq,c2.tick);
+     if(f>T)return c2.seq;
+     Rsim=f;
+    }
+    continue;
+   }
+   const t=ev.stop;
+   const cNext=sortedCandidates.find(c2=>c2.seq>t.seq);
+   if(t.tick<ep.baseRef&&(!cNext||t.tick<cNext.tick)){
+    if(t.tick>T)return t.seq;
+    Rsim=t.tick;continue;
+   }
+   if(cNext&&t.tick>cNext.tick){
+    if(t.tick<=Rsim){Rsim=t.tick;continue;}
+    if(t.tick>ep.baseRef||(!isBase&&cNext.tick>=T)){T=t.tick;Rsim=t.tick;}
+   }
+  }
+  return Infinity;
+ };
  // Spend tickless receipts on the chain's unconfirmed rooms,
  // oldest first, until every earlier room is confirmed or the
  // receipt s itself is spent: each spend consumes the
@@ -543,7 +639,7 @@ function adjudicate(ep){
  // confirmation after the spends, and the latest request
  // sequence spent (the tickless reference spans same-room
  // snapshots issued before every spent receipt).
- const bindTicklessReceipt=(s,latestSeq,chainBoundary,chainKey,chainSet,chainConfirmSeq)=>{
+ const bindTicklessReceipt=(s,latestSeq,chainBoundary,chainKey,chainSet,chainConfirmSeq,chainTick)=>{
   let confirmSeq=chainConfirmSeq,spentSeq=0,bound=false,spentAny=false;
   for(;;){
    let room=null,spent=null;
@@ -558,23 +654,49 @@ function adjudicate(ep){
     // it, never this room. Candidate rooms close at the
     // next room whatever its tick (their interval is
     // bounded by the next room's start, as in confirmFor);
-    // implied and base rooms close only where a later
+    // implied and base rooms close where the first later
     // room ran past their final tick — a later room that
-    // recovered below their final tick closes nothing, so
+    // recovered below their final tick closes nothing, but
+    // the room after it may still run past it, judged by
+    // eventual final ticks (see chainEventualFinal), so
     // receipts bind them first in chain order however late
-    // they were issued.
-    const nextRoom=i+1<earlierUnconfirmed.length
-     ?earlierUnconfirmed[i+1]:null;
-    const nextTick=nextRoom?nextRoom.tick:R;
+    // they were issued only while no later room ran past.
     const candidateRoom=typeof r.key==='string'&&r.key.startsWith('c:');
-    const boundSeq=(candidateRoom||nextTick>r.tick)
-     ?(nextRoom?nextRoom.boundary:chainBoundary)-1:Infinity;
+    let boundSeq;
+    if(candidateRoom){
+     const nextRoom=i+1<earlierUnconfirmed.length
+      ?earlierUnconfirmed[i+1]:null;
+     boundSeq=(nextRoom?nextRoom.boundary:chainBoundary)-1;
+    }else{
+     boundSeq=Infinity;
+     for(let j=i+1;j<earlierUnconfirmed.length;j++){
+      if(earlierUnconfirmed[j].tick>r.tick){
+       boundSeq=earlierUnconfirmed[j].boundary-1;break;}
+     }
+     if(boundSeq===Infinity
+      &&chainEventualFinal(chainKey,chainBoundary,chainTick)>r.tick)
+      boundSeq=chainBoundary-1;
+    }
     spent=earliestTicklessReceipt(r.boundary,null,boundSeq);
     if(spent){room=r;break;}
    }
    if(!room&&!lossConfirmsFor(chainKey,chainSet,latestSeq,
     earlierUnconfirmed.map(o=>({key:o.key,set:o.set})))){
-    const next=earliestTicklessReceipt(chainBoundary);
+    // The chain-end room spends under the same interval
+    // rule as an earlier room: a candidate chain room
+    // spends any receipt past its boundary (the
+    // predecessor bind a recovering candidate relies on),
+    // while an implied or base chain room closes where a
+    // later room ran past its final tick, so a receipt
+    // issued for that later room confirms it, never this
+    // room — even when replay reaches the receipt before
+    // the later room's stop.
+    const chainCandidate=typeof chainKey==='string'
+     &&chainKey.startsWith('c:');
+    const chainBound=chainCandidate?Infinity
+     :impliedBound(chainTick,chainBoundary,chainKey===null);
+    const next=earliestTicklessReceipt(chainBoundary,null,
+     chainBound===Infinity?Infinity:chainBound-1);
     if(next&&(confirmSeq===Infinity
      ||(next.receiptSeq??Infinity)<confirmSeq)){
      room={key:chainKey,set:chainSet,boundary:chainBoundary,chain:true};
@@ -638,7 +760,11 @@ function adjudicate(ep){
   // consumed here, and the corrected final then admits
   // that candidate as a distinct room whose own receipt
   // is already spent. Mirror advanceBefore's attribution
-  // over the stops after this stop, in request order,
+  // over the stops after this room's first snapshot, in
+  // request order — a corrected final requested before the
+  // ending stop raises the reference just as one requested
+  // after it does, and the next room may start before the
+  // ending stop was requested —
   // tracking the running reference as it rises: a stop
   // reporting the running reference tick is this room's
   // own repeat report (replay joins it to the room's stop
@@ -658,7 +784,7 @@ function adjudicate(ep){
   const attributed=new Set();
   const referenceBreakpoints=[];
   for(const t of [...stops].sort((a,b)=>a.seq-b.seq)){
-   if(t.seq<=s.seq||t.tick===null)continue;
+   if(t.seq<=roomStartSeq||t.tick===null)continue;
    if(t.loss){
     if(t.roomStart===roomStartSeq){
      if(t.tick>finalReference){
@@ -706,7 +832,10 @@ function adjudicate(ep){
   // never admits, even when a correction requested after
   // it later raises the final reference past its tick) —
   // or at an implied room's stop below the final
-  // reference requested after this stop. This room's own
+  // reference requested after this room started — the
+  // next room may start before this room's ending stop
+  // was requested, and a receipt issued after that start
+  // was issued for the later room. This room's own
   // attributed stops — corrected final raisers and
   // same-tick repeats alike — are not implied rooms and
   // never bound the interval. A receipt at or after that
@@ -728,7 +857,7 @@ function adjudicate(ep){
   // room it was issued for, so it confirms this room directly
   // and is consumed once, as this room's report.
   let nextStartSeq=Infinity;
-  for(const c2 of ep.candidates)if(c2.seq>s.seq
+  for(const c2 of ep.candidates)if(c2.seq>roomStartSeq
    &&(c2.tick===0||c2.tick<referenceAt(c2.seq))&&c2.seq<nextStartSeq)
    nextStartSeq=c2.seq;
   // An implied room's stop bounds the interval wherever
@@ -738,8 +867,8 @@ function adjudicate(ep){
   // final tick still starts before that candidate, so a
   // receipt issued after its stop confirms it, never this
   // room.
-  for(const t of stops)if(!t.loss&&t.tick!==null&&t.seq>s.seq
-   &&!attributed.has(t.seq)&&t.seq<nextStartSeq){
+  for(const t of stops)if(!t.loss&&t.tick!==null&&t.seq>roomStartSeq
+   &&t!==s&&!attributed.has(t.seq)&&t.seq<nextStartSeq){
    const cNext=sortedCandidates.find(c2=>c2.seq>t.seq);
    if(t.tick<finalReference||(cNext&&t.tick<cNext.tick))
     nextStartSeq=t.seq;
@@ -751,18 +880,36 @@ function adjudicate(ep){
    const rivals=[{key:'c:'+roomStartSeq,set:rivalSet},
     ...spendRooms.filter(o=>o!==room).map(o=>({key:o.key,set:o.set}))];
    if(lossConfirmsFor(room.key,room.set,latestSeq,rivals))continue;
-   // Ancestors spend only receipts inside their interval
-   // (before a later room that ran past their final tick
-   // starts), as in bindTicklessReceipt; the immediate
-   // predecessor spends any receipt past its boundary.
-   const nextRoom=i+1<spendRooms.length?spendRooms[i+1]:null;
-   const nextTick=nextRoom?(nextRoom.pred?R:nextRoom.tick):reference;
-   const bounded=!room.pred
-    &&((typeof room.key==='string'&&room.key.startsWith('c:'))
-     ||nextTick>room.tick);
+   // Earlier rooms spend only receipts inside their
+   // interval, as in bindTicklessReceipt: a candidate
+   // ancestor closes at the next room's start; an implied
+   // or base room closes where the first later room ran
+   // past its final tick, judged by eventual final ticks
+   // (this room's finalReference included, so an implied
+   // predecessor this room ran past closes at this room's
+   // start and its interval receipts confirm this room).
+   // A candidate predecessor spends any receipt past its
+   // boundary: the predecessor bind a recovering
+   // candidate relies on.
+   const roomTick=room.pred?R:room.tick;
+   const roomCandidate=typeof room.key==='string'
+    &&room.key.startsWith('c:');
+   let bound;
+   if(room.pred&&roomCandidate)bound=Infinity;
+   else if(roomCandidate){
+    const nextRoom=i+1<spendRooms.length?spendRooms[i+1]:null;
+    bound=nextRoom?nextRoom.boundary:roomStartSeq;
+   }else{
+    bound=Infinity;
+    for(let j=i+1;j<spendRooms.length;j++){
+     const laterTick=spendRooms[j].pred?R:spendRooms[j].tick;
+     if(laterTick>roomTick){bound=spendRooms[j].boundary;break;}
+    }
+    if(bound===Infinity&&finalReference>roomTick)bound=roomStartSeq;
+   }
    const spent=earliestTicklessReceipt(room.boundary,s,
-    bounded?(nextRoom?nextRoom.boundary:roomStartSeq)-1:Infinity);
-   if(!spent){if(bounded)continue;break;}
+    bound===Infinity?Infinity:bound-1);
+   if(!spent){if(bound!==Infinity)continue;break;}
    used.add(spent.seq);
    if(spent===s)sSpentEarlier=true;
    if(room.pred)confirmPredSpent=true;
@@ -854,7 +1001,7 @@ function adjudicate(ep){
     if(s.tick===null&&s.is503){
      const res=bindTicklessReceipt(s,
       lossLatestSeq,
-      live.predBoundary,live.predKey,live.predStopSet,live.confirmSeq);
+      live.predBoundary,live.predKey,live.predStopSet,live.confirmSeq,liveStartR);
      live.confirmSeq=res.confirmSeq;bound=res.bound;
      spentSeq=Math.max(s.seq,res.spentSeq);
     }
@@ -919,10 +1066,15 @@ function adjudicate(ep){
     // candidate still confirms it monotonically.
     if(s.is503){
      const res=bindTicklessReceipt(s,
-      lossLatestSeq,RBoundary,roomKey(),RStopSet,RConfirmSeq);
+      lossLatestSeq,RBoundary,roomKey(),RStopSet,RConfirmSeq,R);
      RConfirmSeq=res.confirmSeq;
      if(!res.spentAny&&RConfirmSeq===Infinity&&s.seq>RBoundary){
-      const spent=earliestTicklessReceipt(RBoundary,null,c.seq);
+      const chainKeyNow=roomKey();
+      const fbBound=(typeof chainKeyNow==='string'
+       &&chainKeyNow.startsWith('c:'))?Infinity
+       :impliedBound(R,RBoundary,chainKeyNow===null);
+      const spent=earliestTicklessReceipt(RBoundary,null,
+       Math.min(c.seq,fbBound===Infinity?Infinity:fbBound-1));
       if(spent){RConfirmSeq=spent.receiptSeq??Infinity;used.add(spent.seq);}
      }
     }
@@ -1025,7 +1177,19 @@ function adjudicate(ep){
   for(;;){
    if(c.tick===0||c.tick<R){
     let end=null, spentSeq=0;
-    for(const s of stops){
+    // Ticked stops end the room in tick order (the smallest
+    // qualifying tick first); tickless stops end it in
+    // delivery order: the earliest-delivered qualifying
+    // receipt is the one that ended the room, so selecting
+    // by request order would end the room with a
+    // later-delivered receipt and spend the
+    // earlier-delivered one lowering this room's
+    // confirmation, leaving no receipt to end the next
+    // room.
+    const endOrder=[...stops.filter(s=>s.tick!==null),
+     ...stops.filter(s=>s.tick===null).sort((a,b)=>
+      (a.receiptSeq??Infinity)-(b.receiptSeq??Infinity)||a.seq-b.seq)];
+    for(const s of endOrder){
      if(used.has(s.seq)||!qualifies(s,c.tick,R,c.seq))continue;
      // A loss stop is bound at receipt to the room whose poll
      // failed (roomStart): it ends only that room, or joins that
@@ -1048,7 +1212,7 @@ function adjudicate(ep){
      // the earlier one the predecessor actually consumed.
      if(s.tick===null&&s.is503){
       const res=bindTicklessReceipt(s,
-       lossLatestSeq,RBoundary,roomKey(),RStopSet,RConfirmSeq);
+       lossLatestSeq,RBoundary,roomKey(),RStopSet,RConfirmSeq,R);
       RConfirmSeq=res.confirmSeq;
       spentSeq=Math.max(spentSeq,res.spentSeq);
       if(res.bound)continue;
@@ -1112,7 +1276,7 @@ function adjudicate(ep){
   if(live&&s.tick===null&&s.is503){
    const res=bindTicklessReceipt(s,
     lossLatestSeq,
-    live.predBoundary,live.predKey,live.predStopSet,live.confirmSeq);
+    live.predBoundary,live.predKey,live.predStopSet,live.confirmSeq,liveStartR);
    live.confirmSeq=res.confirmSeq;
    sweepBound=res.bound;
   }
