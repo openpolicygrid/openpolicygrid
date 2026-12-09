@@ -1,0 +1,360 @@
+// Runs the actual page script in a small DOM/event harness over real room HTTP.
+// It does not emulate browser defaults, pointer capture, or timer scheduling.
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const {setTimeout: sleep} = require('node:timers/promises');
+const base = process.argv[2];
+
+const events = new Map(), documentEvents = new Map(), calls = [];
+const makeButton = (key) => ({
+  disabled: false, dataset: {key}, attributes: {},
+  setAttribute(name, value) { this.attributes[name] = value; },
+  setPointerCapture() {},
+});
+const elements = {
+  'seat-invite': {value:''},
+  car: makeButton(), walker: makeButton(), leave: makeButton(),
+  ready: makeButton(), 'trial-feedback': {textContent: ''},
+  status: {textContent: ''}, slots: {textContent: ''},
+  mark: makeButton(), 'mark-confirmed': {...makeButton(), disabled:true},
+  'capture-status': {textContent: ''}, 'copy-marks': {...makeButton(), disabled:true},
+  'mark-feedback': {textContent: ''}, 'save-ticket': makeButton(),
+  'ticket-feedback': {textContent: ''},
+  marks: {value:'', focus(){this.onfocus();}, select(){this.selected=true;}},
+};
+const touch = Object.fromEntries(['Up', 'Left', 'Right', 'Down'].map(
+  key => [key, makeButton('Arrow'+key)]
+));
+const noop = () => {};
+elements.map = {getContext: () => new Proxy({}, {
+  get(target, key) {return target[key] ?? noop;},
+})};
+
+const downloads=[], blobs=new Map();
+const document = {
+  createElement(tag) {
+    assert.equal(tag,'a');
+    return {click(){downloads.push({name:this.download,blob:blobs.get(this.href)});},remove(){}};
+  },
+  body:{appendChild(){}},
+
+  hidden: false, focused: true,
+  hasFocus() { return this.focused; },
+  addEventListener(name, fn) {documentEvents.set(name, fn);},
+  getElementById(id) {return elements[id];},
+  querySelector(selector) {return elements[selector.slice(1)];},
+  querySelectorAll(selector) {
+    assert.equal(selector, '[data-key]');
+    return Object.values(touch);
+  },
+};
+let polling, slotPolling, capturePolling, lastObservation, frozenObservation, suspendedObservation;
+let captureResponse, ticketResponse, suspendedTicket, clockOffset=0;
+let clipboardText, failClipboard=false;
+const context = vm.createContext({
+  document, AbortController, Blob, location: new globalThis.URL(base),
+  URL:{
+    createObjectURL(blob){const key='blob:'+blobs.size;blobs.set(key,blob);return key;},
+    revokeObjectURL(key){blobs.delete(key);},
+  },
+  performance: {now:()=>performance.now()+clockOffset}, clearTimeout, setTimeout,
+  addEventListener(name, fn) {events.set(name, fn);},
+  setInterval(fn, ms) {
+    if (ms===50) polling={fn,ms}; else if(ms===1000) slotPolling={fn,ms}; else capturePolling={fn,ms};
+  },
+  navigator: {clipboard: {async writeText(value) {
+    if(failClipboard) throw new Error('No clipboard');
+    clipboardText=value;
+  }}},
+  async fetch(path, options) {
+    calls.push({path, method: options.method, auth: options.headers.Authorization, invite: options.headers["X-OPG-Seat-Invite"], redirect: options.redirect, cache: options.cache, body: options.body && JSON.parse(options.body)});
+    if (path === '/capture-status' && captureResponse) {
+      const {status=200, body}=captureResponse;
+      return {ok: status===200, status, json: async () => body};
+    }
+    if (path === '/capture-ticket') {
+      if(suspendedTicket)await suspendedTicket;
+      const {status=200,body}=ticketResponse;
+      return {ok:status===200,status,json:async()=>body};
+    }
+    if (path === '/observation' && frozenObservation) {
+      return {ok: true, json: async () => frozenObservation};
+    }
+    const response = await fetch(base+path, options);
+    if (path === '/observation' && response.ok) {
+      const data = await response.json();
+      lastObservation = data;
+      if (suspendedObservation) {
+        const pause = suspendedObservation;
+        suspendedObservation = null;
+        pause.started();
+        await pause.release;
+      }
+      return {ok: true, json: async () => data};
+    }
+    return response;
+  }
+});
+
+const event = props => ({preventDefault() {this.prevented = true;}, ...props});
+function key(name, direction, props) {
+  const e = event({key: 'Arrow'+direction, ...props});
+  events.get(name)(e);
+  return e;
+}
+function pointer(target, name, id, props) {
+  const e = event({pointerId: id, pointerType: 'touch', ...props});
+  touch[target][name==='lostpointercapture'?'onlostpointercapture':'onpointer'+name](e);
+  return e;
+}
+const actions = () => calls.filter(call => call.path === '/action');
+async function nextCommand() {
+  const count = actions().length;
+  for (let tries = 0; tries < 40; ++tries) {
+    await polling.fn();
+    if (actions().length > count) {
+      const body = actions().at(-1).body;
+      assert.equal(body.source_observation_tick, lastObservation.tick);
+      assert.equal(body.observation_receipt, lastObservation.observation_receipt);
+      return body.action;
+    }
+    await sleep(15);
+  }
+  throw new Error('No command observed from page');
+}
+const carStop = {steer: 0, throttle: 0, brake: 1};
+const walkerStop = {dx: 0, dy: 0, speed: 0};
+
+(async () => {
+  const html = await (await fetch(base)).text();
+  vm.runInContext(html.split('<script>')[1].split('</script>')[0], context);
+  assert.equal(polling.ms, 50);
+  assert.equal(key('keydown', 'Up').prevented, undefined); // spectator has no key grab
+  assert.equal(elements.leave.disabled, true);
+
+  if(process.argv[3]==='paired'){
+    await elements.car.onclick();
+    for(let tries=0;tries<20 && (elements.ready.hidden||elements.ready.disabled);tries++){
+      await polling.fn();await sleep(20);
+    }
+    assert.equal(elements.ready.hidden,false);
+    assert.equal(actions().length,0);
+    assert.equal(calls.filter(c=>c.path==='/ready').length,0);
+    key('keydown','Up');
+    await elements.ready.onclick();
+    const ready=calls.filter(c=>c.path==='/ready');
+    assert.deepEqual(ready.map(c=>c.body),[{action:{steer:0,throttle:1,brake:0}}]);
+    assert.ok(ready[0].auth);
+    assert.ok(calls.filter(c=>c.path==='/trial-status').every(c=>!c.auth));
+    assert.match(elements['trial-feedback'].textContent,/First action received/);
+    const join=await fetch(base+'/join',{method:'POST',body:JSON.stringify({role:'walker',mode:'policy'})});
+    assert.equal(join.status,201);
+    const peer=await join.json();
+    const start=await fetch(base+'/ready',{method:'POST',headers:{Authorization:'Bearer '+peer.token},
+      body:JSON.stringify({action:{dx:0,dy:1,speed:1}})});
+    assert.equal(start.status,200);
+    assert.deepEqual(await nextCommand(),{steer:0,throttle:1,brake:0});
+    assert.equal(elements.ready.hidden,true);
+    await elements.leave.onclick();
+    return;
+  }
+
+  await elements.car.onclick();
+  assert.equal(elements.car.attributes['aria-pressed'], 'true');
+  assert.equal(elements.leave.disabled, false);
+  assert.equal(key('keydown', 'Up').prevented, true);
+  pointer('Right', 'down', 1);
+  pointer('Right', 'down', 2);
+  pointer('Right', 'up', 1); // does not cancel pointer 2
+  assert.deepEqual(await nextCommand(), {steer: 1, throttle: 1, brake: 0});
+  assert.equal(slotPolling.ms, 1000);
+  for(let tries=0; tries<5 && !elements.slots.textContent.includes('Car: active'); tries++){
+    await slotPolling.fn();
+    await sleep(15);
+  }
+  assert.match(elements.slots.textContent, /Car: active \(manual\).*Pedestrian: unclaimed/);
+  assert.ok(calls.filter(call=>call.path==='/status').every(call=>call.method==='GET'&&!call.auth));
+  const requestCount=calls.length;
+  assert.equal(elements.mark.disabled, false);
+  elements.mark.onclick();
+  const marked=elements.marks.value;
+  assert.match(marked, /^[1-9]\d*$/);
+  elements.mark.onclick();
+  assert.equal(elements.marks.value, marked);
+  assert.match(elements['mark-feedback'].textContent, /already bookmarked/);
+  await elements['copy-marks'].onclick();
+  assert.equal(clipboardText, marked);
+  failClipboard=true;
+  await elements['copy-marks'].onclick();
+  assert.equal(elements.marks.selected, true);
+  assert.equal(key('keydown','Right',{target:elements.marks}).prevented, undefined);
+  assert.equal(calls.length, requestCount); // bookmark and copy perform no HTTP
+  assert.equal(capturePolling.ms,1200);
+  const eligibility=(tick)=>({schema:1,snapshot_tick:tick,eligible_tick:tick,reason:'eligible'});
+  const capturePath=()=>calls.filter(call=>call.path==='/capture-status');
+  await sleep(30); // settle startup poll if the backend is not yet ready
+  captureResponse={body:eligibility(12345)};
+  await capturePolling.fn();
+  assert.match(elements['capture-status'].textContent,/tick 12345/);
+  assert.equal(elements['mark-confirmed'].disabled,false);
+  const captureCount=calls.length;
+  elements['mark-confirmed'].onclick();
+  assert.deepEqual(elements.marks.value.split(','),[marked,'12345']);
+  assert.equal(calls.length,captureCount);
+  assert.ok(capturePath().every(call=>call.method==='GET'&&!call.auth));
+
+  const ticketCalls=()=>calls.filter(call=>call.path==='/capture-ticket');
+  assert.equal(ticketCalls().length,0); // no automatic request/download
+  const validTicket={schema:'opg.capture-ticket.v1',recording_id:'a'.repeat(32),
+                     tick:123456,frame_sha256:'b'.repeat(64)};
+  ticketResponse={body:validTicket};
+  await elements['save-ticket'].onclick();
+  assert.equal(downloads.length,1);
+  assert.equal(downloads[0].name,'capture-ticket-123456.json');
+  assert.equal(downloads[0].blob.type,'application/json');
+  assert.deepEqual(JSON.parse(await downloads[0].blob.text()),validTicket);
+  assert.match(elements['ticket-feedback'].textContent,/tick 123456/);
+  assert.deepEqual(ticketCalls().map(call=>[call.method,call.auth,call.cache]),[['GET',undefined,'no-store']]);
+  for(const body of [{...validTicket,extra:'no'}, {...validTicket,tick:2**53},
+                    {...validTicket,recording_id:'a'.repeat(31)+'\n'}]){
+    ticketResponse={body};
+    await elements['save-ticket'].onclick();
+    assert.match(elements['ticket-feedback'].textContent,/nothing was saved/);
+  }
+  ticketResponse={status:409,body:{error:'awaiting_commands'}};
+  await elements['save-ticket'].onclick();
+  assert.match(elements['ticket-feedback'].textContent,/No eligible capture tick/);
+  ticketResponse={body:validTicket};
+  let finishTicket;
+  suspendedTicket=new Promise(resolve=>{finishTicket=resolve;});
+  const pendingTicket=elements['save-ticket'].onclick();
+  document.hidden=true;
+  documentEvents.get('visibilitychange')();
+  document.hidden=false;
+  documentEvents.get('visibilitychange')();
+  finishTicket();
+  await pendingTicket;
+  suspendedTicket=null;
+  assert.equal(downloads.length,1);
+  assert.match(elements['ticket-feedback'].textContent,/canceled/);
+  assert.equal(elements['save-ticket'].disabled,false);
+
+
+  captureResponse={body:{...eligibility(12346),eligible_tick:12347}};
+  await capturePolling.fn();
+  assert.equal(elements['mark-confirmed'].disabled,true);
+  assert.match(elements['capture-status'].textContent,/unavailable/);
+
+  captureResponse={body:eligibility(12348)};
+  await capturePolling.fn();
+  clockOffset=1700;
+  elements['mark-confirmed'].onclick();
+  clockOffset=0;
+  assert.equal(elements['mark-confirmed'].disabled,true);
+  assert.match(elements['capture-status'].textContent,/expired/);
+  assert.deepEqual(elements.marks.value.split(','),[marked,'12345']);
+
+  captureResponse={body:eligibility(12349)};
+  await capturePolling.fn();
+  captureResponse={status:503,body:{schema:1,snapshot_tick:12349,eligible_tick:null,reason:'stopped'}};
+  await capturePolling.fn();
+  assert.equal(elements['mark-confirmed'].disabled,true);
+  assert.match(elements['capture-status'].textContent,/room stopped/);
+
+  key('keydown', 'Up'); // clipboard fallback focus clears input
+  pointer('Right', 'down', 2);
+  frozenObservation = lastObservation;
+  const before = actions().length;
+  await polling.fn();
+  await polling.fn();
+  assert.equal(actions().length, before); // no duplicate command for same target
+  frozenObservation = {...lastObservation,tick:lastObservation.tick+1,observation_receipt:'bad-receipt'};
+  await polling.fn();
+  assert.equal(actions().length,before);
+  assert.match(elements.status.textContent,/invalid observation receipt/);
+  assert.doesNotMatch(elements.status.textContent,/bad-receipt/);
+  frozenObservation = null;
+  key('keydown', 'Down');
+  assert.deepEqual(await nextCommand(), {steer: 1, throttle: 0, brake: 1});
+  key('keyup', 'Down');
+  pointer('Right', 'cancel', 2);
+  assert.deepEqual(await nextCommand(), {steer: 0, throttle: 1, brake: 0});
+
+  document.focused = false;
+  events.get('blur')();
+  assert.deepEqual(await nextCommand(), carStop);
+  document.focused = true;
+  key('keydown', 'Up', {repeat: true});
+  assert.deepEqual(await nextCommand(), carStop);
+
+  // Switch roles while an old-role observation is in flight.
+  let started, release;
+  const observationWaiting = new Promise(resolve => {started = resolve;});
+  suspendedObservation = {started, release: new Promise(resolve => {release = resolve;})};
+  const inFlight = polling.fn();
+  await observationWaiting;
+  const beforeSwitch = actions().length;
+  await elements.walker.onclick();
+  release();
+  await inFlight;
+  assert.equal(actions().length, beforeSwitch);
+  assert.equal(elements.car.attributes['aria-pressed'], 'false');
+  assert.equal(elements.walker.attributes['aria-pressed'], 'true');
+  const rolePosts = calls.filter(call => call.path === '/join' || call.path === '/leave');
+  assert.deepEqual(rolePosts.map(call => [call.path, call.body.role]), [
+    ['/join', 'car'], ['/leave', undefined], ['/join', 'walker'],
+  ]);
+
+  key('keydown', 'Right');
+  pointer('Right', 'down', 3);
+  pointer('Down', 'down', 4);
+  key('keyup', 'Right'); // independent pointer still holds Right
+  assert.deepEqual(await nextCommand(), {dx: 1, dy: 1, speed: 1.8});
+  pointer('Right', 'lostpointercapture', 3);
+  assert.deepEqual(await nextCommand(), {dx: 0, dy: 1, speed: 1.8});
+  document.hidden = true;
+  documentEvents.get('visibilitychange')();
+  const beforeHide = calls.length;
+  await polling.fn();
+  assert.equal(calls.length, beforeHide);
+  document.hidden = false;
+  documentEvents.get('visibilitychange')();
+  assert.deepEqual(await nextCommand(), walkerStop);
+
+  key('keydown', 'Left');
+  assert.deepEqual(await nextCommand(), {dx: -1, dy: 0, speed: 1.8});
+  events.get('pagehide')();
+  assert.deepEqual(await nextCommand(), walkerStop);
+  await sleep(160); // let accepted final commands reach the trace
+  await elements.leave.onclick();
+  const afterLeave = actions().length;
+  await polling.fn();
+  assert.equal(actions().length, afterLeave);
+  assert.equal(elements.leave.disabled, true);
+  assert.equal(key('keydown', 'Down').prevented, undefined);
+  const seat=elements['seat-invite'];
+  seat.value='a'.repeat(63)+'\n';
+  const beforeInvalid=calls.length;
+  await elements.car.onclick();
+  assert.equal(calls.length,beforeInvalid);
+  assert.equal(seat.value,'');
+  seat.value='a'.repeat(64);
+  assert.equal(key('keydown','Right',{target:seat}).prevented,undefined);
+  const originalHost=context.location;
+  context.location={protocol:'http:',hostname:'localhost'};
+  await elements.car.onclick();
+  assert.equal(calls.length,beforeInvalid);
+  assert.equal(seat.value,'');
+  context.location=originalHost;
+  const exampleInvite='a'.repeat(64);
+  seat.value=exampleInvite;
+  await elements.car.onclick();
+  assert.equal(seat.value,'');
+  await polling.fn();
+  await elements.leave.onclick();
+  const credentialed=calls.filter(c=>c.invite);
+  assert.deepEqual(credentialed.map(c=>[c.path,c.method,c.redirect,c.cache,c.invite,c.auth]),[
+    ['/join','POST','error','no-store',exampleInvite,undefined],
+  ]);
+  assert.ok(!JSON.stringify(credentialed[0].body).includes(exampleInvite));
+})().catch(err => {console.error(err); process.exitCode = 1;});

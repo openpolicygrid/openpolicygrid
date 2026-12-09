@@ -1,0 +1,70 @@
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from opg.carla_plan import compile_plan, load_plan, plan_digest, validate_plan
+
+
+def config_fixture():
+    return {
+        "map": "TestTown",
+        "road": {"crossing_x": 0, "center_y": 0, "crossing_half_width": 2, "half_width": 4},
+        "car": {"blueprint": "vehicle.demo.car", "location": {"x": -15, "y": -1, "z": 1}},
+        "walker": {"blueprint": "walker.pedestrian.0001",
+                   "location": {"x": 0, "y": -8, "z": 1}, "yaw": 90},
+    }
+
+
+def make_plan(config=None, **kwargs):
+    values = {"car_goal_x": 10, "walker_goal_y": 8, "ticks": 12, "timeout": 2}
+    return compile_plan(config_fixture() if config is None else config, **(values | kwargs))
+
+
+class CarlaPlanTest(unittest.TestCase):
+    def test_canonical_bound_plan_and_copy(self):
+        config = config_fixture()
+        first = make_plan(config)
+        serialized = json.dumps(first, indent=2)
+        self.assertEqual(first, load_plan(io.BytesIO(serialized.encode())))
+        self.assertEqual(plan_digest(first), plan_digest(validate_plan(first)))
+        self.assertEqual(first["adapter_config"]["car"]["yaw"], 0.0)
+        self.assertEqual(first["step_seconds"], 0.05)
+        config["road"]["crossing_x"] = 10
+        self.assertEqual(first["adapter_config"]["road"]["crossing_x"], 0.0)
+
+    def test_rejects_ambiguous_or_outside_contract(self):
+        for options in ({"car_goal_x": 2}, {"walker_goal_y": 4}, {"ticks": True},
+                        {"ticks": 2001}, {"timeout": 0}, {"timeout": 121},
+                        {"car_goal_x": float("inf")}, {"walker_goal_y": float("nan")}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                make_plan(**options)
+        with self.assertRaises(ValueError):
+            make_plan({"schema": "opg.crosswalk.v1"})
+        plan = make_plan()
+        plan["step_seconds"] = 0.1
+        with self.assertRaises(ValueError):
+            validate_plan(plan)
+        for data in (b'{"schema":1,"schema":2}', b'{"schema":NaN}', b" " * 32769):
+            with self.assertRaises(ValueError):
+                load_plan(io.BytesIO(data))
+
+    def test_cli_compiles_without_echoing_input_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "private-placement.json")
+            path.write_text(json.dumps(config_fixture()))
+            cmd = [sys.executable, "-m", "opg.carla_plan", str(path),
+                   "--car-goal-x", "10", "--walker-goal-y", "8", "--ticks", "12"]
+            ok = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            self.assertNotIn(str(path), ok.stdout)
+            self.assertEqual(json.loads(ok.stdout), make_plan(timeout=30))
+            bad = subprocess.run(cmd + ["--timeout", "NaN"], capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(bad.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

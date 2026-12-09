@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openpolicygrid"
+version = "0.75.0"
+description = "Local simulator and paired-policy research tools for a shared crosswalk"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+opg = "opg.__main__:main"
+
+[tool.setuptools]
+packages = ["opg"]
+
+[tool.setuptools.package-data]
+opg = ["index.html"]
