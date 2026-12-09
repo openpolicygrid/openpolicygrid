@@ -3670,7 +3670,7 @@ class NativeSupervisorTest(unittest.TestCase):
             NativeSupervisor._fail_closed_after_unproven_commit)
         classify_line = None
         for offset, text in enumerate(source_lines):
-            if "denial_durable = bool(" in text:
+            if 'if denial_box["durable"] and (' in text:
                 classify_line = first_line + offset
                 break
         self.assertIsNotNone(classify_line)
@@ -4052,6 +4052,204 @@ class NativeSupervisorTest(unittest.TestCase):
         status = restarted.status()
         self.assertEqual(status["state"], "idle")
         self.assertFalse(status["lock_held"])
+        self.clean_run(restarted)
+
+    def test_fallback_fsync_over_reasserted_trio_reports_commit(self):
+        # Sol r17B outcome O1: a denial marker lands during
+        # rollback and its fsync is interrupt-ambiguous;
+        # re-assertion then lands the full grant trio
+        # (init, state, sealed commit, marker unlink) but
+        # commit reads return EIO, so the trio is never
+        # verified by re-read; the fallback's own denial
+        # mutations are rejected and its fsync completes.
+        # That fsync persisted the re-asserted trio, not
+        # the superseded rollback denial, so the reset
+        # must report success matching replay — classifying
+        # denial durable from fsync completion plus the
+        # earlier denial landing alone raises over a
+        # durable grant.
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+
+        def script(phase, index):
+            if phase == "restore":
+                return "complete_ki" if index == 0 else "eio"
+            if phase == "reassert":
+                return "eio"
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        ctl["on_reassert"] = lambda: ctl.__setitem__(
+            "commit_read_eio", True)
+        ctl["on_fallback"] = lambda: ctl.__setitem__(
+            "mutations_rejected", True)
+        with stack:
+            restarted.operator_reset("init corrupt; reinspected")
+        self.assertTrue(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        status = restarted.status()
+        self.assertEqual(status["state"], "idle")
+        self.assertFalse(status["lock_held"])
+        self.clean_run(restarted)
+
+    def test_fallback_fsync_over_standing_denial_still_raises(self):
+        # Sol r17B outcome O1 control: the rollback denial
+        # lands and re-assertion lands the trio writes, but
+        # the marker unlink is rejected, so the grant
+        # avenues never complete and the marker still
+        # denies. The fallback fsync completes over that
+        # standing denial: the reset must raise, and live
+        # claims and replay both deny.
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+        real_unlink = os.unlink
+
+        def script(phase, index):
+            if phase == "restore":
+                return "complete_ki" if index == 0 else "eio"
+            if phase == "reassert":
+                return "eio"
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        ctl["on_reassert"] = lambda: ctl.__setitem__(
+            "commit_read_eio", True)
+
+        def guarded_unlink(path, *args, **kwargs):
+            if ctl["phase"] in ("reassert", "fallback") \
+                    and str(path) == self.quarantine_marker_path:
+                raise OSError("marker unlink rejected (injected)")
+            return real_unlink(path, *args, **kwargs)
+
+        stack.enter_context(mock.patch.object(
+            os, "unlink", guarded_unlink))
+        with stack:
+            with self.assertRaises((KeyboardInterrupt,
+                                    SupervisorError, OSError)):
+                restarted.operator_reset(
+                    "init corrupt; reinspected")
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        self.assertFalse(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease(horizon_ticks=4)
+        restarted.operator_reset(
+            "standing denial investigated; reinspected")
+        self.clean_run(restarted)
+
+    def test_directory_identity_failure_preserves_ambiguity(self):
+        # Sol r17B probe b: ambiguity is keyed by directory
+        # identity, but when fstat fails the identity is
+        # unknown. A completing fsync whose identity is
+        # unknown must clear nothing — the directory at
+        # the path may have been replaced since the
+        # ambiguous sync — so ambiguity survives a
+        # replacement directory's fsync under identity
+        # failure. Only a completing fsync with a proven
+        # identity settles it.
+        import errno
+        state_dir = os.path.dirname(self.state_path)
+        outcome_box = {"denial_unknown": False}
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        sink_local.box = outcome_box
+        real_fsync = os.fsync
+        real_fstat = os.fstat
+        armed = {"ambiguous": True, "calls": 0}
+
+        def identity_eio(fd):
+            raise OSError(errno.EIO, "fstat EIO (injected)")
+
+        def scripted_fsync(fd):
+            if armed["ambiguous"]:
+                armed["calls"] += 1
+                if armed["calls"] == 1:
+                    real_fsync(fd)
+                    raise KeyboardInterrupt
+                raise OSError(errno.EIO, "fsync EIO (injected)")
+            return real_fsync(fd)
+
+        moved_dir = state_dir + ".moved"
+        try:
+            with mock.patch.object(os, "fstat", identity_eio), \
+                    mock.patch.object(os, "fsync", scripted_fsync):
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(state_dir)
+                self.assertTrue(outcome_box["denial_unknown"])
+                # Replace the directory at the same path;
+                # its fsync completes, but with identity
+                # still unreadable it settles nothing.
+                os.rename(state_dir, moved_dir)
+                os.mkdir(state_dir)
+                armed["ambiguous"] = False
+                NativeSupervisor._fsync_dir(state_dir)
+                self.assertTrue(outcome_box["denial_unknown"])
+            # Identity readable again: a completing fsync
+            # of the directory now at the path settles the
+            # unknown-identity ambiguity.
+            NativeSupervisor._fsync_dir(state_dir)
+            self.assertFalse(outcome_box["denial_unknown"])
+        finally:
+            sink_local.box = None
+            os.rmdir(state_dir)
+            os.rename(moved_dir, state_dir)
+
+    def test_seal_inode_reuse_without_content_is_unproven(self):
+        # Sol r17B probe c: the seal rename is interrupted
+        # before landing, the temp file is removed, and
+        # the destination stat returns the temp file's
+        # inode (modeled inode reuse by an unrelated
+        # file). Inode equality without content
+        # verification must not prove the seal landed: the
+        # destination still carries the unsealed record,
+        # so the seal stays unproven and the reset raises
+        # over denial replay also reports.
+        restarted = self._corrupt_init_with_idle_state()
+        record_paths = self._record_paths()
+
+        def script(phase, index):
+            return "real"
+
+        ctl, stack = self._scripted_reset_faults(script)
+        real_replace = os.replace
+        real_unlink = os.unlink
+        real_stat = os.stat
+        commit_replaces = {"count": 0}
+        reused = {"stat": None}
+
+        def guarded_replace(src, dst, *args, **kwargs):
+            if str(dst) == self.commit_record_path:
+                commit_replaces["count"] += 1
+                if commit_replaces["count"] == 2:
+                    reused["stat"] = real_stat(src)
+                    real_unlink(src)
+                    ctl["commit_read_eio"] = True
+                    ctl["mutations_rejected"] = True
+                    raise KeyboardInterrupt
+            return real_replace(src, dst, *args, **kwargs)
+
+        def guarded_stat(path, *args, **kwargs):
+            if reused["stat"] is not None \
+                    and str(path) == self.commit_record_path:
+                return reused["stat"]
+            return real_stat(path, *args, **kwargs)
+
+        stack.enter_context(mock.patch.object(
+            os, "replace", guarded_replace))
+        stack.enter_context(mock.patch.object(
+            os, "stat", guarded_stat))
+        with stack:
+            with self.assertRaises((KeyboardInterrupt,
+                                    SupervisorError, OSError)):
+                restarted.operator_reset(
+                    "init corrupt; reinspected")
+        self.assertEqual(commit_replaces["count"], 2)
+        self.assertEqual(restarted.status()["state"], "quarantined")
+        self.assertFalse(self._replay_grants(
+            ctl["snapshot"], record_paths))
+        with self.assertRaises(QuarantinedError):
+            restarted.acquire_lease(horizon_ticks=4)
+        restarted.operator_reset(
+            "seal failure investigated; reinspected")
         self.clean_run(restarted)
 
     def test_other_directory_fsync_does_not_clear_ambiguity(self):
