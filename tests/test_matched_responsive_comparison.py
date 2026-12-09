@@ -983,8 +983,16 @@ def _memoryview_offset(value, buffer_obj):
     other view over an exact builtin exporter binds the
     offset from buffer-address arithmetic; anything else
     refuses, because establishing the offset would mean
-    executing exporter code."""
-    if value.suboffsets is None and (
+    executing exporter code. ``suboffsets`` of ``None``
+    or ``()`` both mean no suboffsets (CPython 3.12
+    reports ``()`` for ordinary contiguous views), and
+    the whole-buffer length comparison reads through
+    base classes, so a whole-buffer view over a
+    bytes/bytearray/array subclass exporter binds
+    offset 0 without executing the subclass's
+    ``__len__``; a sliced view over a subclass exporter
+    still refuses (Sol r14)."""
+    if value.suboffsets in (None, ()) and (
             value.c_contiguous or value.f_contiguous):
         byte_length = _buffer_byte_length(buffer_obj)
         if byte_length is not None and value.nbytes == byte_length:
@@ -1465,13 +1473,13 @@ def _classify_builtins(globals_dict, fn=None):
     builtins module)``, ``("dict", entry)`` for an exact
     ``dict``, or ``("module", entry)`` for a policy module
     whose dict is an exact ``dict``. ``shape`` is the
-    globals entry's observable form — ``"module"`` or
-    ``"dict"``: the genuine module and ``vars(builtins)``
-    resolve names through the identical captured dict,
-    yet ``type(globals()["__builtins__"])`` distinguishes
+    globals entry's observable form — ``"module"``,
+    ``"dict"``, or ``"absent"``: the genuine module and
+    ``vars(builtins)`` resolve names through the
+    identical captured dict, yet
+    ``type(globals()["__builtins__"])`` distinguishes
     them at runtime, so the entry shape binds alongside
-    the resolved names (Sol r13B S5). An absent entry
-    takes the module shape the interpreter inserts.
+    the resolved names (Sol r13B S5).
 
     The resolution source at execution is the function's
     **captured** builtins (``fn.__builtins__``, fixed at
@@ -1479,37 +1487,47 @@ def _classify_builtins(globals_dict, fn=None):
     ``__builtins__`` entry holds now: replacing the entry
     after creation left execution resolving through the
     captured dict while the gate hashed the replacement
-    (Sol r12). When the captured dict and the globals
-    entry's dict are not the identical object, bare-name
+    (Sol r12). When a present entry's dict and the
+    captured dict are not the identical object, bare-name
     resolution (captured) and dynamic ``globals()``
     access (entry) diverge, so the identity refuses
     instead of binding one and executing the other. An
-    absent entry classifies as the genuine builtins (the
-    interpreter inserts the genuine module on first
-    execution, and function creation captures the genuine
-    dict), matching the captured dict."""
+    **absent** entry is its own observable state, not a
+    module entry waiting to be inserted: deleting the
+    entry after function creation leaves it absent
+    through execution (function calls never re-insert
+    it; only ``exec`` of module code populates a bare
+    namespace, before that code runs), and a policy can
+    observe the absence through ``globals()``. Bare-name
+    resolution still executes through the captured dict,
+    so an absent entry classifies by its captured dict
+    (genuine, custom dict, or custom module) with shape
+    ``"absent"`` bound distinctly from both present
+    shapes (Sol r14)."""
     entry = _MISSING
     for key, value in dict.items(globals_dict):
         if type(key) is str and key == "__builtins__":
             entry = value
             break
+    captured_entry = fn.__builtins__ if fn is not None else None
+    captured_dict = _builtins_entry_dict(
+        captured_entry, "captured") if fn is not None else None
     if entry is _MISSING:
-        entry_dict = _GENUINE_BUILTINS_DICT
-    else:
-        entry_dict = _builtins_entry_dict(entry, "globals")
-    if fn is not None:
-        captured_dict = _builtins_entry_dict(
-            fn.__builtins__, "captured")
-        if captured_dict is not entry_dict:
-            raise _IdentityRefusal(
-                "captured builtins diverge from the globals "
-                "__builtins__ entry; name resolution cannot "
-                "be bound to one source")
-    if entry is _MISSING or _is_instance_of(
-            entry, types.ModuleType):
-        shape = "module"
-    else:
-        shape = "dict"
+        if captured_dict is None or captured_dict is \
+                _GENUINE_BUILTINS_DICT:
+            return ("genuine", _GENUINE_BUILTINS_MODULE,
+                    "absent")
+        if _is_instance_of(captured_entry, types.ModuleType):
+            return ("module", captured_entry, "absent")
+        return ("dict", captured_entry, "absent")
+    entry_dict = _builtins_entry_dict(entry, "globals")
+    if captured_dict is not None and captured_dict is not entry_dict:
+        raise _IdentityRefusal(
+            "captured builtins diverge from the globals "
+            "__builtins__ entry; name resolution cannot "
+            "be bound to one source")
+    shape = "module" if _is_instance_of(
+        entry, types.ModuleType) else "dict"
     if entry_dict is _GENUINE_BUILTINS_DICT:
         return ("genuine", _GENUINE_BUILTINS_MODULE, shape)
     if _is_instance_of(entry, types.ModuleType):
@@ -1694,6 +1712,22 @@ def _make_frame(value, mode):
                 else:
                     children.append(
                         ("value", stored_value, child_mode))
+                full_pairs += 1
+            if builtins_meta["builtins_shape"] == "absent":
+                # No stored pair carries the entry, so the
+                # absent shape binds as an explicit
+                # full-globals token pair: dynamic access
+                # observes the missing entry itself, and
+                # the token distinguishes absence from a
+                # present module/dict entry inside the
+                # full-globals digest, not only through
+                # the pair count (Sol r14).
+                children.append(
+                    ("value", "__builtins__", child_mode))
+                children.append(
+                    ("token", {"builtins_ref":
+                               builtins_meta["builtins_kind"],
+                               "builtins_shape": "absent"}))
                 full_pairs += 1
         meta = {"closure_vars": closure_vars,
                 "global_names": global_names,
@@ -3033,6 +3067,15 @@ def _fingerprint_function(fn, seen, cache):
                 value_fp = _fingerprint_value(
                     stored_value, seen, cache, child_mode)
             full_pairs.append([_fp_digest(key_fp), value_fp])
+        if builtins_shape == "absent":
+            # Mirror canonical identity: the absent entry
+            # binds as an explicit full-globals token
+            # pair, since no stored pair carries it.
+            key_fp = _fingerprint_value(
+                "__builtins__", seen, cache, child_mode)
+            full_pairs.append([_fp_digest(key_fp),
+                               {"builtins_ref": builtins_kind,
+                                "builtins_shape": "absent"}])
         globals_full = {"pairs": full_pairs}
     closure_fp = {}
     for var, cell in zip(code.co_freevars, fn.__closure__ or ()):
@@ -6255,9 +6298,11 @@ class IdentityTest(unittest.TestCase):
         with self.subTest(case="genuine builtins resolution"):
             # A referenced name the globals do not store
             # resolves through the genuine builtins: the
-            # derivation binds the resolved value, and the
-            # interpreter inserting __builtins__ on first
-            # execution does not change the digest.
+            # derivation binds the resolved value. The
+            # entry stays absent through execution —
+            # function calls never insert it (Sol r14) —
+            # so the absent shape binds identically
+            # before and after the calls.
             module_code = compile(
                 "def factory(ctx):\n"
                 " return lambda obs: {'dx':0,'dy':1,"
@@ -6276,6 +6321,7 @@ class IdentityTest(unittest.TestCase):
                 13, Pose(-14.0, -1.8, 0.0, 0.0),
                 Pose(0.0, -3.0, math.pi / 2, 0.0),
                 10.0, 5.0))["speed"], 0.25)
+            self.assertNotIn("__builtins__", bare_globals)
             self.assertEqual(_function_digest(factory), before)
 
     def test_container_subclass_state_binds(self):
@@ -6608,6 +6654,176 @@ class IdentityTest(unittest.TestCase):
             execute_arm(scenario, FAST_CAR, pair[0], key=key))
         self.assertEqual(evaluate_pair(baseline, genuine)["status"],
                          "evaluable")
+
+    def test_absent_builtins_entry_binds(self):
+        # Sol r14 counterexample: deleting the globals
+        # __builtins__ entry after function creation
+        # leaves it absent through execution — calling
+        # the factory and its policy does not re-insert
+        # it — and the policy observes the absence
+        # (0.25 absent / 0.75 present). Fix14 classified
+        # an absent entry with the module shape on the
+        # false rationale that execution inserts the
+        # genuine module. The absent entry now binds as
+        # its own shape in the canonical body, the
+        # full-globals token, and both fingerprint
+        # branches, while bare-name resolution still
+        # classifies through the captured dict.
+        def entry_policy(delete_entry):
+            namespace = {"__builtins__": _GENUINE_BUILTINS_MODULE}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': (0.75 if '__builtins__' in "
+                 "globals() else 0.25) "
+                 "if obs.tick == 13 else .5}",
+                 namespace)
+            if delete_entry:
+                del namespace["__builtins__"]
+            return LocalPolicy("same", namespace["factory"]), \
+                namespace
+
+        present, present_ns = entry_policy(False)
+        absent, absent_ns = entry_policy(True)
+        self.assertEqual(
+            _classify_builtins(present_ns, present.factory)[2],
+            "module")
+        self.assertEqual(
+            _classify_builtins(absent_ns, absent.factory)[2],
+            "absent")
+        identities = [_executed_counterpart_identity(policy,
+                                                     "walker")
+                      for policy in (present, absent)]
+        self.assertTrue(all(_is_digest(identity["code_digest"])
+                            for identity in identities))
+        self.assertNotEqual(identities[0], identities[1])
+        fingerprints = [_identity_fingerprint(policy.factory,
+                                              policy.factory)
+                        for policy in (present, absent)]
+        self.assertIsNotNone(fingerprints[0])
+        self.assertNotEqual(fingerprints[0], fingerprints[1])
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, present, key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, absent, key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.75)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.25)
+        # Execution left the deleted entry absent.
+        self.assertNotIn("__builtins__", absent_ns)
+        verdict = evaluate_pair(baseline, candidate)
+        self.assertEqual(verdict["status"], "non_evaluable")
+        self.assertEqual(
+            verdict["reason"],
+            "counterpart_identity_mismatch:candidate")
+        # Absent versus absent (same code) still matches
+        # and evaluates.
+        absent_again, absent_again_ns = entry_policy(True)
+        self.assertEqual(
+            _executed_counterpart_identity(absent_again, "walker"),
+            identities[1])
+        absent_key = pair_key(scenario=scenario,
+                              counterpart=identities[1])
+        absent_baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, absent_key,
+            execute_arm(scenario, STOP_CAR, absent,
+                        key=absent_key))
+        absent_candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, absent_key,
+            execute_arm(scenario, FAST_CAR, absent_again,
+                        key=absent_key))
+        self.assertEqual(
+            absent_baseline["counterpart_actions"][14]["speed"],
+            0.25)
+        self.assertEqual(
+            absent_candidate["counterpart_actions"][14]["speed"],
+            0.25)
+        self.assertNotIn("__builtins__", absent_again_ns)
+        self.assertEqual(
+            evaluate_pair(absent_baseline,
+                          absent_candidate)["status"],
+            "evaluable")
+        # The absent shape also binds without dynamic
+        # globals access (canonical body and the
+        # non-full fingerprint branch): code that only
+        # resolves a genuine name still distinguishes
+        # absent from module entries.
+        def plain_factory(delete_entry):
+            namespace = {"__builtins__": _GENUINE_BUILTINS_MODULE}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': abs(-0.25) "
+                 "if obs.tick == 13 else .5}",
+                 namespace)
+            if delete_entry:
+                del namespace["__builtins__"]
+            return namespace["factory"]
+
+        self.assertNotEqual(
+            _function_digest(plain_factory(False)),
+            _function_digest(plain_factory(True)))
+        plain_present = plain_factory(False)
+        plain_absent = plain_factory(True)
+        self.assertNotEqual(
+            _identity_fingerprint(plain_present, plain_present),
+            _identity_fingerprint(plain_absent, plain_absent))
+        # A custom captured dict with the entry deleted
+        # binds its captured resolution plus the absent
+        # shape (no entry remains to diverge from):
+        # different captured rates mismatch, and the
+        # policy still observes the absence.
+        def custom_absent_policy(rate):
+            # ``act`` is created while the custom entry
+            # is present, so it captures the custom dict;
+            # a lambda created after deletion would
+            # capture the genuine builtins instead.
+            namespace = {"__builtins__": {"RATE": rate,
+                                          "globals": globals}}
+            exec("def act(obs):\n"
+                 " return {'dx':0,'dy':1,"
+                 "'speed': (RATE if '__builtins__' not in "
+                 "globals() else 0.75) "
+                 "if obs.tick == 13 else .5}\n"
+                 "def factory(ctx):\n"
+                 " return act",
+                 namespace)
+            del namespace["__builtins__"]
+            return LocalPolicy("same", namespace["factory"])
+
+        custom_pair = [custom_absent_policy(0.25),
+                       custom_absent_policy(0.5)]
+        custom_identities = [
+            _executed_counterpart_identity(policy, "walker")
+            for policy in custom_pair]
+        self.assertTrue(all(
+            _is_digest(identity["code_digest"])
+            for identity in custom_identities))
+        self.assertNotEqual(custom_identities[0],
+                            custom_identities[1])
+        custom_key = pair_key(scenario=scenario,
+                              counterpart=custom_identities[0])
+        custom_baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, custom_key,
+            execute_arm(scenario, STOP_CAR, custom_pair[0],
+                        key=custom_key))
+        custom_candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, custom_key,
+            execute_arm(scenario, FAST_CAR, custom_pair[1],
+                        key=custom_key))
+        self.assertEqual(
+            custom_baseline["counterpart_actions"][14]["speed"],
+            0.25)
+        self.assertEqual(
+            custom_candidate["counterpart_actions"][14]["speed"],
+            0.5)
+        self.assertEqual(
+            evaluate_pair(custom_baseline,
+                          custom_candidate)["status"],
+            "non_evaluable")
 
     def test_set_pop_order_refuses(self):
         # Sol r12 counterexample: {1, 2} and {1, 2} after
@@ -7139,6 +7355,87 @@ class IdentityTest(unittest.TestCase):
             execute_arm(scenario, FAST_CAR, pair[0], key=key))
         self.assertEqual(evaluate_pair(baseline, genuine)["status"],
                          "evaluable")
+
+    def test_memoryview_whole_buffer_subclass_binds(self):
+        # Sol r14 counterexample: on CPython 3.12.3 a
+        # whole-buffer view over a bytearray subclass is
+        # contiguous with suboffsets == () (empty tuple,
+        # not None). The `is None` guard skipped the
+        # whole-buffer shortcut and the exact-type check
+        # ruled out address arithmetic, so both identity
+        # paths refused a view the base-class length
+        # read certifies callback-free, and a
+        # same-policy pair returned non_evaluable with
+        # missing_counterpart_identity. Empty suboffsets
+        # now count as no suboffsets; sliced views over
+        # subclass exporters still refuse.
+        calls = []
+
+        class CountingBytearray(bytearray):
+            def __len__(self):
+                calls.append(1)
+                raise AssertionError("subclass __len__ ran")
+
+        whole = memoryview(CountingBytearray([25, 25]))
+        self.assertEqual(whole.suboffsets, ())
+        self.assertEqual(_memoryview_meta(whole)[0]["offset"], 0)
+        self.assertEqual(
+            _canonical_value(memoryview(CountingBytearray([25, 25]))),
+            _canonical_value(memoryview(CountingBytearray([25, 25]))))
+        self.assertEqual(calls, [])
+        # A sliced view over the subclass exporter
+        # still refuses in both paths: its offset
+        # cannot be established without executing
+        # exporter code.
+        with self.assertRaises(_IdentityRefusal):
+            _canonical_value(memoryview(CountingBytearray([25, 25]))[1:])
+        self.assertEqual(calls, [])
+
+        def view_policy(view):
+            namespace = {"G": view}
+            exec("def factory(ctx):\n"
+                 " return lambda obs: {'dx':0,'dy':1,"
+                 "'speed': G[0] / 100 "
+                 "if obs.tick == 13 else .5}", namespace)
+            return LocalPolicy("same", namespace["factory"])
+
+        sliced = view_policy(
+            memoryview(CountingBytearray([25, 25]))[1:])
+        self.assertIsNone(_function_digest(sliced.factory))
+        self.assertIsNone(_identity_fingerprint(
+            sliced.factory, sliced.factory))
+        self.assertEqual(calls, [])
+        # Equivalent whole-buffer subclass views match
+        # and evaluate; derivation and execution never
+        # call the subclass __len__.
+        pair = [view_policy(memoryview(CountingBytearray([25, 25]))),
+                view_policy(memoryview(CountingBytearray([25, 25])))]
+        identities = [_executed_counterpart_identity(policy,
+                                                     "walker")
+                      for policy in pair]
+        self.assertTrue(all(_is_digest(identity["code_digest"])
+                            for identity in identities))
+        self.assertEqual(identities[0], identities[1])
+        fingerprints = [_identity_fingerprint(policy.factory,
+                                              policy.factory)
+                        for policy in pair]
+        self.assertIsNotNone(fingerprints[0])
+        self.assertEqual(fingerprints[0], fingerprints[1])
+        scenario = _scenario(horizon=16)
+        key = pair_key(scenario=scenario, counterpart=identities[0])
+        baseline = arm_from_execution(
+            "baseline", STOP_IDENTITY, key,
+            execute_arm(scenario, STOP_CAR, pair[0], key=key))
+        candidate = arm_from_execution(
+            "candidate", FAST_IDENTITY, key,
+            execute_arm(scenario, FAST_CAR, pair[1], key=key))
+        self.assertEqual(baseline["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(candidate["counterpart_actions"][14]["speed"],
+                         0.25)
+        self.assertEqual(evaluate_pair(baseline, candidate)["status"],
+                         "evaluable")
+        self.assertEqual(calls, [])
 
     def test_exception_table_binds(self):
         # Sol r12B counterexample: the code digest omitted

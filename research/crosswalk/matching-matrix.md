@@ -326,10 +326,18 @@ bytes, the underlying buffer object, and the slice
 offset into that buffer (a write through `view.obj[0]`
 reaches an offset-0 view and misses an offset-1 view
 over equal bytes); a contiguous full-buffer view
-necessarily starts at offset 0, other views over exact
-builtin exporters bind the offset from buffer-address
-arithmetic, and a view whose offset cannot be
-established without executing exporter code refuses;
+necessarily starts at offset 0 — `suboffsets` of
+`None` or `()` both mean no suboffsets (CPython 3.12
+reports `()` for ordinary contiguous views), and the
+full-buffer length comparison reads through base
+classes, so a whole-buffer view over a
+bytes/bytearray/array subclass exporter binds offset
+0 without executing the subclass's `__len__` — other
+views over exact builtin exporters bind the offset
+from buffer-address arithmetic, and a view whose
+offset cannot be established without executing
+exporter code (including a sliced view over a
+subclass exporter) refuses;
 container subclass
 instances (dict/list/tuple/set/array/bytearray) bind
 their raw `__dict__`/`__slots__` state with the type
@@ -403,10 +411,8 @@ through `__builtins__` binds with the globals: the
 resolution source is the function's **captured**
 builtins (`fn.__builtins__`, fixed at function
 creation), classified by identity against the genuine
-builtins module/dict captured at import (an absent
-globals entry classifies genuine, matching the
-interpreter's insertion on first execution); when the
-captured dict and the globals entry's dict are not the
+builtins module/dict captured at import; when a
+present entry's dict and the captured dict are not the
 identical object — the entry replaced after creation —
 the identity refuses, because bare-name resolution
 executes through the captured dict while dynamic
@@ -416,8 +422,19 @@ genuine module and `vars(builtins)` resolve through
 the identical captured dict, yet
 `type(globals()["__builtins__"])` distinguishes them,
 so module-entry and dict-entry genuine builtins carry
-different identities in both paths (an absent entry
-takes the module shape the interpreter inserts).
+different identities in both paths. An absent entry
+is its own shape: deleting the entry after function
+creation leaves it absent through execution (function
+calls never re-insert it; only `exec` of module code
+populates a bare namespace, before that code runs),
+a policy can observe the absence through
+`globals()`, and bare-name resolution still executes
+through the captured dict — so the absent shape binds
+distinctly from both present shapes in the canonical
+body, the full-globals token, and both fingerprint
+branches, with the resolution kind classified by the
+captured dict (genuine, custom dict, or custom
+module).
 Genuine builtins
 bind each referenced name the globals do not store in
 canonical sorted-name order, so reordering the genuine
@@ -736,7 +753,7 @@ order (the order fixes the reported reason when several fail):
 | --- | --- | --- |
 | 1 | Missing slots collected first (absent or non-complete arms), then present arms validated; both arms distinctly named | `missing_pair` (`arm_missing:<arm>` / `arm_error:<arm>`), all missing slots in the denominator with present-arm invalidity in `invalid`; a record claiming the other slot's name leaves its slot missing and refuses `duplicate_arm:<slot>` (foreign names: `arm_name_mismatch:<slot>`) |
 | 2 | Each arm record matches the exact record schema (records are snapshotted to plain structures at gate entry, so subclass overrides cannot split validation from hashing); each arm's steps equal its pair-key horizon; every digest the gate compares is present and well-formed (plain-`str` SHA-256 hex; subclass digests refuse as missing) — controller identity, counterpart code+config, scenario, build (bound to the actual `opg/evaluate.py` bytes) — and metrics satisfy the evaluator schema bounds (real fields, mirroring `policy_compare._metrics`; safe numeric conversion — huge integers and deeply nested forgeries refuse, never raise) | `malformed_arm_record:<arm>` / `denominator_mismatch:<arm>` / `missing_controller_identity:<arm>` / `missing_counterpart_identity:<arm>` / `missing_scenario_digest:<arm>` / `missing_build_digest:<arm>` / `backend_build_mismatch:<arm>` / `metric_out_of_bounds:<arm>:<field>` |
-| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest present and recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (iterative full-graph factory and live-callable code incl. nested-code and deep-helper globals, module member values, property getter code, cloned-stdlib lookup tables, cycle tokens carrying back-reference distance and first-encounter ordinals, repeat-occurrence reference tokens (exact scalars included) so sharing structure binds, stored-order dict pairs and proxy backing-node binding so insertion order and alias targets bind, canonical frozenset member ordering with separately bound iteration permutation (every mutable set refuses: future pop order depends on table history no non-mutating read exposes; stdlib-owned sets bind by type under the trust boundary), memoryview state incl. slice offset into the buffer object, container subclass instance state discovered from member descriptors with callback-free payload reads, float bit-pattern tokens, bound builtin receivers in both identity paths, exact-dict globals with captured-`__builtins__` name-resolution binding (captured/entry divergence refuses; the entry's module-vs-dict shape binds; genuine names bind in sorted order; custom builtins modules bind resolvable metadata names), and identity-based membership checks so no metaclass `__eq__` executes + probe behavior incl. tick 0 at car speed 0, binding the live callable after both factories initialize, fingerprint-rechecked between counterpart invocations, and re-derived after the run — any divergence records a poisoned digest no later derivation overwrites — without executing policy descriptors or mapping overrides: member descriptors and allowlisted pure getsets read, any other getset refuses the identity unread, mapping reads through base-class items iteration and C-level proxy unwrapping) present and exactly equals the key's declared digest, executed timing class **uniquely reconstructed from the capture timing streams** (every compatible observation/actuation lag setting enumerated; exactly one class must be compatible — boundary streams admitting several settings refuse — and synchronous is reconstructed positively at lag 0) matches both the declared latency mode and the execution timing label, capture digest present and recomputes, the capture manifest matches the exact scenario schema and the key, action coverage is complete (both roles, every tick, applied form), both action streams replay from the keyed manifest to exactly the supplied observations, and the scored metrics recompute exactly from the replayed observations | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `missing_action_stream_digest:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `missing_executed_counterpart_identity:<arm>` / `counterpart_identity_mismatch:<arm>` / `missing_timing_evidence:<arm>` / `invalid_latency_mode:<arm>` / `latency_execution_mismatch:<arm>` / `latency_class_not_established:<arm>` / `timing_log_mismatch:<arm>` / `missing_capture_digest:<arm>` / `capture_replay_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
+| 3 | Counterpart execution evidence present and bound to the captured run: mode derived from execution is `fresh_responsive`, declared mode agrees, action-stream digest present and recomputes from captured actions, invocations equal the horizon, executed counterpart identity digest (iterative full-graph factory and live-callable code incl. nested-code and deep-helper globals, module member values, property getter code, cloned-stdlib lookup tables, cycle tokens carrying back-reference distance and first-encounter ordinals, repeat-occurrence reference tokens (exact scalars included) so sharing structure binds, stored-order dict pairs and proxy backing-node binding so insertion order and alias targets bind, canonical frozenset member ordering with separately bound iteration permutation (every mutable set refuses: future pop order depends on table history no non-mutating read exposes; stdlib-owned sets bind by type under the trust boundary), memoryview state incl. slice offset into the buffer object, container subclass instance state discovered from member descriptors with callback-free payload reads, float bit-pattern tokens, bound builtin receivers in both identity paths, exact-dict globals with captured-`__builtins__` name-resolution binding (captured/entry divergence refuses; the entry's module-vs-dict-vs-absent shape binds; genuine names bind in sorted order; custom builtins modules bind resolvable metadata names), and identity-based membership checks so no metaclass `__eq__` executes + probe behavior incl. tick 0 at car speed 0, binding the live callable after both factories initialize, fingerprint-rechecked between counterpart invocations, and re-derived after the run — any divergence records a poisoned digest no later derivation overwrites — without executing policy descriptors or mapping overrides: member descriptors and allowlisted pure getsets read, any other getset refuses the identity unread, mapping reads through base-class items iteration and C-level proxy unwrapping) present and exactly equals the key's declared digest, executed timing class **uniquely reconstructed from the capture timing streams** (every compatible observation/actuation lag setting enumerated; exactly one class must be compatible — boundary streams admitting several settings refuse — and synchronous is reconstructed positively at lag 0) matches both the declared latency mode and the execution timing label, capture digest present and recomputes, the capture manifest matches the exact scenario schema and the key, action coverage is complete (both roles, every tick, applied form), both action streams replay from the keyed manifest to exactly the supplied observations, and the scored metrics recompute exactly from the replayed observations | `missing_counterpart_execution:<arm>` / `counterpart_mode_mismatch:<arm>:<derived>` / `non_responsive_counterpart:<mode>` (replay and fixed-action arms route to negative-control reporting) / `counterpart_actions_unbound:<arm>` / `missing_action_stream_digest:<arm>` / `counterpart_action_digest_mismatch:<arm>` / `counterpart_invocation_mismatch:<arm>` / `missing_executed_counterpart_identity:<arm>` / `counterpart_identity_mismatch:<arm>` / `missing_timing_evidence:<arm>` / `invalid_latency_mode:<arm>` / `latency_execution_mismatch:<arm>` / `latency_class_not_established:<arm>` / `timing_log_mismatch:<arm>` / `missing_capture_digest:<arm>` / `capture_replay_mismatch:<arm>` / `metrics_capture_mismatch:<arm>` (`capture_scenario_mismatch` / `capture_seed_mismatch` / `capture_horizon_mismatch` when the capture disagrees with the key) |
 | 4 | External stochasticity disclosed in both keys | `undisclosed_stochasticity:<arm>` |
 | 5 | Stateful controllers and stateful counterparts declare a well-formed fresh-state digest and present a matching reset/reseed receipt (exact receipt shape; digest fields plain digests; receipt snapshotted through base-class access so validation and hashing read the same stored values) | `undeclared_fresh_state_digest:<arm>` / `missing_reset_receipt:<arm>` / `reset_receipt_mismatch:<arm>` / `missing_counterpart_reset_receipt:<arm>` / `counterpart_reset_receipt_mismatch:<arm>` |
 | 6 | Pair keys identical, field by field (counterpart compared on code+config digests and mode, never label) | `counterpart_identity_mismatch`, `latency_mode_mismatch`, `observation_capability_mismatch`, or `pair_key_mismatch:<field>` — a changed counterpart version or timing class refuses the contrast outright |
@@ -853,7 +870,7 @@ reported as such.
 
 ## Verification
 
-`tests/test_matched_responsive_comparison.py` (86 tests) covers:
+`tests/test_matched_responsive_comparison.py` (88 tests) covers:
 the local reaction witness and fresh-trajectory property (the
 gate itself requires no witness); the valid pair contrast,
 including a witness-free pair of two genuinely fresh runs the
@@ -961,7 +978,13 @@ reinserting the identical `abs` leaving identity,
 fingerprint, and gate verdict unchanged);
 genuine-builtins entry shape (module entry versus
 `vars(builtins)` dict entry refused with step-14
-speeds differing, same-shape entries admitted); slot
+speeds differing, same-shape entries admitted);
+absent builtins entry (entry deleted after creation
+staying absent through execution and refused against
+a module entry at step-14 speeds differing,
+absent-versus-absent admitted, the absent shape also
+binding without dynamic globals access and for a
+custom captured dict); slot
 discovery (a live slot hidden by
 `Cls.__slots__ = ()` reassignment still binding);
 callback-free subclass payloads (bytearray/bytes
@@ -974,9 +997,12 @@ temporary exact-float sign swap refused); memoryview
 state (a writable view and a read-only view over equal
 bytes refused; offset-0 and offset-1 views over equal
 bytes refused with step-14 speeds differing,
-same-offset views admitted; format/readonly/shape/
-strides/itemsize/offset and the buffer object binding
-in both paths);
+same-offset views admitted; a whole-buffer view over
+a bytearray subclass with a raising `__len__`
+admitted at offset 0 with zero callbacks and a
+same-policy pair evaluating, a sliced subclass view
+refusing; format/readonly/shape/strides/itemsize/
+offset and the buffer object binding in both paths);
 exception-table binding (handler-target swap with
 identical bytecode refused); mapping-proxy
 backing alias (`[D, proxy(D)]` and `[D, proxy(D.copy())]`
@@ -986,8 +1012,8 @@ globals lookup behavior (a `__missing__` globals
 subclass refusing the identity at both rates, custom
 `__builtins__` dict and module supplying `RATE`
 refused at step-14 speeds differing, genuine builtins
-resolution deriving identically before and after the
-interpreter inserts `__builtins__`); container
+resolution deriving identically before and after
+execution with the entry absent throughout); container
 subclass state (list subclass `.rate` refused at
 step-14 speeds differing; dict/tuple/slot subclass
 state distinguishing; a set subclass instance
