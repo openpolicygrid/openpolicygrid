@@ -616,7 +616,22 @@ def _launcher_ok(path, tree_root):
     do); the carriage-return scan reads the whole launcher
     (oversize fails closed) and only a line whose first
     space/tab-skipped character is `#` counts as a comment,
-    so a line beginning with a carriage return fails."""
+    so a line beginning with a carriage return fails.
+
+    Fix round 12 (Sol r12 defects 1-5): the walk counts
+    symlink expansions against the kernel's single budget
+    of 40 per lookup (the 41st traversal fails, as Linux
+    rejects it); assignments persist only when the shell
+    would keep them — pipeline elements and background
+    jobs assign in a subshell, conditional assignments
+    leave the variable unresolved; single-quoted or
+    escaped text never expands, in assignment values,
+    substitution operands, and invocation tokens alike;
+    readlink resolves only as a structurally exact command
+    on $0 (directly or the UE4 echo|xargs form); and
+    variable values are logical spellings, so dirname and
+    logical cd/pwd see the spelling the shell would, with
+    existence proven by the kernel walk."""
     import os
     import re
     import shutil
@@ -668,56 +683,68 @@ def _launcher_ok(path, tree_root):
         if not (os.path.isfile(interpreter)
                 and os.access(interpreter, os.X_OK)):
             return False
-    import shlex
-
     launcher_path = os.path.abspath(path)
     launcher_dir = os.path.dirname(launcher_path)
     expected = os.path.normpath(os.path.join(
         os.path.abspath(tree_root), SERVER_BINARY_REL))
 
     def _walk(candidate, final_is_file):
-        # Kernel-style component resolution (fix round 10,
-        # Sol r10 defect 1; symlink semantics fix round 11,
-        # Sol r11 defect 1): simulate path lookup on an
-        # absolute candidate, resolving each component
-        # through symlinks as it is traversed. `current` is
-        # always the real directory reached so far, so `..`
-        # pops the resolved target's last component — with
-        # link -> nested/deeper, `./link/../CarlaUE4/...`
-        # resolves under nested/, where the kernel lookup
-        # goes, not back at the tree root. Every intermediate
-        # component must resolve to an existing directory
-        # before it is traversed, so a path through a missing
-        # component fails where the real lookup would.
-        # Returns the fully resolved absolute path, or None
-        # when lookup would fail.
-        parts = candidate.split("/")
-        meaningful = [i for i, part in enumerate(parts)
-                      if part not in ("", ".")]
-        if not meaningful:
+        # Kernel path resolution (fix round 10, Sol r10
+        # defect 1; symlink semantics fix round 11, Sol r11
+        # defect 1; symlink budget fix round 12, Sol r12
+        # defect 1): components are resolved one lookup at a
+        # time and symlink targets are spliced into the
+        # remaining component stream, every expansion
+        # counting against the kernel's single budget of 40
+        # traversals per lookup — the 41st fails with ELOOP,
+        # where per-component realpath calls reset the
+        # budget and certified paths Linux rejects.
+        # `current` is always the real directory reached, so
+        # `..` pops the resolved target's last component.
+        # Every intermediate component must resolve to an
+        # existing directory. Returns the fully resolved
+        # absolute path, or None when lookup would fail.
+        if not candidate.startswith("/"):
             return None
-        last = meaningful[-1]
+        comps = candidate.split("/")
+        if not any(part not in ("", ".") for part in comps):
+            return None
         current = "/"
-        for index, part in enumerate(parts):
+        budget = 40
+        index = 0
+        while index < len(comps):
+            part = comps[index]
+            index += 1
             if part in ("", "."):
                 continue
             if part == "..":
                 current = os.path.dirname(current)
                 continue
+            final = not any(rest not in ("", ".")
+                            for rest in comps[index:])
             nxt = os.path.join(current, part)
-            if index < last:
-                if not os.path.isdir(nxt):
+            try:
+                info = os.lstat(nxt)
+            except OSError:
+                return None
+            if stat.S_ISLNK(info.st_mode):
+                budget -= 1
+                if budget < 0:
                     return None
-                current = os.path.realpath(nxt)
-            elif final_is_file:
-                if not os.path.isfile(nxt):
+                try:
+                    target = os.readlink(nxt)
+                except OSError:
                     return None
-                current = os.path.realpath(nxt)
-            else:
-                if not os.path.lexists(nxt):
-                    return None
-                current = os.path.realpath(nxt)
+                if target.startswith("/"):
+                    current = "/"
+                comps[index:index] = target.split("/")
+                continue
+            if not final and not stat.S_ISDIR(info.st_mode):
+                return None
+            current = nxt
         if final_is_file and not os.path.isfile(current):
+            return None
+        if not final_is_file and not os.path.lexists(current):
             return None
         return current
 
@@ -753,130 +780,494 @@ def _launcher_ok(path, tree_root):
             return "."
         return trimmed[:trimmed.rfind("/")].rstrip("/") or "/"
 
-    def _walked_dir(path):
-        if path == "/":
-            return "/"
-        walked = _walk(path, final_is_file=False)
-        if walked is None or not os.path.isdir(walked):
-            return None
-        return walked
+    def _logical_normalize(path):
+        # Shell logical canonicalization (cd -L / pwd): `.`
+        # and `..` are processed lexically on the spelling,
+        # symlink components preserved (fix round 12, Sol
+        # r12 defect 5).
+        parts = []
+        for part in path.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if parts:
+                    parts.pop()
+            else:
+                parts.append(part)
+        return "/" + "/".join(parts)
 
-    def _dir_substitution(inner, resolved):
-        # The directory a `$(...)` substitution evaluates to,
-        # or None (fix round 11, Sol r11 defect 2). Only two
-        # forms resolve: `dirname <operand>` with the operand
-        # honored in full, and `cd <operand> && pwd`, whose
-        # operand must itself resolve to an existing
-        # directory. A nested `dirname` inside some other
-        # command no longer certifies by substring.
-        cd_match = re.match(
-            r"^\s*cd\s+(.+?)\s*(?:&&|;)\s*pwd(?:\s+-P)?\s*$",
-            inner, re.DOTALL)
-        if cd_match is not None:
-            target = _resolve_value(cd_match.group(1), resolved)
-            if target is None:
-                return None
-            return _walked_dir(target)
-        try:
-            tokens = shlex.split(inner)
-        except ValueError:
+    def _scan_balanced(text, start, open_char, close_char,
+                       depth=0):
+        # Index just past the close_char matching the
+        # open_char at text[start], honoring single/double
+        # quotes and nested $()/${} expansions, or None.
+        if depth > 32:
             return None
-        if tokens and tokens[0] == "dirname":
-            operands = tokens[1:]
-            if operands and operands[0] == "--":
-                operands = operands[1:]
-            if len(operands) != 1:
-                return None
-            operand = _var_operand(operands[0], resolved)
-            if operand is None:
-                return None
-            return _walked_dir(_dirname_lexical(operand))
+        index = start + 1
+        level = 1
+        quote = None
+        while index < len(text):
+            char = text[index]
+            if quote == "'":
+                if char == "'":
+                    quote = None
+                index += 1
+                continue
+            if char == "\\" and quote != "'":
+                index += 2
+                continue
+            if quote == '"':
+                if char == '"':
+                    quote = None
+                    index += 1
+                    continue
+                if char == "$" and index + 1 < len(text) \
+                        and text[index + 1] in "({":
+                    end = _scan_balanced(
+                        text, index + 1, text[index + 1],
+                        ")" if text[index + 1] == "(" else "}",
+                        depth + 1)
+                    if end is None:
+                        return None
+                    index = end
+                    continue
+                index += 1
+                continue
+            if char == "'":
+                quote = "'"
+            elif char == '"':
+                quote = '"'
+            elif char == "$" and index + 1 < len(text) \
+                    and text[index + 1] in "({":
+                end = _scan_balanced(
+                    text, index + 1, text[index + 1],
+                    ")" if text[index + 1] == "(" else "}",
+                    depth + 1)
+                if end is None:
+                    return None
+                index = end
+                continue
+            elif char == open_char:
+                level += 1
+            elif char == close_char:
+                level -= 1
+                if level == 0:
+                    return index + 1
+            index += 1
         return None
 
+    def _expansion(text, start):
+        # The expansion starting at text[start] == '$':
+        # (verbatim text, next index, is_expansion). A '$'
+        # that starts no valid expansion is literal text.
+        if start + 1 >= len(text):
+            return "$", start + 1, False
+        char = text[start + 1]
+        if char in "({":
+            end = _scan_balanced(
+                text, start + 1, char,
+                ")" if char == "(" else "}")
+            if end is None:
+                return None, None, False
+            return text[start:end], end, True
+        if char.isalpha() or char == "_":
+            index = start + 1
+            while index < len(text) and (
+                    text[index].isalnum() or text[index] == "_"):
+                index += 1
+            return text[start:index], index, True
+        if char in "0123456789@*#?$!-":
+            return text[start:start + 2], start + 2, True
+        return "$", start + 1, False
+
+    def _words(segment):
+        # Shell words of a segment as (dequoted text,
+        # dollar_active, raw text) triples (fix round 12,
+        # Sol r12 defect 3): dollar_active records whether
+        # the word's first '$' is an expansion the shell
+        # would perform — a '$' inside single quotes or
+        # escaped is literal text and never expands, so
+        # ROOT='$(dirname "$0")' stores the substitution
+        # text and exec '$ROOT/...' names a literal path.
+        # Command substitutions are kept verbatim for the
+        # substitution parsers; the raw text preserves
+        # quoting for assignment values. None on malformed
+        # quoting.
+        words = []
+        index = 0
+        size = len(segment)
+        while index < size:
+            while index < size and segment[index] in " \t":
+                index += 1
+            if index >= size:
+                break
+            word_start = index
+            chars = []
+            dollar_active = None
+            while index < size and segment[index] not in " \t":
+                char = segment[index]
+                if char == "'":
+                    end = segment.find("'", index + 1)
+                    if end < 0:
+                        return None
+                    literal = segment[index + 1:end]
+                    if dollar_active is None and "$" in literal:
+                        dollar_active = False
+                    chars.append(literal)
+                    index = end + 1
+                elif char == '"':
+                    index += 1
+                    closed = False
+                    while index < size:
+                        char = segment[index]
+                        if char == '"':
+                            closed = True
+                            index += 1
+                            break
+                        if char == "\\" and index + 1 < size \
+                                and segment[index + 1] in '$`"\\':
+                            if segment[index + 1] == "$" \
+                                    and dollar_active is None:
+                                dollar_active = False
+                            chars.append(segment[index + 1])
+                            index += 2
+                            continue
+                        if char == "$":
+                            piece, index, active = _expansion(
+                                segment, index)
+                            if piece is None:
+                                return None
+                            if dollar_active is None:
+                                dollar_active = active
+                            chars.append(piece)
+                            continue
+                        chars.append(char)
+                        index += 1
+                    if not closed:
+                        return None
+                elif char == "\\":
+                    if index + 1 < size:
+                        if segment[index + 1] == "$" \
+                                and dollar_active is None:
+                            dollar_active = False
+                        chars.append(segment[index + 1])
+                        index += 2
+                    else:
+                        chars.append(char)
+                        index += 1
+                elif char == "$":
+                    piece, index, active = _expansion(
+                        segment, index)
+                    if piece is None:
+                        return None
+                    if dollar_active is None:
+                        dollar_active = active
+                    chars.append(piece)
+                else:
+                    chars.append(char)
+                    index += 1
+            words.append(("".join(chars), bool(dollar_active),
+                          segment[word_start:index]))
+        return words
+
+    def _split_ops(code):
+        # Split a line into (segment, operator_before,
+        # operator_after) at `;`, `&&`, `||`, `|`, and `&`
+        # outside quotes and expansions (fix round 12, Sol
+        # r12 defect 2): the operators decide whether an
+        # assignment persists to the shell that runs later
+        # segments. Quote state is restored when a command
+        # substitution closes.
+        segments = []
+        operators = []
+        start = 0
+        index = 0
+        quote = None
+        stack = []  # [paren level, quote to restore]
+        brace_level = 0
+        while index < len(code):
+            char = code[index]
+            if quote == "'":
+                if char == "'":
+                    quote = None
+                index += 1
+                continue
+            if char == "\\" and quote != "'":
+                index += 2
+                continue
+            if quote == '"':
+                if char == '"':
+                    quote = None
+                    index += 1
+                    continue
+                if char == "$" and index + 1 < len(code) \
+                        and code[index + 1] == "(":
+                    stack.append([1, '"'])
+                    quote = None
+                    index += 2
+                    continue
+                if char == "$" and index + 1 < len(code) \
+                        and code[index + 1] == "{":
+                    brace_level += 1
+                    index += 2
+                    continue
+                if char == "}" and brace_level:
+                    brace_level -= 1
+                index += 1
+                continue
+            if char == "'":
+                quote = "'"
+                index += 1
+                continue
+            if char == '"':
+                quote = '"'
+                index += 1
+                continue
+            if char == "$" and index + 1 < len(code) \
+                    and code[index + 1] == "(":
+                stack.append([1, None])
+                index += 2
+                continue
+            if char == "$" and index + 1 < len(code) \
+                    and code[index + 1] == "{":
+                brace_level += 1
+                index += 2
+                continue
+            if char == "}" and brace_level:
+                brace_level -= 1
+                index += 1
+                continue
+            if stack:
+                if char == "(":
+                    stack[-1][0] += 1
+                elif char == ")":
+                    stack[-1][0] -= 1
+                    if stack[-1][0] == 0:
+                        quote = stack.pop()[1]
+                index += 1
+                continue
+            if brace_level:
+                index += 1
+                continue
+            if char == ";":
+                segments.append(code[start:index])
+                operators.append(";")
+                index += 1
+                start = index
+                continue
+            if char == "&":
+                segments.append(code[start:index])
+                if index + 1 < len(code) \
+                        and code[index + 1] == "&":
+                    operators.append("&&")
+                    index += 2
+                else:
+                    operators.append("&")
+                    index += 1
+                start = index
+                continue
+            if char == "|":
+                segments.append(code[start:index])
+                if index + 1 < len(code) \
+                        and code[index + 1] == "|":
+                    operators.append("||")
+                    index += 2
+                elif index + 1 < len(code) \
+                        and code[index + 1] == "&":
+                    operators.append("|")
+                    index += 2
+                else:
+                    operators.append("|")
+                    index += 1
+                start = index
+                continue
+            index += 1
+        segments.append(code[start:])
+        return [(segment,
+                 operators[position - 1] if position else None,
+                 operators[position]
+                 if position < len(operators) else None)
+                for position, segment in enumerate(segments)]
+
+    def _dir_substitution(inner, resolved):
+        # The directory spelling a `$(...)` substitution
+        # evaluates to, or None (fix round 11, Sol r11
+        # defect 2; logical spellings fix round 12, Sol r12
+        # defect 5). Only two forms resolve: `dirname
+        # <operand>` with the operand honored in full, and
+        # `cd <operand> && pwd`. dirname and logical cd/pwd
+        # operate on spellings: cd "$(dirname
+        # "$0")/nested/link/.." && pwd yields the tree's
+        # nested directory (the `..` pops the link spelling
+        # lexically), where physical resolution derives the
+        # tree root. The spelling is returned; existence is
+        # proven by walking it. `pwd -P` returns the
+        # physical directory.
+        cd_match = re.match(
+            r"^\s*cd\s+(?:--\s+)?(.+?)\s*(?:&&|;)\s*pwd"
+            r"(?:\s+(-P|-L))?\s*$", inner, re.DOTALL)
+        if cd_match is not None:
+            operand = _resolve_value(cd_match.group(1), resolved)
+            if operand is None:
+                return None
+            walked = _walk(operand, final_is_file=False)
+            if walked is None or not os.path.isdir(walked):
+                return None
+            if cd_match.group(2) == "-P":
+                return walked
+            return _logical_normalize(operand)
+        words = _words(inner)
+        if not words or words[0][0] != "dirname":
+            return None
+        operands = words[1:]
+        if operands and operands[0][0] == "--":
+            operands = operands[1:]
+        if len(operands) != 1:
+            return None
+        text, active = operands[0][0], operands[0][1]
+        if not active:
+            return None
+        if text.startswith("$("):
+            operand = _resolve_value(text, resolved)
+        else:
+            operand = _var_operand(text, resolved)
+        if operand is None:
+            return None
+        result = _dirname_lexical(operand)
+        walked = _walk(result, final_is_file=False)
+        if walked is None or not os.path.isdir(walked):
+            return None
+        return result
+
+    _READLINK_FLAG = re.compile(
+        r"^-[fme]+$|^--canonicalize(-existing|-missing)?$")
+
     def _is_readlink_of_zero(inner):
-        # The UE4 pattern `echo "$0" | xargs readlink -f`:
-        # readlink applied to exactly $0. A readlink of
-        # `$0/missing` names a different path and does not
-        # resolve.
-        try:
-            tokens = shlex.split(inner)
-        except ValueError:
-            return False
-        return "readlink" in tokens and any(
-            token in ("$0", "${0}") for token in tokens)
+        # readlink applied to exactly $0, structurally (fix
+        # round 12, Sol r12 defect 4): either the whole
+        # substitution is `readlink [flags] [--] $0`, or it
+        # is the UE4 pipeline `echo "$0" | xargs readlink
+        # [flags]` with no readlink operand. A readlink
+        # mentioned as another command's argument (printf),
+        # or operating on a different operand while $0 is
+        # piped past it, does not resolve.
+        stages = _split_ops(inner)
+        texts = [stage[0].strip() for stage in stages]
+        if len(stages) == 1:
+            words = _words(texts[0])
+            if not words or words[0][0] != "readlink":
+                return False
+            rest = words[1:]
+            index = 0
+            canonical = False
+            while index < len(rest) and _READLINK_FLAG.match(
+                    rest[index][0]):
+                canonical = True
+                index += 1
+            if index < len(rest) and rest[index][0] == "--":
+                index += 1
+            rest = rest[index:]
+            # Without a canonicalize flag, readlink prints a
+            # symlink target or fails; it does not yield the
+            # launcher path.
+            return canonical and len(rest) == 1 and rest[0][1] \
+                and rest[0][0] in ("$0", "${0}")
+        if len(stages) == 2 and stages[0][2] == "|":
+            echo_words = _words(texts[0])
+            xargs_words = _words(texts[1])
+            if not echo_words or not xargs_words:
+                return False
+            if echo_words[0][0] != "echo" \
+                    or xargs_words[0][0] != "xargs":
+                return False
+            operands = echo_words[1:]
+            while operands and re.match(
+                    r"^-[neE]+$", operands[0][0]):
+                operands = operands[1:]
+            if len(operands) != 1 or not operands[0][1] \
+                    or operands[0][0] not in ("$0", "${0}"):
+                return False
+            rest = xargs_words[1:]
+            index = 0
+            while index < len(rest) and re.match(
+                    r"^-[a-zA-Z]+$", rest[index][0]):
+                index += 1
+            if index >= len(rest) or rest[index][0] != "readlink":
+                return False
+            index += 1
+            canonical = False
+            while index < len(rest) and _READLINK_FLAG.match(
+                    rest[index][0]):
+                canonical = True
+                index += 1
+            return canonical and index == len(rest)
+        return False
 
     def _resolve_value(rhs, resolved):
-        # Resolve an assignment RHS to an absolute path by
-        # walking it against the tree, or None (fix round 10,
-        # defect 1; operand and literal rules fix round 11,
-        # Sol r11 defect 2). The full value is tracked, suffix
-        # included: `ROOT="$(dirname "$0")/missing"` resolves
-        # to the missing directory and can never certify an
-        # invocation through it. Only $0-derived forms resolve
-        # (a dirname/cd-pwd substitution, a readlink of $0 as
-        # in the UE4 UE4_TRUE_SCRIPT_NAME pattern, or a
-        # resolved variable plus a literal suffix); a literal
-        # assignment value never resolves, even one pointing
-        # at the tree.
+        # Resolve an assignment RHS to the absolute path
+        # spelling the shell would store, or None (fix round
+        # 10, defect 1; operand/literal rules fix round 11;
+        # single-quote and spelling rules fix round 12, Sol
+        # r12 defects 3 and 5). The spelling is tracked, not
+        # the physical path: dirname and logical cd later
+        # operate on the spelling, so canonicalizing here
+        # would change their results. Existence is proven
+        # by walking the spelling. Only $0-derived forms
+        # resolve; a literal value never does, and a
+        # single-quoted value is literal text even when it
+        # looks like a substitution.
         rhs = rhs.strip()
-        if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in "\"'":
+        if not rhs or rhs.startswith("'"):
+            return None
+        if len(rhs) >= 2 and rhs[0] == '"' and rhs[-1] == '"':
             rhs = rhs[1:-1]
         if not rhs:
             return None
         if rhs.startswith("$("):
-            depth = 0
-            close = None
-            for index, char in enumerate(rhs):
-                if char == "(":
-                    depth += 1
-                elif char == ")":
-                    depth -= 1
-                    if depth == 0:
-                        close = index
-                        break
-            if close is None:
+            end = _scan_balanced(rhs, 1, "(", ")")
+            if end is None:
                 return None
-            inner = rhs[2:close]
-            suffix = rhs[close + 1:]
-            if "$" in suffix or (suffix and not suffix.startswith("/")):
+            inner = rhs[2:end - 1]
+            suffix = rhs[end:]
+            if "$" in suffix or (suffix
+                                 and not suffix.startswith("/")):
                 return None
             base = _dir_substitution(inner, resolved)
             if base is None:
                 if not _is_readlink_of_zero(inner):
                     return None
-                base = launcher_path
+                base = os.path.realpath(launcher_path)
             if not suffix:
                 return base
-            return _walk(base + suffix, final_is_file=False)
+            if _walk(base + suffix, final_is_file=False) is None:
+                return None
+            return base + suffix
         operand = _var_operand(rhs, resolved)
         if operand is None:
             return None
         match = _VAR_SUFFIX.match(rhs)
         if match is not None and not match.group(3):
             return operand
-        return _walk(operand, final_is_file=False)
+        if _walk(operand, final_is_file=False) is None:
+            return None
+        return operand
 
-    def _resolves(token, resolved):
-        # True only if the command token names the inventoried
-        # binary (fix round 9, defect 4) under component-
-        # walking resolution (fix round 10, defect 1).
+    def _resolves(token, dollar_active, resolved):
+        # True only if the command token names the
+        # inventoried binary (fix round 9, defect 4) under
+        # kernel resolution (fix rounds 10-12). A token
+        # whose leading '$' is single-quoted or escaped is
+        # literal text the shell never expands.
         if not token.endswith("/" + SERVER_BINARY_NAME):
             return False
+        if token.startswith("$") and not dollar_active:
+            return False
         if token.startswith("$("):
-            depth = 0
-            close = None
-            for index, char in enumerate(token):
-                if char == "(":
-                    depth += 1
-                elif char == ")":
-                    depth -= 1
-                    if depth == 0:
-                        close = index
-                        break
-            if close is None:
+            end = _scan_balanced(token, 1, "(", ")")
+            if end is None:
                 return False
-            inner = token[2:close]
-            rest = token[close + 1:]
+            inner = token[2:end - 1]
+            rest = token[end:]
             if "$" in rest or not rest.startswith("/"):
                 return False
             base = _dir_substitution(inner, resolved)
@@ -909,27 +1300,6 @@ def _launcher_ok(path, tree_root):
         # itself, not merely a lexical spelling of it.
         return walked is not None and (
             os.path.realpath(walked) == os.path.realpath(expected))
-
-    def _is_plain_assignment(text):
-        # A plain NAME=value assignment has no whitespace
-        # outside quotes and command substitution; an
-        # env-prefix (FOO=bar ./x) does, and is an invocation.
-        depth = 0
-        quote = None
-        for char in text:
-            if quote is not None:
-                if char == quote:
-                    quote = None
-                continue
-            if char in "\"'":
-                quote = char
-            elif char == "(":
-                depth += 1
-            elif char == ")":
-                depth = max(0, depth - 1)
-            elif char in " \t" and depth == 0:
-                return False
-        return True
 
     # Carriage-return scan over every line before any
     # invocation is accepted (fix round 10, Sol r10 defect
@@ -968,124 +1338,58 @@ def _launcher_ok(path, tree_root):
             index += 1
         return text
 
-    def _segments(code):
-        # Split a line into command segments at `;`, `&&`,
-        # `||`, `|`, and `&` outside quotes and command
-        # substitution, so an assignment in an earlier
-        # segment governs invocations in later ones exactly
-        # as the shell would run them.
-        segments = []
-        start = 0
-        depth = 0
-        quote = None
-        index = 0
-        while index < len(code):
-            char = code[index]
-            if quote is not None:
-                if char == "\\" and quote == '"':
-                    index += 1
-                elif char == quote:
-                    quote = None
-            elif char in "\"'":
-                quote = char
-            elif char == "(":
-                depth += 1
-            elif char == ")":
-                depth = max(0, depth - 1)
-            elif depth == 0 and char in ";&|":
-                segments.append(code[start:index])
-                if char in "&|" and index + 1 < len(code) \
-                        and code[index + 1] == char:
-                    index += 1
-                start = index + 1
-            index += 1
-        segments.append(code[start:])
-        return segments
-
-    def _split_tokens(segment):
-        # Whitespace tokenization that understands command
-        # substitution nesting: shlex splits
-        # `"$(cd "$(dirname "$0")" && pwd)/..."` at the inner
-        # spaces, but the shell keeps it one word. Spaces
-        # split only outside quotes at substitution depth
-        # zero; quote characters are dropped, content kept.
-        tokens = []
-        current = []
-        depth = 0
-        quote = None
-        index = 0
-        while index < len(segment):
-            char = segment[index]
-            if quote == "'":
-                if char == "'":
-                    quote = None
-                else:
-                    current.append(char)
-            elif char == "\\" and quote != "'":
-                if index + 1 < len(segment):
-                    current.append(segment[index + 1])
-                    index += 1
-            elif char in "\"'":
-                if quote is None:
-                    quote = char
-                elif quote == char:
-                    quote = None
-                else:
-                    current.append(char)
-            elif char == "(":
-                depth += 1
-                current.append(char)
-            elif char == ")":
-                depth -= 1
-                if depth < 0:
-                    return None
-                current.append(char)
-            elif char in " \t" and quote is None and depth == 0:
-                if current:
-                    tokens.append("".join(current))
-                    current = []
-            else:
-                current.append(char)
-            index += 1
-        if quote is not None or depth != 0:
-            return None
-        if current:
-            tokens.append("".join(current))
-        return tokens
-
     resolved = {}
     for line in lines[1:]:
         try:
             text = line.decode("ascii")
         except UnicodeDecodeError:
             continue
-        for segment in _segments(_strip_comment(text)):
+        for segment, op_before, op_after in _split_ops(
+                _strip_comment(text)):
             segment = segment.strip()
             if not segment:
                 continue
-            assignment = re.match(
-                r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$",
-                segment)
-            if assignment is not None:
-                body = re.sub(r"^export\s+", "", segment)
-                if _is_plain_assignment(body):
-                    # Track the fully resolved value; a later
-                    # reassignment replaces it, resolved or
-                    # not.
-                    resolved[assignment.group(1)] = _resolve_value(
-                        assignment.group(2), resolved)
-                    continue
-            tokens = _split_tokens(segment)
+            tokens = _words(segment)
             if tokens is None:
                 continue
+            # An assignment-only segment (optionally behind
+            # `export`) persists its assignments left to
+            # right; assignments in front of a command are an
+            # env-prefix and never persist.
+            assign_start = 1 if tokens[0][0] == "export" else 0
+            assign_tokens = tokens[assign_start:]
+            if assign_tokens and all(
+                    re.match(r"^[A-Za-z_][A-Za-z0-9_]*=",
+                             token[0])
+                    for token in assign_tokens):
+                # Persistence follows shell scope (fix round
+                # 12, Sol r12 defect 2): a pipeline element
+                # or background job assigns in a subshell
+                # and leaves the tracked state untouched; a
+                # conditional (&&/||) assignment may or may
+                # not run, so the variable becomes
+                # unresolved; only an unconditional
+                # sequential assignment records its value,
+                # and a later reassignment replaces it.
+                if op_before == "|" or op_after in ("|", "&"):
+                    pass
+                elif op_before in ("&&", "||"):
+                    for token in assign_tokens:
+                        resolved[token[0].split("=", 1)[0]] = None
+                else:
+                    for token in assign_tokens:
+                        name, _, raw_rhs = token[2].partition("=")
+                        resolved[name] = _resolve_value(
+                            raw_rhs, resolved)
+                continue
             index = 0
-            if index < len(tokens) and tokens[index] == "exec":
+            if index < len(tokens) and tokens[index][0] == "exec":
                 index += 1
             while index < len(tokens) and re.match(
-                    r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[index]):
+                    r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[index][0]):
                 index += 1
             if index < len(tokens) and _resolves(
-                    tokens[index], resolved):
+                    tokens[index][0], tokens[index][1], resolved):
                 return True
     return False
 
@@ -5602,6 +5906,226 @@ def _offline_checks():
                              b"Binaries/Linux/"
                              b"CarlaUE4-Linux-Shipping\n"
                              + b"#" * (1100 * 1024) + b"\n"))
+
+        # Fix round 12 (Sol r12 defects 1-5): the walker's
+        # symlink budget is the kernel's (40 traversals per
+        # lookup, not per component); assignments in pipeline,
+        # background, or conditional segments do not persist
+        # to the shell that runs the invocation; single-quoted
+        # text never expands; readlink resolves only as a
+        # structurally exact command on $0; cd/pwd and dirname
+        # operate on logical spellings, not physical paths.
+        def _symlink_budget(root, count):
+            os.symlink(".", os.path.join(root, "l"))
+            _replace(os.path.join(root, "CarlaUE4.sh"),
+                     _write_bytes(
+                         b"#!/bin/sh\nexec ."
+                         + b"/l" * count
+                         + b"/CarlaUE4/Binaries/Linux/"
+                         b"CarlaUE4-Linux-Shipping \"$@\"\n"
+                         + b"#" * 64))
+            _chmod(os.path.join(root, "CarlaUE4.sh"), 0o755)
+
+        check("inventory: 41 symlink traversals launcher fails",
+              not mutate_tree("symlink-budget41-launcher-tree",
+                              lambda r: _symlink_budget(r, 41)))
+        check("inventory: 40 symlink traversals launcher passes",
+              mutate_tree("symlink-budget40-launcher-tree",
+                          lambda r: _symlink_budget(r, 40)))
+        check("inventory: pipeline assignment launcher fails",
+              _launcher_tree("pipeline-assign-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\") "
+                             b"| cat\nexec \"$ROOT/CarlaUE4/"
+                             b"Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: background assignment launcher fails",
+              _launcher_tree("background-assign-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\") "
+                             b"&\nexec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: conditional assignment launcher fails",
+              _launcher_tree("conditional-assign-launcher-tree",
+                             b"#!/bin/sh\n: || ROOT=$(dirname "
+                             b"\"$0\")\nexec \"$ROOT/CarlaUE4/"
+                             b"Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: && assignment launcher passes",
+              mutate_tree("and-assign-launcher-tree", lambda r: (
+                  _replace(os.path.join(r, "CarlaUE4.sh"),
+                           _write_bytes(
+                               b"#!/bin/sh\nROOT=$(dirname \"$0\") "
+                               b"&& exec \"$ROOT/CarlaUE4/"
+                               b"Binaries/Linux/"
+                               b"CarlaUE4-Linux-Shipping\" "
+                               b"\"$@\"\n")),
+                  _chmod(os.path.join(r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: single-quoted substitution fails",
+              _launcher_tree("squote-subst-launcher-tree",
+                             b"#!/bin/sh\nROOT='$(dirname \"$0\")'\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: single-quoted invocation fails",
+              _launcher_tree("squote-invoke-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\")\n"
+                             b"exec '$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping'\n"
+                             + b"#" * 64))
+        check("inventory: dirname single-quoted operand fails",
+              _launcher_tree("squote-dirname-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname '$0')\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: printf readlink launcher fails",
+              _launcher_tree("printf-readlink-launcher-tree",
+                             b"#!/bin/sh\nNAME=$(printf \"%s\" "
+                             b"readlink \"$0\")\nROOT=$(dirname "
+                             b"\"$NAME\")\nexec \"$ROOT/CarlaUE4/"
+                             b"Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: readlink of /missing launcher fails",
+              _launcher_tree("readlink-missing-launcher-tree",
+                             b"#!/bin/sh\nNAME=$(echo \"$0\" | "
+                             b"readlink -f /missing)\n"
+                             b"ROOT=$(dirname \"$NAME\")\nexec "
+                             b"\"$ROOT/CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: direct readlink launcher passes",
+              mutate_tree("direct-readlink-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\n"
+                                      b"NAME=$(readlink -f \"$0\")\n"
+                                      b"ROOT=$(dirname \"$NAME\")\n"
+                                      b"exec \"$ROOT/CarlaUE4/"
+                                      b"Binaries/Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n")),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+
+        def _logical_cd(root, data):
+            os.makedirs(os.path.join(root, "nested"))
+            os.symlink(".", os.path.join(root, "nested", "link"))
+            _replace(os.path.join(root, "CarlaUE4.sh"),
+                     _write_bytes(data))
+            _chmod(os.path.join(root, "CarlaUE4.sh"), 0o755)
+
+        check("inventory: logical cd symlink .. launcher fails",
+              not mutate_tree("logical-cd-launcher-tree",
+                              lambda r: _logical_cd(
+                                  r, b"#!/bin/sh\nROOT=\"$(cd "
+                                  b"\"$(dirname \"$0\")/nested/"
+                                  b"link/..\" && pwd)\"\nexec "
+                                  b"\"$ROOT/CarlaUE4/Binaries/"
+                                  b"Linux/"
+                                  b"CarlaUE4-Linux-Shipping\"\n"
+                                  + b"#" * 64)))
+        check("inventory: logical cd plain .. launcher passes",
+              mutate_tree("logical-cd-ok-launcher-tree",
+                          lambda r: _logical_cd(
+                              r, b"#!/bin/sh\nROOT=\"$(cd "
+                              b"\"$(dirname \"$0\")/nested/..\" "
+                              b"&& pwd)\"\nexec \"$ROOT/CarlaUE4/"
+                              b"Binaries/Linux/"
+                              b"CarlaUE4-Linux-Shipping\" "
+                              b"\"$@\"\n")))
+        check("inventory: dirname of symlink spelling fails",
+              not mutate_tree("dirname-spelling-launcher-tree",
+                              lambda r: _logical_cd(
+                                  r, b"#!/bin/sh\nDIR=\"$(dirname "
+                                  b"\"$0\")/nested/link\"\n"
+                                  b"ROOT=$(dirname \"$DIR\")\nexec "
+                                  b"\"$ROOT/CarlaUE4/Binaries/"
+                                  b"Linux/"
+                                  b"CarlaUE4-Linux-Shipping\"\n"
+                                  + b"#" * 64)))
+        check("inventory: dirname of plain spelling passes",
+              mutate_tree("dirname-spelling-ok-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\nDIR=\"$(dirname "
+                                      b"\"$0\")/CarlaUE4/Binaries\"\n"
+                                      b"ROOT=$(dirname \"$DIR\")\n"
+                                      b"exec \"$ROOT/Binaries/"
+                                      b"Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n")),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: plain readlink launcher fails",
+              _launcher_tree("plain-readlink-launcher-tree",
+                             b"#!/bin/sh\nNAME=$(readlink \"$0\")\n"
+                             b"ROOT=$(dirname \"$NAME\")\nexec "
+                             b"\"$ROOT/CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: multi-assignment launcher passes",
+              mutate_tree("multi-assign-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\nA=$(dirname "
+                                      b"\"$0\") ROOT=$A\nexec "
+                                      b"\"$ROOT/CarlaUE4/Binaries/"
+                                      b"Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n")),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: env-prefix assignment does not persist",
+              _launcher_tree("env-prefix-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\") "
+                             b"true\nexec \"$ROOT/CarlaUE4/"
+                             b"Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: quoted && assignment launcher passes",
+              mutate_tree("quoted-and-launcher-tree", lambda r: (
+                  _replace(os.path.join(r, "CarlaUE4.sh"),
+                           _write_bytes(
+                               b"#!/bin/sh\nROOT=\"$(dirname "
+                               b"\"$0\")\" && exec \"$ROOT/"
+                               b"CarlaUE4/Binaries/Linux/"
+                               b"CarlaUE4-Linux-Shipping\" "
+                               b"\"$@\"\n")),
+                  _chmod(os.path.join(r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: substitution invocation passes",
+              mutate_tree("subst-invoke-launcher-tree", lambda r: (
+                  _replace(os.path.join(r, "CarlaUE4.sh"),
+                           _write_bytes(
+                               b"#!/bin/sh\nexec \"$(dirname "
+                               b"\"$0\")/CarlaUE4/Binaries/"
+                               b"Linux/"
+                               b"CarlaUE4-Linux-Shipping\" "
+                               b"\"$@\"\n")),
+                  _chmod(os.path.join(r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: nested dirname launcher passes",
+              mutate_tree("nested-dirname-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\nROOT=$(dirname "
+                                      b"\"$(dirname \"$0\")/"
+                                      b"CarlaUE4\")\nexec "
+                                      b"\"$ROOT/CarlaUE4/Binaries/"
+                                      b"Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n")),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
 
         def _fifo_engine(root):
             os.remove(os.path.join(
