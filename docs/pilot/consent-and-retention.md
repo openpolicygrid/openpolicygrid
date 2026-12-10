@@ -623,7 +623,19 @@ member or link freed after its
 inspection cannot lend its id to a
 fresh allocation the traversal would
 skip as already seen; exhausting the
-pin cap is inconclusive. A streamed
+pin cap is inconclusive. Location
+scans pin their containers the same
+way, and a dict pair is captured
+once, so a minting pair cannot hide
+a reference behind a second access.
+Pinning delays __del__, so pins and
+retentions release before a clean
+verdict stands: a deferred death —
+or a finalized object whose __del__
+resurrected it — re-runs the
+inspection that released it, and
+exhausting those rounds is
+inconclusive. A streamed
 source whose iterator raises —
 acquiring it or traversing it — is
 inconclusive too, never exhausted:

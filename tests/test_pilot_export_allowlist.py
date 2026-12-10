@@ -5819,11 +5819,84 @@ class ConsentFixture:
         context.
         """
         import builtins as _builtins
+        import gc as _gc
         plain_oserror = _builtins.OSError
         trash_path = Path(trash)
         backup_path = Path(backup)
         trash_text = str(trash_path)
         backup_text = str(backup_path)
+
+        # Round 55 (red-team hardening):
+        # pinning delays __del__ — a member
+        # whose __del__ mutates a shared
+        # container fires only when its
+        # pins release, after the container
+        # was already inspected, so the
+        # mutation landed past the check.
+        # Every __del__-bearing object a
+        # pin or retention holds is
+        # tracked by weakref; releasing
+        # pins and retentions forces the
+        # deferred deaths, and any death
+        # (or an untrackable __del__)
+        # re-runs the inspection that
+        # released it, bounded, with
+        # exhaustion counting as naming.
+        _deferred_died = [False]
+        _deferred_may_die = [False]
+        _deferred_has_del = [False]
+        _deferred_refs = []
+        _del_type_cache = {}
+
+        def _type_has_del(item):
+            klass = type(item)
+            cached = _del_type_cache.get(klass)
+            if cached is None:
+                try:
+                    cached = any(
+                        "__del__" in vars(base)
+                        for base in klass.__mro__)
+                except BaseException:
+                    cached = True
+                _del_type_cache[klass] = cached
+            return cached
+
+        def _deferred_cb(_ref):
+            _deferred_died[0] = True
+
+        def _track_deferred(item):
+            if not _type_has_del(item):
+                return
+            _deferred_has_del[0] = True
+            try:
+                _deferred_refs.append(
+                    weakref.ref(item, _deferred_cb))
+            except BaseException:
+                _deferred_may_die[0] = True
+
+        def _reset_deferred():
+            _deferred_died[0] = False
+            _deferred_may_die[0] = False
+
+        def _any_finalized(refs):
+            # A __del__ that resurrects its
+            # object keeps the weakref
+            # alive, but the object stands
+            # finalized — the __del__ ran,
+            # so its side effects are
+            # already in the inspected
+            # structure and count as a
+            # death for re-inspection.
+            for ref in refs:
+                item = ref()
+                if item is None:
+                    continue
+                try:
+                    if _gc.is_finalized(item):
+                        return True
+                except BaseException:
+                    continue
+            return False
 
         def _exact_str(text):
             # Round 40: a str subclass can lie
@@ -6133,6 +6206,8 @@ class ConsentFixture:
                     _snapshot_cache[id(value)] = (
                         members, complete, key, value,
                         iterator)
+                    for _member in members:
+                        _track_deferred(_member)
                     return key
                 if value is None or _type_is(
                         value, (bool, int)):
@@ -6202,7 +6277,18 @@ class ConsentFixture:
             # reports incomplete instead of
             # materializing without limit.
             pairs = []
-            seen = set()
+            # Round 55 (red-team hardening):
+            # a pair is captured once — a
+            # minting pair object returned
+            # a quarantine-naming member
+            # on the key access and a clean
+            # one on the append access, so
+            # the captured pair hid the
+            # reference the key had seen.
+            # Captured pairs pin their
+            # members and dedupe is
+            # identity-checked.
+            seen = {}
             complete = True
             cap = 100000
             # Round 44 (Sol r42A defect 10 /
@@ -6235,21 +6321,37 @@ class ConsentFixture:
                         if pulls > cap + 1:
                             return pairs, False
                         try:
-                            key = (id(pair[0]), id(pair[1]))
+                            pair_values = (
+                                pair[0], pair[1])
+                            key = (id(pair_values[0]),
+                                   id(pair_values[1]))
                         except BaseException:
                             complete = False
                             continue
-                        if key not in seen:
-                            seen.add(key)
-                            pairs.append((pair[0], pair[1]))
-                            if len(pairs) > cap:
-                                return pairs, False
+                        stored = seen.get(key)
+                        if stored is not None \
+                                and stored[0] \
+                                is pair_values[0] \
+                                and stored[1] \
+                                is pair_values[1]:
+                            continue
+                        seen[key] = pair_values
+                        _track_deferred(pair_values[0])
+                        _track_deferred(pair_values[1])
+                        pairs.append(pair_values)
+                        if len(pairs) > cap:
+                            return pairs, False
                 except BaseException:
                     complete = False
                     break
             return pairs, complete
 
-        _one_shot_items = set()
+        # Round 55 (red-team hardening):
+        # recorded one-shot identities pin
+        # their items, so a freed item's
+        # id cannot mark a fresh item
+        # one-shot.
+        _one_shot_items = {}
 
         def _collect_members(item, charge=None,
                              preserve=False,
@@ -6480,14 +6582,14 @@ class ConsentFixture:
                 if pass_index == 0:
                     first_pass_iterator = iterator
                 elif iterator is first_pass_iterator:
-                    _one_shot_items.add(id(item))
+                    _one_shot_items[id(item)] = item
                 pass_members = []
                 pulls = 0
                 exhausted = False
                 pass_failed = False
                 retained = retained_pass(iterator)
                 if retained is not None:
-                    _one_shot_items.add(id(item))
+                    _one_shot_items[id(item)] = item
                     retained_members, \
                         retained_complete = retained
                     if not retained_complete:
@@ -6548,6 +6650,8 @@ class ConsentFixture:
                                 and not pass_failed)
                         _iterator_refs[
                             id(iterator)] = iterator
+                        for _member in pass_members:
+                            _track_deferred(_member)
                 if preserve:
                     pass_sequences.append(pass_members)
                     members = merge_sequences(
@@ -8287,378 +8391,434 @@ class ConsentFixture:
             # containers, chain links), so late
             # elements of large finite containers
             # are always reached.
-            budget = [5000000]
-
             class _BudgetOut(Exception):
                 pass
 
-            def charge():
-                budget[0] -= 1
-                if budget[0] < 0:
-                    raise _BudgetOut
-                return True
+            _local_died = [False]
+            _local_may_die = [False]
+            _local_has_del = [False]
+            _local_refs = []
 
-            # Stack entries are (kind, payload,
-            # generated, precharged): kind 0 is
-            # a value to inspect, kind 1 is a
-            # stream state [iterator,
-            # passes_left, seen_ids, pair_mode,
-            # source] pulled in bounded chunks,
-            # so generating sources and deep
-            # nesting stay iterative with
-            # bounded unprocessed members.
-            # Round 43 (Sol r41A defect 7): a
-            # generated member is charged once,
-            # when pulled; precharged members
-            # are not charged again when
-            # processed.
-            stack = [(0, value, False, False)]
-            # Round 54 (red-team hardening):
-            # traversal identities stay
-            # pinned — a generated member
-            # freed after its inspection
-            # would lend its id to a later
-            # allocation, and the fresh
-            # member inheriting the dead
-            # member's identity was skipped
-            # as already seen, so a
-            # quarantine reference past a
-            # stream chunk boundary passed
-            # unseen. Seen identities pin
-            # their objects and dedupe is
-            # identity-checked; generated
-            # pins charge one aggregate
-            # cap and exhausting it is
-            # inconclusive (naming), never
-            # a clean pass on reused ids.
-            seen = {}
-            _pins = [0]
-            _pin_cap = 210000
+            def _local_cb(_ref):
+                _local_died[0] = True
 
-            def _charge_pin():
-                _pins[0] += 1
-                if _pins[0] > _pin_cap:
-                    raise _BudgetOut
-
-            def _seen_before(item, generated):
-                if seen.get(id(item)) is item:
-                    return True
-                seen[id(item)] = item
-                if generated:
-                    _charge_pin()
-                return False
-
-            def push_stream(source, member_generated,
-                            passes, pair_mode=False,
-                            iterator=None, queued=None):
-                # Round 51 (Sol r49 defect 2):
-                # queued probe iterators are
-                # the stream's first passes
-                # in order; fresh iterators
-                # follow only after the queue
-                # is consumed.
-                rest = list(queued) if queued else []
-                if rest:
-                    iterator = rest.pop(0)
-                elif iterator is None:
-                    try:
-                        iterator = iter(
-                            source.items() if pair_mode
-                            else source)
-                    except BaseException:
-                        # Round 54: iterator
-                        # acquisition that
-                        # raises is
-                        # inconclusive, never
-                        # an empty stream.
-                        return False
-                stack.append((1, [iterator, passes, {},
-                                  pair_mode, source, rest],
-                              member_generated, False))
-                return True
-
-            def process(item, generated, precharged=False):
-                if generated and not precharged:
-                    charge()
+            def _pin_track(item):
+                _track_deferred(item)
+                if not _type_has_del(item):
+                    return
+                _local_has_del[0] = True
                 try:
-                    if _type_is(
-                            item, (str, os.PathLike,
-                                   bytes, bytearray)) \
-                            or _buffer_bytes(item) \
-                            is not None:
-                        if leaf_names_trash(item):
-                            return True
-                        return False
-                    if _type_is(item, BaseException):
-                        if _seen_before(item, generated):
-                            return False
-                        renderings, _hostile = _repeated(
-                            lambda: str(item))
-                        for rendering in renderings:
-                            if _type_is(rendering, str) \
-                                    and text_names_trash(
-                                        rendering):
-                                return True
-                        # Round 42 (Sol r39 defect 9):
-                        # a nested exception's repr is
-                        # an exposure too.
-                        representations, _hostile = (
-                            _repeated(
-                                lambda: repr(item)))
-                        for representation in \
-                                representations:
-                            if _type_is(
-                                    representation, str) \
-                                    and text_names_trash(
-                                        representation):
-                                return True
-                        for attr in ("filename", "filename2",
-                                     "winerror", "errno",
-                                     "strerror", "args",
-                                     "stranded_locations",
-                                     "placeholder_location"):
-                            values, _hostile = _repeated(
-                                lambda attr=attr: getattr(
-                                    item, attr, None))
-                            for attr_value in values:
-                                if attr_value is not None:
-                                    stack.append(
-                                        (0, attr_value,
-                                         generated, False))
-                        # Round 42 (Sol r39 defect 14):
-                        # unreadable notes never count
-                        # as a naming; readable notes
-                        # are scanned as values.
-                        _notes_hostile, notes = (
-                            collect_notes(item))
-                        for note in notes:
-                            stack.append(
-                                (0, note, generated, False))
-                        links, links_hostile, _gen = (
-                            chain_links(item))
-                        if links_hostile:
-                            return True
-                        for link in links:
-                            stack.append((0, link, True, False))
-                        return False
-                    # Round 42 (Sol r39 defect 8): a
-                    # container or iterable whose
-                    # rendering names the quarantine
-                    # tree names it, even when its
-                    # members do not — the textual
-                    # probe runs beside traversal for
-                    # every non-exact type.
-                    if type(item) not in (
-                            dict, tuple, list, set,
-                            frozenset):
+                    _local_refs.append(
+                        weakref.ref(
+                            item, _local_cb))
+                except BaseException:
+                    _local_may_die[0] = True
+
+            for _round in range(4):
+                _local_died[0] = False
+                _local_may_die[0] = False
+                budget = [5000000]
+
+
+                def charge():
+                    budget[0] -= 1
+                    if budget[0] < 0:
+                        raise _BudgetOut
+                    return True
+
+                # Stack entries are (kind, payload,
+                # generated, precharged): kind 0 is
+                # a value to inspect, kind 1 is a
+                # stream state [iterator,
+                # passes_left, seen_ids, pair_mode,
+                # source] pulled in bounded chunks,
+                # so generating sources and deep
+                # nesting stay iterative with
+                # bounded unprocessed members.
+                # Round 43 (Sol r41A defect 7): a
+                # generated member is charged once,
+                # when pulled; precharged members
+                # are not charged again when
+                # processed.
+                stack = [(0, value, False, False)]
+                _stream_states = []
+                # Round 54 (red-team hardening):
+                # traversal identities stay
+                # pinned — a generated member
+                # freed after its inspection
+                # would lend its id to a later
+                # allocation, and the fresh
+                # member inheriting the dead
+                # member's identity was skipped
+                # as already seen, so a
+                # quarantine reference past a
+                # stream chunk boundary passed
+                # unseen. Seen identities pin
+                # their objects and dedupe is
+                # identity-checked; generated
+                # pins charge one aggregate
+                # cap and exhausting it is
+                # inconclusive (naming), never
+                # a clean pass on reused ids.
+                seen = {}
+                _pins = [0]
+                _pin_cap = 210000
+
+                def _charge_pin():
+                    _pins[0] += 1
+                    if _pins[0] > _pin_cap:
+                        raise _BudgetOut
+
+                def _seen_before(item, generated):
+                    if seen.get(id(item)) is item:
+                        return True
+                    seen[id(item)] = item
+                    _pin_track(item)
+                    if generated:
+                        _charge_pin()
+                    return False
+
+                def push_stream(source, member_generated,
+                                passes, pair_mode=False,
+                                iterator=None, queued=None):
+                    # Round 51 (Sol r49 defect 2):
+                    # queued probe iterators are
+                    # the stream's first passes
+                    # in order; fresh iterators
+                    # follow only after the queue
+                    # is consumed.
+                    rest = list(queued) if queued else []
+                    if rest:
+                        iterator = rest.pop(0)
+                    elif iterator is None:
                         try:
-                            rendered_item = str(item)
+                            iterator = iter(
+                                source.items() if pair_mode
+                                else source)
                         except BaseException:
-                            rendered_item = None
-                        if _type_is(rendered_item, str) \
-                                and text_names_trash(
-                                    rendered_item):
-                            return True
-                    if _type_is(item, dict):
-                        if _seen_before(item, generated):
+                            # Round 54: iterator
+                            # acquisition that
+                            # raises is
+                            # inconclusive, never
+                            # an empty stream.
                             return False
-                        member_generated = generated or (
-                            type(item) is not dict)
-                        # Round 43: exact containers
-                        # stream directly — finite by
-                        # construction, with the
-                        # chunk loop's identity
-                        # dedupe — instead of
-                        # materializing a capped
-                        # member list that could
-                        # truncate before a late
-                        # quarantine reference.
-                        if not push_stream(
-                                item, member_generated,
-                                1 if type(item) is dict
-                                and not member_generated
-                                else 3,
-                                pair_mode=True):
-                            return True
-                        return False
-                    if _type_is(
-                            item, (tuple, list, set,
-                                   frozenset)) or _type_attr(
-                            item, "__iter__") is not None:
-                        if _seen_before(item, generated):
-                            return False
-                        exact = type(item) in (
-                            tuple, list, set, frozenset) \
-                            or (type(item).__name__
-                                == "deque"
-                                and type(item).__module__
-                                == "collections")
-                        member_generated = generated \
-                            or not exact
-                        if exact and not member_generated:
-                            if not push_stream(
-                                    item,
-                                    member_generated, 1):
+                    _state = [iterator, passes, {},
+                              pair_mode, source, rest]
+                    _stream_states.append(_state)
+                    stack.append((1, _state,
+                                  member_generated, False))
+                    return True
+
+                def process(item, generated, precharged=False):
+                    if generated and not precharged:
+                        charge()
+                    try:
+                        if _type_is(
+                                item, (str, os.PathLike,
+                                       bytes, bytearray)) \
+                                or _buffer_bytes(item) \
+                                is not None:
+                            if leaf_names_trash(item):
                                 return True
                             return False
-                        is_iterator = _type_attr(
-                            item, "__next__") is not None
-                        shared = None
-                        queue = []
-                        if not is_iterator:
-                            shared, queue = (
-                                _shared_iterator(item))
-                        if is_iterator or shared is not None:
-                            # Round 42 (Sol r39
-                            # defect 11): an iterator
-                            # is single-use — snapshot
-                            # it through the shared
-                            # cache so the location
-                            # scan and rewrite reuse
-                            # the same members instead
-                            # of finding it exhausted.
-                            # An incomplete snapshot
-                            # is inconclusive and
-                            # counts as naming, never
-                            # as proof of absence.
-                            members, complete = (
-                                _cached_members(
-                                    item if is_iterator
-                                    else shared))
-                            for member in members:
+                        if _type_is(item, BaseException):
+                            if _seen_before(item, generated):
+                                return False
+                            renderings, _hostile = _repeated(
+                                lambda: str(item))
+                            for rendering in renderings:
+                                if _type_is(rendering, str) \
+                                        and text_names_trash(
+                                            rendering):
+                                    return True
+                            # Round 42 (Sol r39 defect 9):
+                            # a nested exception's repr is
+                            # an exposure too.
+                            representations, _hostile = (
+                                _repeated(
+                                    lambda: repr(item)))
+                            for representation in \
+                                    representations:
+                                if _type_is(
+                                        representation, str) \
+                                        and text_names_trash(
+                                            representation):
+                                    return True
+                            for attr in ("filename", "filename2",
+                                         "winerror", "errno",
+                                         "strerror", "args",
+                                         "stranded_locations",
+                                         "placeholder_location"):
+                                values, _hostile = _repeated(
+                                    lambda attr=attr: getattr(
+                                        item, attr, None))
+                                for attr_value in values:
+                                    if attr_value is not None:
+                                        stack.append(
+                                            (0, attr_value,
+                                             generated, False))
+                            # Round 42 (Sol r39 defect 14):
+                            # unreadable notes never count
+                            # as a naming; readable notes
+                            # are scanned as values.
+                            _notes_hostile, notes = (
+                                collect_notes(item))
+                            for note in notes:
+                                stack.append(
+                                    (0, note, generated, False))
+                            links, links_hostile, _gen = (
+                                chain_links(item))
+                            if links_hostile:
+                                return True
+                            for link in links:
+                                stack.append((0, link, True, False))
+                            return False
+                        # Round 42 (Sol r39 defect 8): a
+                        # container or iterable whose
+                        # rendering names the quarantine
+                        # tree names it, even when its
+                        # members do not — the textual
+                        # probe runs beside traversal for
+                        # every non-exact type.
+                        if type(item) not in (
+                                dict, tuple, list, set,
+                                frozenset):
+                            try:
+                                rendered_item = str(item)
+                            except BaseException:
+                                rendered_item = None
+                            if _type_is(rendered_item, str) \
+                                    and text_names_trash(
+                                        rendered_item):
+                                return True
+                        if _type_is(item, dict):
+                            if _seen_before(item, generated):
+                                return False
+                            member_generated = generated or (
+                                type(item) is not dict)
+                            # Round 43: exact containers
+                            # stream directly — finite by
+                            # construction, with the
+                            # chunk loop's identity
+                            # dedupe — instead of
+                            # materializing a capped
+                            # member list that could
+                            # truncate before a late
+                            # quarantine reference.
+                            if not push_stream(
+                                    item, member_generated,
+                                    1 if type(item) is dict
+                                    and not member_generated
+                                    else 3,
+                                    pair_mode=True):
+                                return True
+                            return False
+                        if _type_is(
+                                item, (tuple, list, set,
+                                       frozenset)) or _type_attr(
+                                item, "__iter__") is not None:
+                            if _seen_before(item, generated):
+                                return False
+                            exact = type(item) in (
+                                tuple, list, set, frozenset) \
+                                or (type(item).__name__
+                                    == "deque"
+                                    and type(item).__module__
+                                    == "collections")
+                            member_generated = generated \
+                                or not exact
+                            if exact and not member_generated:
+                                if not push_stream(
+                                        item,
+                                        member_generated, 1):
+                                    return True
+                                return False
+                            is_iterator = _type_attr(
+                                item, "__next__") is not None
+                            shared = None
+                            queue = []
+                            if not is_iterator:
+                                shared, queue = (
+                                    _shared_iterator(item))
+                            if is_iterator or shared is not None:
+                                # Round 42 (Sol r39
+                                # defect 11): an iterator
+                                # is single-use — snapshot
+                                # it through the shared
+                                # cache so the location
+                                # scan and rewrite reuse
+                                # the same members instead
+                                # of finding it exhausted.
+                                # An incomplete snapshot
+                                # is inconclusive and
+                                # counts as naming, never
+                                # as proof of absence.
+                                members, complete = (
+                                    _cached_members(
+                                        item if is_iterator
+                                        else shared))
+                                for member in members:
+                                    if generated:
+                                        charge()
+                                    stack.append(
+                                        (0, member, generated,
+                                         True))
+                                if not complete:
+                                    return True
+                                return False
+                            if not push_stream(
+                                    item, member_generated,
+                                    3, queued=queue):
+                                return True
+                            return False
+                        try:
+                            if text_names_trash(str(item)):
+                                return True
+                        except BaseException:
+                            pass
+                    except _BudgetOut:
+                        raise
+                    except BaseException:
+                        return False
+                    return False
+
+                # Round 43 (Sol r41A defect 7): a
+                # spent budget mid-chunk queues the
+                # members already pulled for
+                # inspection instead of discarding
+                # the chunk, and the exhaustion
+                # stays inconclusive — it counts as
+                # naming, never as absence — once
+                # the queued members are inspected.
+                budget_out = False
+                # Round 54: a stream whose
+                # iterator raises mid-pull is
+                # inconclusive — partial
+                # consumption is never a
+                # clean pass — so the raise
+                # latches naming the same way
+                # budget exhaustion does,
+                # while members already
+                # pulled are still inspected.
+                incomplete = False
+                while stack:
+                    kind, payload, generated, precharged = (
+                        stack.pop())
+                    try:
+                        if kind == 0:
+                            _pin_track(payload)
+                            if process(
+                                    payload, generated,
+                                    precharged):
+                                return True
+                            continue
+                        state = payload
+                        iterator = state[0]
+                        pulled = []
+                        exhausted = False
+                        try:
+                            for _step in range(1000):
+                                member = next(iterator)
+                                pulled.append(member)
                                 if generated:
                                     charge()
-                                stack.append(
-                                    (0, member, generated,
-                                     True))
-                            if not complete:
-                                return True
-                            return False
-                        if not push_stream(
-                                item, member_generated,
-                                3, queued=queue):
-                            return True
-                        return False
-                    try:
-                        if text_names_trash(str(item)):
-                            return True
-                    except BaseException:
-                        pass
-                except _BudgetOut:
-                    raise
-                except BaseException:
-                    return False
-                return False
-
-            # Round 43 (Sol r41A defect 7): a
-            # spent budget mid-chunk queues the
-            # members already pulled for
-            # inspection instead of discarding
-            # the chunk, and the exhaustion
-            # stays inconclusive — it counts as
-            # naming, never as absence — once
-            # the queued members are inspected.
-            budget_out = False
-            # Round 54: a stream whose
-            # iterator raises mid-pull is
-            # inconclusive — partial
-            # consumption is never a
-            # clean pass — so the raise
-            # latches naming the same way
-            # budget exhaustion does,
-            # while members already
-            # pulled are still inspected.
-            incomplete = False
-            while stack:
-                kind, payload, generated, precharged = (
-                    stack.pop())
-                try:
-                    if kind == 0:
-                        if process(
-                                payload, generated,
-                                precharged):
-                            return True
-                        continue
-                    state = payload
-                    iterator = state[0]
-                    pulled = []
-                    exhausted = False
-                    try:
-                        for _step in range(1000):
-                            member = next(iterator)
-                            pulled.append(member)
-                            if generated:
-                                charge()
-                    except StopIteration:
-                        exhausted = True
-                    except _BudgetOut:
-                        budget_out = True
-                        exhausted = True
-                        state[1] = 0
-                    except BaseException:
-                        incomplete = True
-                        exhausted = True
-                    chunk = []
-                    for member in pulled:
-                        if state[3]:
-                            try:
-                                pair = (member[0],
-                                        member[1])
-                                key = (id(pair[0]),
-                                       id(pair[1]))
-                            except BaseException:
-                                incomplete = True
-                                continue
-                            stored = state[2].get(key)
-                            if stored is not None \
-                                    and stored[0] \
-                                    is pair[0] \
-                                    and stored[1] \
-                                    is pair[1]:
-                                continue
-                            state[2][key] = pair
-                            if generated:
-                                _charge_pin()
-                            chunk.append(pair[1])
-                            chunk.append(pair[0])
-                        else:
-                            if state[2].get(
-                                    id(member)) \
-                                    is member:
-                                continue
-                            state[2][id(member)] = member
-                            if generated:
-                                _charge_pin()
-                            chunk.append(member)
-                    if exhausted:
-                        if state[1] > 0:
-                            state[1] -= 1
-                        if state[1] > 0:
-                            if len(state) > 5 \
-                                    and state[5]:
-                                state[0] = state[5].pop(0)
-                            else:
+                        except StopIteration:
+                            exhausted = True
+                        except _BudgetOut:
+                            budget_out = True
+                            exhausted = True
+                            state[1] = 0
+                        except BaseException:
+                            incomplete = True
+                            exhausted = True
+                        chunk = []
+                        for member in pulled:
+                            if state[3]:
                                 try:
-                                    state[0] = iter(
-                                        state[4].items()
-                                        if state[3]
-                                        else state[4])
+                                    pair = (member[0],
+                                            member[1])
+                                    key = (id(pair[0]),
+                                           id(pair[1]))
                                 except BaseException:
                                     incomplete = True
-                                    state[1] = 0
-                        if state[1] > 0:
+                                    continue
+                                stored = state[2].get(key)
+                                if stored is not None \
+                                        and stored[0] \
+                                        is pair[0] \
+                                        and stored[1] \
+                                        is pair[1]:
+                                    continue
+                                state[2][key] = pair
+                                _pin_track(pair[0])
+                                _pin_track(pair[1])
+                                if generated:
+                                    _charge_pin()
+                                chunk.append(pair[1])
+                                chunk.append(pair[0])
+                            else:
+                                if state[2].get(
+                                        id(member)) \
+                                        is member:
+                                    continue
+                                state[2][id(member)] = member
+                                _pin_track(member)
+                                if generated:
+                                    _charge_pin()
+                                chunk.append(member)
+                        if exhausted:
+                            if state[1] > 0:
+                                state[1] -= 1
+                            if state[1] > 0:
+                                if len(state) > 5 \
+                                        and state[5]:
+                                    state[0] = state[5].pop(0)
+                                else:
+                                    try:
+                                        state[0] = iter(
+                                            state[4].items()
+                                            if state[3]
+                                            else state[4])
+                                    except BaseException:
+                                        incomplete = True
+                                        state[1] = 0
+                            if state[1] > 0:
+                                stack.append(
+                                    (1, state, generated, False))
+                        else:
                             stack.append(
                                 (1, state, generated, False))
-                    else:
-                        stack.append(
-                            (1, state, generated, False))
-                    for member in reversed(chunk):
-                        stack.append(
-                            (0, member, generated, True))
-                except _BudgetOut:
-                    budget_out = True
-                    continue
-            return budget_out or incomplete
+                        for member in reversed(chunk):
+                            stack.append(
+                                (0, member, generated, True))
+                    except _BudgetOut:
+                        budget_out = True
+                        continue
+                if budget_out or incomplete:
+                    return True
+                # Round 55 (red-team hardening):
+                # release the pins before the
+                # clean verdict stands — a
+                # __del__ deferred by pinning
+                # fires now, and any death
+                # re-traverses instead of
+                # passing on the mutated
+                # structure. Exhausting the
+                # rounds is inconclusive.
+                seen.clear()
+                for _state in _stream_states:
+                    _state[2].clear()
+                _stream_states.clear()
+                if _local_has_del[0]:
+                    _gc.collect()
+                if not _local_died[0] \
+                        and not _local_may_die[0] \
+                        and not _any_finalized(
+                            _local_refs):
+                    return False
+                if _round == 3:
+                    return True
+            return True
 
         def _location_leaf_rewrite(value):
             # Round 40: snapshot the leaf's
@@ -8725,6 +8885,26 @@ class ConsentFixture:
                 return value
 
         _iterator_members = {}
+
+        def _release_retentions():
+            # Round 55 (red-team hardening):
+            # retained members pin their
+            # objects for the correction
+            # call, deferring __del__ past
+            # the decision that inspected
+            # them. Releasing every
+            # retention and collecting
+            # cycles forces the deferred
+            # deaths before the decision
+            # stands; the caller re-runs
+            # its inspection when a death
+            # fired.
+            _snapshot_cache.clear()
+            _iterator_members.clear()
+            _iterator_refs.clear()
+            _one_shot_items.clear()
+            if _deferred_has_del[0]:
+                _gc.collect()
 
         def _shared_iterator(item):
             # Round 43 (Sol r41B defect 2): a
@@ -8794,9 +8974,12 @@ class ConsentFixture:
             if id(item) not in _iterator_members \
                     or _iterator_refs.get(id(item)) \
                     is not item:
-                _iterator_members[id(item)] = (
-                    _collect_members(item, preserve=True))
+                _collected = _collect_members(
+                    item, preserve=True)
+                _iterator_members[id(item)] = _collected
                 _iterator_refs[id(item)] = item
+                for _member in _collected[0]:
+                    _track_deferred(_member)
             return _iterator_members[id(item)]
 
         def _location_scan(value):
@@ -8810,127 +8993,197 @@ class ConsentFixture:
             # read-back value against the
             # intended locations without trusting
             # hostile equality or recursing.
-            from collections import Counter
-            leaves = Counter()
-            names = False
-            readable = True
-            incomplete = False
-            stack = [value]
-            seen = set()
-            while stack:
-                item = stack.pop()
+            _local_died = [False]
+            _local_may_die = [False]
+            _local_has_del = [False]
+            _local_refs = []
+
+            def _local_cb(_ref):
+                _local_died[0] = True
+
+            def _scan_track(item):
+                _track_deferred(item)
+                if not _type_has_del(item):
+                    return
+                _local_has_del[0] = True
                 try:
-                    if _type_is(
-                            item, (str, os.PathLike,
-                                   bytes, bytearray)) \
-                            or _buffer_bytes(item) \
-                            is not None:
-                        if leaf_names_trash(item):
-                            names = True
-                        try:
-                            if _type_is(
-                                    item, (bytes, bytearray)):
-                                key = ("bytes", bytes(item))
-                            elif _type_is(
-                                    item, os.PathLike) \
-                                    and not _type_is(
-                                        item, str):
-                                key = (
-                                    "path",
-                                    _snapshot_fspath(item))
-                            elif _type_is(item, str):
-                                key = ("str", _exact_str(item))
-                            else:
-                                key = ("bytes",
-                                       _buffer_bytes(item))
-                        except BaseException:
-                            readable = False
-                            continue
-                        leaves[key] += 1
-                        continue
-                    # Round 43 (Sol r41A defect 8):
-                    # the textual probe runs beside
-                    # traversal in the location scan
-                    # too — an iterable whose
-                    # rendering names the tree counts
-                    # even when its members do not.
-                    if type(item) not in (
-                            dict, tuple, list, set,
-                            frozenset):
-                        try:
-                            rendered_item = str(item)
-                        except BaseException:
-                            rendered_item = None
-                        if _type_is(rendered_item, str) \
-                                and text_names_trash(
-                                    rendered_item):
-                            names = True
-                    if _type_is(item, dict):
-                        if id(item) in seen:
-                            continue
-                        seen.add(id(item))
-                        pairs, complete = (
-                            _collect_pairs(item))
-                        if not complete:
+                    _local_refs.append(
+                        weakref.ref(
+                            item, _local_cb))
+                except BaseException:
+                    _local_may_die[0] = True
+
+            for _round in range(4):
+                _local_died[0] = False
+                _local_may_die[0] = False
+                from collections import Counter
+                leaves = Counter()
+                names = False
+                readable = True
+                incomplete = False
+                stack = [value]
+                # Round 55 (red-team hardening):
+                # scanned identities stay
+                # pinned with identity-checked
+                # dedupe — a container freed
+                # after its scan lent its id
+                # to a fresh container the
+                # bare-id seen set skipped,
+                # hiding its leaves. Pins
+                # charge the aggregate cap;
+                # exhausting it is
+                # inconclusive.
+                seen = {}
+                _scan_pins = {}
+                capped = False
+                while stack:
+                    item = stack.pop()
+                    _scan_track(item)
+                    if seen.get(id(item)) is not item \
+                            and id(item) not in _scan_pins:
+                        _scan_pins[id(item)] = item
+                        if len(seen) + len(_scan_pins) \
+                                > 210000:
+                            capped = True
                             readable = False
                             incomplete = True
-                        for pair in pairs:
-                            stack.extend(pair)
-                        continue
-                    if _type_is(
-                            item, (tuple, list, set,
-                                   frozenset)) or _type_attr(
-                            item, "__iter__") is not None:
-                        if id(item) in seen:
-                            continue
-                        seen.add(id(item))
-                        if _type_attr(item, "__next__") \
-                                is not None:
-                            members, complete = (
-                                _cached_members(item))
-                        else:
-                            shared, queue = (
-                                _shared_iterator(item))
-                            if shared is not None:
-                                members, complete = (
-                                    _cached_members(
-                                        shared))
-                            else:
-                                members, complete = (
-                                    _collect_members(
-                                        item, preserve=True,
-                                        queued_iterators=queue))
-                        if not complete:
-                            readable = False
-                            incomplete = True
-                        stack.extend(members)
-                        continue
-                    # Round 41: a non-path leaf is
-                    # canonicalized by its rendering,
-                    # and a rendering naming the
-                    # quarantine tree counts.
                     try:
-                        rendered = str(item)
+                        if _type_is(
+                                item, (str, os.PathLike,
+                                       bytes, bytearray)) \
+                                or _buffer_bytes(item) \
+                                is not None:
+                            if leaf_names_trash(item):
+                                names = True
+                            try:
+                                if _type_is(
+                                        item, (bytes, bytearray)):
+                                    key = ("bytes", bytes(item))
+                                elif _type_is(
+                                        item, os.PathLike) \
+                                        and not _type_is(
+                                            item, str):
+                                    key = (
+                                        "path",
+                                        _snapshot_fspath(item))
+                                elif _type_is(item, str):
+                                    key = ("str", _exact_str(item))
+                                else:
+                                    key = ("bytes",
+                                           _buffer_bytes(item))
+                            except BaseException:
+                                readable = False
+                                continue
+                            leaves[key] += 1
+                            continue
+                        # Round 43 (Sol r41A defect 8):
+                        # the textual probe runs beside
+                        # traversal in the location scan
+                        # too — an iterable whose
+                        # rendering names the tree counts
+                        # even when its members do not.
+                        if type(item) not in (
+                                dict, tuple, list, set,
+                                frozenset):
+                            try:
+                                rendered_item = str(item)
+                            except BaseException:
+                                rendered_item = None
+                            if _type_is(rendered_item, str) \
+                                    and text_names_trash(
+                                        rendered_item):
+                                names = True
+                        if _type_is(item, dict):
+                            if seen.get(id(item)) is item:
+                                continue
+                            seen[id(item)] = item
+                            if capped:
+                                continue
+                            pairs, complete = (
+                                _collect_pairs(item))
+                            if not complete:
+                                readable = False
+                                incomplete = True
+                            for pair in pairs:
+                                stack.extend(pair)
+                            continue
+                        if _type_is(
+                                item, (tuple, list, set,
+                                       frozenset)) or _type_attr(
+                                item, "__iter__") is not None:
+                            if seen.get(id(item)) is item:
+                                continue
+                            seen[id(item)] = item
+                            if capped:
+                                continue
+                            if _type_attr(item, "__next__") \
+                                    is not None:
+                                members, complete = (
+                                    _cached_members(item))
+                            else:
+                                shared, queue = (
+                                    _shared_iterator(item))
+                                if shared is not None:
+                                    members, complete = (
+                                        _cached_members(
+                                            shared))
+                                else:
+                                    members, complete = (
+                                        _collect_members(
+                                            item, preserve=True,
+                                            queued_iterators=queue))
+                            if not complete:
+                                readable = False
+                                incomplete = True
+                            stack.extend(members)
+                            continue
+                        # Round 41: a non-path leaf is
+                        # canonicalized by its rendering,
+                        # and a rendering naming the
+                        # quarantine tree counts.
+                        try:
+                            rendered = str(item)
+                        except BaseException:
+                            readable = False
+                            continue
+                        if _type_is(rendered, str):
+                            rendered_exact = _exact_str(rendered)
+                            if text_names_trash(rendered_exact):
+                                names = True
+                            leaves[("other",
+                                    type(item).__name__,
+                                    rendered_exact)] += 1
+                        else:
+                            readable = False
                     except BaseException:
                         readable = False
                         continue
-                    if _type_is(rendered, str):
-                        rendered_exact = _exact_str(rendered)
-                        if text_names_trash(rendered_exact):
-                            names = True
-                        leaves[("other",
-                                type(item).__name__,
-                                rendered_exact)] += 1
-                    else:
-                        readable = False
-                except BaseException:
-                    readable = False
-                    continue
-            # Round 43 (Sol r41B defect 5): an
-            # incomplete snapshot is inconclusive
-            # and counts as naming, never as
-            # proof of absence.
-            return readable, names or incomplete, leaves
+                # Round 43 (Sol r41B defect 5): an
+                # incomplete snapshot is inconclusive
+                # and counts as naming, never as
+                # proof of absence.
+                if names or incomplete \
+                        or not readable:
+                    return readable, \
+                        names or incomplete, leaves
+                # Round 55 (red-team hardening):
+                # release the scan pins before
+                # the clean verdict stands — a
+                # deferred __del__ fires now
+                # and any death rescans.
+                seen.clear()
+                _scan_pins.clear()
+                if _local_has_del[0]:
+                    _gc.collect()
+                if not _local_died[0] \
+                        and not _local_may_die[0] \
+                        and not _any_finalized(
+                            _local_refs):
+                    return readable, \
+                        names or incomplete, leaves
+                if _round == 3:
+                    return False, True, leaves
+            return False, True, leaves
 
         def location_names_trash(value, strict=False):
             readable, names, _leaves = _location_scan(value)
@@ -9045,8 +9298,8 @@ class ConsentFixture:
                         # as plain lists, like
                         # generic iterables
                         # rebuild as tuples.
-                        one_shot = id(item) in \
-                            _one_shot_items
+                        one_shot = _one_shot_items.get(
+                            id(item)) is item
                         if one_shot:
                             placeholder = []
                         else:
@@ -9539,51 +9792,91 @@ class ConsentFixture:
             # same aggregate pin cap;
             # exhausting it is
             # inconclusive, never absence.
-            seen = {id(candidate): candidate}
-            pins = 0
-            links, hostile, generated = (
-                chain_links(candidate))
-            if hostile:
-                return True
-            stack = [(link, generated) for link in links]
-            budget = 1000000
-            generated_budget = 20000
-            while stack:
-                link, link_generated = stack.pop()
-                # Round 42 (Sol r39 defect 7): a
-                # spent walk budget is inconclusive,
-                # never proof of absence — it
-                # counts as naming so the audit
-                # rejects and the trigger fires.
-                if link_generated:
-                    if generated_budget <= 0:
-                        return True
-                    generated_budget -= 1
-                else:
-                    if budget <= 0:
-                        return True
-                    budget -= 1
-                if seen.get(id(link)) is link:
-                    continue
-                seen[id(link)] = link
-                pins += 1
-                if pins > 210000:
-                    return True
-                if not _type_is(link, BaseException):
-                    if value_names_trash(link):
-                        return True
-                    continue
-                if error_names_trash(link)[0]:
-                    return True
+            _local_died = [False]
+            _local_may_die = [False]
+            _local_has_del = [False]
+            _local_refs = []
+
+            def _local_cb(_ref):
+                _local_died[0] = True
+
+            def _pin_track(item):
+                _track_deferred(item)
+                if not _type_has_del(item):
+                    return
+                _local_has_del[0] = True
+                try:
+                    _local_refs.append(
+                        weakref.ref(
+                            item, _local_cb))
+                except BaseException:
+                    _local_may_die[0] = True
+
+            for _round in range(4):
+                _local_died[0] = False
+                _local_may_die[0] = False
+                seen = {id(candidate): candidate}
+                _pin_track(candidate)
+                pins = 0
                 links, hostile, generated = (
-                    chain_links(link))
+                    chain_links(candidate))
                 if hostile:
                     return True
-                stack.extend(
-                    (next_link,
-                     link_generated or generated)
-                    for next_link in links)
-            return False
+                stack = [(link, generated) for link in links]
+                budget = 1000000
+                generated_budget = 20000
+                while stack:
+                    link, link_generated = stack.pop()
+                    # Round 42 (Sol r39 defect 7): a
+                    # spent walk budget is inconclusive,
+                    # never proof of absence — it
+                    # counts as naming so the audit
+                    # rejects and the trigger fires.
+                    if link_generated:
+                        if generated_budget <= 0:
+                            return True
+                        generated_budget -= 1
+                    else:
+                        if budget <= 0:
+                            return True
+                        budget -= 1
+                    if seen.get(id(link)) is link:
+                        continue
+                    seen[id(link)] = link
+                    _pin_track(link)
+                    pins += 1
+                    if pins > 210000:
+                        return True
+                    if not _type_is(link, BaseException):
+                        if value_names_trash(link):
+                            return True
+                        continue
+                    if error_names_trash(link)[0]:
+                        return True
+                    links, hostile, generated = (
+                        chain_links(link))
+                    if hostile:
+                        return True
+                    stack.extend(
+                        (next_link,
+                         link_generated or generated)
+                        for next_link in links)
+                # Round 55 (red-team hardening):
+                # release the link pins before
+                # the clean verdict stands — a
+                # deferred __del__ fires now
+                # and any death re-walks.
+                seen.clear()
+                if _local_has_del[0]:
+                    _gc.collect()
+                if not _local_died[0] \
+                        and not _local_may_die[0] \
+                        and not _any_finalized(
+                            _local_refs):
+                    return False
+                if _round == 3:
+                    return True
+            return True
 
         def safe_errno(candidate):
             try:
@@ -10145,7 +10438,13 @@ class ConsentFixture:
             # from other sources still carry.
             intended_notes = []
             note_sources = [error]
-            seen_sources = {id(error)}
+            # Round 55 (red-team hardening):
+            # walked sources stay pinned —
+            # a minted non-exception link
+            # freed after its skip lent its
+            # id to a later mint whose
+            # notes then went uncarried.
+            seen_sources = {id(error): error}
             source_stack = []
             initial_links, _h, _g = chain_links(error)
             source_stack.extend(initial_links)
@@ -10153,9 +10452,10 @@ class ConsentFixture:
             while source_stack and source_budget > 0:
                 source_budget -= 1
                 source = source_stack.pop()
-                if id(source) in seen_sources:
+                if seen_sources.get(
+                        id(source)) is source:
                     continue
-                seen_sources.add(id(source))
+                seen_sources[id(source)] = source
                 if not _type_is(source, BaseException):
                     continue
                 note_sources.append(source)
@@ -10193,241 +10493,83 @@ class ConsentFixture:
                 # attribute. Its traceback is
                 # cleared so planted frames cannot
                 # resurrect the stale path.
-                try:
-                    # Round 43 (Sol r41A defect 6):
-                    # a constructor result that is
-                    # not an exception at all is
-                    # rejected outright — raising
-                    # it would mask the cleanup
-                    # failure with TypeError.
-                    if not _type_is(
-                            corrected, BaseException):
-                        return None
-                    allowed_definers = {
-                        "__str__": (OSError, BaseException),
-                        "__repr__": (BaseException,),
-                        "__format__": (object,),
-                        "args": (BaseException,),
-                        "filename": (OSError,),
-                        "filename2": (OSError,),
-                        "errno": (OSError,),
-                        "strerror": (OSError,),
-                        "winerror": (OSError,),
-                        "__cause__": (BaseException,),
-                        "__context__": (BaseException,),
-                        "__suppress_context__":
-                            (BaseException,),
-                        "__getattribute__":
-                            (BaseException, object),
-                        "__dict__": (BaseException,),
-                        "__traceback__": (BaseException,)}
-                    for name, allowed in \
-                            allowed_definers.items():
-                        definer = None
-                        for klass in type(corrected).__mro__:
-                            try:
-                                defined = name in vars(klass)
-                            except BaseException:
-                                return None
-                            if defined:
-                                definer = klass
-                                break
-                        # Round 43: definer identity,
-                        # never equality — a metaclass
-                        # __eq__ returning True must
-                        # not pass the allowlist.
-                        if definer is not None and all(
-                                definer is not entry
-                                for entry in allowed):
+                for _audit_round in range(3):
+                    _reset_deferred()
+                    try:
+                        # Round 43 (Sol r41A defect 6):
+                        # a constructor result that is
+                        # not an exception at all is
+                        # rejected outright — raising
+                        # it would mask the cleanup
+                        # failure with TypeError.
+                        if not _type_is(
+                                corrected, BaseException):
                             return None
-                    for name in ("__notes__", "__getattr__"):
-                        for klass in type(corrected).__mro__:
-                            try:
-                                if name in vars(klass):
+                        allowed_definers = {
+                            "__str__": (OSError, BaseException),
+                            "__repr__": (BaseException,),
+                            "__format__": (object,),
+                            "args": (BaseException,),
+                            "filename": (OSError,),
+                            "filename2": (OSError,),
+                            "errno": (OSError,),
+                            "strerror": (OSError,),
+                            "winerror": (OSError,),
+                            "__cause__": (BaseException,),
+                            "__context__": (BaseException,),
+                            "__suppress_context__":
+                                (BaseException,),
+                            "__getattribute__":
+                                (BaseException, object),
+                            "__dict__": (BaseException,),
+                            "__traceback__": (BaseException,)}
+                        for name, allowed in \
+                                allowed_definers.items():
+                            definer = None
+                            for klass in type(corrected).__mro__:
+                                try:
+                                    defined = name in vars(klass)
+                                except BaseException:
                                     return None
-                            except BaseException:
+                                if defined:
+                                    definer = klass
+                                    break
+                            # Round 43: definer identity,
+                            # never equality — a metaclass
+                            # __eq__ returning True must
+                            # not pass the allowlist.
+                            if definer is not None and all(
+                                    definer is not entry
+                                    for entry in allowed):
                                 return None
-                    for name in ("stranded_locations",
-                                 "placeholder_location"):
-                        for klass in type(corrected).__mro__:
-                            try:
-                                class_vars = vars(klass)
-                            except BaseException:
-                                return None
-                            if name in class_vars:
-                                class_value = class_vars[name]
-                                if _type_attr(
-                                        class_value,
-                                        "__get__") is not None \
-                                        or _type_attr(
+                        for name in ("__notes__", "__getattr__"):
+                            for klass in type(corrected).__mro__:
+                                try:
+                                    if name in vars(klass):
+                                        return None
+                                except BaseException:
+                                    return None
+                        for name in ("stranded_locations",
+                                     "placeholder_location"):
+                            for klass in type(corrected).__mro__:
+                                try:
+                                    class_vars = vars(klass)
+                                except BaseException:
+                                    return None
+                                if name in class_vars:
+                                    class_value = class_vars[name]
+                                    if _type_attr(
                                             class_value,
-                                            "__set__") \
-                                        is not None:
-                                    return None
-                                break
-                    try:
-                        corrected.__traceback__ = None
-                    except BaseException:
-                        return None
-                    for attr in ("filename", "filename2"):
+                                            "__get__") is not None \
+                                            or _type_attr(
+                                                class_value,
+                                                "__set__") \
+                                            is not None:
+                                        return None
+                                    break
                         try:
-                            current = getattr(
-                                corrected, attr, None)
+                            corrected.__traceback__ = None
                         except BaseException:
-                            return None
-                        if current is None:
-                            continue
-                        restored = restored_for(current)
-                        if restored is not None:
-                            if _type_is(
-                                    current, (bytes, bytearray)):
-                                replacement = os.fsencode(
-                                    restored)
-                            elif _type_is(
-                                    current, os.PathLike) \
-                                    and not _type_is(
-                                        current, str):
-                                replacement = restored
-                            else:
-                                replacement = str(restored)
-                            try:
-                                setattr(corrected, attr,
-                                        replacement)
-                            except BaseException:
-                                return None
-                        elif leaf_names_trash(current):
-                            try:
-                                setattr(corrected, attr, None)
-                            except BaseException:
-                                return None
-                    try:
-                        current_args = getattr(
-                            corrected, "args", ())
-                    except BaseException:
-                        return None
-                    if value_names_trash(current_args):
-                        try:
-                            corrected.args = (message,)
-                        except BaseException:
-                            return None
-                    try:
-                        current_errno = getattr(
-                            corrected, "errno", None)
-                    except BaseException:
-                        return None
-                    if current_errno is not None and not (
-                            _type_is(current_errno, int)
-                            and not _type_is(
-                                current_errno, bool)):
-                        try:
-                            corrected.errno = None
-                        except BaseException:
-                            return None
-                    try:
-                        current_winerror = getattr(
-                            corrected, "winerror", None)
-                    except BaseException:
-                        return None
-                    if current_winerror is not None and not (
-                            _type_is(current_winerror, int)
-                            and not _type_is(
-                                current_winerror, bool)):
-                        try:
-                            corrected.winerror = None
-                        except BaseException:
-                            return None
-                    try:
-                        current_strerror = getattr(
-                            corrected, "strerror", None)
-                    except BaseException:
-                        return None
-                    if current_strerror is not None:
-                        try:
-                            if _type_is(
-                                    current_strerror,
-                                    (bytes, bytearray)):
-                                strerror_text = os.fsdecode(
-                                    bytes(current_strerror))
-                            elif _type_is(
-                                    current_strerror, str):
-                                strerror_text = current_strerror
-                            else:
-                                strerror_text = str(
-                                    current_strerror)
-                        except BaseException:
-                            return None
-                        rewritten, changed = rewrite_text(
-                            strerror_text)
-                        if changed:
-                            try:
-                                corrected.strerror = rewritten
-                            except BaseException:
-                                return None
-                    try:
-                        if corrected.__cause__ is not None \
-                                or corrected.__context__ \
-                                is not None:
-                            corrected.__cause__ = None
-                            corrected.__context__ = None
-                            corrected.__suppress_context__ = \
-                                True
-                    except BaseException:
-                        return None
-                    if with_locations:
-                        for attr, value in \
-                                intended_locations.items():
-                            try:
-                                setattr(corrected, attr, value)
-                            except BaseException:
-                                return None
-                    if intended_args_extra:
-                        try:
-                            corrected.args = (
-                                (message,)
-                                + tuple(
-                                    intended_args_extra))
-                        except BaseException:
-                            return None
-                    try:
-                        corrected.__notes__ = list(
-                            intended_notes)
-                    except BaseException:
-                        return None
-                    # Round 40: the audit reads
-                    # every exposure repeatedly.
-                    # An alternating hostile
-                    # property cannot pass on one
-                    # clean read: each round
-                    # re-reads the rendering,
-                    # representation, filename,
-                    # args, error parts, notes,
-                    # chain, and locations, and any
-                    # round naming the quarantine
-                    # tree rejects the candidate.
-                    for _round in range(3):
-                        try:
-                            rendered = str(corrected)
-                        except BaseException:
-                            return None
-                        if not path_present(
-                                rendered, backup_forms):
-                            return None
-                        if text_names_trash(rendered):
-                            return None
-                        try:
-                            representation = repr(corrected)
-                        except BaseException:
-                            return None
-                        if text_names_trash(representation):
-                            return None
-                        # Round 43 (Sol r41A defect
-                        # 5): formatting is an
-                        # exposure too.
-                        try:
-                            formatted = format(corrected)
-                        except BaseException:
-                            return None
-                        if text_names_trash(formatted):
                             return None
                         for attr in ("filename", "filename2"):
                             try:
@@ -10435,16 +10577,41 @@ class ConsentFixture:
                                     corrected, attr, None)
                             except BaseException:
                                 return None
-                            if current is not None and \
-                                    leaf_names_trash(current):
-                                return None
+                            if current is None:
+                                continue
+                            restored = restored_for(current)
+                            if restored is not None:
+                                if _type_is(
+                                        current, (bytes, bytearray)):
+                                    replacement = os.fsencode(
+                                        restored)
+                                elif _type_is(
+                                        current, os.PathLike) \
+                                        and not _type_is(
+                                            current, str):
+                                    replacement = restored
+                                else:
+                                    replacement = str(restored)
+                                try:
+                                    setattr(corrected, attr,
+                                            replacement)
+                                except BaseException:
+                                    return None
+                            elif leaf_names_trash(current):
+                                try:
+                                    setattr(corrected, attr, None)
+                                except BaseException:
+                                    return None
                         try:
                             current_args = getattr(
                                 corrected, "args", ())
                         except BaseException:
                             return None
                         if value_names_trash(current_args):
-                            return None
+                            try:
+                                corrected.args = (message,)
+                            except BaseException:
+                                return None
                         try:
                             current_errno = getattr(
                                 corrected, "errno", None)
@@ -10452,21 +10619,25 @@ class ConsentFixture:
                             return None
                         if current_errno is not None and not (
                                 _type_is(current_errno, int)
-                                and not isinstance(
+                                and not _type_is(
                                     current_errno, bool)):
-                            return None
+                            try:
+                                corrected.errno = None
+                            except BaseException:
+                                return None
                         try:
                             current_winerror = getattr(
                                 corrected, "winerror", None)
                         except BaseException:
                             return None
-                        if current_winerror is not None \
-                                and not (
-                                    _type_is(
-                                        current_winerror, int)
-                                    and not _type_is(
-                                        current_winerror, bool)):
-                            return None
+                        if current_winerror is not None and not (
+                                _type_is(current_winerror, int)
+                                and not _type_is(
+                                    current_winerror, bool)):
+                            try:
+                                corrected.winerror = None
+                            except BaseException:
+                                return None
                         try:
                             current_strerror = getattr(
                                 corrected, "strerror", None)
@@ -10477,204 +10648,352 @@ class ConsentFixture:
                                 if _type_is(
                                         current_strerror,
                                         (bytes, bytearray)):
-                                    strerror_text = (
-                                        os.fsdecode(
-                                            bytes(
-                                                current_strerror)))
+                                    strerror_text = os.fsdecode(
+                                        bytes(current_strerror))
                                 elif _type_is(
                                         current_strerror, str):
-                                    strerror_text = (
-                                        current_strerror)
+                                    strerror_text = current_strerror
                                 else:
                                     strerror_text = str(
                                         current_strerror)
                             except BaseException:
                                 return None
-                            if text_names_trash(strerror_text):
-                                return None
-                        notes_hostile, read_notes = (
-                            collect_notes(corrected))
-                        if notes_hostile:
-                            return None
-                        if read_notes != intended_notes:
-                            return None
-                        if chain_names_trash(corrected):
-                            return None
-                        # Round 41: instance state is
-                        # an exposure too — a planted
-                        # attribute naming the
-                        # quarantine tree rejects the
-                        # candidate.
+                            rewritten, changed = rewrite_text(
+                                strerror_text)
+                            if changed:
+                                try:
+                                    corrected.strerror = rewritten
+                                except BaseException:
+                                    return None
                         try:
-                            state_items = list(
-                                vars(corrected).items())
+                            if corrected.__cause__ is not None \
+                                    or corrected.__context__ \
+                                    is not None:
+                                corrected.__cause__ = None
+                                corrected.__context__ = None
+                                corrected.__suppress_context__ = \
+                                    True
                         except BaseException:
                             return None
-                        for state_key, state_value in \
-                                state_items:
-                            if _type_is(state_key, str) \
-                                    and text_names_trash(
-                                        state_key):
-                                return None
-                            if value_names_trash(
-                                    state_value):
-                                return None
-                        # Round 43 (Sol r41A defect
-                        # 5): slot state is instance
-                        # state vars() cannot see —
-                        # walk the __slots__ chain
-                        # (with name mangling) and
-                        # audit every slot value.
-                        audited_slots = set()
-                        audited_names = set()
-                        for klass in type(
-                                corrected).__mro__:
-                            # Round 44 (Sol r42A defect
-                            # 5): slots are discovered
-                            # from the member
-                            # descriptors class
-                            # creation installed, not
-                            # by re-iterating the
-                            # declaration — an
-                            # iterator __slots__ is
-                            # exhausted by class
-                            # creation, so the
-                            # declaration walk alone
-                            # misses its slots.
-                            try:
-                                klass_vars = vars(klass)
-                            except BaseException:
-                                return None
-                            for member in list(
-                                    klass_vars.values()):
-                                if type(member) is not \
-                                        types.MemberDescriptorType:
-                                    continue
-                                if member.__objclass__ \
-                                        is not klass:
-                                    continue
-                                # Round 45 (Sol r43A
-                                # defect 5): read the
-                                # slot through its own
-                                # descriptor, never by
-                                # name — a subclass
-                                # attribute of the same
-                                # name wins the name
-                                # lookup and would mask
-                                # the value the base
-                                # descriptor returns.
-                                # Descriptors dedupe by
-                                # identity, so a
-                                # same-named slot from
-                                # another class is
-                                # audited too.
-                                if id(member) in audited_slots:
-                                    continue
-                                audited_slots.add(id(member))
-                                attr = member.__name__
+                        if with_locations:
+                            for attr, value in \
+                                    intended_locations.items():
                                 try:
-                                    slot_value = member.__get__(
-                                        corrected)
-                                except AttributeError:
-                                    continue
+                                    setattr(corrected, attr, value)
                                 except BaseException:
                                     return None
-                                if text_names_trash(attr):
-                                    return None
-                                if value_names_trash(
-                                        slot_value):
-                                    return None
+                        if intended_args_extra:
                             try:
-                                slots = klass_vars.get(
-                                    "__slots__")
+                                corrected.args = (
+                                    (message,)
+                                    + tuple(
+                                        intended_args_extra))
                             except BaseException:
                                 return None
-                            if slots is None:
-                                continue
-                            if _type_is(slots, str):
-                                slots = (slots,)
+                        try:
+                            corrected.__notes__ = list(
+                                intended_notes)
+                        except BaseException:
+                            return None
+                        # Round 40: the audit reads
+                        # every exposure repeatedly.
+                        # An alternating hostile
+                        # property cannot pass on one
+                        # clean read: each round
+                        # re-reads the rendering,
+                        # representation, filename,
+                        # args, error parts, notes,
+                        # chain, and locations, and any
+                        # round naming the quarantine
+                        # tree rejects the candidate.
+                        for _round in range(3):
                             try:
-                                slot_names = list(slots)
+                                rendered = str(corrected)
                             except BaseException:
                                 return None
-                            for slot_name in slot_names:
-                                if not _type_is(
-                                        slot_name, str):
-                                    continue
-                                name = _exact_str(
-                                    slot_name)
-                                if name in (
-                                        "__dict__",
-                                        "__weakref__"):
-                                    continue
-                                attr = name
-                                if name.startswith("__") \
-                                        and not name.endswith(
-                                            "__"):
-                                    attr = (
-                                        "_"
-                                        + klass.__name__.lstrip(
-                                            "_")
-                                        + name)
-                                descriptor = klass_vars.get(
-                                    attr)
-                                if type(descriptor) is \
-                                        types.MemberDescriptorType \
-                                        and descriptor.__objclass__ \
-                                        is klass:
-                                    # Audited through
-                                    # the descriptor
-                                    # above.
-                                    continue
-                                if (klass, attr) in \
-                                        audited_names:
-                                    continue
-                                audited_names.add(
-                                    (klass, attr))
+                            if not path_present(
+                                    rendered, backup_forms):
+                                return None
+                            if text_names_trash(rendered):
+                                return None
+                            try:
+                                representation = repr(corrected)
+                            except BaseException:
+                                return None
+                            if text_names_trash(representation):
+                                return None
+                            # Round 43 (Sol r41A defect
+                            # 5): formatting is an
+                            # exposure too.
+                            try:
+                                formatted = format(corrected)
+                            except BaseException:
+                                return None
+                            if text_names_trash(formatted):
+                                return None
+                            for attr in ("filename", "filename2"):
                                 try:
-                                    slot_value = getattr(
-                                        corrected, attr)
-                                except AttributeError:
-                                    continue
-                                except BaseException:
-                                    return None
-                                if text_names_trash(name):
-                                    return None
-                                if value_names_trash(
-                                        slot_value):
-                                    return None
-                        for attr in ("stranded_locations",
-                                     "placeholder_location"):
-                            if with_locations and \
-                                    attr in intended_locations:
-                                try:
-                                    read_back = getattr(
-                                        corrected, attr)
-                                except BaseException:
-                                    return None
-                                readable, names, leaves = (
-                                    _location_scan(read_back))
-                                if not readable or names:
-                                    return None
-                                if leaves != (
-                                        intended_location_leaves[
-                                            attr]):
-                                    return None
-                            else:
-                                try:
-                                    read_back = getattr(
+                                    current = getattr(
                                         corrected, attr, None)
                                 except BaseException:
                                     return None
-                                if read_back is not None:
-                                    readable, names, _l = (
-                                        _location_scan(
-                                            read_back))
+                                if current is not None and \
+                                        leaf_names_trash(current):
+                                    return None
+                            try:
+                                current_args = getattr(
+                                    corrected, "args", ())
+                            except BaseException:
+                                return None
+                            if value_names_trash(current_args):
+                                return None
+                            try:
+                                current_errno = getattr(
+                                    corrected, "errno", None)
+                            except BaseException:
+                                return None
+                            if current_errno is not None and not (
+                                    _type_is(current_errno, int)
+                                    and not isinstance(
+                                        current_errno, bool)):
+                                return None
+                            try:
+                                current_winerror = getattr(
+                                    corrected, "winerror", None)
+                            except BaseException:
+                                return None
+                            if current_winerror is not None \
+                                    and not (
+                                        _type_is(
+                                            current_winerror, int)
+                                        and not _type_is(
+                                            current_winerror, bool)):
+                                return None
+                            try:
+                                current_strerror = getattr(
+                                    corrected, "strerror", None)
+                            except BaseException:
+                                return None
+                            if current_strerror is not None:
+                                try:
+                                    if _type_is(
+                                            current_strerror,
+                                            (bytes, bytearray)):
+                                        strerror_text = (
+                                            os.fsdecode(
+                                                bytes(
+                                                    current_strerror)))
+                                    elif _type_is(
+                                            current_strerror, str):
+                                        strerror_text = (
+                                            current_strerror)
+                                    else:
+                                        strerror_text = str(
+                                            current_strerror)
+                                except BaseException:
+                                    return None
+                                if text_names_trash(strerror_text):
+                                    return None
+                            notes_hostile, read_notes = (
+                                collect_notes(corrected))
+                            if notes_hostile:
+                                return None
+                            if read_notes != intended_notes:
+                                return None
+                            if chain_names_trash(corrected):
+                                return None
+                            # Round 41: instance state is
+                            # an exposure too — a planted
+                            # attribute naming the
+                            # quarantine tree rejects the
+                            # candidate.
+                            try:
+                                state_items = list(
+                                    vars(corrected).items())
+                            except BaseException:
+                                return None
+                            for state_key, state_value in \
+                                    state_items:
+                                if _type_is(state_key, str) \
+                                        and text_names_trash(
+                                            state_key):
+                                    return None
+                                if value_names_trash(
+                                        state_value):
+                                    return None
+                            # Round 43 (Sol r41A defect
+                            # 5): slot state is instance
+                            # state vars() cannot see —
+                            # walk the __slots__ chain
+                            # (with name mangling) and
+                            # audit every slot value.
+                            audited_slots = set()
+                            audited_names = set()
+                            for klass in type(
+                                    corrected).__mro__:
+                                # Round 44 (Sol r42A defect
+                                # 5): slots are discovered
+                                # from the member
+                                # descriptors class
+                                # creation installed, not
+                                # by re-iterating the
+                                # declaration — an
+                                # iterator __slots__ is
+                                # exhausted by class
+                                # creation, so the
+                                # declaration walk alone
+                                # misses its slots.
+                                try:
+                                    klass_vars = vars(klass)
+                                except BaseException:
+                                    return None
+                                for member in list(
+                                        klass_vars.values()):
+                                    if type(member) is not \
+                                            types.MemberDescriptorType:
+                                        continue
+                                    if member.__objclass__ \
+                                            is not klass:
+                                        continue
+                                    # Round 45 (Sol r43A
+                                    # defect 5): read the
+                                    # slot through its own
+                                    # descriptor, never by
+                                    # name — a subclass
+                                    # attribute of the same
+                                    # name wins the name
+                                    # lookup and would mask
+                                    # the value the base
+                                    # descriptor returns.
+                                    # Descriptors dedupe by
+                                    # identity, so a
+                                    # same-named slot from
+                                    # another class is
+                                    # audited too.
+                                    if id(member) in audited_slots:
+                                        continue
+                                    audited_slots.add(id(member))
+                                    attr = member.__name__
+                                    try:
+                                        slot_value = member.__get__(
+                                            corrected)
+                                    except AttributeError:
+                                        continue
+                                    except BaseException:
+                                        return None
+                                    if text_names_trash(attr):
+                                        return None
+                                    if value_names_trash(
+                                            slot_value):
+                                        return None
+                                try:
+                                    slots = klass_vars.get(
+                                        "__slots__")
+                                except BaseException:
+                                    return None
+                                if slots is None:
+                                    continue
+                                if _type_is(slots, str):
+                                    slots = (slots,)
+                                try:
+                                    slot_names = list(slots)
+                                except BaseException:
+                                    return None
+                                for slot_name in slot_names:
+                                    if not _type_is(
+                                            slot_name, str):
+                                        continue
+                                    name = _exact_str(
+                                        slot_name)
+                                    if name in (
+                                            "__dict__",
+                                            "__weakref__"):
+                                        continue
+                                    attr = name
+                                    if name.startswith("__") \
+                                            and not name.endswith(
+                                                "__"):
+                                        attr = (
+                                            "_"
+                                            + klass.__name__.lstrip(
+                                                "_")
+                                            + name)
+                                    descriptor = klass_vars.get(
+                                        attr)
+                                    if type(descriptor) is \
+                                            types.MemberDescriptorType \
+                                            and descriptor.__objclass__ \
+                                            is klass:
+                                        # Audited through
+                                        # the descriptor
+                                        # above.
+                                        continue
+                                    if (klass, attr) in \
+                                            audited_names:
+                                        continue
+                                    audited_names.add(
+                                        (klass, attr))
+                                    try:
+                                        slot_value = getattr(
+                                            corrected, attr)
+                                    except AttributeError:
+                                        continue
+                                    except BaseException:
+                                        return None
+                                    if text_names_trash(name):
+                                        return None
+                                    if value_names_trash(
+                                            slot_value):
+                                        return None
+                            for attr in ("stranded_locations",
+                                         "placeholder_location"):
+                                if with_locations and \
+                                        attr in intended_locations:
+                                    try:
+                                        read_back = getattr(
+                                            corrected, attr)
+                                    except BaseException:
+                                        return None
+                                    readable, names, leaves = (
+                                        _location_scan(read_back))
                                     if not readable or names:
                                         return None
-                    return corrected
-                except BaseException:
-                    return None
+                                    if leaves != (
+                                            intended_location_leaves[
+                                                attr]):
+                                        return None
+                                else:
+                                    try:
+                                        read_back = getattr(
+                                            corrected, attr, None)
+                                    except BaseException:
+                                        return None
+                                    if read_back is not None:
+                                        readable, names, _l = (
+                                            _location_scan(
+                                                read_back))
+                                        if not readable or names:
+                                            return None
+                        # Round 55 (red-team hardening):
+                        # release retentions before
+                        # the audit verdict stands —
+                        # a deferred __del__ fires
+                        # now, and any death
+                        # re-audits the candidate.
+                        # Exhausting the rounds
+                        # rejects it.
+                        _release_retentions()
+                        if not _deferred_died[0] \
+                                and not \
+                                _deferred_may_die[0] \
+                                and not _any_finalized(
+                                    _deferred_refs):
+                            return corrected
+                        if _audit_round == 2:
+                            return None
+                    except BaseException:
+                        return None
+                return None
 
             # Round 38 (Sol r37 defect 1): the
             # construction guard catches
@@ -10715,93 +11034,122 @@ class ConsentFixture:
         restored_filename = None
         restored_filename2 = None
         try:
-            # Round 39 (D-3): the text rewrite is
-            # computed independently of the
-            # structured probes, each of which is
-            # guarded on its own, so hostile
-            # attribute access cannot abort the
-            # correction before the text check.
-            try:
-                detail = str(error)
-            except BaseException:
-                detail = ""
-            detail, rewritten = rewrite_text(detail)
-            outer_names, restored_filename, \
-                restored_filename2 = error_names_trash(error)
-            # Round 39 (D-1): walk the cause and
-            # unsuppressed-context links, bounded
-            # and cycle-safe; any link naming the
-            # trash tree triggers correction.
-            chain_link = None
-            chain_filename = None
-            chain_filename2 = None
-            # Round 54: walked links stay
-            # pinned under the aggregate
-            # pin cap (see
-            # chain_names_trash) — a
-            # minted link reusing a
-            # walked link's id is walked
-            # on its own identity, never
-            # skipped as already seen.
-            seen_links = {id(error): error}
-            link_pins = 0
-            outer_links, outer_hostile, outer_generated = (
-                chain_links(error))
-            if outer_hostile:
-                chain_link = error
-            link_stack = [
-                (link, outer_generated)
-                for link in outer_links]
-            link_budget = 1000000
-            generated_budget = 20000
-            while link_stack:
-                link, link_generated = link_stack.pop()
-                if link_generated:
-                    if generated_budget <= 0:
-                        # Round 42 (Sol r39 defect
-                        # 7): budget exhaustion is
-                        # inconclusive — trigger
-                        # correction rather than
-                        # reporting absence.
+            for _trigger_round in range(4):
+                _reset_deferred()
+                # Round 39 (D-3): the text rewrite is
+                # computed independently of the
+                # structured probes, each of which is
+                # guarded on its own, so hostile
+                # attribute access cannot abort the
+                # correction before the text check.
+                try:
+                    detail = str(error)
+                except BaseException:
+                    detail = ""
+                detail, rewritten = rewrite_text(detail)
+                outer_names, restored_filename, \
+                    restored_filename2 = error_names_trash(error)
+                # Round 39 (D-1): walk the cause and
+                # unsuppressed-context links, bounded
+                # and cycle-safe; any link naming the
+                # trash tree triggers correction.
+                chain_link = None
+                chain_filename = None
+                chain_filename2 = None
+                # Round 54: walked links stay
+                # pinned under the aggregate
+                # pin cap (see
+                # chain_names_trash) — a
+                # minted link reusing a
+                # walked link's id is walked
+                # on its own identity, never
+                # skipped as already seen.
+                seen_links = {id(error): error}
+                _track_deferred(error)
+                link_pins = 0
+                outer_links, outer_hostile, outer_generated = (
+                    chain_links(error))
+                if outer_hostile:
+                    chain_link = error
+                link_stack = [
+                    (link, outer_generated)
+                    for link in outer_links]
+                link_budget = 1000000
+                generated_budget = 20000
+                while link_stack:
+                    link, link_generated = link_stack.pop()
+                    if link_generated:
+                        if generated_budget <= 0:
+                            # Round 42 (Sol r39 defect
+                            # 7): budget exhaustion is
+                            # inconclusive — trigger
+                            # correction rather than
+                            # reporting absence.
+                            if chain_link is None:
+                                chain_link = error
+                            break
+                        generated_budget -= 1
+                    else:
+                        if link_budget <= 0:
+                            if chain_link is None:
+                                chain_link = error
+                            break
+                        link_budget -= 1
+                    if seen_links.get(id(link)) is link:
+                        continue
+                    seen_links[id(link)] = link
+                    _track_deferred(link)
+                    link_pins += 1
+                    if link_pins > 210000:
                         if chain_link is None:
                             chain_link = error
                         break
-                    generated_budget -= 1
-                else:
-                    if link_budget <= 0:
-                        if chain_link is None:
+                    if not _type_is(link, BaseException):
+                        if value_names_trash(link) \
+                                and chain_link is None:
                             chain_link = error
-                        break
-                    link_budget -= 1
-                if seen_links.get(id(link)) is link:
-                    continue
-                seen_links[id(link)] = link
-                link_pins += 1
-                if link_pins > 210000:
+                        continue
+                    link_names, link_filename, link_filename2 = \
+                        error_names_trash(link)
+                    links, links_hostile, links_generated = (
+                        chain_links(link))
+                    if links_hostile:
+                        link_names = True
+                    if link_names and chain_link is None:
+                        chain_link = link
+                        chain_filename = link_filename
+                        chain_filename2 = link_filename2
+                    link_stack.extend(
+                        (next_link,
+                         link_generated or links_generated)
+                        for next_link in links)
+                outer_triggered = rewritten or outer_names
+                triggered = outer_triggered or chain_link is not None
+                if triggered:
+                    break
+                # Round 55 (red-team hardening):
+                # release link pins and every
+                # retention before the clean
+                # verdict stands — deferred
+                # __del__ deaths fire now, and
+                # any death re-runs the whole
+                # trigger determination, so a
+                # mutation into an exposure
+                # checked earlier in the round
+                # is re-inspected. Exhausting
+                # the rounds triggers.
+                seen_links.clear()
+                _release_retentions()
+                if not _deferred_died[0] \
+                        and not _deferred_may_die[0] \
+                        and not _any_finalized(
+                            _deferred_refs):
+                    break
+                if _trigger_round == 3:
+                    triggered = True
                     if chain_link is None:
                         chain_link = error
                     break
-                if not _type_is(link, BaseException):
-                    if value_names_trash(link) \
-                            and chain_link is None:
-                        chain_link = error
-                    continue
-                link_names, link_filename, link_filename2 = \
-                    error_names_trash(link)
-                links, links_hostile, links_generated = (
-                    chain_links(link))
-                if links_hostile:
-                    link_names = True
-                if link_names and chain_link is None:
-                    chain_link = link
-                    chain_filename = link_filename
-                    chain_filename2 = link_filename2
-                link_stack.extend(
-                    (next_link,
-                     link_generated or links_generated)
-                    for next_link in links)
-            outer_triggered = rewritten or outer_names
-            triggered = outer_triggered or chain_link is not None
             if not triggered:
                 return error
             if outer_triggered:
@@ -27434,6 +27782,475 @@ class ConsentDryRunTest(unittest.TestCase):
             "consumption")
         self.assertIn("/r54", str(corrected))
 
+    def test_delayed_del_mutation_rechecked(
+            self):
+        # Round 55 (red-team hardening):
+        # pinning delays __del__ — a
+        # streamed member whose __del__
+        # appends a quarantine reference
+        # to an already-inspected shared
+        # container fired only when its
+        # pins released, after the
+        # traversal had passed the
+        # container clean, so the
+        # uncorrected error named the
+        # quarantine tree. Pins release
+        # before the clean verdict
+        # stands and any death
+        # re-traverses.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q55/child")
+
+            def __repr__(self):
+                return "Bomb"
+
+        class Gen(list):
+            def __iter__(self):
+                yield Bomb()
+                yield [None, None]
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "delayed __del__ inserted a "
+            "quarantine reference into an "
+            "already-inspected container "
+            "after pin release")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_resurrecting_del_mutation_rechecked(
+            self):
+        # Round 55 (red-team hardening):
+        # a __del__ that resurrects its
+        # object into the inspected
+        # container keeps its weakref
+        # alive, so death tracking alone
+        # missed the mutation it made
+        # on the way. A finalized
+        # tracked object counts as a
+        # death and re-traverses.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q55/child")
+                shared.append(self)
+
+            def __repr__(self):
+                return "Bomb"
+
+        class Gen(list):
+            def __iter__(self):
+                yield Bomb()
+                yield [None]
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "resurrecting __del__ mutated "
+            "an inspected container "
+            "without a death signal")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_chain_delayed_del_mutation_rechecked(
+            self):
+        # Round 55 (red-team hardening):
+        # a chain link member's deferred
+        # __del__ mutated the outer
+        # error's already-checked
+        # container after the walk, so
+        # the outer error propagated
+        # naming the quarantine tree.
+        # The trigger determination
+        # releases its pins and
+        # retentions and re-runs whole
+        # when a death fired.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q55/child")
+
+            def __repr__(self):
+                return "Bomb"
+
+        class Gen(list):
+            def __iter__(self):
+                yield Bomb()
+                yield [None]
+
+            def __repr__(self):
+                return "clean"
+
+        class LinkErr(OSError):
+            def __str__(self):
+                return "link clean"
+
+            def __repr__(self):
+                return "LinkErr('link clean')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        link = LinkErr("link clean")
+        link.args = (Gen(),)
+        error = Err("failed cleanly")
+        error.args = (shared,)
+        error.__cause__ = link
+        error.__suppress_context__ = True
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "chain link member __del__ "
+            "mutated the outer error's "
+            "inspected container after "
+            "the walk")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_cache_deferred_del_mutation_rechecked(
+            self):
+        # Round 55 (red-team hardening):
+        # a member retained by the
+        # iterator cache deferred its
+        # __del__ past the correction
+        # decision — the cache lives in
+        # the correction frame, so the
+        # death fired only at garbage
+        # collection after the error
+        # propagated. Retentions
+        # release and cycles collect
+        # before the clean verdict
+        # stands.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q55/child")
+
+            def __repr__(self):
+                return "Bomb"
+
+        def bomb_gen():
+            yield Bomb()
+            yield [None]
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, bomb_gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "cache-retained member "
+            "__del__ mutated an inspected "
+            "container after the "
+            "correction decision")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_location_scan_pins_containers(
+            self):
+        # Round 55 (red-team hardening):
+        # the location scan deduped
+        # containers by bare id, so a
+        # container freed after its
+        # scan lent its id to a fresh
+        # container the scan skipped as
+        # already seen, hiding its
+        # quarantine leaf. Scanned
+        # identities stay pinned with
+        # identity-checked dedupe under
+        # the aggregate pin cap.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        s_ids = set()
+        state = {"d2_pass": 0}
+
+        class D1(dict):
+            def items(self):
+                for i in range(3000):
+                    value = [None]
+                    s_ids.add(id(value))
+                    yield (i, value)
+
+            def __repr__(self):
+                return "clean"
+
+            def __str__(self):
+                return "clean"
+
+        class Dmid(dict):
+            def items(self):
+                for i in range(5):
+                    yield (10000 + i, 0)
+
+            def __repr__(self):
+                return "clean"
+
+            def __str__(self):
+                return "clean"
+
+        class D2(dict):
+            def items(self):
+                state["d2_pass"] += 1
+                if state["d2_pass"] == 1:
+                    held = []
+                    candidate = [None]
+                    tries = 0
+                    while id(candidate) not in s_ids \
+                            and tries < 5000:
+                        held.append(candidate)
+                        candidate = [None]
+                        tries += 1
+                    candidate[0] = "/q55/child"
+                    yield (20000, candidate)
+                    for i in range(10):
+                        yield (20001 + i, [None])
+                else:
+                    for i in range(11):
+                        yield (20000 + i, [None])
+
+            def __repr__(self):
+                return "clean"
+
+            def __str__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = ("failed cleanly",)
+        error.stranded_locations = [D2(), Dmid(), D1()]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "location container reusing "
+            "a scanned container's id was "
+            "skipped as already seen")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_dict_pair_captured_once(
+            self):
+        # Round 55 (red-team hardening):
+        # dict-pair collection read a
+        # pair twice — a minting pair
+        # object returned a
+        # quarantine-naming member on
+        # the key access and a clean
+        # one on the append access, so
+        # the captured pair hid the
+        # reference. A pair is captured
+        # once, pins its members, and
+        # dedupes by identity.
+        trash = Path("/q55")
+        backup = Path("/r55")
+
+        class MintPair:
+            def __init__(self):
+                self.calls = 0
+
+            def __getitem__(self, idx):
+                if idx == 0:
+                    return 7
+                self.calls += 1
+                if self.calls == 1:
+                    return ["/q55/child"]
+                return [None]
+
+        pair_obj = MintPair()
+
+        class MintDict(dict):
+            def items(self):
+                yield pair_obj
+
+            def __repr__(self):
+                return "clean"
+
+            def __str__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = ("failed cleanly",)
+        error.stranded_locations = [MintDict()]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "dict pair captured on a "
+            "second minting access hid "
+            "the quarantine reference")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_benign_del_member_propagates(
+            self):
+        # Round 55 (red-team hardening):
+        # a __del__-bearing member the
+        # error itself holds never dies
+        # during the correction, so its
+        # deferred-death tracking must
+        # not manufacture a correction
+        # for an error that never named
+        # the quarantine tree.
+        trash = Path("/q55")
+        backup = Path("/r55")
+
+        class Benign:
+            def __del__(self):
+                pass
+
+            def __repr__(self):
+                return "Benign"
+
+            def __str__(self):
+                return "benign"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (Benign(), "failed cleanly")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "benign __del__ member held "
+            "by the error manufactured a "
+            "correction")
+
     def test_tail_backslash_run_matches_promptly(
             self):
         # Round 49 (Sol r44B-loop defect 4):
@@ -28043,6 +28860,10 @@ class DocumentTieInTest(unittest.TestCase):
                        "one aggregate pin cap\nwith identity-checked dedupe",
                        "exhausting the\npin cap is inconclusive",
                        "partial consumption counts as naming",
+                       "a dict pair is captured\nonce",
+                       "Pinning delays __del__",
+                       "a deferred death",
+                       "re-runs the\ninspection that released it",
                        "atomic\nescape units",
                        "any character a\nliteral must escape",
                        "exhausts its\npull budget is inconclusive",
