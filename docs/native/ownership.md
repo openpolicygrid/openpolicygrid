@@ -516,18 +516,34 @@ Transitions to quarantine:
   and the setup open's description flags, leaking
   bounded rather than closing a descriptor it
   cannot prove it owns. Close retries are
-  description-verified (r56-1/3/5): every bounded
-  close retry — reclaim closes, the worker's and
-  harvest's duplicate closes, and the setup
-  directory close — captures the descriptor's
-  open-description identity (device, inode, flags,
-  offset) before its first close and retries only
-  while the number still names that description,
-  so an interrupt delivered after a close landed
-  never retries against a number a rival has
-  reused; the setup slot is drained before its
-  closes so a re-entered closing step cannot
-  re-close recorded numbers. A sentinel stamp
+  description-verified (r56-1/3/5, strengthened
+  r57-1): every bounded close retry — reclaim
+  closes, the worker's and harvest's duplicate
+  closes, and the setup directory close — retries
+  only while verification proves the number still
+  names the owned open description, so an
+  interrupt delivered after a close landed never
+  retries against a number a rival has reused.
+  Verification is by kcmp against a guard
+  duplicate held across the close, because the
+  (device, inode, flags, offset) tuple alone
+  cannot tell two independent opens of one
+  directory apart — a rival pin or setup open
+  shares the tuple exactly — and because a
+  shared-description offset move (a stamp or
+  restore) otherwise reads as a different
+  description and leaks the close. The tuple
+  remains the fallback when no guard can be
+  proven, with bounded capture and verification
+  retries; a verification that itself faults
+  proves nothing and the retry leaks instead of
+  closing blind (r57-2/3). The guard closes
+  through the same verified path one level deep
+  and the deepest guard single-attempt, so no
+  level retries a close it cannot verify; the
+  setup slot is drained before its closes so a
+  re-entered closing step cannot re-close
+  recorded numbers. A sentinel stamp
   whose registration an interrupt preempts still
   restores the saved offset once the entry is
   terminal (r56-2), so a faulted stamp never

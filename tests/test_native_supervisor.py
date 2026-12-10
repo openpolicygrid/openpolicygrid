@@ -17016,7 +17016,8 @@ class NativeSupervisorTest(unittest.TestCase):
             "state = {'fired': False}\n"
             "def dup_mock(fd):\n"
             "    own = real_dup(fd)\n"
-            "    rival['own'] = own\n"
+            "    if 'own' not in rival:\n"
+            "        rival['own'] = own\n"
             "    return own\n"
             "def close_mock(fd):\n"
             "    if not state['fired'] "
@@ -17212,6 +17213,308 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertTrue(result["fired"])
         self.assertTrue(result["rival_reused"])
         self.assertTrue(result["rival_alive"])
+        self.assertTrue(result["durable"])
+
+    def test_r57_1_entry_close_same_tuple_rival(
+            self):
+        # r57-1 (red-team round 13): the r56 tuple
+        # verification cannot tell two independent
+        # opens of one directory apart when flags
+        # and offset match — exactly a rival pin
+        # or setup open. The duplicate's close
+        # lands, a same-tuple rival reuses the
+        # number, and the retry must still not
+        # close it: verification is by kcmp
+        # against a guard duplicate.
+        body = (
+            "real_open = os.open\n"
+            "real_close = os.close\n"
+            "real_dup = os.dup\n"
+            "rival = {}\n"
+            "state = {'fired': False}\n"
+            "def dup_mock(fd):\n"
+            "    own = real_dup(fd)\n"
+            "    if 'own' not in rival:\n"
+            "        rival['own'] = own\n"
+            "    return own\n"
+            "def close_mock(fd):\n"
+            "    if not state['fired'] "
+            "and rival.get('own') == fd:\n"
+            "        state['fired'] = True\n"
+            "        real_close(fd)\n"
+            "        rival['dir_fd'] = real_open("
+            "parent, os.O_RDONLY "
+            "| os.O_NONBLOCK | os.O_DIRECTORY "
+            "| os.O_CLOEXEC)\n"
+            "        raise KeyboardInterrupt("
+            "'entry close return preempted "
+            "(injected)')\n"
+            "    return real_close(fd)\n"
+            "def alive(fd):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "        return True\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "with mock.patch.object(os, 'dup', "
+            "dup_mock), mock.patch.object("
+            "os, 'close', close_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['rival_reused'] = ("
+            "rival.get('dir_fd') == rival.get('own'))\n"
+            "result['rival_alive'] = alive("
+            "rival['dir_fd'])\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertTrue(result["rival_reused"])
+        self.assertTrue(result["rival_alive"])
+        self.assertTrue(result["durable"])
+
+    def test_r57_2_dir_close_same_tuple_rival(
+            self):
+        # r57-1 (red-team round 13): the setup
+        # directory close lands and a same-tuple
+        # rival (supervisor flags, offset 0)
+        # reuses the number before the retry.
+        # Tuple verification alone would retry
+        # into the rival; the kcmp guard must
+        # stop the retry.
+        body = (
+            "real_open = os.open\n"
+            "real_close = os.close\n"
+            "rival = {}\n"
+            "state = {'fired': False}\n"
+            "def open_mock(path, flags, mode=0o777, "
+            "*, dir_fd=None):\n"
+            "    fd = real_open(path, flags, mode, "
+            "dir_fd=dir_fd) if dir_fd is not None "
+            "else real_open(path, flags, mode)\n"
+            "    if dir_fd is None "
+            "and str(path) == parent "
+            "and flags & os.O_DIRECTORY "
+            "and 'own' not in rival:\n"
+            "        rival['own'] = fd\n"
+            "    return fd\n"
+            "def close_mock(fd):\n"
+            "    if not state['fired'] "
+            "and rival.get('own') == fd:\n"
+            "        state['fired'] = True\n"
+            "        real_close(fd)\n"
+            "        rival['dir_fd'] = real_open("
+            "parent, os.O_RDONLY "
+            "| os.O_NONBLOCK | os.O_DIRECTORY "
+            "| os.O_CLOEXEC)\n"
+            "        raise KeyboardInterrupt("
+            "'dir close return preempted "
+            "(injected)')\n"
+            "    return real_close(fd)\n"
+            "def alive(fd):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "        return True\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "with mock.patch.object(os, 'open', "
+            "open_mock), mock.patch.object("
+            "os, 'close', close_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['rival_reused'] = ("
+            "rival.get('dir_fd') == rival.get('own'))\n"
+            "result['rival_alive'] = alive("
+            "rival['dir_fd'])\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertTrue(result["rival_reused"])
+        self.assertTrue(result["rival_alive"])
+        self.assertTrue(result["durable"])
+
+    def test_r57_3_reclaim_close_same_tuple_rival(
+            self):
+        # r57-1 (red-team round 13): the reclaim
+        # close of a leaked setup descriptor
+        # lands and a same-tuple rival reuses
+        # the number; the verified retry must
+        # leave the rival open.
+        body = (
+            "real_open = os.open\n"
+            "real_close = os.close\n"
+            "rival = {}\n"
+            "state = {'fired': False}\n"
+            "def open_mock(path, flags, mode=0o777, "
+            "*, dir_fd=None):\n"
+            "    if not state.get('opened') "
+            "and dir_fd is None "
+            "and str(path) == parent "
+            "and flags & os.O_DIRECTORY:\n"
+            "        state['opened'] = True\n"
+            "        own = real_open(path, flags, "
+            "mode)\n"
+            "        rival['own'] = own\n"
+            "        raise KeyboardInterrupt("
+            "'setup open return preempted "
+            "(injected)')\n"
+            "    if dir_fd is not None:\n"
+            "        return real_open(path, flags, "
+            "mode, dir_fd=dir_fd)\n"
+            "    return real_open(path, flags, mode)\n"
+            "def close_mock(fd):\n"
+            "    if not state['fired'] "
+            "and rival.get('own') == fd:\n"
+            "        state['fired'] = True\n"
+            "        real_close(fd)\n"
+            "        rival['dir_fd'] = real_open("
+            "parent, os.O_RDONLY "
+            "| os.O_NONBLOCK | os.O_DIRECTORY "
+            "| os.O_CLOEXEC)\n"
+            "        raise KeyboardInterrupt("
+            "'reclaim close return preempted "
+            "(injected)')\n"
+            "    return real_close(fd)\n"
+            "def alive(fd):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "        return True\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "with mock.patch.object(os, 'open', "
+            "open_mock), mock.patch.object("
+            "os, 'close', close_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['rival_reused'] = ("
+            "rival.get('dir_fd') == rival.get('own'))\n"
+            "result['rival_alive'] = alive("
+            "rival['dir_fd'])\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertTrue(result["rival_reused"])
+        self.assertTrue(result["rival_alive"])
+
+    def test_r57_4_verification_fault_closes_no_rival(
+            self):
+        # r57-2 (red-team round 13): the close
+        # lands, a rival reuses the number, and
+        # the verification fstat itself faults.
+        # The faulted verification proves
+        # nothing: the retry must re-verify
+        # (bounded) or leak, never close blind
+        # into the rival.
+        body = (
+            "real_open = os.open\n"
+            "real_close = os.close\n"
+            "real_dup = os.dup\n"
+            "real_fstat = os.fstat\n"
+            "rival = {}\n"
+            "state = {'fired': False, "
+            "'verify_faulted': False}\n"
+            "def dup_mock(fd):\n"
+            "    own = real_dup(fd)\n"
+            "    if 'own' not in rival:\n"
+            "        rival['own'] = own\n"
+            "    return own\n"
+            "def close_mock(fd):\n"
+            "    if not state['fired'] "
+            "and rival.get('own') == fd:\n"
+            "        state['fired'] = True\n"
+            "        real_close(fd)\n"
+            "        rival['dir_fd'] = real_open("
+            "parent, os.O_RDONLY "
+            "| os.O_DIRECTORY)\n"
+            "        raise KeyboardInterrupt("
+            "'entry close return preempted "
+            "(injected)')\n"
+            "    return real_close(fd)\n"
+            "def fstat_mock(fd):\n"
+            "    if state['fired'] "
+            "and not state['verify_faulted'] "
+            "and fd == rival.get('own'):\n"
+            "        state['verify_faulted'] = True\n"
+            "        raise KeyboardInterrupt("
+            "'verification fstat preempted "
+            "(injected)')\n"
+            "    return real_fstat(fd)\n"
+            "def alive(fd):\n"
+            "    try:\n"
+            "        real_fstat(fd)\n"
+            "        return True\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "with mock.patch.object(os, 'dup', "
+            "dup_mock), mock.patch.object("
+            "os, 'close', close_mock), "
+            "mock.patch.object("
+            "os, 'fstat', fstat_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['verify_faulted'] = "
+            "state['verify_faulted']\n"
+            "result['rival_reused'] = ("
+            "rival.get('dir_fd') == rival.get('own'))\n"
+            "result['rival_alive'] = alive("
+            "rival['dir_fd'])\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertTrue(result["verify_faulted"])
+        self.assertTrue(result["rival_reused"])
+        self.assertTrue(result["rival_alive"])
+        self.assertTrue(result["durable"])
+
+    def test_r57_5_offset_move_close_still_lands(
+            self):
+        # r57-1 (red-team round 13): the close is
+        # preempted before landing while the
+        # shared description's offset moves (a
+        # stamp or restore on the same
+        # description). Tuple verification reads
+        # the moved offset as a different
+        # description and leaks the duplicate;
+        # kcmp verification is offset-blind and
+        # the retry lands the close.
+        body = (
+            "real_close = os.close\n"
+            "real_dup = os.dup\n"
+            "real_lseek = os.lseek\n"
+            "rival = {}\n"
+            "state = {'fired': False}\n"
+            "fds_before = len(os.listdir("
+            "'/proc/self/fd'))\n"
+            "def dup_mock(fd):\n"
+            "    own = real_dup(fd)\n"
+            "    if 'own' not in rival:\n"
+            "        rival['own'] = own\n"
+            "        rival['src'] = fd\n"
+            "    return own\n"
+            "def close_mock(fd):\n"
+            "    if not state['fired'] "
+            "and rival.get('own') == fd:\n"
+            "        state['fired'] = True\n"
+            "        real_lseek(rival['src'], 4096, "
+            "os.SEEK_SET)\n"
+            "        raise KeyboardInterrupt("
+            "'close preempted before landing "
+            "(injected)')\n"
+            "    return real_close(fd)\n"
+            "def alive(fd):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "        return True\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "with mock.patch.object(os, 'dup', "
+            "dup_mock), mock.patch.object("
+            "os, 'close', close_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['dup_still_open'] = alive("
+            "rival['own'])\n"
+            "result['fds_delta'] = len(os.listdir("
+            "'/proc/self/fd')) - fds_before\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertFalse(result["dup_still_open"])
+        self.assertEqual(result["fds_delta"], 0)
         self.assertTrue(result["durable"])
 
     def test_r44_4_finite_harvest_interrupts_keep_proof(

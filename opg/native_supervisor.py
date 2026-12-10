@@ -2640,78 +2640,25 @@ class NativeSupervisor:
             # interrupted close leaks the descriptor
             # and returns with the interrupt noted,
             # instead of spinning its caller. The
-            # retry is description-verified (r56-1):
-            # an interrupt delivered after the close
-            # syscall landed but before its success
+            # retry is description-verified (r56-1,
+            # strengthened r57-1): an interrupt
+            # delivered after the close syscall
+            # landed but before its success
             # registered would otherwise retry the
             # close against a descriptor number a
             # rival has already reused, closing the
-            # rival's descriptor. The description
-            # identity (device, inode, flags, file
-            # offset) is captured before the first
-            # close; a retry proceeds only while the
-            # number still names that description —
-            # gone (EBADF) or different means the
-            # close landed and the number is no
-            # longer this call's to touch.
-            identity = _fd_description_identity(fd)
-            failures = 0
-            while True:
-                try:
-                    os.close(fd)
-                    return
-                except OSError:
-                    return
-                except BaseException as exc:
-                    _note_propagation_interrupt(exc)
-                    failures += 1
-                    if failures >= 8:
-                        return
-                    if identity is not None \
-                            and not _fd_description_matches(
-                                fd, identity):
-                        return
-
-        def _fd_description_identity(fd):
-            # (device, inode, flags, offset) naming
-            # one open description, or None when it
-            # cannot be captured (the descriptor is
-            # already gone or verification fails):
-            # callers treat None as unverifiable and
-            # keep their bounded-retry posture.
-            try:
-                stat = os.fstat(fd)
-                flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-                offset = os.lseek(fd, 0, os.SEEK_CUR)
-                return (stat.st_dev, stat.st_ino,
-                        flags, offset)
-            except BaseException:
-                return None
-
-        def _fd_description_matches(fd, identity):
-            # Whether ``fd`` still names the captured
-            # description. Gone (EBADF) and different
-            # both answer False: the owned close
-            # landed, and a reused number belongs to
-            # its new owner. A verification failure
-            # other than EBADF answers True (retry
-            # the close): it proves nothing either
-            # way, and the bounded retry leaks
-            # rather than spins.
-            try:
-                stat = os.fstat(fd)
-                if (stat.st_dev, stat.st_ino) \
-                        != identity[:2]:
-                    return False
-                if fcntl.fcntl(fd, fcntl.F_GETFL) \
-                        != identity[2]:
-                    return False
-                return os.lseek(fd, 0, os.SEEK_CUR) \
-                    == identity[3]
-            except OSError as exc:
-                return exc.errno != errno.EBADF
-            except BaseException:
-                return True
+            # rival's descriptor. Verification is
+            # by kcmp against a guard duplicate —
+            # the (device, inode, flags, offset)
+            # tuple alone cannot tell two
+            # independent opens of one directory
+            # apart — with the tuple as fallback;
+            # an unverifiable retry leaks instead
+            # of closing blind.
+            _landed, noted = \
+                cls._close_descriptor_verified(fd)
+            if noted is not None:
+                _note_propagation_interrupt(noted)
 
         def _adopt_dup(entry):
             # Re-derive ownership of a duplicate whose
@@ -3008,37 +2955,27 @@ class NativeSupervisor:
             # reused while open, so no later close
             # can hit a wrong descriptor, and the
             # noted interrupt still propagates. The
-            # retry is description-verified (r56-3):
-            # an interrupt delivered after the close
-            # landed but before fd_closed registered
-            # would otherwise retry against a number
-            # a rival has reused. The duplicate's
-            # description identity is captured
-            # before the first close; a retry
-            # proceeds only while the number still
-            # names that description — gone or
-            # different means the close landed.
-            identity = _fd_description_identity(
-                entry["fd"]) \
-                if entry["fd"] is not None else None
-            failures = 0
-            while entry["fd"] is not None \
+            # retry is description-verified (r56-3,
+            # strengthened r57-1): an interrupt
+            # delivered after the close landed but
+            # before fd_closed registered would
+            # otherwise retry against a number a
+            # rival has reused. Verification is by
+            # kcmp against a guard duplicate, so a
+            # same-directory rival open with equal
+            # flags and offset is still told apart
+            # from the duplicate; a leaked close
+            # marks the entry closed exactly as the
+            # bounded posture always has.
+            if entry["fd"] is not None \
                     and not entry["fd_closed"]:
-                try:
-                    os.close(entry["fd"])
-                except OSError:
-                    entry["fd_closed"] = True
-                except BaseException as exc:
-                    _note_propagation_interrupt(exc)
-                    failures += 1
-                    if failures >= 8:
-                        entry["fd_closed"] = True
-                    elif identity is not None \
-                            and not _fd_description_matches(
-                                entry["fd"], identity):
-                        entry["fd_closed"] = True
-                else:
-                    entry["fd_closed"] = True
+                _landed, noted = \
+                    cls._close_descriptor_verified(
+                        entry["fd"])
+                if noted is not None:
+                    _note_propagation_interrupt(
+                        noted)
+                entry["fd_closed"] = True
 
         def _close_or_leak_entry_fd(entry):
             # Close the duplicate only when no
@@ -3752,32 +3689,20 @@ class NativeSupervisor:
                 # here is closed here.
                 dir_fd_closed = True
                 return
-            # Description-verified retry (r56-5):
-            # an interrupt after the close landed
-            # but before dir_fd_closed registered
-            # must not retry against a number a
-            # rival has reused.
-            identity = _fd_description_identity(dir_fd)
-            failures = 0
-            while not dir_fd_closed:
-                try:
-                    os.close(dir_fd)
-                except OSError:
-                    dir_fd_closed = True
-                except BaseException as exc:
-                    _note_propagation_interrupt(exc)
-                    failures += 1
-                    if failures >= 8:
-                        # Bounded (r47-4): leak the
-                        # directory descriptor rather
-                        # than spin closing forever.
-                        dir_fd_closed = True
-                    elif identity is not None \
-                            and not _fd_description_matches(
-                                dir_fd, identity):
-                        dir_fd_closed = True
-                else:
-                    dir_fd_closed = True
+            # Description-verified retry (r56-5,
+            # strengthened r57-1): an interrupt
+            # after the close landed but before
+            # dir_fd_closed registered must not
+            # retry against a number a rival has
+            # reused; verification is by kcmp
+            # against a guard duplicate, with the
+            # bounded leak posture (r47-4) past
+            # the retry bound.
+            _landed, noted = \
+                cls._close_descriptor_verified(dir_fd)
+            if noted is not None:
+                _note_propagation_interrupt(noted)
+            dir_fd_closed = True
 
         def _closing_step():
             nonlocal stage
@@ -3939,35 +3864,23 @@ class NativeSupervisor:
                                             # in its finally.
                                             # Description-
                                             # verified retry
-                                            # (r56-3): an
+                                            # (r56-3,
+                                            # strengthened
+                                            # r57-1): an
                                             # interrupt after
                                             # the close landed
                                             # must not retry
                                             # against a number
-                                            # a rival reused.
-                                            identity = \
-                                                _fd_description_identity(
-                                                    _entry["fd"])
-                                            failures = 0
-                                            while True:
-                                                try:
-                                                    os.close(
-                                                        _entry["fd"])
-                                                    break
-                                                except OSError:
-                                                    break
-                                                except BaseException:
-                                                    failures += 1
-                                                    if failures \
-                                                            >= 8:
-                                                        break
-                                                    if identity \
-                                                            is not None \
-                                                            and not \
-                                                            _fd_description_matches(
-                                                                _entry["fd"],
-                                                                identity):
-                                                        break
+                                            # a rival reused;
+                                            # kcmp guard
+                                            # verification
+                                            # tells a
+                                            # same-directory
+                                            # rival open
+                                            # apart from the
+                                            # duplicate.
+                                            cls._close_descriptor_verified(
+                                                _entry["fd"])
                                             _entry[
                                                 "fd_closed"] = True
                                             try:
@@ -4478,6 +4391,318 @@ class NativeSupervisor:
     # foreign directory descriptor opened outside
     # this discipline is never adopted or closed.
     _fd_reclaim_lock = threading.RLock()
+
+    # kcmp(2) probe cache for close verification
+    # (r57-1): None = unprobed, False = unavailable,
+    # else (libc, syscall number). A (device, inode,
+    # flags, offset) tuple cannot distinguish two
+    # independent opens of one directory with equal
+    # flags at offset 0 — exactly the descriptions a
+    # rival pin or setup open creates — so tuple
+    # verification alone retries a landed close
+    # against a same-tuple rival. kcmp with
+    # KCMP_FILE compares open descriptions exactly:
+    # a guard duplicate held across the close lets
+    # every retry prove the number still names the
+    # owned description before closing again.
+    _kcmp_state = None
+
+    @classmethod
+    def _kcmp_probe(cls):
+        state = cls._kcmp_state
+        if state is not None:
+            return state
+        try:
+            import ctypes
+            import platform
+
+            sysno = {"x86_64": 312,
+                     "aarch64": 272}.get(
+                         platform.machine())
+            if sysno is None:
+                cls._kcmp_state = False
+                return False
+            libc = ctypes.CDLL(
+                "libc.so.6", use_errno=True)
+            read_fd, write_fd = os.pipe()
+            try:
+                ctypes.set_errno(0)
+                rc = libc.syscall(
+                    sysno, os.getpid(), os.getpid(),
+                    0, read_fd, read_fd)
+            finally:
+                os.close(read_fd)
+                os.close(write_fd)
+            if rc != 0:
+                cls._kcmp_state = False
+                return False
+            cls._kcmp_state = (libc, sysno)
+        except BaseException:
+            cls._kcmp_state = False
+        return cls._kcmp_state
+
+    @classmethod
+    def _fd_same_description(cls, fd, guard):
+        """Whether fd and guard name one open description.
+
+        True: same description. False: fd is gone or
+        names a different description (its close
+        landed; a reused number belongs to its new
+        owner). None: unverifiable — callers must not
+        close on an unverifiable verdict.
+        """
+        state = cls._kcmp_probe()
+        if not state:
+            return None
+        libc, sysno = state
+        import ctypes
+
+        try:
+            os.fstat(fd)
+        except OSError as exc:
+            return False \
+                if exc.errno == errno.EBADF else None
+        except BaseException:
+            return None
+        try:
+            os.fstat(guard)
+        except BaseException:
+            return None
+        ctypes.set_errno(0)
+        rc = libc.syscall(
+            sysno, os.getpid(), os.getpid(), 0, fd, guard)
+        if rc == 0:
+            return True
+        if rc > 0:
+            return False
+        return False \
+            if ctypes.get_errno() == errno.EBADF \
+            else None
+
+    @classmethod
+    def _open_fd_set_snapshot(cls):
+        try:
+            names = os.listdir("/proc/self/fd")
+        except OSError:
+            return None
+        result = set()
+        for name in names:
+            try:
+                fd = int(name)
+            except ValueError:
+                continue
+            try:
+                os.fstat(fd)
+            except OSError:
+                continue
+            result.add(fd)
+        return result
+
+    @classmethod
+    def _acquire_close_guard(cls, fd):
+        """Duplicate fd as a close-verification guard.
+
+        The dup runs under the reclaim lock against
+        a pre-dup snapshot: an interrupt after the
+        dup created the guard but before its number
+        registered re-derives the guard from the
+        snapshot diff, identified exactly by kcmp
+        against fd (r57-1). Returns the guard
+        number, or None when no guard could be
+        proven (kcmp unavailable, snapshot failed,
+        or the dup failed closed) — callers then
+        fall back to tuple verification.
+        """
+        if not cls._kcmp_probe():
+            return None
+        with cls._fd_reclaim_lock:
+            snapshot = cls._open_fd_set_snapshot()
+            if snapshot is None:
+                return None
+            for _ in range(4):
+                try:
+                    return os.dup(fd)
+                except OSError:
+                    return None
+                except BaseException:
+                    current = \
+                        cls._open_fd_set_snapshot()
+                    if current is None:
+                        return None
+                    matches = [
+                        candidate
+                        for candidate in sorted(
+                            current - snapshot)
+                        if cls._fd_same_description(
+                            candidate, fd) is True]
+                    if matches:
+                        for extra in matches[1:]:
+                            try:
+                                os.close(extra)
+                            except BaseException:
+                                pass
+                        return matches[0]
+            return None
+
+    @classmethod
+    def _fd_description_identity(cls, fd):
+        # (device, inode, flags, offset) naming one
+        # open description, or None when it cannot
+        # be captured. Fallback verification only:
+        # two independent opens of one directory
+        # can share this tuple, so it never outranks
+        # a kcmp guard verdict (r57-1).
+        try:
+            stat = os.fstat(fd)
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            offset = os.lseek(fd, 0, os.SEEK_CUR)
+            return (stat.st_dev, stat.st_ino,
+                    flags, offset)
+        except BaseException:
+            return None
+
+    @classmethod
+    def _fd_description_matches(cls, fd, identity):
+        # True: fd still names the captured tuple.
+        # False: gone (EBADF) or different — the
+        # owned close landed. None: verification
+        # itself faulted; it proves nothing either
+        # way, and callers must not close on it
+        # (r57-2: a faulted verification previously
+        # answered True and the blind retry closed
+        # a rival).
+        try:
+            stat = os.fstat(fd)
+            if (stat.st_dev, stat.st_ino) \
+                    != identity[:2]:
+                return False
+            if fcntl.fcntl(fd, fcntl.F_GETFL) \
+                    != identity[2]:
+                return False
+            return os.lseek(fd, 0, os.SEEK_CUR) \
+                == identity[3]
+        except OSError as exc:
+            return False \
+                if exc.errno == errno.EBADF else None
+        except BaseException:
+            return None
+
+    @classmethod
+    def _close_descriptor_verified(
+            cls, fd, _guard_depth=0):
+        """Close fd, retrying only verified retries.
+
+        Returns (landed, noted): landed is True
+        when the close landed or the descriptor is
+        already gone, False when the descriptor
+        leaks open past the bound; noted is the
+        first interrupt a faulted attempt recorded
+        (or None), for the caller to note for
+        propagation. A retry proceeds only while
+        verification proves the number still names
+        the owned description — by kcmp against a
+        guard duplicate when available (r57-1),
+        else by the description tuple with bounded
+        capture and verification retries. An
+        unverifiable retry never closes: it leaks
+        instead (r57-2/3). The guard itself closes
+        through the same verified path one level
+        deep, and the deepest guard closes
+        single-attempt, so no level ever retries
+        a close it cannot verify.
+        """
+        noted = None
+        if _guard_depth >= 2:
+            try:
+                os.close(fd)
+                return True, noted
+            except OSError:
+                return True, noted
+            except BaseException as exc:
+                return False, exc
+        guard = cls._acquire_close_guard(fd)
+        if guard is not None:
+            failures = 0
+            landed = False
+            while True:
+                try:
+                    os.close(fd)
+                    landed = True
+                    break
+                except OSError:
+                    landed = True
+                    break
+                except BaseException as exc:
+                    if noted is None:
+                        noted = exc
+                    failures += 1
+                    if failures >= 8:
+                        break
+                    verdict = None
+                    for _ in range(3):
+                        verdict = \
+                            cls._fd_same_description(
+                                fd, guard)
+                        if verdict is not None:
+                            break
+                    if verdict is False:
+                        landed = True
+                        break
+                    if verdict is None:
+                        break
+            _guard_landed, guard_noted = \
+                cls._close_descriptor_verified(
+                    guard, _guard_depth + 1)
+            if noted is None:
+                noted = guard_noted
+            return landed, noted
+        identity = None
+        for _ in range(8):
+            identity = cls._fd_description_identity(fd)
+            if identity is not None:
+                break
+            try:
+                os.fstat(fd)
+            except OSError as exc:
+                if exc.errno == errno.EBADF:
+                    return True, noted
+            except BaseException as exc:
+                if noted is None:
+                    noted = exc
+        if identity is None:
+            try:
+                os.close(fd)
+                return True, noted
+            except OSError:
+                return True, noted
+            except BaseException as exc:
+                if noted is None:
+                    noted = exc
+                return False, noted
+        failures = 0
+        while True:
+            try:
+                os.close(fd)
+                return True, noted
+            except OSError:
+                return True, noted
+            except BaseException as exc:
+                if noted is None:
+                    noted = exc
+                failures += 1
+                if failures >= 8:
+                    return False, noted
+                verdict = None
+                for _ in range(3):
+                    verdict = \
+                        cls._fd_description_matches(
+                            fd, identity)
+                    if verdict is not None:
+                        break
+                if verdict is False:
+                    return True, noted
+                if verdict is None:
+                    return False, noted
 
     # While a persistence step runs, the current thread also
     # carries the directory identity its decision inspected
