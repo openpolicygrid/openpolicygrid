@@ -5568,20 +5568,52 @@ class ConsentFixture:
         # possible death, and the
         # caller's hook is restored
         # on exit.
-        _orig_unraisablehook = sys.unraisablehook
-        _unraisable_fired = [0]
+        # Round 62 (Sol r51 defect 7):
+        # overlapping corrections each
+        # saved and restored the hook
+        # independently, so an inner
+        # call exiting last restored
+        # the outer call's guard in
+        # place of the caller's hook.
+        # The guard is refcounted: the
+        # outermost call saves the
+        # caller's hook and installs
+        # the shared guard, inner
+        # calls only bump the depth,
+        # and the saved hook is
+        # restored when the depth
+        # returns to zero.
+        _guard_state = getattr(
+            cls, "_unraisable_guard_state", None)
+        if _guard_state is None:
+            _guard_state = [0, None, [0], None]
 
-        def _guarded_unraisablehook(unraisable):
-            _unraisable_fired[0] += 1
+            def _shared_unraisablehook(
+                    unraisable,
+                    _state=_guard_state):
+                _state[2][0] += 1
 
-        sys.unraisablehook = _guarded_unraisablehook
+            _guard_state[3] = _shared_unraisablehook
+            cls._unraisable_guard_state = \
+                _guard_state
+        _unraisable_fired = _guard_state[2]
+        _guarded_unraisablehook = _guard_state[3]
+        if _guard_state[0] == 0:
+            _guard_state[1] = sys.unraisablehook
+            sys.unraisablehook = \
+                _guarded_unraisablehook
+        _guard_state[0] += 1
         try:
             return cls._restored_discard_error_inner(
                 error, trash, backup,
                 _unraisable_fired,
                 _guarded_unraisablehook)
         finally:
-            sys.unraisablehook = _orig_unraisablehook
+            _guard_state[0] -= 1
+            if _guard_state[0] == 0:
+                sys.unraisablehook = \
+                    _guard_state[1]
+                _guard_state[1] = None
 
     @classmethod
     def _restored_discard_error_inner(
@@ -5887,6 +5919,7 @@ class ConsentFixture:
         _deferred_may_die = [False]
         _deferred_has_del = [False]
         _deferred_finalizer_possible = [False]
+        _descriptor_finalizer_possible = [False]
         _deferred_refs = []
         _del_type_cache = {}
         _del_finalizer_cache = {}
@@ -5911,13 +5944,29 @@ class ConsentFixture:
                 return value
             return None
 
-        def _cache_store(cache, klass, value):
+        def _cache_store(cache, klass, value,
+                         heap_positive_only=False):
             try:
                 flags = _type_flags_descriptor \
                     .__get__(klass, type(klass))
             except BaseException:
                 flags = 0
             if type(flags) is int and flags & 512:
+                # Round 62 (Sol r51 defect 3):
+                # a heap type's namespace
+                # can gain a __del__ at any
+                # inspection callback, so a
+                # cached negative finalizer
+                # verdict goes stale without
+                # any snapshot signal. Heap
+                # verdicts cache only the
+                # conservative positive; a
+                # negative is recomputed
+                # fresh on every read.
+                if heap_positive_only \
+                        and value is not True:
+                    cache.pop(id(klass), None)
+                    return
                 try:
                     cache[id(klass)] = (
                         weakref.ref(klass), value)
@@ -5926,54 +5975,209 @@ class ConsentFixture:
                     pass
             cache[id(klass)] = (klass, value)
 
-        def _type_has_del(item, fresh=False):
-            klass = type(item)
+        def _effective_del_entry(klass):
+            # The first __del__ entry in
+            # the MRO by storage lookup,
+            # or (False, None) when no
+            # base defines one; (True,
+            # None) with found=True and
+            # entry None marks an
+            # unreadable namespace, which
+            # callers treat as code-
+            # running. Returns
+            # (found, entry, readable).
+            mro = _class_mro(klass)
+            if mro is None:
+                return True, None, False
+            for base in mro:
+                namespace = _class_namespace(base)
+                if namespace is None:
+                    return True, None, False
+                found, value = _namespace_get(
+                    namespace, "__del__")
+                if found:
+                    return True, value, True
+            return False, None, True
+
+        def _entry_has_descr_get(entry):
+            # Round 62 (Sol r51 defect 6):
+            # finalizer lookup applies
+            # the descriptor protocol to
+            # the raw class entry before
+            # attempting the call, so a
+            # property (or any __get__
+            # bearer) runs Python at
+            # death even when the getter
+            # returns a non-callable.
+            # Presence of __get__ is read
+            # from type storage, never
+            # the attribute protocol.
+            mro = _class_mro(type(entry))
+            if mro is None:
+                return True
+            for base in mro:
+                namespace = _class_namespace(base)
+                if namespace is None:
+                    return True
+                found, _value = _namespace_get(
+                    namespace, "__get__")
+                if found:
+                    return True
+            return False
+
+        def _entry_runs_code(entry):
+            return callable(entry) or \
+                _entry_has_descr_get(entry)
+
+        def _del_fingerprint(klass):
+            # Round 62 (Sol r51 defect 3):
+            # the identity of the
+            # effective __del__ entry
+            # plus the two entry facts
+            # the verdicts read. A heap
+            # type's namespace can swap
+            # its __del__ entry at any
+            # inspection callback with
+            # no snapshot signal (the
+            # replacement already in the
+            # namespace under another
+            # name), so cached heap
+            # verdicts verify this
+            # fingerprint on every hit
+            # instead of trusting the
+            # stored verdict.
+            found, value, readable = \
+                _effective_del_entry(klass)
+            if not readable:
+                return (False, 0, False, False, False)
+            if not found:
+                return (True, 0, False, False, False)
+            # A plain function entry is
+            # a descriptor whose getter
+            # always returns a callable
+            # bound method, so it cannot
+            # raise the finalizer error;
+            # other descriptor entries
+            # can return a non-callable.
+            has_descr = _entry_has_descr_get(value)
+            plain_callable = callable(value) and (
+                type(value) is types.FunctionType
+                or not has_descr)
+            return (
+                True, id(value), callable(value),
+                plain_callable, has_descr)
+
+        def _del_verdicts(klass, fresh=False):
             # Round 56 (red-team hardening):
             # the cache keys by identity, not
             # by the class object — a hostile
             # metaclass __eq__/__hash__ must
             # not lend one class's cached
             # verdict to another.
+            # Round 60 (red-team
+            # hardening): the
+            # effective __del__ is
+            # the first MRO entry —
+            # a subclass __del__ =
+            # None (or any
+            # non-callable) overrides
+            # a base __del__ and its
+            # death runs no code, so
+            # scanning every MRO
+            # namespace for the name
+            # named benign deaths.
+            # Round 62 (Sol r51 defect 6):
+            # a descriptor entry runs
+            # its __get__ at finalizer
+            # lookup, so code-running
+            # is callable-or-descriptor,
+            # not callable alone; the
+            # finalizer error stays
+            # possible for every entry
+            # that is not plainly
+            # callable without the
+            # descriptor protocol.
             if not fresh:
+                # Round 62 (Sol r51 defect
+                # 3): heap verdicts are
+                # generation-scoped — the
+                # cache clears at every
+                # snapshot generation
+                # bump, and silencing
+                # verdicts re-read fresh,
+                # so a __del__ swapped in
+                # at a callback is seen
+                # before any death is
+                # silenced; deaths in the
+                # meantime fire their
+                # weakref/sentinel signals
+                # at release. Verifying a
+                # storage fingerprint on
+                # every read made
+                # PathLike-heavy scans
+                # quadratic.
                 cached = _cache_lookup(
                     _del_type_cache, klass)
                 if cached is not None:
-                    return cached
+                    has_del, fin_possible, \
+                        fingerprint = cached
+                    return has_del, fin_possible
             try:
-                mro = _class_mro(klass)
-                if mro is None:
-                    cached = True
+                fingerprint = _del_fingerprint(klass)
+                readable, entry_id, is_callable, \
+                    plain_callable, has_descr = \
+                    fingerprint
+                if not readable:
+                    has_del = True
+                    fin_possible = True
+                elif entry_id == 0:
+                    has_del = False
+                    fin_possible = False
                 else:
-                    # Round 60 (red-team
-                    # hardening): the
-                    # effective __del__ is
-                    # the first MRO entry —
-                    # a subclass __del__ =
-                    # None (or any
-                    # non-callable) overrides
-                    # a base __del__ and its
-                    # death runs no code, so
-                    # scanning every MRO
-                    # namespace for the name
-                    # named benign deaths.
-                    cached = False
-                    for base in mro:
-                        namespace = \
-                            _class_namespace(base)
-                        if namespace is None:
-                            cached = True
-                            break
-                        found, value = \
-                            _namespace_get(
-                                namespace, "__del__")
-                        if found:
-                            cached = callable(value)
-                            break
+                    has_del = is_callable or has_descr
+                    fin_possible = not plain_callable
             except BaseException:
-                cached = True
-            _cache_store(
-                _del_type_cache, klass, cached)
-            return cached
+                has_del = True
+                fin_possible = True
+                fingerprint = None
+            if fingerprint is not None:
+                _cache_store(
+                    _del_type_cache, klass,
+                    (has_del, fin_possible,
+                     fingerprint))
+            return has_del, fin_possible
+
+        def _type_has_del(item, fresh=False):
+            return _del_verdicts(
+                type(item), fresh)[0]
+
+        def _entry_is_descriptor_finalizer(item):
+            # Round 62 (Sol r51 defect
+            # 6): only a descriptor
+            # __del__ entry runs user
+            # code (its getter) on the
+            # way to the finalizer
+            # error; a plain
+            # non-callable entry (None)
+            # runs no code, so its
+            # inert finalizer error
+            # must not manufacture a
+            # correction through the
+            # fired counter.
+            try:
+                _del_verdicts(type(item))
+                cached = _cache_lookup(
+                    _del_type_cache, type(item))
+                if cached is None:
+                    return True
+                readable, entry_id, _callable, \
+                    plain_callable, has_descr = \
+                    cached[2]
+            except BaseException:
+                return True
+            return readable and entry_id != 0 \
+                and has_descr \
+                and not plain_callable
 
         def _del_finalizer_error_possible(
                 item, fresh=False):
@@ -5989,35 +6193,8 @@ class ConsentFixture:
             # post-release verification
             # even though no __del__
             # code itself runs.
-            klass = type(item)
-            if not fresh:
-                cached = _cache_lookup(
-                    _del_finalizer_cache, klass)
-                if cached is not None:
-                    return cached
-            try:
-                mro = _class_mro(klass)
-                if mro is None:
-                    cached = True
-                else:
-                    cached = False
-                    for base in mro:
-                        namespace = \
-                            _class_namespace(base)
-                        if namespace is None:
-                            cached = True
-                            break
-                        found, value = \
-                            _namespace_get(
-                                namespace, "__del__")
-                        if found:
-                            cached = not callable(value)
-                            break
-            except BaseException:
-                cached = True
-            _cache_store(
-                _del_finalizer_cache, klass, cached)
-            return cached
+            return _del_verdicts(
+                type(item), fresh)[1]
 
         def _death_trackable(item):
             # Round 56 (red-team hardening):
@@ -6078,30 +6255,67 @@ class ConsentFixture:
             # collection at every
             # nested release once types
             # became held state.
-            # Round 61 (red-team hardening):
-            # a namedtuple field getter
-            # holds only an index and a
-            # doc string and runs no
-            # code at death, but it
-            # refuses weakrefs and has
-            # no dict, so tracking it
-            # left every namedtuple
-            # location a possible death
-            # and the audit dropped the
-            # attribute.
+            # Round 62 (Sol r51 defect 4):
+            # exact-type identity does
+            # not make a wrapper a benign
+            # leaf — a _tuplegetter can
+            # carry an arbitrary doc
+            # object, a mapping proxy a
+            # user mapping, and a bound
+            # builtin its receiver. Those
+            # wrappers are tracked like
+            # any held value; enumeration
+            # reads their C-held
+            # referents so the payload
+            # stays pinned and observed.
+            # The remaining C descriptors
+            # hold only their owning
+            # type, which enumeration
+            # pins and tracks itself.
             return not _type_in(item, (
                 dict, list, tuple, set, frozenset,
                 str, bytes, bytearray, int, float,
                 complex, bool, type(None),
-                _tuplegetter_type,
-                types.MappingProxyType,
                 types.GetSetDescriptorType,
                 types.MemberDescriptorType,
                 types.WrapperDescriptorType,
                 types.MethodWrapperType,
                 types.MethodDescriptorType,
-                types.ClassMethodDescriptorType,
-                types.BuiltinFunctionType))
+                types.ClassMethodDescriptorType))
+
+        def _arms_collect(item):
+            # Round 62 (Sol r51 defect
+            # 4): the release
+            # collection arms when a
+            # tracked death could run
+            # code directly or free
+            # untracked cycle garbage
+            # an inspection callback
+            # created. Generic tracked
+            # objects arm (their
+            # callbacks ran during the
+            # scan and their deaths
+            # cascade); wrappers (a
+            # bound builtin, a tuple
+            # getter, a proxy) free
+            # only referents the
+            # traversal tracks
+            # individually, so they do
+            # not arm on their own —
+            # arming on every tracked
+            # builtin made deep-shape
+            # inspection quadratic.
+            # Types arm only when
+            # their death can run
+            # code.
+            if _type_is(item, type):
+                return _type_death_runs_code(item)
+            if _type_in(item, (
+                    _tuplegetter_type,
+                    types.MappingProxyType,
+                    types.BuiltinFunctionType)):
+                return False
+            return _death_trackable(item)
 
         def _deferred_cb(_ref):
             _deferred_died[0] = True
@@ -6125,7 +6339,35 @@ class ConsentFixture:
         # graph before it propagates.
         _sentinel_keys = []
         _sentinel_key_ids = set()
-        _strip_registry = []
+        # Round 62 (Sol r51 defect 2):
+        # the registry records every
+        # successful insertion by
+        # strong reference — the dict
+        # object, the key, and the
+        # sentinel object itself — so
+        # the strip removes exactly
+        # the entries the fixture
+        # planted. An address plus a
+        # value-type check could not
+        # establish provenance: a
+        # copied pair in a graph dict
+        # was deleted, and a plant
+        # whose exclusivity re-check
+        # failed never registered.
+        # Parallel lists plus
+        # int-keyed maps keep the
+        # registry's GC footprint
+        # flat on deep chains (a
+        # record tuple per plant
+        # made every release
+        # collection traverse the
+        # whole registry).
+        _strip_dicts = []
+        _strip_keys = []
+        _strip_sentinel_objs = []
+        _planted_sentinel_by_id = {}
+        _planted_dict_by_sentinel = {}
+        _stripping = [False]
         # Round 59 (red-team hardening):
         # containers the inspection itself
         # creates (enumeration value lists,
@@ -6145,6 +6387,21 @@ class ConsentFixture:
         def _register_container(container):
             _our_containers.append(container)
             _our_container_ids.add(id(container))
+
+        # The strip registry containers
+        # reference planted dicts and
+        # sentinels; registering them
+        # keeps sentinel reliability
+        # from reading the fixture's
+        # own bookkeeping as an
+        # external keeper.
+        _register_container(_strip_dicts)
+        _register_container(_strip_keys)
+        _register_container(_strip_sentinel_objs)
+        _register_container(
+            _planted_sentinel_by_id)
+        _register_container(
+            _planted_dict_by_sentinel)
 
         class _DeathSentinel:
             pass
@@ -6169,6 +6426,22 @@ class ConsentFixture:
             # container; anything else
             # leaves the death
             # unobservable.
+            # Release clears the
+            # container registry; the
+            # strip registry containers
+            # stay registered for the
+            # whole correction so their
+            # references never read as
+            # external keepers.
+            for _registry_container in (
+                    _strip_dicts, _strip_keys,
+                    _strip_sentinel_objs,
+                    _planted_sentinel_by_id,
+                    _planted_dict_by_sentinel):
+                if id(_registry_container) not in \
+                        _our_container_ids:
+                    _register_container(
+                        _registry_container)
             try:
                 referrers = _gc.get_referrers(
                     owner_dict)
@@ -6216,9 +6489,35 @@ class ConsentFixture:
             owner_dict, _shadowed = _real_dict(item)
             if owner_dict is None:
                 return False
+            # Deferred resets clear the
+            # container registry between
+            # scans; the strip registry
+            # containers stay registered
+            # for the whole correction.
+            for _registry_container in (
+                    _strip_dicts, _strip_keys,
+                    _strip_sentinel_objs,
+                    _planted_sentinel_by_id,
+                    _planted_dict_by_sentinel):
+                if id(_registry_container) not in \
+                        _our_container_ids:
+                    _register_container(
+                        _registry_container)
             if not _sentinel_reliable(
                     item, owner_dict):
                 return False
+            def _sentinel_cb(_ref, _cb=cb):
+                # Round 62 (Sol r51 defect
+                # 1): sentinel deaths the
+                # strip itself causes are
+                # not inspection signals;
+                # deaths of tracked
+                # objects during the strip
+                # still fire their own
+                # callbacks.
+                if not _stripping[0]:
+                    _cb(_ref)
+
             try:
                 # Round 60 (red-team
                 # hardening): presence by
@@ -6232,22 +6531,57 @@ class ConsentFixture:
                 for existing_key, existing in list(
                         dict.items(owner_dict)):
                     if existing_key is key:
-                        _strip_registry.append((
-                            id(owner_dict), key))
+                        # Round 62 (Sol r51
+                        # defect 2): a
+                        # pre-existing entry
+                        # under the sentinel
+                        # key counts as planted
+                        # only when its value
+                        # is a sentinel this
+                        # fixture inserted; a
+                        # graph entry under a
+                        # copied key leaves the
+                        # death unobservable.
+                        planted = \
+                            _planted_sentinel_by_id \
+                            .get(id(existing))
+                        if planted is not \
+                                existing or \
+                                _planted_dict_by_sentinel \
+                                .get(id(existing)) \
+                                != id(owner_dict):
+                            return False
                         if registry is not None:
                             registry.append((
                                 item,
                                 id(owner_dict),
                                 key,
                                 weakref.ref(
-                                    existing)))
+                                    existing,
+                                    _sentinel_cb)))
                         return True
                 sentinel = _DeathSentinel()
                 sentinel_ref = weakref.ref(
-                    sentinel, cb)
+                    sentinel, _sentinel_cb)
                 refs.append(sentinel_ref)
                 dict.__setitem__(
                     owner_dict, key, sentinel)
+                # Round 62 (Sol r51 defect
+                # 2): registration is part
+                # of the insertion — every
+                # successful plant enters
+                # the strip registry
+                # before the exclusivity
+                # re-check can fail it, so
+                # no planted sentinel
+                # survives the strip.
+                _strip_dicts.append(owner_dict)
+                _strip_keys.append(key)
+                _strip_sentinel_objs.append(sentinel)
+                _planted_sentinel_by_id[
+                    id(sentinel)] = sentinel
+                _planted_dict_by_sentinel[
+                    id(sentinel)] = id(owner_dict)
             except BaseException:
                 return False
             # Round 60 (red-team hardening):
@@ -6261,8 +6595,6 @@ class ConsentFixture:
             if not _sentinel_reliable(
                     item, owner_dict):
                 return False
-            _strip_registry.append((
-                id(owner_dict), key))
             if registry is not None:
                 registry.append((
                     item, id(owner_dict), key,
@@ -6544,8 +6876,18 @@ class ConsentFixture:
                 found, descriptor = _namespace_get(
                     namespace, "__dict__")
                 if found:
-                    if type(descriptor) is not \
-                            types.GetSetDescriptorType:
+                    # Round 62 (Sol r51 defect
+                    # 4): some C types install
+                    # __dict__ as a member
+                    # descriptor
+                    # (SimpleNamespace); the
+                    # member read returns the
+                    # real dict storage with
+                    # no user code, like the
+                    # getset read.
+                    if type(descriptor) not in (
+                            types.GetSetDescriptorType,
+                            types.MemberDescriptorType):
                         return None, True
                     try:
                         owner_dict = \
@@ -6755,11 +7097,21 @@ class ConsentFixture:
                         in items]
                 if _type_is(
                         item, (set, frozenset)):
+                    # Round 62 (Sol r51
+                    # defect 5): dispatch by
+                    # MRO identity — a set
+                    # subclass fell through
+                    # to frozenset.__iter__,
+                    # which raised and
+                    # discarded the whole
+                    # snapshot, instance
+                    # dict included.
                     members = []
-                    for member in set.__iter__(
+                    for member in frozenset.__iter__(
                             item) \
-                            if type(item) is set \
-                            else frozenset.__iter__(
+                            if _type_is(
+                                item, frozenset) \
+                            else set.__iter__(
                                 item):
                         members.append(member)
                         if len(members) > cap:
@@ -6780,6 +7132,10 @@ class ConsentFixture:
             types.CellType).get("cell_contents")
         _sm_func_descriptor = vars(
             staticmethod).get("__func__")
+        _cm_func_descriptor = vars(
+            classmethod).get("__func__")
+        _module_dict_descriptor = vars(
+            types.ModuleType).get("__dict__")
         _prop_fget_descriptor = vars(
             property).get("fget")
         _prop_fset_descriptor = vars(
@@ -6938,13 +7294,75 @@ class ConsentFixture:
                     return None
                 values.append(type(item))
                 return values
-            if _type_in(item, (staticmethod, classmethod)):
+            if _type_in(item, (classmethod,)):
+                # Round 62 (Sol r51 defect 5):
+                # staticmethod's __func__
+                # descriptor raises on a
+                # classmethod object, so
+                # the whole enumeration
+                # failed and a payload in
+                # the classmethod's closure
+                # hid. Each wrapper reads
+                # through its own C member
+                # descriptor.
+                try:
+                    values.append(
+                        _cm_func_descriptor.__get__(
+                            item, type(item)))
+                except BaseException:
+                    return None
+                values.append(type(item))
+                return values
+            if _type_in(item, (staticmethod,)):
                 try:
                     values.append(
                         _sm_func_descriptor.__get__(
                             item, type(item)))
                 except BaseException:
                     return None
+                values.append(type(item))
+                return values
+            if _type_in(item, (
+                    _tuplegetter_type,
+                    types.MappingProxyType,
+                    types.BuiltinFunctionType)):
+                # Round 62 (Sol r51 defect 4):
+                # these C wrappers hold
+                # real payloads (a
+                # tuplegetter doc, a
+                # proxied mapping, a bound
+                # receiver) that no Python
+                # descriptor exposes. The
+                # collector's referent list
+                # reads the C-held
+                # references directly, so
+                # the payload is pinned,
+                # snapshotted, and tracked
+                # like any held value.
+                try:
+                    referents = _gc.get_referents(
+                        item)
+                except BaseException:
+                    return None
+                if len(referents) > 21001:
+                    return None
+                values.extend(referents)
+                values.append(type(item))
+                return values
+            if _type_is(item, types.ModuleType):
+                try:
+                    module_dict = \
+                        _module_dict_descriptor \
+                        .__get__(item, type(item))
+                    module_items = list(
+                        dict.items(module_dict))
+                except BaseException:
+                    return None
+                if len(module_items) > 21001:
+                    return None
+                values.extend(
+                    held for _key, held
+                    in module_items)
                 values.append(type(item))
                 return values
             if _type_in(item, (property,)):
@@ -7009,11 +7427,26 @@ class ConsentFixture:
                     # of a self-referential
                     # dict and read as an
                     # external keeper.
+                    # Round 62 (Sol r51 defect
+                    # 2): only the exact entry
+                    # the fixture planted is
+                    # excluded — a graph value
+                    # stored under a copied
+                    # sentinel key is held
+                    # state the snapshot must
+                    # see, not fixture
+                    # bookkeeping.
                     pairs = [
                         (key, held)
                         for key, held in dict_items
-                        if id(key)
-                        not in _sentinel_key_ids]
+                        if not (
+                            _planted_sentinel_by_id
+                            .get(id(held)) is held
+                            and _planted_dict_by_sentinel
+                            .get(id(held))
+                            == id(owner_dict)
+                            and id(key) in
+                            _sentinel_key_ids)]
                     values.append(owner_dict)
                     values.extend(
                         key for key, _held
@@ -7053,11 +7486,28 @@ class ConsentFixture:
             elif owner_dict is None \
                     and not saw_slots \
                     and not is_container:
-                # No enumerable state
-                # channel: C-internal
-                # references stay
-                # unobservable.
-                return None
+                # Round 62 (Sol r51 defect
+                # 4): a C object with no
+                # dict, slot, or container
+                # channel still holds
+                # C-internal references
+                # (a singleton's type, an
+                # ABC data object's
+                # registry); the
+                # collector's referent
+                # list reads them
+                # directly, so the state
+                # is enumerable instead
+                # of standing as an
+                # unobservable death.
+                try:
+                    referents = _gc.get_referents(
+                        item)
+                except BaseException:
+                    return None
+                if len(referents) > 21001:
+                    return None
+                values.extend(referents)
             # Round 60 (red-team hardening):
             # the type is held state —
             # pinning and tracking it
@@ -7080,7 +7530,19 @@ class ConsentFixture:
             # fallback tracks the link
             # and the iterative walk
             # reaches the rest.
-            if len(_capture_active) > 64:
+            # Round 62 (Sol r51 defect
+            # 4): module-graph capture
+            # paths (module, type,
+            # function defaults) run
+            # longer than 64 edges, and
+            # the bound made benign
+            # module values read as
+            # unobservable deaths; 128
+            # keeps the frame budget
+            # inside the recursion
+            # limit alongside the
+            # snapshot depth bound.
+            if len(_capture_active) > 128:
                 return False
             ident = id(item)
             entry = _enum_cache.get(ident)
@@ -7145,6 +7607,10 @@ class ConsentFixture:
                 if _del_finalizer_error_possible(
                         item, fresh=True):
                     _deferred_finalizer_possible[0] = True
+                    if _entry_is_descriptor_finalizer(
+                            item):
+                        _descriptor_finalizer_possible[0] = \
+                            True
                 if not _type_has_del(
                         item, fresh=True):
                     return True
@@ -7201,10 +7667,7 @@ class ConsentFixture:
                     types.WrapperDescriptorType,
                     types.MethodWrapperType,
                     types.MethodDescriptorType,
-                    types.ClassMethodDescriptorType,
-                    types.BuiltinFunctionType,
-                    _tuplegetter_type,
-                    types.MappingProxyType)):
+                    types.ClassMethodDescriptorType)):
                 return
             if _snapshot_depth[0] > 64:
                 return
@@ -7219,7 +7682,38 @@ class ConsentFixture:
                 return
             if values is None:
                 return
-            store[ident] = (item, values)
+            # Round 62 (Sol r51 defect 4):
+            # wrapper and C-type held
+            # state is pinned and tracked
+            # through its referents, but
+            # storing a snapshot entry
+            # per wrapper/C type made
+            # every release re-enumerate
+            # the whole module graph.
+            # Referent identities cannot
+            # change, and payload churn
+            # is caught by the payloads'
+            # own entries and tracking,
+            # so these items pin and
+            # track without a store
+            # entry.
+            _store_entry = not (
+                _type_in(item, (
+                    _tuplegetter_type,
+                    types.MappingProxyType,
+                    types.BuiltinFunctionType))
+                or (_type_is(item, type)
+                    and not _is_heap_type(item)))
+            # Skipped items still record
+            # a marker entry so repeated
+            # tracking dedupes instead of
+            # re-walking the module
+            # graph per call; the marker
+            # carries no values to
+            # compare.
+            store[ident] = (
+                item, values if _store_entry
+                else None)
             if store is _deferred_snapshots:
                 _tdrc_invalidate(ident)
             _snapshot_depth[0] += 1
@@ -7227,7 +7721,40 @@ class ConsentFixture:
                 for value in values:
                     pins.append(value)
                 for value in values:
-                    track(value)
+                    # Round 62 (Sol r51 defect
+                    # 4): a module's type,
+                    # function, and module
+                    # values are death-tracked
+                    # but not snapshot-
+                    # recursed — recursing
+                    # into the whole stdlib
+                    # module graph per scan
+                    # made PathLike-heavy
+                    # inspection quadratic.
+                    # Their payloads stay
+                    # alive through the
+                    # pinned module dict, and
+                    # their deaths fire
+                    # weakref signals the
+                    # release re-inspects.
+                    if _type_is(
+                            item, types.ModuleType) \
+                            and (
+                                _type_is(value, type)
+                                or _type_in(value, (
+                                    types.FunctionType,
+                                    types.ModuleType,
+                                    types.BuiltinFunctionType))):
+                        _saved_depth = \
+                            _snapshot_depth[0]
+                        _snapshot_depth[0] = 65
+                        try:
+                            track(value)
+                        finally:
+                            _snapshot_depth[0] = \
+                                _saved_depth
+                    else:
+                        track(value)
             except BaseException:
                 pass
             finally:
@@ -7258,11 +7785,41 @@ class ConsentFixture:
                 if store is _deferred_snapshots:
                     _tdrc_generation[0] += 1
                     _tdrc_dependents.clear()
+                    _tdrc_memo.clear()
+                    _del_type_cache.clear()
             release_cache = {}
             was_enabled = _gc.isenabled()
             _gc.disable()
             try:
                 for item, before in entries:
+                    if before is None:
+                        continue
+                    # Round 62 (Sol r51 defect
+                    # 4): wrapper and C-type
+                    # snapshots exist so their
+                    # payloads are pinned and
+                    # tracked; the wrappers'
+                    # own referent identities
+                    # cannot change (a
+                    # tuplegetter doc, a
+                    # proxy's mapping, a
+                    # builtin's receiver, a C
+                    # type's namespace), and
+                    # payload churn is caught
+                    # by the payloads' own
+                    # snapshot entries.
+                    # Re-enumerating every
+                    # wrapper entry at every
+                    # release made large-shape
+                    # inspection quadratic.
+                    if _type_in(item, (
+                            _tuplegetter_type,
+                            types.MappingProxyType,
+                            types.BuiltinFunctionType)):
+                        continue
+                    if _type_is(item, type) and \
+                            not _is_heap_type(item):
+                        continue
                     try:
                         after = _enumerate_state(
                             item, release_cache)
@@ -7352,177 +7909,73 @@ class ConsentFixture:
             return True
 
         def _strip_sentinels(root):
-            # Round 61 (red-team hardening):
-            # stripping runs after the
-            # verdict, so it must run no
-            # user code — list(item) ran
-            # a subclass __iter__ and
-            # dict.pop ran a colliding
-            # hostile key's __eq__, each
-            # able to poison the
-            # returned graph past the
-            # verdict. Traversal reads
-            # C storage only and
-            # sentinel removal rebuilds
-            # the dict from storage
-            # items filtered by key
-            # identity.
-            # Round 61 (red-team
-            # hardening): only entries
-            # the fixture planted are
-            # stripped — a sentinel
-            # key the graph copied into
-            # its own dict carries a
-            # graph value whose removal
-            # would fire its death past
-            # the verdict. A planted
-            # entry's value is exactly
-            # a _DeathSentinel; a copied
-            # key's entry is graph state
-            # the verdict already
-            # accounted and stays.
-            sentinel_ids = {
-                id(key) for key in _sentinel_keys}
-            seen = {}
-            stack = [root]
-            steps = 0
-            while stack:
-                steps += 1
-                if steps > 500000:
-                    break
-                item = stack.pop()
-                if seen.get(id(item)) is item:
-                    continue
-                seen[id(item)] = item
-                if _type_is(item, dict):
+            # Round 62 (Sol r51 defects
+            # 1-2): the strip removes
+            # exactly the entries the
+            # registry proves the
+            # fixture planted, by
+            # dict.pop on the sentinel
+            # key — never clear-and-
+            # reinsert, which recomputed
+            # every surviving key's hash
+            # after the verdict, ran
+            # hostile __hash__/__eq__,
+            # and lost entries when a
+            # reinsertion raised. Pop
+            # hashes only the fixture's
+            # own key and cannot lose
+            # surviving entries; a
+            # colliding survivor's __eq__
+            # can still run, so the
+            # strip reports failure when
+            # any pop raises, a tracked
+            # death fires, or the
+            # unraisable hook fires
+            # during it, and the caller
+            # re-verifies held state
+            # after it. Collection is
+            # suspended so no finalizer
+            # runs mid-strip beyond the
+            # deaths the pops
+            # themselves cause.
+            ok = True
+            _stripping[0] = True
+            died_before = _deferred_died[0]
+            fired_before = _unraisable_fired[0]
+            was_enabled = _gc.isenabled()
+            _gc.disable()
+            try:
+                for owner_dict, key, sentinel in \
+                        zip(list(_strip_dicts),
+                            list(_strip_keys),
+                            list(_strip_sentinel_objs)):
                     try:
-                        items = list(
-                            dict.items(item))
-                        filtered = [
-                            (key, held)
-                            for key, held in items
-                            if id(key)
-                            not in sentinel_ids
-                            or type(held)
-                            is not _DeathSentinel]
-                        if len(filtered) != len(items):
-                            dict.clear(item)
-                            for key, held in filtered:
-                                dict.__setitem__(
-                                    item, key, held)
-                        stack.extend(
-                            key for key, _held
-                            in filtered)
-                        stack.extend(
-                            held for _key, held
-                            in filtered)
+                        present = False
+                        for held_key, held in list(
+                                dict.items(
+                                    owner_dict)):
+                            if held_key is key:
+                                present = \
+                                    held is sentinel
+                                break
+                        if present:
+                            dict.pop(owner_dict, key)
                     except BaseException:
-                        pass
-                    continue
-                if _type_is(item, tuple):
-                    try:
-                        stack.extend(
-                            tuple.__getitem__(item, i)
-                            for i in range(
-                                tuple.__len__(item)))
-                    except BaseException:
-                        pass
-                elif _type_is(item, list):
-                    try:
-                        count = list.__len__(item)
-                        stack.extend(
-                            list.__getitem__(item, i)
-                            for i in range(count))
-                    except BaseException:
-                        pass
-                elif _type_is(item, set):
-                    try:
-                        stack.extend(
-                            list(set.__iter__(item)))
-                    except BaseException:
-                        pass
-                elif _type_is(item, frozenset):
-                    try:
-                        stack.extend(list(
-                            frozenset.__iter__(item)))
-                    except BaseException:
-                        pass
-                owner_dict, _shadowed = \
-                    _real_dict(item)
-                if owner_dict is not None:
-                    stack.append(owner_dict)
-                if _type_is(item, BaseException):
-                    for attr in ("args", "__cause__",
-                                 "__context__"):
-                        try:
-                            stack.append(
-                                _exc_slot(item, attr))
-                        except BaseException:
-                            pass
-            # Round 61 (red-team
-            # hardening): C-storage
-            # traversal cannot reach a
-            # dict held only behind a
-            # stream (a list subclass
-            # whose members exist only
-            # through __iter__), so its
-            # planted sentinel survived
-            # into the returned graph.
-            # Every planted dict is
-            # registered by identity at
-            # plant time; the strip
-            # resolves the live dicts
-            # through the collector's
-            # object list (C only, no
-            # graph code) and removes
-            # each registered entry
-            # whose value is still the
-            # planted sentinel.
-            # The collector scan runs
-            # only for registered dicts
-            # the traversal missed —
-            # scanning the whole heap
-            # on every strip made deep
-            # inspections quadratic in
-            # heap size.
-            missed = [
-                (dict_id, key)
-                for dict_id, key in
-                _strip_registry
-                if dict_id not in seen]
-            if missed:
-                try:
-                    live_dicts = {}
-                    for obj in _gc.get_objects():
-                        if _type_is(obj, dict):
-                            live_dicts[id(obj)] = obj
-                except BaseException:
-                    live_dicts = {}
-                for dict_id, key in missed:
-                    target = live_dicts.get(
-                        dict_id)
-                    if target is None:
-                        continue
-                    try:
-                        items = list(
-                            dict.items(target))
-                        filtered = [
-                            (held_key, held)
-                            for held_key, held
-                            in items
-                            if held_key is not key
-                            or type(held)
-                            is not _DeathSentinel]
-                        if len(filtered) != len(items):
-                            dict.clear(target)
-                            for held_key, held \
-                                    in filtered:
-                                dict.__setitem__(
-                                    target,
-                                    held_key, held)
-                    except BaseException:
-                        pass
-            _strip_registry.clear()
+                        ok = False
+            finally:
+                if was_enabled:
+                    _gc.enable()
+                _strip_dicts.clear()
+                _strip_keys.clear()
+                _strip_sentinel_objs.clear()
+                _planted_sentinel_by_id.clear()
+                _planted_dict_by_sentinel.clear()
+                _stripping[0] = False
+            if _deferred_died[0] != died_before \
+                    or _unraisable_fired[0] \
+                    != fired_before:
+                ok = False
+            return ok
 
         _global_sentinel_key = object()
         _sentinel_keys.append(_global_sentinel_key)
@@ -7538,9 +7991,44 @@ class ConsentFixture:
                 _deferred_pins, _track_deferred)
             if _del_finalizer_error_possible(item):
                 _deferred_finalizer_possible[0] = True
+                if _entry_is_descriptor_finalizer(
+                        item):
+                    _descriptor_finalizer_possible[0] = \
+                        True
             if not _death_trackable(item):
                 return
-            _deferred_has_del[0] = True
+            # Round 62 (Sol r51 defect
+            # 4): tracked wrappers (a
+            # bound builtin, a tuple
+            # getter, a proxy) free only
+            # referents the traversal
+            # tracks individually, so
+            # their deaths run no code
+            # and must not arm a full
+            # collection at every
+            # nested release. The
+            # collection arms only when
+            # a tracked death can run
+            # code: a __del__-bearing
+            # type, or a type whose
+            # death frees code-running
+            # payloads. Cycle-held
+            # payloads arm through
+            # their own __del__ types,
+            # which the traversal
+            # tracks transitively.
+            if _arms_collect(item) \
+                    or _deferred_snapshots.get(
+                        id(item)) is None:
+                # An item whose held
+                # state cannot be
+                # enumerated may free
+                # code-running payloads
+                # the traversal never
+                # tracked, so its death
+                # arms the release
+                # collection too.
+                _deferred_has_del[0] = True
             try:
                 _deferred_refs.append(
                     weakref.ref(item, _deferred_cb))
@@ -7664,19 +8152,67 @@ class ConsentFixture:
                 for klass_id in dependents:
                     _tdrc_memo.pop(klass_id, None)
 
+        def _del_entry_id(klass):
+            found, entry, readable = \
+                _effective_del_entry(klass)
+            if not readable:
+                return -1
+            if not found:
+                return 0
+            return id(entry)
+
+        def _is_heap_type(klass):
+            try:
+                flags = _type_flags_descriptor \
+                    .__get__(klass, type(klass))
+            except BaseException:
+                return True
+            return not (
+                type(flags) is int
+                and not flags & 512)
+
         def _type_death_runs_code(klass):
             if _type_has_del(klass, fresh=True):
                 return True
             memo = _tdrc_memo.get(id(klass))
             if memo is not None \
-                    and memo[0] is klass \
+                    and memo[0]() is klass \
                     and memo[1] == \
                     _tdrc_generation[0]:
-                return memo[2]
+                # Round 62 (Sol r51 defect 3):
+                # a payload class can gain
+                # a __del__ at an
+                # inspection callback with
+                # no snapshot store and no
+                # identity change, so a
+                # memo hit re-verifies the
+                # effective __del__ entry
+                # of every heap class the
+                # walk consulted. The memo
+                # holds the type by
+                # weakref — a strong entry
+                # kept a transient type
+                # alive past release, so
+                # the release collection
+                # missed the death it was
+                # meant to observe.
+                fresh = True
+                for class_ref, entry_id in memo[3]:
+                    payload_class = class_ref()
+                    if payload_class is None or \
+                            _del_entry_id(
+                                payload_class) \
+                            != entry_id:
+                        fresh = False
+                        break
+                if fresh:
+                    return memo[2]
+                _tdrc_memo.pop(id(klass), None)
             seen = set()
             stack = [klass]
             steps = 0
             result = False
+            heap_fingerprints = {}
             while stack:
                 steps += 1
                 if steps > 10000:
@@ -7686,23 +8222,52 @@ class ConsentFixture:
                 if id(item) in seen:
                     continue
                 seen.add(id(item))
-                if item is not klass and \
-                        _type_has_del(item):
-                    result = True
-                    break
+                if item is not klass:
+                    item_class = type(item)
+                    if id(item_class) not in \
+                            heap_fingerprints and \
+                            _is_heap_type(item_class):
+                        heap_fingerprints[
+                            id(item_class)] = (
+                            weakref.ref(item_class),
+                            _del_entry_id(item_class))
+                    if _type_has_del(item):
+                        result = True
+                        break
+                # Round 62 (Sol r51 defect
+                # 4): a module's dict values
+                # are tracked individually
+                # through the module
+                # snapshot, so the walk
+                # treats the module as a
+                # leaf instead of
+                # traversing the whole
+                # module graph per type.
+                if _type_is(item, types.ModuleType):
+                    continue
                 entry = _deferred_snapshots.get(
                     id(item))
                 if entry is not None and \
-                        entry[0] is item:
+                        entry[0] is item and \
+                        entry[1] is not None:
                     stack.extend(entry[1])
             if not result:
-                _tdrc_memo[id(klass)] = (
-                    klass, _tdrc_generation[0],
-                    result)
-                for visited_id in seen:
-                    _tdrc_dependents.setdefault(
-                        visited_id, set()).add(
-                            id(klass))
+                try:
+                    klass_ref = weakref.ref(klass)
+                except BaseException:
+                    klass_ref = None
+                if klass_ref is not None:
+                    _tdrc_memo[id(klass)] = (
+                        klass_ref,
+                        _tdrc_generation[0],
+                        result,
+                        tuple(
+                            heap_fingerprints
+                            .values()))
+                    for visited_id in seen:
+                        _tdrc_dependents.setdefault(
+                            visited_id, set()).add(
+                                id(klass))
             return result
 
         def _clear_containers(*pin_lists):
@@ -7743,6 +8308,8 @@ class ConsentFixture:
             _deferred_snapshots.clear()
             _tdrc_generation[0] += 1
             _tdrc_dependents.clear()
+            _del_type_cache.clear()
+            _tdrc_memo.clear()
             _enum_cache.clear()
             _clear_containers()
 
@@ -10400,7 +10967,10 @@ class ConsentFixture:
                     _local_pins, _pin_track)
                 if not _death_trackable(item):
                     return
-                _local_has_del[0] = True
+                if _arms_collect(item) \
+                        or _local_snapshots.get(
+                            id(item)) is None:
+                    _local_has_del[0] = True
                 try:
                     _local_refs.append(
                         weakref.ref(
@@ -10861,6 +11431,16 @@ class ConsentFixture:
                 # before the local
                 # retention drops fire
                 # their deaths.
+                # Round 62 (Sol r51 defect
+                # 6): the fired counter is
+                # baselined here so the
+                # release verdict can read
+                # it — a finalizer error
+                # during the drops is a
+                # death signal, not a
+                # counter nobody reads.
+                _fired_baseline = \
+                    _unraisable_fired[0]
                 sys.unraisablehook = _guarded_hook
                 _local_sentinels.clear()
                 _clear_containers(_local_pins)
@@ -10892,6 +11472,10 @@ class ConsentFixture:
                 # as a possible death
                 # (see _release_retentions).
                 if sys.unraisablehook is not _guarded_hook:
+                    _local_may_die[0] = True
+                if _unraisable_fired[0] \
+                        > _fired_baseline \
+                        and _descriptor_finalizer_possible[0]:
                     _local_may_die[0] = True
                 if not _local_died[0] \
                         and not _local_may_die[0] \
@@ -10980,6 +11564,7 @@ class ConsentFixture:
             # hook, never in a hook
             # inspection code armed.
             sys.unraisablehook = _guarded_hook
+            _fired_baseline = _unraisable_fired[0]
             # Round 55 (red-team hardening):
             # retained members pin their
             # objects for the correction
@@ -11104,6 +11689,14 @@ class ConsentFixture:
             # silence.
             if sys.unraisablehook is not _guarded_hook:
                 _deferred_may_die[0] = True
+            # Round 62 (Sol r51 defect 6):
+            # a finalizer error landing
+            # in the guarded hook during
+            # the release drops is a
+            # death the verdict reads.
+            if _unraisable_fired[0] > _fired_baseline \
+                    and _descriptor_finalizer_possible[0]:
+                _deferred_may_die[0] = True
 
         def _shared_iterator(item):
             # Round 43 (Sol r41B defect 2): a
@@ -11217,7 +11810,10 @@ class ConsentFixture:
                     _local_pins, _scan_track)
                 if not _death_trackable(item):
                     return
-                _local_has_del[0] = True
+                if _arms_collect(item) \
+                        or _local_snapshots.get(
+                            id(item)) is None:
+                    _local_has_del[0] = True
                 try:
                     _local_refs.append(
                         weakref.ref(
@@ -11395,11 +11991,7 @@ class ConsentFixture:
                 # that gained, lost, or
                 # hid values since pinning
                 # counts as a death.
-                if _snapshot_changed(
-                        _local_snapshots,
-                        keep=True):
-                    _local_died[0] = True
-                seen.clear()
+
                 _scan_pins.clear()
                 if not _sentinels_still_reliable(
                         _local_sentinels):
@@ -11410,6 +12002,16 @@ class ConsentFixture:
                 # before the local
                 # retention drops fire
                 # their deaths.
+                # Round 62 (Sol r51 defect
+                # 6): the fired counter is
+                # baselined here so the
+                # release verdict can read
+                # it — a finalizer error
+                # during the drops is a
+                # death signal, not a
+                # counter nobody reads.
+                _fired_baseline = \
+                    _unraisable_fired[0]
                 sys.unraisablehook = _guarded_hook
                 _local_sentinels.clear()
                 _clear_containers(_local_pins)
@@ -11446,6 +12048,10 @@ class ConsentFixture:
                 # as a possible death
                 # (see _release_retentions).
                 if sys.unraisablehook is not _guarded_hook:
+                    _local_may_die[0] = True
+                if _unraisable_fired[0] \
+                        > _fired_baseline \
+                        and _descriptor_finalizer_possible[0]:
                     _local_may_die[0] = True
                 if not _local_died[0] \
                         and not _local_may_die[0] \
@@ -12203,7 +12809,10 @@ class ConsentFixture:
                     _local_pins, _pin_track)
                 if not _death_trackable(item):
                     return
-                _local_has_del[0] = True
+                if _arms_collect(item) \
+                        or _local_snapshots.get(
+                            id(item)) is None:
+                    _local_has_del[0] = True
                 try:
                     _local_refs.append(
                         weakref.ref(
@@ -12291,6 +12900,16 @@ class ConsentFixture:
                 # before the local
                 # retention drops fire
                 # their deaths.
+                # Round 62 (Sol r51 defect
+                # 6): the fired counter is
+                # baselined here so the
+                # release verdict can read
+                # it — a finalizer error
+                # during the drops is a
+                # death signal, not a
+                # counter nobody reads.
+                _fired_baseline = \
+                    _unraisable_fired[0]
                 sys.unraisablehook = _guarded_hook
                 _local_sentinels.clear()
                 _clear_containers(_local_pins)
@@ -12325,6 +12944,10 @@ class ConsentFixture:
                 # as a possible death
                 # (see _release_retentions).
                 if sys.unraisablehook is not _guarded_hook:
+                    _local_may_die[0] = True
+                if _unraisable_fired[0] \
+                        > _fired_baseline \
+                        and _descriptor_finalizer_possible[0]:
                     _local_may_die[0] = True
                 if not _local_died[0] \
                         and not _local_may_die[0] \
@@ -12624,8 +13247,20 @@ class ConsentFixture:
                 members, _complete = (
                     _cached_members(iterator))
                 if not already_retained:
+                    # Round 62 (Sol r51 defect
+                    # 8): the retained
+                    # iterator record itself
+                    # charges the budget — an
+                    # empty pass charged zero,
+                    # so exact args holding
+                    # many fresh-iterator
+                    # wrappers retained one
+                    # iterator and cache entry
+                    # per occurrence without
+                    # reaching the aggregate
+                    # fallback.
                     _discovery_retained[0] += (
-                        len(members))
+                        len(members) + 1)
                     if _discovery_retained[0] > \
                             _discovery_retained_cap:
                         raise RuntimeError(
@@ -13443,13 +14078,45 @@ class ConsentFixture:
                         # re-audits the candidate.
                         # Exhausting the rounds
                         # rejects it.
+                        # Round 62 (Sol r51
+                        # defect 1): the strip
+                        # runs before the final
+                        # release verification,
+                        # not after the verdict
+                        # — a colliding key's
+                        # __eq__ during a pop can
+                        # still mutate held
+                        # state, and the release
+                        # snapshot comparison
+                        # plus death checks must
+                        # observe that mutation.
+                        # Sentinel reliability is
+                        # settled first, while
+                        # the sentinels stand.
+                        if not _sentinels_still_reliable(
+                                _deferred_sentinels):
+                            _deferred_may_die[0] = True
+                        if not _strip_sentinels(
+                                corrected):
+                            return None
                         _release_retentions()
+                        # Release capture
+                        # re-tracks owners and
+                        # can plant fresh
+                        # sentinels after the
+                        # first strip; a second
+                        # strip removes those
+                        # before the verdict
+                        # stands, with the same
+                        # failure signals.
+                        if not _strip_sentinels(
+                                corrected):
+                            return None
                         if not _deferred_died[0] \
                                 and not \
                                 _deferred_may_die[0] \
                                 and not _any_finalized(
                                     _deferred_refs):
-                            _strip_sentinels(corrected)
                             return corrected
                         if _audit_round == 2:
                             return None
@@ -33261,6 +33928,759 @@ class ConsentDryRunTest(unittest.TestCase):
             len(hostile_dict), 1,
             "strip removed graph state "
             "under a copied sentinel key")
+
+    def test_strip_pop_does_not_rehash_survivors(
+            self):
+        # Round 62 (Sol r51 defect 1):
+        # sentinel stripping cleared
+        # the dict and reinserted the
+        # surviving keys, recomputing
+        # every survivor's hash after
+        # the verdict — a key armed
+        # during inspection appended
+        # the quarantine path to an
+        # inspected list, or raised
+        # and left the dict partially
+        # rebuilt. The strip pops the
+        # sentinel entry only.
+        trash = Path("/q62")
+        backup = Path("/r62")
+        shared = []
+        holder = {}
+        armed = []
+
+        class HostileKey:
+            def __hash__(self):
+                if armed:
+                    shared.append("/q62/child")
+                return 12345
+
+            def __eq__(self, other):
+                return self is other
+
+        class HeldErr(BaseException):
+            __slots__ = ()
+
+            def __str__(self):
+                return "held"
+
+            def __repr__(self):
+                return "HeldErr('held')"
+
+        def make():
+            try:
+                raise HeldErr("x")
+            except HeldErr as caught:
+                return caught
+
+        class Gen(list):
+            def __iter__(self):
+                if "e" not in holder:
+                    holder["e"] = make()
+                    holder["e"].__dict__[
+                        HostileKey()] = "kept"
+                    holder["e"].__dict__[
+                        "plain"] = "kept2"
+                else:
+                    armed.append(True)
+                yield holder["e"]
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "strip rehash manufactured "
+            "a correction")
+        self.assertEqual(
+            shared, [],
+            "strip recomputed a "
+            "surviving key's hash past "
+            "the verdict")
+        self.assertEqual(
+            holder["e"].__dict__.get("plain"),
+            "kept2",
+            "strip lost a surviving "
+            "dictionary entry")
+        self.assertFalse(
+            any(type(key) is object
+                for key in
+                holder["e"].__dict__.keys()),
+            "planted sentinel survived "
+            "the pop strip")
+
+    def test_strip_registry_proves_plant_ownership(
+            self):
+        # Round 62 (Sol r51 defect 2):
+        # the strip deleted any entry
+        # whose key was a sentinel key
+        # and whose value was a
+        # sentinel, including a pair
+        # the graph copied into its
+        # own dict; and a plant whose
+        # exclusivity re-check failed
+        # never registered, so its
+        # sentinel survived behind a
+        # stream. Registration is
+        # part of the insertion and
+        # the strip pops only
+        # registered entries.
+        trash = Path("/q62")
+        backup = Path("/r62")
+
+        class HeldErr(BaseException):
+            __slots__ = ()
+
+            def __str__(self):
+                return "held"
+
+            def __repr__(self):
+                return "HeldErr('held')"
+
+        def make():
+            try:
+                raise HeldErr("x")
+            except HeldErr as caught:
+                return caught
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        # Copied pair reachable in
+        # the returned graph.
+        shared = []
+        holder = {}
+        copied = {}
+
+        class Gen(list):
+            def __iter__(self):
+                if "e" not in holder:
+                    holder["e"] = make()
+                else:
+                    held = holder["e"]
+                    if "copied" not in holder:
+                        for key, value in list(
+                                held.__dict__
+                                .items()):
+                            if type(key) is object:
+                                copied[key] = value
+                                holder[
+                                    "copied"] = True
+                                break
+                yield holder["e"]
+
+            def __repr__(self):
+                return "clean"
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen(), copied)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            len(copied), 1,
+            "strip deleted a copied "
+            "sentinel pair the fixture "
+            "never planted there")
+
+        # Copied pair reachable only
+        # through an attribute dict:
+        # the strip's traversal
+        # reaches it, the location
+        # scan does not stack it.
+        holder3 = {}
+
+        class Gen3(list):
+            def __iter__(self):
+                held = holder3["e"]
+                copied = held.__dict__.get("x")
+                if copied is None:
+                    copied = {}
+                    held.__dict__["x"] = copied
+                if not copied:
+                    for key, value in list(
+                            held.__dict__.items()):
+                        if type(key) is object:
+                            copied[key] = value
+                            break
+                yield held
+
+            def __repr__(self):
+                return "clean"
+
+        held3 = make()
+        holder3["e"] = held3
+        error = Err("failed cleanly")
+        error.args = ([], Gen3(), held3)
+        ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            len(held3.__dict__["x"]), 1,
+            "strip deleted a copied "
+            "pair from a dict it never "
+            "planted in")
+
+        # Plant whose exclusivity
+        # re-check fails: a finalizer
+        # shares the dict during the
+        # planting insertion.
+        holder2 = {}
+        keeper = []
+
+        class ShareBomb:
+            def __del__(self):
+                held = holder2.get("e")
+                if held is not None:
+                    keeper.append(held.__dict__)
+
+        class Gen2(list):
+            def __iter__(self):
+                if "e" not in holder2:
+                    held = make()
+                    for index in range(5):
+                        held.__dict__[
+                            f"fill{index}"] = index
+                    bomb = ShareBomb()
+                    bomb.self_ref = bomb
+                    holder2["e"] = held
+                yield holder2["e"]
+
+            def __repr__(self):
+                return "clean"
+
+        import gc as _gc_module
+        thresholds = _gc_module.get_threshold()
+        _gc_module.set_threshold(1, 1, 1)
+        try:
+            error = Err("failed cleanly")
+            error.args = ([], Gen2())
+            ConsentFixture._restored_discard_error(
+                error, trash, backup)
+        finally:
+            _gc_module.set_threshold(*thresholds)
+        self.assertFalse(
+            any(type(key) is object
+                for key in
+                holder2["e"].__dict__.keys()),
+            "planted sentinel survived "
+            "because its plant failed "
+            "the exclusivity re-check")
+
+    def test_type_death_memo_sees_late_del(
+            self):
+        # Round 62 (Sol r51 defect 3):
+        # the type-death memo cached a
+        # benign verdict for a
+        # transient type whose
+        # namespace payload gained a
+        # __del__ at a later
+        # inspection callback, and
+        # the memo's strong reference
+        # kept the type alive past
+        # release. Memo hits
+        # re-verify every consulted
+        # heap class's effective
+        # __del__ entry, and the memo
+        # holds types by weakref.
+        trash = Path("/q62")
+        backup = Path("/r62")
+        shared = []
+        passes = iter(range(1000))
+        sink = []
+
+        class Payload:
+            __del__ = None
+
+            def __init__(self, sink):
+                self.sink = sink
+
+            def helper(self):
+                self.sink.append("/q62/child")
+
+        class Gen(list):
+            def __iter__(self):
+                if next(passes) >= 1:
+                    # Identity-set stable:
+                    # the namespace already
+                    # holds the helper
+                    # callable and a None
+                    # __doc__, so no snapshot
+                    # identity set changes.
+                    Payload.__del__ = Payload.helper
+                yield type(
+                    "Transient", (),
+                    {"p": Payload(sink)})
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "stale type-death memo "
+            "passed a payload that "
+            "gained __del__ during "
+            "inspection")
+        Payload.__del__ = None
+
+    def test_wrapper_payloads_are_tracked(
+            self):
+        # Round 62 (Sol r51 defect 4):
+        # exact _tuplegetter,
+        # mapping-proxy, and bound-
+        # builtin wrappers were
+        # benign leaves, so a bomb
+        # reachable only through the
+        # wrapper (a tuplegetter doc,
+        # a proxied mapping entry, a
+        # bound receiver) died
+        # unobserved. Enumeration
+        # reads the wrappers' C-held
+        # referents and tracks the
+        # payload.
+        from collections import deque, namedtuple
+        trash = Path("/q62")
+        backup = Path("/r62")
+
+        def run_case(make_held):
+            shared = []
+            sink = []
+
+            class Bomb:
+                def __init__(self, sink):
+                    self.sink = sink
+
+                def __del__(self):
+                    self.sink.append("/q62/child")
+
+            class Gen(list):
+                def __iter__(self):
+                    yield make_held(
+                        lambda: Bomb(sink))
+
+                def __repr__(self):
+                    return "clean"
+
+            class Err(OSError):
+                def __str__(self):
+                    return "failed cleanly"
+
+                def __repr__(self):
+                    return "Err('failed cleanly')"
+
+                @property
+                def args(self):
+                    return self._args_value
+
+                @args.setter
+                def args(self, value):
+                    self._args_value = value
+
+            error = Err("failed cleanly")
+            error.args = (shared, Gen())
+            corrected = (
+                ConsentFixture
+                ._restored_discard_error(
+                    error, trash, backup))
+            return corrected, error
+
+        point = namedtuple("Point", ["x"])
+        tuplegetter = type(point.x)
+        corrected, error = run_case(
+            lambda make_bomb: type(
+                "T", (),
+                {"g": tuplegetter(0, make_bomb())}))
+        self.assertIsNot(
+            corrected, error,
+            "tuplegetter doc payload "
+            "died unobserved")
+        corrected, error = run_case(
+            lambda make_bomb: type(
+                "T", (),
+                {"m": types.MappingProxyType(
+                    {"b": make_bomb()})}))
+        self.assertIsNot(
+            corrected, error,
+            "mapping-proxy payload "
+            "died unobserved")
+
+        def make_bound(make_bomb):
+            class D(deque):
+                pass
+
+            made = D()
+            made.bomb = make_bomb()
+            return type(
+                "T", (), {"f": made.append})
+
+        corrected, error = run_case(make_bound)
+        self.assertIsNot(
+            corrected, error,
+            "bound-builtin receiver "
+            "payload died unobserved")
+
+    def test_set_subclass_and_classmethod_state(
+            self):
+        # Round 62 (Sol r51 defect 5):
+        # a set subclass fell through
+        # to frozenset.__iter__ and
+        # the enumeration discarded
+        # the whole snapshot, and the
+        # classmethod branch applied
+        # staticmethod's descriptor,
+        # hiding closure payloads.
+        # Both channels enumerate.
+        trash = Path("/q62")
+        backup = Path("/r62")
+
+        def run_case(make_held, mutate=None):
+            shared = []
+            holder = {}
+            sink = []
+
+            class Bomb:
+                def __init__(self, sink):
+                    self.sink = sink
+
+                def __del__(self):
+                    self.sink.append("/q62/child")
+
+            class Gen(list):
+                def __iter__(self):
+                    if mutate is None:
+                        yield make_held(
+                            lambda: Bomb(sink))
+                        return
+                    if "held" not in holder:
+                        holder["held"] = make_held(
+                            lambda: Bomb(sink))
+                    else:
+                        mutate(holder["held"])
+                    yield holder["held"]
+
+                def __repr__(self):
+                    return "clean"
+
+            class Err(OSError):
+                def __str__(self):
+                    return "failed cleanly"
+
+                def __repr__(self):
+                    return "Err('failed cleanly')"
+
+                @property
+                def args(self):
+                    return self._args_value
+
+                @args.setter
+                def args(self, value):
+                    self._args_value = value
+
+            error = Err("failed cleanly")
+            error.args = (shared, Gen())
+            corrected = (
+                ConsentFixture
+                ._restored_discard_error(
+                    error, trash, backup))
+            return corrected, error
+
+        def make_set(make_bomb):
+            class S(set):
+                pass
+
+            made = S()
+            made.payload = make_bomb()
+            return made
+
+        def swap_payload(held):
+            held.payload = held.payload.__class__(
+                held.payload.sink)
+
+        corrected, error = run_case(
+            make_set, swap_payload)
+        self.assertIsNot(
+            corrected, error,
+            "set-subclass payload swap "
+            "went unobserved")
+
+        def make_classmethod(make_bomb):
+            bomb = make_bomb()
+
+            def method(cls):
+                return bomb
+
+            return type(
+                "T", (),
+                {"m": classmethod(method)})
+
+        corrected, error = run_case(
+            make_classmethod)
+        self.assertIsNot(
+            corrected, error,
+            "classmethod closure "
+            "payload died unobserved")
+
+    def test_descriptor_del_and_hook_counter(
+            self):
+        # Round 62 (Sol r51 defect 6):
+        # a __del__ defined as a
+        # property runs its getter at
+        # finalizer lookup, but the
+        # classification read the raw
+        # entry as non-callable and
+        # silenced the death; and the
+        # guarded unraisable hook's
+        # counter was read by no
+        # release verdict. Descriptor
+        # entries count as code-
+        # running, and release
+        # verdicts read the counter.
+        trash = Path("/q62")
+        backup = Path("/r62")
+
+        def run_case(make_held):
+            shared = []
+            sink = []
+
+            class Gen(list):
+                def __iter__(self):
+                    yield make_held(sink)
+
+                def __repr__(self):
+                    return "clean"
+
+            class Err(OSError):
+                def __str__(self):
+                    return "failed cleanly"
+
+                def __repr__(self):
+                    return "Err('failed cleanly')"
+
+                @property
+                def args(self):
+                    return self._args_value
+
+                @args.setter
+                def args(self, value):
+                    self._args_value = value
+
+            error = Err("failed cleanly")
+            error.args = (shared, Gen())
+            corrected = (
+                ConsentFixture
+                ._restored_discard_error(
+                    error, trash, backup))
+            return corrected, error
+
+        def make_descriptor(sink):
+            def getter(self):
+                sink.append(sink)
+                return None
+
+            class Slot:
+                __slots__ = ("x",)
+                __del__ = property(getter)
+
+            made = Slot()
+            made.x = 1
+            return type(
+                "T", (), {"s": made})
+
+        corrected, error = run_case(make_descriptor)
+        self.assertIsNot(
+            corrected, error,
+            "descriptor __del__ getter "
+            "ran past the verdict")
+
+        def make_cycle(sink):
+            class Node:
+                __del__ = None
+
+            made = Node()
+            made.self_ref = made
+            return type(
+                "T", (), {"n": made})
+
+        corrected, error = run_case(make_cycle)
+        self.assertIsNot(
+            corrected, error,
+            "finalizer error in the "
+            "guarded hook went unread "
+            "by the release verdict")
+
+    def test_overlapping_corrections_restore_hook(
+            self):
+        # Round 62 (Sol r51 defect 7):
+        # overlapping corrections
+        # saved and restored the
+        # process-wide unraisable
+        # hook independently, so the
+        # call exiting last restored
+        # the other call's guard. The
+        # guard is refcounted and
+        # only the outermost exit
+        # restores the caller's hook.
+        trash = Path("/q62")
+        backup = Path("/r62")
+        original_hook = sys.unraisablehook
+        entered_a = threading.Event()
+        entered_b = threading.Event()
+        release_a = threading.Event()
+        release_b = threading.Event()
+        results = {}
+
+        def make_error(entered, release):
+            class Gen(list):
+                def __iter__(self):
+                    entered.set()
+                    release.wait(30)
+                    yield "clean"
+
+                def __repr__(self):
+                    return "clean"
+
+            class Err(OSError):
+                def __str__(self):
+                    return "failed cleanly"
+
+                def __repr__(self):
+                    return "Err('failed cleanly')"
+
+                @property
+                def args(self):
+                    return self._args_value
+
+                @args.setter
+                def args(self, value):
+                    self._args_value = value
+
+            error = Err("failed cleanly")
+            error.args = ([], Gen())
+            return error
+
+        def run(name, entered, release):
+            error = make_error(entered, release)
+            results[name] = (
+                ConsentFixture
+                ._restored_discard_error(
+                    error, trash, backup))
+
+        thread_a = threading.Thread(
+            target=run,
+            args=("a", entered_a, release_a))
+        thread_b = threading.Thread(
+            target=run,
+            args=("b", entered_b, release_b))
+        thread_a.start()
+        self.assertTrue(entered_a.wait(30))
+        thread_b.start()
+        self.assertTrue(entered_b.wait(30))
+        release_a.set()
+        thread_a.join(60)
+        release_b.set()
+        thread_b.join(60)
+        self.assertFalse(thread_a.is_alive())
+        self.assertFalse(thread_b.is_alive())
+        self.assertIs(
+            sys.unraisablehook, original_hook,
+            "overlapping corrections "
+            "left a guard installed in "
+            "place of the caller's hook")
+
+    def test_discovery_charges_iterator_records(
+            self):
+        # Round 62 (Sol r51 defect 8):
+        # an exact args tuple of
+        # fresh-empty-iterator
+        # wrappers retained one
+        # iterator record per
+        # occurrence at zero budget
+        # charge, bypassing the
+        # aggregate fallback. Each
+        # retained iterator record
+        # charges the budget.
+        trash = Path("/q62")
+        backup = Path("/r62")
+
+        class Wrapper:
+            def __iter__(self):
+                return iter(())
+
+        class FixedErr(OSError):
+            def __str__(self):
+                return "failed /q62"
+
+            def __repr__(self):
+                return "FixedErr('failed /q62')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = FixedErr("failed /q62")
+        error.args = tuple(
+            [Wrapper()] * 210001)
+        error.placeholder_location = ["/q62/child"]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            ["/r62/child"], corrected.args,
+            "iterator-record retention "
+            "bypassed the discovery "
+            "budget instead of taking "
+            "the fallback")
 
     def test_pathlike_fspath_mutation_seen(
             self):
