@@ -13457,6 +13457,590 @@ class NativeSupervisorTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     os.fstat(state["pin_fd"])
 
+    def test_interrupted_harvest_keeps_fd_until_worker_done(
+            self):
+        # Sol r42-1: the first worker pauses before
+        # its syscall; the caller is interrupted
+        # while harvesting it, with the worker
+        # marked stopped the way an interrupted
+        # CPython join can leave it, and both
+        # retries fail EIO. The caller must keep
+        # the directory fd open until the worker
+        # truly finishes and must harvest its
+        # proof, never abandon it to EBADF.
+        import contextlib
+        import errno
+        import sys
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        real_fsync = os.fsync
+        calls = {"count": 0}
+        paused = threading.Event()
+        release = threading.Event()
+        observed = {"fd_valid": None, "error": None}
+
+        def fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                paused.set()
+                release.wait(10)
+                # Give a caller that abandons the
+                # worker time to close the fd.
+                threading.Event().wait(0.5)
+                try:
+                    os.fstat(fd)
+                    observed["fd_valid"] = True
+                except OSError as exc:
+                    observed["fd_valid"] = False
+                    observed["error"] = exc
+                    raise
+                return real_fsync(fd)
+            raise OSError(
+                errno.EIO, "retry fsync EIO (injected)")
+
+        real_join = threading.Thread.join
+        join_state = {"fired": False}
+
+        def join(thread, timeout=None):
+            target = getattr(thread, "_target", None)
+            if target is not None and getattr(
+                    target, "__name__", "") == "_run_fsync" \
+                    and not join_state["fired"]:
+                # An interrupted join whose tstate
+                # lock was acquired as the signal
+                # landed marks the thread stopped
+                # while its target still runs
+                # (bpo-45274): reproduce that state.
+                join_state["fired"] = True
+                if hasattr(thread, "_is_stopped"):
+                    thread._is_stopped = True
+                release.set()
+                raise KeyboardInterrupt(
+                    "interrupt in join (injected)")
+            return real_join(thread, timeout)
+
+        trace_state = {"fired": False}
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name == "_fsync_dir" \
+                    and event == "line" \
+                    and paused.is_set() \
+                    and not trace_state["fired"]:
+                trace_state["fired"] = True
+                release.set()
+                raise KeyboardInterrupt(
+                    "interrupt while harvesting "
+                    "(injected)")
+            return tracer
+
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync), \
+                mock.patch.object(
+                    threading.Thread, "join", join):
+            sys.settrace(tracer)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(parent)
+            finally:
+                sys.settrace(None)
+                release.set()
+        self.assertTrue(observed["fd_valid"],
+                        observed["error"])
+        self.assertEqual(calls["count"], 3)
+        self.assertTrue(box["durable"])
+        self.assertEqual(
+            box["durable_mutation_seqs"][identity], 1)
+        self.assertTrue(
+            NativeSupervisor._denial_fsync_proven(sink))
+
+    def test_interrupted_start_harvests_launched_worker(
+            self):
+        # Sol r42-2: Thread.start launches the
+        # worker, the worker pauses before its
+        # syscall, and an interrupt lands at the
+        # start return boundary. The caller must
+        # account for the launched worker — keep
+        # its fd valid, harvest its proof, and
+        # issue no duplicate inline fsync.
+        import contextlib
+        import errno
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        real_fsync = os.fsync
+        calls = {"count": 0}
+        paused = threading.Event()
+        release = threading.Event()
+        observed = {"fd_valid": None, "error": None}
+
+        def fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                paused.set()
+                release.wait(10)
+                try:
+                    os.fstat(fd)
+                    observed["fd_valid"] = True
+                except OSError as exc:
+                    observed["fd_valid"] = False
+                    observed["error"] = exc
+                    raise
+                return real_fsync(fd)
+            raise OSError(
+                errno.EIO, "retry fsync EIO (injected)")
+
+        real_start = threading.Thread.start
+        starts = {"count": 0}
+
+        def start(thread):
+            target = getattr(thread, "_target", None)
+            real_start(thread)
+            if target is not None and getattr(
+                    target, "__name__", "") == "_run_fsync":
+                starts["count"] += 1
+                if starts["count"] == 1:
+                    raise KeyboardInterrupt(
+                        "interrupt at start return "
+                        "(injected)")
+
+        def release_worker():
+            if paused.wait(10):
+                release.set()
+
+        timer = threading.Timer(0.05, release_worker)
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync), \
+                mock.patch.object(
+                    threading.Thread, "start", start):
+            timer.start()
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(parent)
+            finally:
+                timer.cancel()
+                release.set()
+        self.assertTrue(observed["fd_valid"],
+                        observed["error"])
+        self.assertEqual(calls["count"], 3)
+        self.assertTrue(box["durable"])
+        self.assertEqual(
+            box["durable_mutation_seqs"][identity], 1)
+        self.assertTrue(
+            NativeSupervisor._denial_fsync_proven(sink))
+
+    def test_worker_start_failure_never_fsyncs_inline(
+            self):
+        # Sol r42-3: when no worker can start, the
+        # fsync must not run inline on the caller
+        # thread, where an interrupt at the
+        # syscall's C return loses the returned
+        # fsync's proof. The attempt fails closed
+        # as a plain failure (the syscall never
+        # ran), and a later attempt whose worker
+        # starts retains the proof exactly.
+        import contextlib
+        import errno
+        import sys
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        real_fsync = os.fsync
+        real_start = threading.Thread.start
+
+        def fsync_worker_target(thread):
+            target = getattr(thread, "_target", None)
+            return target is not None and getattr(
+                target, "__name__", "") == "_run_fsync"
+
+        # Every worker start fails; an interrupt
+        # waits at the real fsync's C return.
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        calls = {"count": 0}
+
+        def fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return real_fsync(fd)
+            raise OSError(
+                errno.EIO, "retry fsync EIO (injected)")
+
+        def start_fail(thread):
+            if fsync_worker_target(thread):
+                raise RuntimeError(
+                    "can't start new thread")
+            return real_start(thread)
+
+        profile_state = {"fired": False}
+
+        def profile(frame, event, arg):
+            if event == "c_return" and arg is real_fsync \
+                    and not profile_state["fired"]:
+                profile_state["fired"] = True
+                raise KeyboardInterrupt(
+                    "interrupt at fsync C return "
+                    "(injected)")
+
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync), \
+                mock.patch.object(
+                    threading.Thread, "start", start_fail):
+            sys.setprofile(profile)
+            try:
+                with self.assertRaises(SupervisorError):
+                    NativeSupervisor._fsync_dir(parent)
+            finally:
+                sys.setprofile(None)
+        self.assertEqual(calls["count"], 0)
+        self.assertFalse(box["durable"])
+        self.assertFalse(box["unknown"])
+        self.assertFalse(sink.get("denial_unknown"))
+
+        # The first worker start fails, the next
+        # attempt's worker runs: the proof lands.
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        calls = {"count": 0}
+        starts = {"count": 0}
+
+        def fsync_ok(fd):
+            calls["count"] += 1
+            return real_fsync(fd)
+
+        def start_fail_once(thread):
+            if fsync_worker_target(thread):
+                starts["count"] += 1
+                if starts["count"] == 1:
+                    raise RuntimeError(
+                        "can't start new thread")
+            return real_start(thread)
+
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync_ok), \
+                mock.patch.object(
+                    threading.Thread, "start",
+                    start_fail_once):
+            # The first attempt's failure still
+            # propagates, exactly like an EIO the
+            # confirming retry then settles; the
+            # retry worker's proof is retained.
+            with self.assertRaises(SupervisorError):
+                NativeSupervisor._fsync_dir(parent)
+        self.assertEqual(calls["count"], 1)
+        self.assertTrue(box["durable"])
+        self.assertEqual(
+            box["durable_mutation_seqs"][identity], 1)
+        self.assertTrue(
+            NativeSupervisor._denial_fsync_proven(sink))
+
+    def test_loop_to_recovery_interrupt_keeps_ambiguity(
+            self):
+        # Sol r42-4: the first fsync interrupts,
+        # both retries fail EIO, and a second
+        # interrupt lands on the transition from
+        # the retry loop into recovery
+        # publication. The first attempt's
+        # ambiguity must still be published in
+        # the box and the sink.
+        import contextlib
+        import errno
+        import linecache
+        import sys
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        real_fsync = os.fsync
+        calls = {"count": 0}
+
+        def fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                real_fsync(fd)
+                raise KeyboardInterrupt(
+                    "interrupt after syscall (injected)")
+            raise OSError(
+                errno.EIO, "retry fsync EIO (injected)")
+
+        state = {"fired": False}
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name == "_fsync_dir" \
+                    and event == "line" \
+                    and calls["count"] == 3 \
+                    and not state["fired"]:
+                text = linecache.getline(
+                    frame.f_code.co_filename,
+                    frame.f_lineno).strip()
+                if text == "if interrupt is not None:":
+                    state["fired"] = True
+                    raise KeyboardInterrupt(
+                        "interrupt at recovery "
+                        "transition (injected)")
+            return tracer
+
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync):
+            sys.settrace(tracer)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(parent)
+            finally:
+                sys.settrace(None)
+        self.assertTrue(state["fired"])
+        self.assertEqual(calls["count"], 3)
+        self.assertTrue(box["unknown"])
+        self.assertTrue(sink.get("denial_unknown"))
+        self.assertIn(identity,
+                      sink.get("denial_unknown_dirs", set()))
+
+    def test_recovery_settles_older_unbounded_ambiguity(
+            self):
+        # Sol r42-5: the first fsync interrupts
+        # and its handler cannot sample the
+        # mutation sequence (unbounded ambiguity,
+        # marker event 2); the second attempt
+        # starts after the marker, completes, and
+        # its publication is interrupted; the
+        # third fails EIO. Recovery must publish
+        # the second attempt's proof and settle
+        # the older ambiguity — never re-date
+        # the marker past the proof.
+        import contextlib
+        import errno
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+
+        class InterruptingBox(dict):
+            armed_handler = False
+            armed_stamp = False
+
+            def get(self, key_arg, default=None):
+                if self.armed_handler and key_arg == \
+                        "mutation_seq":
+                    self.armed_handler = False
+                    raise KeyboardInterrupt(
+                        "interrupt sampling sequence "
+                        "(injected)")
+                if self.armed_stamp and key_arg == \
+                        "durable_mutation_seqs":
+                    self.armed_stamp = False
+                    raise KeyboardInterrupt(
+                        "interrupt before stamp "
+                        "(injected)")
+                return super().get(key_arg, default)
+
+        box = InterruptingBox(
+            {"landed": True, "durable": False,
+             "mutation_seq": 1,
+             "mutation_seqs": {key: 1},
+             "mutation_dirs": {key: identity},
+             "mutations": {key: "landed"}})
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        real_fsync = os.fsync
+        calls = {"count": 0}
+
+        def fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                box.armed_handler = True
+                raise KeyboardInterrupt(
+                    "first attempt interrupt (injected)")
+            if calls["count"] == 2:
+                result = real_fsync(fd)
+                box.armed_stamp = True
+                return result
+            raise OSError(
+                errno.EIO, "retry fsync EIO (injected)")
+
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync):
+            with self.assertRaises(KeyboardInterrupt):
+                NativeSupervisor._fsync_dir(parent)
+        self.assertEqual(calls["count"], 3)
+        self.assertTrue(box["durable"])
+        self.assertEqual(
+            box["durable_mutation_seqs"][identity], 1)
+        self.assertFalse(box["unknown"])
+        self.assertTrue(sink.get("denial_durable"))
+        self.assertFalse(sink.get("denial_unknown"))
+        self.assertFalse(
+            sink.get("denial_classification_pending"))
+        self.assertLess(
+            box["ambiguous_unbounded_events"][identity],
+            box["durable_attempt_events"][identity])
+        self.assertTrue(
+            NativeSupervisor._denial_fsync_proven(sink))
+
+        # Guard against over-settling: a later
+        # attempt's unbounded ambiguity stands
+        # beside the proof even when its marker
+        # recording is itself preempted and only
+        # the older marker remains in the box.
+        class CounterInterruptingBox(InterruptingBox):
+            armed_counter = False
+
+            def get(self, key_arg, default=None):
+                if self.armed_counter and key_arg == \
+                        "fsync_event_counter":
+                    self.armed_counter = False
+                    raise KeyboardInterrupt(
+                        "interrupt recording marker "
+                        "(injected)")
+                return super().get(key_arg, default)
+
+        box = CounterInterruptingBox(
+            {"landed": True, "durable": False,
+             "mutation_seq": 1,
+             "mutation_seqs": {key: 1},
+             "mutation_dirs": {key: identity},
+             "mutations": {key: "landed"}})
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        calls = {"count": 0}
+
+        def fsync_late_unbounded(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                box.armed_handler = True
+                raise KeyboardInterrupt(
+                    "first attempt interrupt (injected)")
+            if calls["count"] == 2:
+                result = real_fsync(fd)
+                box.armed_stamp = True
+                return result
+            box.armed_handler = True
+            box.armed_counter = True
+            raise KeyboardInterrupt(
+                "third attempt interrupt (injected)")
+
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(
+                    box, sink, fsync_late_unbounded):
+            with self.assertRaises(KeyboardInterrupt):
+                NativeSupervisor._fsync_dir(parent)
+        self.assertEqual(calls["count"], 3)
+        self.assertTrue(box["durable"])
+        self.assertTrue(box["unknown"])
+        self.assertTrue(sink.get("denial_unknown"))
+        self.assertTrue(
+            sink.get("denial_classification_pending"))
+
+    def test_pin_snapshot_interrupt_strands_no_box(
+            self):
+        # Sol r42-6: an interrupt at the pin
+        # snapshot, before the acquisition guard,
+        # must not strand the thread-local
+        # durability box a standalone write (or
+        # the rollback confirmation) installed,
+        # and must not reclaim a pin held before
+        # the snapshot. The same boundary at the
+        # remaining snapshot callers leaks
+        # neither box nor pin.
+        from pathlib import Path
+        path = Path(self.state_path)
+        parent = path.parent
+        box_local = NativeSupervisor._durability_box_local
+        sink_local = NativeSupervisor._ambiguity_sink_local
+        box_local.box = None
+        sink_local.box = None
+        pin = NativeSupervisor._pin_dir(parent)
+        try:
+            with mock.patch.object(
+                    NativeSupervisor,
+                    "_pin_stack_snapshot",
+                    side_effect=KeyboardInterrupt(
+                        "snapshot interrupt (injected)")):
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._write_json_atomic(
+                        path, {"schema": "probe"})
+            self.assertIsNone(
+                NativeSupervisor._active_durability_box())
+            self.assertEqual(
+                NativeSupervisor._pinned_dir_fd(parent),
+                pin["fd"])
+            # The next standalone write owns its
+            # own box and clears it.
+            NativeSupervisor._write_json_atomic(
+                path, {"schema": "probe", "v": 1})
+            self.assertIsNone(
+                NativeSupervisor._active_durability_box())
+            supervisor = self.supervisor()
+            with mock.patch.object(
+                    NativeSupervisor,
+                    "_pin_stack_snapshot",
+                    side_effect=KeyboardInterrupt(
+                        "snapshot interrupt (injected)")):
+                with self.assertRaises(KeyboardInterrupt):
+                    supervisor._rollback_confirm_fsync()
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._bound_dest_identity(
+                        path)
+                with self.assertRaises(KeyboardInterrupt):
+                    supervisor._evidence_record_count()
+                # The trio verification's own guard
+                # treats the snapshot interrupt as
+                # unverified: fail-closed, no leak.
+                self.assertFalse(
+                    supervisor._sealed_trio_verified(
+                        1, 1, "idle"))
+                with self.assertRaises(KeyboardInterrupt):
+                    supervisor._unlink_record(path)
+            self.assertIsNone(
+                NativeSupervisor._active_durability_box())
+            self.assertEqual(
+                NativeSupervisor._pinned_dir_fd(parent),
+                pin["fd"])
+        finally:
+            NativeSupervisor._unpin_dir(pin)
+            box_local.box = None
+            sink_local.box = None
+
 
 if __name__ == "__main__":
     unittest.main()

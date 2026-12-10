@@ -1874,6 +1874,19 @@ class NativeSupervisor:
                 interrupt = None
                 saw_interrupt = False
                 ambiguous_unbounded = False
+                # Ordering of the unbounded ambiguity
+                # against completions: the marker
+                # event recorded for it, and the
+                # attempt event of the attempt it
+                # arose in (the marker is allocated
+                # after that attempt started and
+                # before any later attempt starts,
+                # so a completion from a later
+                # attempt settles it even when the
+                # marker's own recording was
+                # preempted).
+                unbounded_marker_event = 0
+                unbounded_after_attempt = 0
                 attempt_seq, attempt_grant_seq = None, 0
                 attempt_event = 0
                 completion_event = 0
@@ -1899,8 +1912,11 @@ class NativeSupervisor:
                     # marker postdates that proof's
                     # completing attempt (see
                     # _record_denial_fsync_completion).
+                    nonlocal unbounded_marker_event
                     marker_event = box.get(
                         "fsync_event_counter", 0) + 1
+                    unbounded_marker_event = max(
+                        unbounded_marker_event, marker_event)
                     box["fsync_event_counter"] = \
                         marker_event
                     events = dict(box.get(
@@ -1914,6 +1930,7 @@ class NativeSupervisor:
                     nonlocal interrupt, saw_interrupt
                     nonlocal ambiguous_seq
                     nonlocal ambiguous_unbounded
+                    nonlocal unbounded_after_attempt
                     if interrupt is None:
                         interrupt = exc
                     if isinstance(exc, OSError):
@@ -1940,6 +1957,9 @@ class NativeSupervisor:
                         current_seq = None
                     if current_seq is None:
                         ambiguous_unbounded = True
+                        unbounded_after_attempt = max(
+                            unbounded_after_attempt,
+                            attempt_event)
                         try:
                             _record_unbounded_marker()
                         except BaseException:
@@ -1997,8 +2017,34 @@ class NativeSupervisor:
                         # completion must not erase the
                         # evidence that the newer denial
                         # may already be durable.
+                        # Unbounded ambiguity stands
+                        # against this completion only
+                        # when it arose after the
+                        # completing attempt started:
+                        # its marker postdates the
+                        # completion's attempt event,
+                        # or its marker recording was
+                        # preempted in an attempt no
+                        # earlier than the completing
+                        # one. A completing attempt
+                        # that started after the
+                        # marker arose bound its
+                        # coverage past every landing
+                        # the ambiguous attempt may
+                        # have persisted, so its
+                        # completion settles the older
+                        # ambiguity: recovery must
+                        # publish the proof and settle,
+                        # never re-date the marker
+                        # past the proof.
+                        unbounded_stands = \
+                            ambiguous_unbounded and (
+                                unbounded_marker_event
+                                > completion_event
+                                or unbounded_after_attempt
+                                >= completion_event)
                         retain_ambiguity = \
-                            ambiguous_unbounded or (
+                            unbounded_stands or (
                                 ambiguous_seq is not None
                                 and ambiguous_seq
                                 > completion_seq)
@@ -2078,7 +2124,7 @@ class NativeSupervisor:
                             sink[
                                 "denial_classification_pending"
                             ] = True
-                        if ambiguous_unbounded:
+                        if unbounded_stands:
                             # Re-stamp the
                             # unbounded marker
                             # past this proof in
@@ -2090,7 +2136,15 @@ class NativeSupervisor:
                             # classification
                             # pending beside a
                             # proof the marker
-                            # postdates.
+                            # postdates. A marker
+                            # this completion
+                            # settles is never
+                            # re-stamped: moving it
+                            # past the proof would
+                            # re-date settled
+                            # ambiguity as newer
+                            # than the fsync that
+                            # persisted past it.
                             _record_unbounded_marker()
                         recorder_done = \
                             sink is not None \
@@ -2197,42 +2251,171 @@ class NativeSupervisor:
                             # interrupted syscall stays
                             # ambiguous, never proof.
                             outcome = {}
+                            # The worker announces itself
+                            # and its completion through
+                            # events it sets itself, never
+                            # through thread-state queries:
+                            # an interrupted join can mark
+                            # a thread stopped while its
+                            # target still runs, so
+                            # is_alive()/join() state must
+                            # never decide that the worker
+                            # is done or that the fd may
+                            # close. The descriptor stays
+                            # open until the worker's own
+                            # completion event is observed.
+                            entered_event = threading.Event()
+                            done_event = threading.Event()
 
                             def _run_fsync():
                                 try:
+                                    entered_event.set()
                                     completion_holder.append((attempt_seq, attempt_grant_seq, attempt_event, os.fsync(dir_fd)))
                                 except BaseException as exc:
                                     outcome["error"] = exc
+                                finally:
+                                    done_event.set()
 
-                            worker = threading.Thread(
-                                target=_run_fsync,
-                                daemon=True)
                             attempt_interrupted = False
-                            try:
-                                worker.start()
-                            except BaseException as exc:
-                                _note_attempt_interrupt(exc)
-                                attempt_interrupted = True
-                                worker = None
-                                _run_fsync()
-                            if worker is not None:
-                                while worker.is_alive():
+
+                            def _harvest_worker():
+                                # Wait for the worker's
+                                # own completion signal,
+                                # absorbing interrupts
+                                # delivered to this
+                                # thread while waiting:
+                                # the worker is
+                                # unaffected by them, and
+                                # the attempt's outcome
+                                # is known exactly only
+                                # once the signal stands.
+                                nonlocal attempt_interrupted
+                                while True:
                                     try:
-                                        worker.join()
+                                        if done_event.is_set():
+                                            return
+                                        done_event.wait(0.05)
                                     except BaseException \
                                             as exc:
-                                        # The worker is
-                                        # unaffected by
-                                        # this thread's
-                                        # interrupt: note
-                                        # it and keep
-                                        # joining so the
-                                        # attempt's outcome
-                                        # is known exactly.
                                         _note_attempt_interrupt(
                                             exc)
                                         attempt_interrupted = \
                                             True
+
+                            def _worker_launched(worker,
+                                                 grace=True):
+                                # Whether start()
+                                # launched the worker,
+                                # decided from state the
+                                # worker itself publishes
+                                # (its entry event, its
+                                # thread ident) — never
+                                # from the start call's
+                                # exception alone: an
+                                # interrupt at the start
+                                # return boundary can
+                                # report failure for a
+                                # worker already running.
+                                # A launched worker whose
+                                # entry is not yet
+                                # visible is given a
+                                # bounded grace to
+                                # announce itself; a
+                                # worker that never
+                                # announces and carries
+                                # no ident was never
+                                # launched.
+                                if entered_event.is_set() \
+                                        or worker.ident \
+                                        is not None:
+                                    return True
+                                if not grace:
+                                    # A start failure
+                                    # reported before the
+                                    # launch wait (thread
+                                    # creation refused)
+                                    # launches nothing:
+                                    # no entry can follow.
+                                    return False
+                                deadline = monotonic() + 2.0
+                                while monotonic() < deadline:
+                                    try:
+                                        if entered_event.wait(
+                                                0.01):
+                                            return True
+                                        if worker.ident \
+                                                is not None:
+                                            return True
+                                    except BaseException \
+                                            as exc:
+                                        _note_attempt_interrupt(
+                                            exc)
+                                return entered_event.is_set() \
+                                    or worker.ident \
+                                    is not None
+
+                            worker = threading.Thread(
+                                target=_run_fsync,
+                                daemon=True)
+                            launched = False
+                            try:
+                                worker.start()
+                                launched = True
+                            except BaseException as exc:
+                                if _worker_launched(
+                                        worker,
+                                        grace=not isinstance(
+                                            exc, RuntimeError)):
+                                    # The worker is
+                                    # running despite the
+                                    # start boundary's
+                                    # report: account for
+                                    # it exactly like a
+                                    # clean start — keep
+                                    # the fd valid and
+                                    # harvest its result
+                                    # below, never discard
+                                    # it and never issue a
+                                    # duplicate fsync.
+                                    launched = True
+                                    _note_attempt_interrupt(
+                                        exc)
+                                    attempt_interrupted = True
+                                elif isinstance(exc,
+                                                RuntimeError):
+                                    # No worker could
+                                    # start, so the
+                                    # syscall never ran:
+                                    # the attempt fails
+                                    # closed as a plain
+                                    # failure and the
+                                    # retry sequence
+                                    # starts a fresh
+                                    # worker. The fsync
+                                    # never runs inline on
+                                    # this thread, where
+                                    # an interrupt at the
+                                    # syscall's return
+                                    # would lose a
+                                    # returned fsync's
+                                    # proof.
+                                    outcome["error"] = OSError(
+                                        errno.EAGAIN,
+                                        "cannot start fsync "
+                                        "worker thread")
+                                else:
+                                    # Interrupted before
+                                    # any worker launched:
+                                    # the syscall never
+                                    # ran, and the
+                                    # interrupt classifies
+                                    # the attempt like any
+                                    # other.
+                                    _note_attempt_interrupt(
+                                        exc)
+                                    attempt_interrupted = True
+                            if launched:
+                                _harvest_worker()
                             if "error" in outcome:
                                 raise outcome["error"]
                             if attempt_interrupted:
@@ -2412,36 +2595,45 @@ class NativeSupervisor:
                     # dropped by a bare exit that
                     # skips the publication.
                     _note_attempt_interrupt(exc)
-                if interrupt is not None:
-                    # The completion holder is stamped
-                    # by the fsync worker the moment
-                    # os.fsync returns, so its presence
-                    # alone proves a completed attempt
-                    # — including one whose interrupt
-                    # landed on entry to the stamp,
-                    # between its stores, or at the
-                    # retry loop's header. The
-                    # publication is idempotent and
-                    # retried past interrupts
-                    # delivered inside it: publishing
-                    # the proof and ambiguity must
-                    # never itself be preempted into
-                    # a partial state. The recorder
-                    # runs once per publication: its
-                    # single update replaces the
-                    # covered list, so a retry after
-                    # an interrupt at the recorder's
-                    # return sees the recording
-                    # already landed and does not
-                    # run it again.
-                    for _publish_try in range(3):
-                        try:
+                # The transition from the retry loop
+                # into recovery publication is itself
+                # guarded: an interrupt delivered on
+                # the transition — after the loop
+                # guard, before publication runs —
+                # is classified like an attempt
+                # interrupt and publication retries
+                # past it, so neither an earlier
+                # attempt's ambiguity nor a completed
+                # attempt's proof in the holder is
+                # dropped by a bare exit through fd
+                # cleanup. The completion holder is
+                # stamped by the fsync worker the
+                # moment os.fsync returns, so its
+                # presence alone proves a completed
+                # attempt — including one whose
+                # interrupt landed on entry to the
+                # stamp, between its stores, or at
+                # the retry loop's header. The
+                # publication is idempotent and
+                # retried past interrupts delivered
+                # inside it: publishing the proof
+                # and ambiguity must never itself be
+                # preempted into a partial state. The
+                # recorder runs once per publication:
+                # its single update replaces the
+                # covered list, so a retry after an
+                # interrupt at the recorder's return
+                # sees the recording already landed
+                # and does not run it again.
+                for _publish_try in range(10):
+                    try:
+                        if interrupt is not None:
                             _publish_recovery()
-                            break
-                        except BaseException as exc:
-                            if interrupt is None:
-                                interrupt = exc
-                            continue
+                        break
+                    except BaseException as exc:
+                        _note_attempt_interrupt(exc)
+                        continue
+                if interrupt is not None:
                     raise interrupt
             finally:
                 # A pinned descriptor belongs to the pin's
@@ -2703,7 +2895,18 @@ class NativeSupervisor:
         landed, the orphaned entry the
         acquisition registered (the one absent
         from the snapshot) is reclaimed here.
+        The snapshot itself is taken inside the
+        caller's guard (``pins_before`` starts
+        as None): an interrupt at the snapshot
+        leaves it None, no acquisition followed
+        it, and there is nothing to release —
+        in particular no pin held before the
+        snapshot may be reclaimed as an orphan.
         """
+        if pins_before is None:
+            if pin is not None:
+                cls._unpin_dir(pin)
+            return
         if pin is not None:
             cls._unpin_dir(pin)
             return
@@ -3266,8 +3469,9 @@ class NativeSupervisor:
         both identities come back unproven/unknown.
         """
         pin = None
-        pins_before = cls._pin_stack_snapshot()
+        pins_before = None
         try:
+            pins_before = cls._pin_stack_snapshot()
             try:
                 pin = cls._pin_dir(path.parent)
             except BaseException:
@@ -3278,7 +3482,8 @@ class NativeSupervisor:
                     cls._dest_identity_in_dir(
                         pin["fd"], path.name))
         finally:
-            cls._release_pin(pin, pins_before)
+            if pins_before is not None:
+                cls._release_pin(pin, pins_before)
 
     @classmethod
     def _write_landed_by_identity_bound(cls, before, path):
@@ -4317,10 +4522,16 @@ class NativeSupervisor:
         # directory and the directory fsync below syncs
         # the pinned descriptor, so the rename and its
         # fsync act on one directory even when the path
-        # is replaced between them (see _pin_dir).
+        # is replaced between them (see _pin_dir). The
+        # pin snapshot is taken inside the guard, so an
+        # interrupt at the snapshot still clears the
+        # temporary durability box installed above
+        # instead of stranding it for the next write
+        # on this thread to adopt as caller-owned.
         pin = None
-        pins_before = cls._pin_stack_snapshot()
+        pins_before = None
         try:
+            pins_before = cls._pin_stack_snapshot()
             pin = cls._pin_dir(path.parent)
             if not cls._pin_matches_expected(pin, path.parent):
                 # The pin names a directory the decision
@@ -4664,7 +4875,8 @@ class NativeSupervisor:
                         "state not at the record path")
 
         finally:
-            cls._release_pin(pin, pins_before)
+            if pins_before is not None:
+                cls._release_pin(pin, pins_before)
             if own_box:
                 cls._durability_box_local.box = None
 
@@ -4764,8 +4976,9 @@ class NativeSupervisor:
         # fsync act on one directory even when the path
         # is replaced between them (see _pin_dir).
         pin = None
-        pins_before = type(self)._pin_stack_snapshot()
+        pins_before = None
         try:
+            pins_before = type(self)._pin_stack_snapshot()
             pin = type(self)._pin_dir(path.parent)
             if not type(self)._pin_matches_expected(
                     pin, path.parent):
@@ -4969,7 +5182,8 @@ class NativeSupervisor:
                 type(self)._identity_proven(pin_identity))
 
         finally:
-            type(self)._release_pin(pin, pins_before)
+            if pins_before is not None:
+                type(self)._release_pin(pin, pins_before)
 
     def _evidence_record_count(self):
         """How many durable evidence records are currently present.
@@ -4987,8 +5201,9 @@ class NativeSupervisor:
         """
         cls = type(self)
         pin = None
-        pins_before = cls._pin_stack_snapshot()
+        pins_before = None
         try:
+            pins_before = cls._pin_stack_snapshot()
             try:
                 pin = cls._pin_dir(self._state_path.parent)
             except BaseException:
@@ -5002,7 +5217,8 @@ class NativeSupervisor:
                     cls._dest_identity_in_dir(
                         pin["fd"], path.name), tuple))
         finally:
-            cls._release_pin(pin, pins_before)
+            if pins_before is not None:
+                cls._release_pin(pin, pins_before)
 
     def _rollback_write_avenue(self, path, write):
         """Run one rollback write avenue; return its flags.
@@ -5289,8 +5505,9 @@ class NativeSupervisor:
         # counts only when the synced directory is
         # the pinned one replay follows.
         pin = None
-        pins_before = type(self)._pin_stack_snapshot()
+        pins_before = None
         try:
+            pins_before = type(self)._pin_stack_snapshot()
             pin = type(self)._pin_dir(self._state_path.parent)
             try:
                 self._fsync_dir(self._state_path.parent)
@@ -5307,7 +5524,8 @@ class NativeSupervisor:
             return (durable,
                     bool(box.get("durable")) and not durable)
         finally:
-            type(self)._release_pin(pin, pins_before)
+            if pins_before is not None:
+                type(self)._release_pin(pin, pins_before)
             try:
                 type(self)._durability_box_local.box = None
             except BaseException:
@@ -5805,12 +6023,13 @@ class NativeSupervisor:
                 # same-thread sync after the path
                 # moved.
                 pin = None
-                pin_stack = getattr(
-                    type(self)._pinned_dir_local,
-                    "stack", None)
-                pins_before = list(pin_stack) \
-                    if pin_stack else []
+                pins_before = None
                 try:
+                    pin_stack = getattr(
+                        type(self)._pinned_dir_local,
+                        "stack", None)
+                    pins_before = list(pin_stack) \
+                        if pin_stack else []
                     pin = type(self)._pin_dir(
                         self._state_path.parent)
                     return self._seal_recovery_under_pin(
@@ -5819,7 +6038,7 @@ class NativeSupervisor:
                 finally:
                     if pin is not None:
                         type(self)._unpin_dir(pin)
-                    else:
+                    elif pins_before is not None:
                         stack = getattr(
                             type(self)._pinned_dir_local,
                             "stack", None)
@@ -6152,8 +6371,9 @@ class NativeSupervisor:
             # landed in, even when the path is replaced
             # during the fsync.
             pin = None
-            pins_before = type(self)._pin_stack_snapshot()
+            pins_before = None
             try:
+                pins_before = type(self)._pin_stack_snapshot()
                 pin = type(self)._pin_dir(
                     self._state_path.parent)
                 pin_identity = type(self)._dir_identity(
@@ -6186,7 +6406,8 @@ class NativeSupervisor:
                                     denial_box, pin_identity):
                             break
             finally:
-                type(self)._release_pin(pin, pins_before)
+                if pins_before is not None:
+                    type(self)._release_pin(pin, pins_before)
         finally:
             # Re-derive this fallback's own mutation
             # outcomes from the destination state before
@@ -6338,9 +6559,10 @@ class NativeSupervisor:
                 if not cls._box_completion_covers_landings(
                         denial_box, fold_identity):
                     recovery_pin = None
-                    pins_before = \
-                        cls._pin_stack_snapshot()
+                    pins_before = None
                     try:
+                        pins_before = \
+                            cls._pin_stack_snapshot()
                         try:
                             recovery_pin = cls._pin_dir(
                                 self._state_path.parent)
@@ -6369,8 +6591,9 @@ class NativeSupervisor:
                                                 recovery_identity):
                                         break
                     finally:
-                        cls._release_pin(
-                            recovery_pin, pins_before)
+                        if pins_before is not None:
+                            cls._release_pin(
+                                recovery_pin, pins_before)
             unresolved = bool(
                 marker_unresolved or unlink_unresolved)
             if not landed and not unresolved:
@@ -6650,12 +6873,13 @@ class NativeSupervisor:
             # would otherwise be adopted by a later
             # same-thread sync after the path moved.
             verify_pin = None
-            pin_stack = getattr(
-                type(self)._pinned_dir_local,
-                "stack", None)
-            pins_before = list(pin_stack) \
-                if pin_stack else []
+            pins_before = None
             try:
+                pin_stack = getattr(
+                    type(self)._pinned_dir_local,
+                    "stack", None)
+                pins_before = list(pin_stack) \
+                    if pin_stack else []
                 try:
                     verify_pin = type(self)._pin_dir(
                         self._state_path.parent)
@@ -6740,7 +6964,7 @@ class NativeSupervisor:
             finally:
                 if verify_pin is not None:
                     type(self)._unpin_dir(verify_pin)
-                else:
+                elif pins_before is not None:
                     stack = getattr(
                         type(self)._pinned_dir_local,
                         "stack", None)
@@ -7501,9 +7725,10 @@ class NativeSupervisor:
                 # the decision stamped (see
                 # _grant_avenues_proof).
                 pin = None
-                pins_before = \
-                    type(self)._pin_stack_snapshot()
+                pins_before = None
                 try:
+                    pins_before = \
+                        type(self)._pin_stack_snapshot()
                     pin = type(self)._pin_dir(
                         self._state_path.parent)
                     # Descriptor-relative: the removal
@@ -7604,7 +7829,8 @@ class NativeSupervisor:
                         except BaseException:
                             pass
                 finally:
-                    type(self)._release_pin(pin, pins_before)
+                    if pins_before is not None:
+                        type(self)._release_pin(pin, pins_before)
         finally:
             side_local.side = previous_side
 
@@ -7658,8 +7884,9 @@ class NativeSupervisor:
             finally:
                 deferred.depth -= 1
             pin = None
-            pins_before = type(self)._pin_stack_snapshot()
+            pins_before = None
             try:
+                pins_before = type(self)._pin_stack_snapshot()
                 try:
                     pin = type(self)._pin_dir(
                         self._state_path.parent)
@@ -7792,7 +8019,8 @@ class NativeSupervisor:
                 # way. Retry the mutations and reads; no fsync
                 # runs against an unverified directory state.
             finally:
-                type(self)._release_pin(pin, pins_before)
+                if pins_before is not None:
+                    type(self)._release_pin(pin, pins_before)
         if denial_visible:
             # The rounds exhausted with readable denial
             # standing (the marker removal kept
@@ -7881,8 +8109,9 @@ class NativeSupervisor:
         the marker reads.
         """
         pin = None
-        pins_before = type(self)._pin_stack_snapshot()
+        pins_before = None
         try:
+            pins_before = type(self)._pin_stack_snapshot()
             try:
                 pin = type(self)._pin_dir(
                     self._state_path.parent)
@@ -7928,7 +8157,8 @@ class NativeSupervisor:
         except BaseException:
             return False
         finally:
-            type(self)._release_pin(pin, pins_before)
+            if pins_before is not None:
+                type(self)._release_pin(pin, pins_before)
 
     def _sealed_trio_landing_proven(self, generation, attempt,
                                     outcome_box=None):
@@ -8025,8 +8255,9 @@ class NativeSupervisor:
             finally:
                 deferred.depth -= 1
             pin = None
-            pins_before = type(self)._pin_stack_snapshot()
+            pins_before = None
             try:
+                pins_before = type(self)._pin_stack_snapshot()
                 try:
                     pin = type(self)._pin_dir(
                         self._state_path.parent)
@@ -8288,7 +8519,8 @@ class NativeSupervisor:
                 # mutations and reads; no fsync runs against an
                 # unverified directory state.
             finally:
-                type(self)._release_pin(pin, pins_before)
+                if pins_before is not None:
+                    type(self)._release_pin(pin, pins_before)
         if denial_unknown \
                 or self._classification_unresolved(outcome_box):
             # Rounds exhausted with an ambiguous denial fsync
@@ -8699,12 +8931,13 @@ class NativeSupervisor:
             # would otherwise be adopted by a later
             # same-thread sync after the path moved.
             pin = None
-            pin_stack = getattr(
-                type(self)._pinned_dir_local,
-                "stack", None)
-            pins_before = list(pin_stack) \
-                if pin_stack else []
+            pins_before = None
             try:
+                pin_stack = getattr(
+                    type(self)._pinned_dir_local,
+                    "stack", None)
+                pins_before = list(pin_stack) \
+                    if pin_stack else []
                 try:
                     pin = type(self)._pin_dir(
                         self._state_path.parent)
@@ -8750,7 +8983,7 @@ class NativeSupervisor:
             finally:
                 if pin is not None:
                     type(self)._unpin_dir(pin)
-                else:
+                elif pins_before is not None:
                     stack = getattr(
                         type(self)._pinned_dir_local,
                         "stack", None)
@@ -9160,9 +9393,10 @@ class NativeSupervisor:
                     # must not replace it as the
                     # failure the decision carries.
                     pin = None
-                    pins_before = \
-                        type(self)._pin_stack_snapshot()
+                    pins_before = None
                     try:
+                        pins_before = \
+                            type(self)._pin_stack_snapshot()
                         try:
                             pin = type(self)._pin_dir(
                                 self._state_path.parent)
@@ -9209,17 +9443,19 @@ class NativeSupervisor:
                                     self._state_path.parent):
                             raise
                     finally:
-                        type(self)._release_pin(
-                            pin, pins_before)
+                        if pins_before is not None:
+                            type(self)._release_pin(
+                                pin, pins_before)
                 # Pin the record directory across the
                 # marker unlink and its fsync, so the
                 # fsync persists the unlink in the
                 # directory it landed in even when the
                 # path is replaced between them.
                 pin = None
-                pins_before = \
-                    type(self)._pin_stack_snapshot()
+                pins_before = None
                 try:
+                    pins_before = \
+                        type(self)._pin_stack_snapshot()
                     pin = type(self)._pin_dir(
                         self._state_path.parent)
                     if not type(self) \
@@ -9244,7 +9480,8 @@ class NativeSupervisor:
                         pass
                     self._fsync_dir(self._state_path.parent)
                 finally:
-                    type(self)._release_pin(pin, pins_before)
+                    if pins_before is not None:
+                        type(self)._release_pin(pin, pins_before)
                 # Pre-seal verification: the attempt trio must be
                 # visible and readable with the marker absent
                 # while the commit is still unsealed (and therefore

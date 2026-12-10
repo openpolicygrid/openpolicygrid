@@ -397,14 +397,41 @@ Transitions to quarantine:
   the stamp — an interrupt on entry to the stamp, between
   its stores, or at the retry loop's own header finds the
   start-bound proof already recorded, and recovery keys on
-  the holder itself. The retry initialization runs inside
+  the holder itself. The caller harvests the worker through
+  the completion event the worker itself sets, absorbing
+  interrupts while it waits, and keeps the directory
+  descriptor open until that event stands: thread-state
+  queries never decide the worker is done, because an
+  interrupted join can mark a thread stopped while its
+  target still runs, and releasing the descriptor then
+  would hand the delayed syscall a closed or reused fd. A
+  start that reports failure is likewise decided from the
+  worker's own entry signal, never from the exception
+  alone: an interrupt at the start return boundary for a
+  worker already launched harvests that worker exactly
+  like a clean start, with no duplicate fsync, while a
+  worker that cannot start at all fails the attempt
+  closed as a plain failure — the syscall never runs
+  inline on the calling thread, where an interrupt at its
+  return would lose a returned fsync's proof — and the
+  retry sequence starts a fresh worker. The retry
+  initialization runs inside
   the attempt guard and the loop header is guarded the same
   way, so an interrupt delivered between attempts or as
   control returns to the header is one more failed attempt
   the recovery publication classifies, never a bare exit
   that drops an earlier attempt's ambiguity; the
+  transition from the loop into publication is guarded
+  the same way, and the
   publication itself is idempotent and retried past
-  interrupts delivered inside it. Publishing an older
+  interrupts delivered inside it. Recovery settles
+  unbounded ambiguity a completing attempt postdates —
+  an attempt that started after the marker arose bound
+  its coverage past every landing the ambiguous attempt
+  may have persisted — publishing that proof without
+  re-dating the marker past it; only ambiguity arising
+  after the completing attempt started keeps the
+  classification pending beside the proof. Publishing an older
   completion likewise never closes a newer landing's
   classification: the pending flag is recorded before the
   completion recorder runs, and the recorder preserves it
@@ -498,7 +525,19 @@ Transitions to quarantine:
   pin entry is registered, before the caller's cleanup could
   be entered — still releases the pin instead of stranding a
   descriptor a later same-thread sync would adopt after the
-  path moved. Every pin caller registers its cleanup the
+  path moved. The pre-acquisition pin snapshot is taken
+  inside that same guard at every pin site: an interrupt
+  at the snapshot releases nothing (no acquisition
+  followed it, and no pin held before it is reclaimed as
+  an orphan) and still clears any thread-local durability
+  box the caller installed before the snapshot — a
+  standalone write's temporary box, the rollback
+  confirmation's box — instead of stranding it for the
+  next same-thread write to adopt as caller-owned. The
+  cleanup's snapshot slot starts empty and fills inside
+  the guard, so the cleanup can tell "snapshot never
+  completed" from "snapshot completed, acquisition
+  interrupted" exactly. Every pin caller registers its cleanup the
   same way — the atomic write, the record unlink, the
   evidence count, rollback and fallback confirmation and
   recovery, the grant mutations, trio and sealed
