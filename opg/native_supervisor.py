@@ -1828,18 +1828,36 @@ class NativeSupervisor:
                     box["unknown_identities"] = unknown_ids
                 completed_this_call = False
                 # The mutation and grant-event sequences
-                # as they stood the moment a fsync of
-                # this call completed, captured on the
-                # lines immediately after the fsync
-                # returns: a completion published later
-                # (below, when an interrupt preempted
-                # the publication and every confirming
-                # retry then failed) must stamp the
-                # sequences the sync actually covered,
+                # a completed fsync of this call covers,
+                # bound at each attempt's start (below),
+                # before its syscall runs: sampling them
+                # after the syscall returns would stamp
+                # a landing recorded in between — a
+                # same-thread rename landing after the
+                # sync completed but before the sample
+                # — as covered by a sync that persisted
+                # the pre-landing state. A completion
+                # published later (below, when an
+                # interrupt preempted the publication
+                # and every confirming retry then
+                # failed) stamps these bound sequences,
                 # never sequences a landing recorded
-                # after the sync completed.
+                # after the sync started.
                 completion_seq = None
                 completion_grant_seq = 0
+                # The highest mutation sequence an
+                # interrupted attempt of this call may
+                # have persisted: an attempt whose
+                # wrapper raises after its syscall
+                # completed is indistinguishable from
+                # one interrupted before it, so it may
+                # have persisted every landing recorded
+                # up to the interrupt. A completion
+                # covering less than this sequence
+                # settles only the landings it reaches;
+                # the newer attempt's ambiguity stands
+                # (see the recovery publication below).
+                ambiguous_seq = None
                 # Stamp the box with the directory this
                 # fsync actually syncs, sampled from the
                 # open descriptor before the sync runs:
@@ -1855,15 +1873,34 @@ class NativeSupervisor:
                 box["unknown"] = dir_identity in unknown_ids
                 interrupt = None
                 saw_interrupt = False
+                ambiguous_unbounded = False
                 for _ in range(3):
+                    # Bind this attempt's coverage before
+                    # its syscall runs: the attempt
+                    # covers the landings sequenced up
+                    # to now and no landing recorded
+                    # after this point, whenever the
+                    # syscall itself returns. The
+                    # binding runs inside the attempt's
+                    # guard, so an interrupt delivered
+                    # at the binding itself is one more
+                    # failed attempt the retry sequence
+                    # and the recovery publication
+                    # below still classify, never a
+                    # bare exit that skips them.
+                    attempt_seq = None
+                    attempt_grant_seq = 0
                     try:
-                        os.fsync(dir_fd)
-                        completed_this_call = True
-                        completion_seq = box.get(
+                        attempt_seq = box.get(
                             "mutation_seq", 0)
-                        completion_grant_seq = sink.get(
+                        attempt_grant_seq = sink.get(
                             "grant_event_seq", 0) \
                             if sink is not None else 0
+                        os.fsync(dir_fd)
+                        completed_this_call = True
+                        completion_seq = attempt_seq
+                        completion_grant_seq = \
+                            attempt_grant_seq
                         # Publish the completion in one
                         # update: the durable bit, the
                         # synced identity, and the
@@ -1879,12 +1916,23 @@ class NativeSupervisor:
                         # pre-landing state (see
                         # _box_denial_completion_covers).
                         # The stamp binds the completion
-                        # to the sequence now recorded:
-                        # this sync persisted every
-                        # mutation landed up to it, and
-                        # no mutation landed after it may
-                        # borrow the completion (see
-                        # _unlink_record).
+                        # to the sequence bound at this
+                        # attempt's start: this sync
+                        # persisted every mutation landed
+                        # up to it, and no mutation
+                        # landed after it may borrow the
+                        # completion (see
+                        # _unlink_record). The
+                        # grant-event ordering stamps in
+                        # the same update: which grant
+                        # avenue landings this fsync
+                        # could have persisted is decided
+                        # by the avenue sequence bound at
+                        # the attempt's start, never
+                        # reconstructed from a later
+                        # state in which avenues may have
+                        # landed after this fsync (see
+                        # _grant_fsync_proven).
                         seqs = dict(
                             box.get(
                                 "durable_mutation_seqs")
@@ -1894,14 +1942,19 @@ class NativeSupervisor:
                             completion_seq)
                         durable_ids = durable_ids | {
                             dir_identity}
-                        box.update({
+                        completion_update = {
                             "fsync_dir_identity":
                                 dir_identity,
                             "durable": True,
                             "durable_identities":
                                 durable_ids,
                             "durable_mutation_seqs": seqs,
-                        })
+                        }
+                        if sink is not None:
+                            completion_update[
+                                "grant_event_seq_at_completion"
+                            ] = completion_grant_seq
+                        box.update(completion_update)
                         # A completed denial fsync records
                         # its proof in shared state here, at
                         # the fsync itself — never in a
@@ -1915,23 +1968,6 @@ class NativeSupervisor:
                         # even when every retry then fails.
                         cls._record_denial_fsync_completion(
                             sink, box)
-                        # Stamp the grant-event ordering at
-                        # completion: which grant avenue
-                        # landings this fsync could have
-                        # persisted is decided by the
-                        # avenue sequence as it stood when
-                        # the fsync completed, recorded here
-                        # at the fsync itself (the retry
-                        # loop re-runs this recording when
-                        # an interrupt preempts it), never
-                        # reconstructed from a later state
-                        # in which avenues may have landed
-                        # after this fsync (see
-                        # _grant_fsync_proven).
-                        if sink is not None:
-                            box[
-                                "grant_event_seq_at_completion"
-                            ] = completion_grant_seq
                         # A completed fsync is the one event
                         # that resolves ambiguity: it proves
                         # the directory state durable, so any
@@ -2002,6 +2038,39 @@ class NativeSupervisor:
                             interrupt = exc
                         if not isinstance(exc, OSError):
                             saw_interrupt = True
+                            # This attempt may have
+                            # persisted every landing
+                            # recorded up to the
+                            # interrupt — its syscall
+                            # may have completed before
+                            # the interrupt landed — so
+                            # its ambiguity reaches the
+                            # sequence now recorded, not
+                            # only the sequence bound at
+                            # its start. A sequence that
+                            # cannot even be sampled
+                            # leaves the reach unbounded:
+                            # the ambiguity stands
+                            # against every completion
+                            # this call publishes.
+                            try:
+                                current_seq = box.get(
+                                    "mutation_seq", 0)
+                            except BaseException:
+                                current_seq = None
+                            if current_seq is None:
+                                ambiguous_unbounded = True
+                                current_seq = attempt_seq \
+                                    if attempt_seq is not None \
+                                    else 0
+                            ambiguous_seq = max(
+                                ambiguous_seq
+                                if ambiguous_seq is not None
+                                else -1,
+                                attempt_seq
+                                if attempt_seq is not None
+                                else 0,
+                                current_seq)
                         continue
                 if interrupt is not None:
                     if completed_this_call \
@@ -2012,21 +2081,32 @@ class NativeSupervisor:
                         # confirming retry then failed):
                         # publish the completion now,
                         # before the interrupt propagates,
-                        # stamping the sequences captured
-                        # at completion — a landing
-                        # recorded after the sync
-                        # completed keeps a higher
+                        # stamping the sequences bound at
+                        # the completing attempt's start
+                        # — a landing recorded after that
+                        # attempt started keeps a higher
                         # sequence and borrows nothing
                         # from this completion (see
                         # _record_denial_fsync_completion).
-                        # The completed sync also settles
-                        # this directory's ambiguity,
-                        # exactly as the success path
-                        # above does: leaving ambiguity
-                        # unset beside an unpublished
-                        # completion would erase the
-                        # sync from both durability and
-                        # ambiguity evidence.
+                        # The completed sync settles only
+                        # the ambiguity it covers: an
+                        # interrupted attempt that may
+                        # have persisted a landing past
+                        # the covered sequence (a newer
+                        # sync whose syscall completed
+                        # but whose completion recording
+                        # an interrupt preempted) keeps
+                        # this directory's ambiguity in
+                        # both the box and the shared
+                        # sink — publishing the older
+                        # completion must not erase the
+                        # evidence that the newer denial
+                        # may already be durable.
+                        retain_ambiguity = \
+                            ambiguous_unbounded or (
+                                ambiguous_seq is not None
+                                and ambiguous_seq
+                                > completion_seq)
                         seqs = dict(
                             box.get(
                                 "durable_mutation_seqs")
@@ -2036,34 +2116,54 @@ class NativeSupervisor:
                             completion_seq)
                         durable_ids = durable_ids | {
                             dir_identity}
-                        box.update({
+                        completion_update = {
                             "fsync_dir_identity":
                                 dir_identity,
                             "durable": True,
                             "durable_identities":
                                 durable_ids,
                             "durable_mutation_seqs": seqs,
-                        })
+                        }
                         if sink is not None:
-                            box[
+                            completion_update[
                                 "grant_event_seq_at_completion"
                             ] = completion_grant_seq
-                        unknown_ids.discard(dir_identity)
-                        box["unknown"] = False
-                        if sink is not None:
-                            unknown_dirs = sink.setdefault(
-                                "denial_unknown_dirs", set())
-                            if dir_identity[0] != "unknown":
-                                unknown_dirs.discard(
-                                    dir_identity)
-                                unknown_dirs.discard(
-                                    ("unknown",
-                                     os.path.realpath(
-                                         str(parent))))
-                            sink["denial_unknown"] = bool(
-                                unknown_dirs)
+                        box.update(completion_update)
+                        if retain_ambiguity:
+                            unknown_ids.add(dir_identity)
+                            box["unknown"] = True
+                            if sink is not None:
+                                sink.setdefault(
+                                    "denial_unknown_dirs",
+                                    set()).add(dir_identity)
+                                sink["denial_unknown"] = True
+                        else:
+                            unknown_ids.discard(dir_identity)
+                            box["unknown"] = False
+                            if sink is not None:
+                                unknown_dirs = sink.setdefault(
+                                    "denial_unknown_dirs", set())
+                                if dir_identity[0] != "unknown":
+                                    unknown_dirs.discard(
+                                        dir_identity)
+                                    unknown_dirs.discard(
+                                        ("unknown",
+                                         os.path.realpath(
+                                             str(parent))))
+                                sink["denial_unknown"] = bool(
+                                    unknown_dirs)
                         cls._record_denial_fsync_completion(
                             sink, box)
+                        if retain_ambiguity \
+                                and sink is not None:
+                            # The recording above resolves
+                            # only the covered sequence;
+                            # the newer attempt's
+                            # classification stays
+                            # pending beside its ambiguity.
+                            sink[
+                                "denial_classification_pending"
+                            ] = True
                     elif saw_interrupt:
                         # Ambiguity is sticky across the whole
                         # retry sequence, classified by every
@@ -2588,6 +2688,49 @@ class NativeSupervisor:
             and identity in mutation_dirs.values()
 
     @classmethod
+    def _box_landing_dir(cls, box):
+        """The single directory a box's landings acted in.
+
+        Derived from the landed per-mutation
+        records and their recorded landing
+        directories: exactly one proven directory
+        across every landed record names the
+        directory the box's mutations acted in.
+        Landings split across directories, or no
+        landed record at all, name nothing — a
+        caller binding evidence to a directory
+        from this derivation must stay inconclusive
+        rather than pick one. A landing whose
+        per-mutation record an interrupt preempted
+        left only the widening aggregate and its
+        directory (recorded in the same update),
+        so the aggregate's single recorded
+        directory counts the same way.
+        """
+        if box is None:
+            return None
+        mutation_dirs = box.get("mutation_dirs") or {}
+        landed_dirs = {
+            mutation_dirs.get(key)
+            for key, state
+            in box.get("mutations", {}).items()
+            if state == "landed"
+            and cls._identity_proven(
+                mutation_dirs.get(key))}
+        if len(landed_dirs) == 1:
+            return next(iter(landed_dirs))
+        if landed_dirs:
+            return None
+        if box.get("landed"):
+            aggregate_dirs = {
+                identity for identity
+                in mutation_dirs.values()
+                if cls._identity_proven(identity)}
+            if len(aggregate_dirs) == 1:
+                return next(iter(aggregate_dirs))
+        return None
+
+    @classmethod
     def _box_completion_seq(cls, box, identity):
         """Mutation sequence a box's fsync completion covers.
 
@@ -2691,7 +2834,8 @@ class NativeSupervisor:
         mutation_seqs = box.get("mutation_seqs") or {}
         if any(state == "landed"
                and mutation_dirs.get(key) == identity
-               and mutation_seqs.get(key, 0) <= covered_seq
+               and key in mutation_seqs
+               and mutation_seqs[key] <= covered_seq
                for key, state
                in box.get("mutations", {}).items()):
             return True
@@ -3065,6 +3209,20 @@ class NativeSupervisor:
         mutation_seqs = box.get("mutation_seqs") or {}
         covered_seq = cls._box_completion_seq(
             box, synced_identity)
+        # A landed record with no sequence entry in
+        # a sequenced box proves no coverage: its
+        # landing sequence is unrecorded, so no
+        # completion can be shown to reach it (the
+        # aggregate branch below covers the
+        # preempted-record case only when the
+        # completion reaches the box's whole
+        # sequence). Only a box with no sequence
+        # evidence at all keeps the legacy reading.
+        legacy_unsequenced = \
+            "durable_mutation_seqs" not in box \
+            and not box.get("mutation_seq") \
+            and not mutation_seqs \
+            and not box.get("recovered_landing_seq")
         covered = sorted(
             f"{op}:{name}"
             for (op, name, _attempt), state
@@ -3072,8 +3230,11 @@ class NativeSupervisor:
             if state == "landed"
             and mutation_dirs.get((op, name, _attempt))
             == synced_identity
-            and mutation_seqs.get(
-                (op, name, _attempt), 0) <= covered_seq)
+            and (legacy_unsequenced
+                 or ((op, name, _attempt) in mutation_seqs
+                     and mutation_seqs[
+                         (op, name, _attempt)]
+                     <= covered_seq)))
         if not covered and cls._box_denial_completion_covers(
                 box):
             # A landing whose per-mutation record an
@@ -3220,8 +3381,20 @@ class NativeSupervisor:
             bound = self._inspected_dir_identity
         if bound is None:
             rename_box = outcome_box.get("seal_rename_box")
-            if rename_box is not None and type(self) \
-                    ._identity_proven(
+            if rename_box is not None:
+                # The seal rename's recorded landing
+                # directory is bound evidence even
+                # when its fsync failed before
+                # stamping an identity: an attempt
+                # that could bind no identity at
+                # entry still acted in the directory
+                # its rename landed in, and a fresh
+                # path sample must never adopt a
+                # replacement over that record.
+                bound = type(self)._box_landing_dir(
+                    rename_box)
+            if bound is None and rename_box is not None \
+                    and type(self)._identity_proven(
                         rename_box.get("fsync_dir_identity")):
                 bound = rename_box["fsync_dir_identity"]
         outcome_box["record_dir_identity"] = \
@@ -5175,6 +5348,35 @@ class NativeSupervisor:
                 self._write_commit_record(generation, attempt=attempt,
                                           sealed=True)
             except BaseException as exc:
+                # Bind the attempt to the directory
+                # its rename landed in, when the
+                # entry binding above could not: the
+                # rename box recorded the landing
+                # directory at the rename itself, so
+                # an attempt whose deciding load
+                # could not sample an identity still
+                # names the directory its evidence
+                # describes. Without this binding a
+                # later decision stamp sampled from
+                # the path could adopt a replacement
+                # as the seal's directory and publish
+                # its commit record as this seal's
+                # classification.
+                if seal_box is not None and not type(self) \
+                        ._identity_proven(
+                            seal_box.get(
+                                "seal_dir_identity")):
+                    landing_dir = type(self) \
+                        ._box_landing_dir(rename_box)
+                    if landing_dir is None and type(self) \
+                            ._identity_proven(
+                                rename_box.get(
+                                    "fsync_dir_identity")):
+                        landing_dir = rename_box[
+                            "fsync_dir_identity"]
+                    if landing_dir is not None:
+                        seal_box["seal_dir_identity"] = \
+                            landing_dir
                 # Pin the record directory before the
                 # confirmation reads: the confirming
                 # fsync below must sync the directory
@@ -5185,24 +5387,50 @@ class NativeSupervisor:
                 # the replacement and report the seal
                 # durable for a directory that never
                 # held it.
-                pin = type(self)._pin_dir(
-                    self._state_path.parent)
-                # The pin is released by the finally
-                # below on every path out of this
-                # recovery — returns, reported
-                # failures, and interrupts alike: an
-                # interrupt delivered during the
+                # Cleanup is registered before the
+                # pin is acquired, so no interrupt
+                # point exists between acquisition
+                # and cleanup registration: an
+                # interrupt delivered as _pin_dir
+                # returns — after its entry is
+                # registered, before the assignment
+                # lands — still releases the pin
+                # (the finally reclaims the orphaned
+                # entry the acquisition registered),
+                # and an interrupt during the
                 # identity check or the confirmation
-                # reads must not strand the pin, whose
-                # descriptor a later same-thread sync
-                # would otherwise adopt after the
-                # path moved.
+                # reads releases it the same way. A
+                # stranded pin's descriptor would
+                # otherwise be adopted by a later
+                # same-thread sync after the path
+                # moved.
+                pin = None
+                pin_stack = getattr(
+                    type(self)._pinned_dir_local,
+                    "stack", None)
+                pins_before = list(pin_stack) \
+                    if pin_stack else []
                 try:
+                    pin = type(self)._pin_dir(
+                        self._state_path.parent)
                     return self._seal_recovery_under_pin(
                         pin, generation, attempt,
                         seal_box, rename_box, exc)
                 finally:
-                    type(self)._unpin_dir(pin)
+                    if pin is not None:
+                        type(self)._unpin_dir(pin)
+                    else:
+                        stack = getattr(
+                            type(self)._pinned_dir_local,
+                            "stack", None)
+                        if stack:
+                            for entry in reversed(stack):
+                                if all(entry is not prior
+                                       for prior
+                                       in pins_before):
+                                    type(self)._unpin_dir(
+                                        entry)
+                                    break
             # The seal write fsynced its pinned
             # directory; it counts durable only when
             # that fsync's directory identity is proven
@@ -5244,6 +5472,27 @@ class NativeSupervisor:
                     seal_box.get("seal_dir_identity")):
             decision_identity = seal_box[
                 "seal_dir_identity"]
+        elif type(self)._box_landing_dir(
+                rename_box) is not None or type(self) \
+                ._identity_proven(
+                    (rename_box or {}).get(
+                        "fsync_dir_identity")):
+            # The rename's recorded landing
+            # directory binds the attempt when no
+            # entry binding could — else the
+            # directory its fsync stamped before
+            # failing: either names the directory
+            # the seal evidence describes, ahead
+            # of any stamp a later path sample
+            # could have taken.
+            decision_identity = type(self) \
+                ._box_landing_dir(rename_box)
+            if decision_identity is None:
+                decision_identity = rename_box[
+                    "fsync_dir_identity"]
+            if seal_box is not None:
+                seal_box["seal_dir_identity"] = \
+                    decision_identity
         elif seal_box is not None and type(self) \
                 ._identity_proven(
                     seal_box.get(
@@ -5984,6 +6233,20 @@ class NativeSupervisor:
                 verify_pin = type(self)._pin_dir(
                     self._state_path.parent)
             except BaseException:
+                # A pin that cannot be acquired
+                # describes no directory; sample
+                # the path it failed on — a sample
+                # naming anything but the synced
+                # directory is replacement evidence
+                # the final sample must not erase
+                # by finding the path restored.
+                if expected_identities:
+                    sampled = \
+                        self._current_record_dir_identity()
+                    if any(sampled != identity
+                           for identity
+                           in expected_identities):
+                        mismatch_seen = True
                 continue
             try:
                 pin_identity = type(self)._dir_identity(
@@ -6008,6 +6271,26 @@ class NativeSupervisor:
                     visible_state, _ = self._load_state()
                 load_identity = self._inspected_dir_identity
                 load_completed = True
+                # Replacement evidence is recorded
+                # before the unreadable skip: a load
+                # that detected the path leaving the
+                # pinned directory mid-read reports
+                # itself unreadable with the pinned
+                # directory as its inspected
+                # identity, so the identity check
+                # below alone would never see the
+                # replacement — and a later sample
+                # finding the path restored must not
+                # resolve the classification as if
+                # the path had never left.
+                if "replaced" in getattr(
+                        self, "_unreadable_records",
+                        frozenset()) or (
+                        expected_identities and any(
+                            load_identity != identity
+                            for identity
+                            in expected_identities)):
+                    mismatch_seen = True
                 if self._records_unreadable:
                     continue
                 if expected_identities and any(
@@ -6021,6 +6304,10 @@ class NativeSupervisor:
                     and self._attempt == attempt
                 break
             except BaseException:
+                if "replaced" in getattr(
+                        self, "_unreadable_records",
+                        frozenset()):
+                    mismatch_seen = True
                 continue
             finally:
                 type(self)._unpin_dir(verify_pin)
@@ -7860,27 +8147,51 @@ class NativeSupervisor:
         # the attempt bound, and only that
         # directory's commit record may classify it.
         stamped = outcome_box.get("seal_dir_identity")
-        if not type(self)._identity_proven(stamped):
-            stamped = outcome_box.get("record_dir_identity")
-        if not type(self)._identity_proven(stamped):
+        if not type(self)._identity_proven(stamped) \
+                and rename_box is not None:
+            # A seal attempt ran with a shared
+            # rename box but bound no directory at
+            # entry (its deciding load could not
+            # sample an identity): the attempt's
+            # own evidence — the directory its
+            # rename landed in, else the directory
+            # its fsync synced — is the only
+            # directory its classification may
+            # describe. A decision stamp sampled
+            # from the path after the attempt never
+            # becomes seal evidence for an attempt
+            # it did not bind: it could name a
+            # replacement whose commit record
+            # classifies that directory's seal, not
+            # this one. With neither record proven
+            # the classification stays inconclusive.
+            stamped = type(self)._box_landing_dir(
+                rename_box)
+            if stamped is None and type(self) \
+                    ._identity_proven(
+                        rename_box.get(
+                            "fsync_dir_identity")):
+                stamped = rename_box[
+                    "fsync_dir_identity"]
+            if stamped is not None:
+                outcome_box["seal_dir_identity"] = stamped
+        if not type(self)._identity_proven(stamped) \
+                and rename_box is None:
+            stamped = outcome_box.get(
+                "record_dir_identity")
+        if not type(self)._identity_proven(stamped) \
+                and rename_box is None:
             # The stamp's sampling failed transiently
             # (a stat error at decision entry): recover
             # it from evidence already bound to the
-            # decision — the rename box's synced
-            # identity, else the identity the deciding
+            # decision — the identity the deciding
             # load inspected — never from a fresh path
             # sample, which could name a replacement
             # the decision never inspected. With no
             # bound evidence the stamp stays unproven
             # and every round below stays inconclusive.
             recovered = None
-            if rename_box is not None and type(self) \
-                    ._identity_proven(
-                        rename_box.get(
-                            "fsync_dir_identity")):
-                recovered = rename_box[
-                    "fsync_dir_identity"]
-            elif type(self)._identity_proven(
+            if type(self)._identity_proven(
                     self._inspected_dir_identity):
                 recovered = self._inspected_dir_identity
             if recovered is not None:

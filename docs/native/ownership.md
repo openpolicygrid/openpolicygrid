@@ -374,10 +374,22 @@ Transitions to quarantine:
   Durability proofs likewise count only when the
   fsync's directory identity, the decision's pinned identity, and
   the inspected directory's identity all agree. A sync completion
-  is also bound to the mutations it followed: each completion
-  records the mutation sequence it covers, so a mutation sharing
-  a durability box with an earlier one can never inherit the
-  earlier mutation's sync — an unlink whose own syncs failed.
+  is also bound to the mutations it followed: each attempt binds
+  the mutation sequence it covers before its syscall runs, so a
+  landing recorded after the sync started — even one landing
+  between the syscall's return and any later sampling — is never
+  stamped as covered by a sync that persisted the pre-landing
+  state, and a mutation sharing a durability box with an earlier
+  one can never inherit the earlier mutation's sync — an unlink
+  whose own syncs failed. When an interrupt preempts a
+  completion's publication and every confirming retry then fails,
+  the recovery publication stamps that same start-bound
+  sequence, and it settles only the ambiguity the completion
+  covers: an interrupted newer attempt that may have persisted
+  a landing past the covered sequence keeps the directory's
+  ambiguity recorded in the box and the shared sink, with the
+  classification pending, instead of vanishing beside the older
+  completion's proof.
   The binding covers landings recovered from destination
   evidence rather than from a mutation's own completion: a
   landing whose classification an interrupt preempted is
@@ -418,6 +430,16 @@ Transitions to quarantine:
   evidence already bound to the decision (the rename box's
   synced identity, else the inspected identity), never from
   a fresh path sample that could name a replacement. An
+  attempt whose deciding load could not sample an identity
+  binds no directory at entry, so its classification derives
+  from the attempt's own evidence instead: the directory its
+  seal rename recorded landing in — recorded at the rename
+  itself, before any fsync could fail unstamped — else the
+  directory its fsync stamped. A decision stamp sampled from
+  the path after such an attempt never becomes its seal
+  evidence, and with neither record proven the classification
+  stays inconclusive rather than publishing a replacement's
+  older commit as this seal's not-landed. An
   interrupted re-assertion likewise applies the
   current-directory check before accepting a commit recorded
   before the replacement, and pre-seal commit recovery pins
@@ -433,7 +455,13 @@ Transitions to quarantine:
   replay follows. Seal recovery pins the record directory
   before its confirmation reads, so its confirming sync
   persists the directory the confirmation described, never a
-  replacement that took the path in between. Reset outcome
+  replacement that took the path in between; the pin's
+  cleanup is registered before the pin is acquired, so an
+  interrupt delivered as the acquisition returns — after the
+  pin entry is registered, before the caller's cleanup could
+  be entered — still releases the pin instead of stranding a
+  descriptor a later same-thread sync would adopt after the
+  path moved. Reset outcome
   decisions classify the seal before any rollback mutation
   runs — rollback unlinks the commit record, and a durable
   seal classified only afterwards would read as missing — and
@@ -471,13 +499,23 @@ Transitions to quarantine:
   directory but cannot read it does not erase the earlier
   round's evidence that the path left the synced
   directory, and only a successful verified load in the
-  synced directory clears it. The decision stamp likewise
+  synced directory clears it. A replacement the pinned load
+  itself detects — the path leaving the pinned directory
+  between its reads and its post-read sample, then returning
+  before the round ends — counts the same way: the load
+  reports itself unreadable with the pinned directory as its
+  inspected identity, so the replacement is recorded from
+  the load's own replaced signal before the unreadable round
+  is skipped, never dropped for the final sample to resolve
+  as durable denial. The decision stamp likewise
   derives from evidence bound to the decision — the seal
   attempt's bound directory, the mutation binding, the
-  inspected identity — before any fresh path sample, and
+  inspected identity, the seal rename's recorded landing
+  directory — before any fresh path sample, and
   the seal attempt records its bound directory when it
-  runs, so failure-decision entry can never adopt a
-  replacement as the seal's directory. A pre-seal
+  runs (from its rename's landing record when no entry
+  binding could be sampled), so failure-decision entry can
+  never adopt a replacement as the seal's directory. A pre-seal
   recovery whose pin cannot even be acquired — the path
   gone or replaced by a non-directory — confirms nothing
   and re-raises the original write error. Confirmation
@@ -932,9 +970,10 @@ Transitions to quarantine:
   a re-read verifying the trio records the very box
   it classified, and complete grant avenues are
   ordered against the fsync by a grant-event
-  sequence stamped into the box at completion, so
-  avenues landing only after the fsync can never
-  borrow its completion. Every fsync box also
+  sequence bound at the fsync attempt's start and
+  stamped into the box with its completion, so
+  avenues landing only after the fsync started can
+  never borrow its completion. Every fsync box also
   carries the identity of the directory it synced,
   sampled from the open descriptor, and the
   decision's outcome carries the record directory's
