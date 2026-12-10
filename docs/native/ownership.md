@@ -431,6 +431,19 @@ Transitions to quarantine:
   claim signals done before a concurrent bootstrap's
   claim lands, so the terminal flags are the settle
   witness and the re-check observes the claim. The
+  claim store itself re-checks the cancellation: a
+  plain-store cancellation (the failed-claim
+  fallback whose lock entry faulted) that completes
+  while a bootstrap is mid-claim-section — after
+  its cancelled check, before its claim store —
+  has already stamped a terminal outcome on the
+  strength of the claim not yet landed, so the
+  bootstrap un-claims and takes the cancelled exit
+  instead of running the fsync under a proof the
+  re-check and the duplicate close rely on; a
+  cancellation store landing after that re-check
+  observes the landed claim and defers to its
+  owner. The
   fallback record and the flag stores themselves
   retry past finite interrupts, and a failed claim
   re-checks for a landed claim before signaling, so
@@ -502,7 +515,22 @@ Transitions to quarantine:
   set done witnesses the finished bootstrap, and
   past the bound the harvest settles with ambiguity
   noted and the duplicate leaked, never closing it
-  under a possibly live owner. Every duplicate
+  under a possibly live owner. The total wait is
+  bounded on the same terms: a claimed worker
+  whose fsync syscall never returns produces no
+  witness at all, so past the cycle bound with no
+  terminal outcome the harvest settles fail-closed
+  the same way instead of stranding on a signal no
+  thread will set, and the bounded attempt
+  sequence retries — a late completion from the
+  abandoned owner stamps only its own attempt's
+  bound sequence, which the retry's re-sync
+  supersedes. The bound counts claimed cycles
+  only: it governs the syscall wait, while an
+  unclaimed bootstrap's claim or cancellation
+  settles the harvest through the flags once its
+  bounded claim section runs.
+  Every duplicate
   close — at a non-terminal settle or in the
   closing stage — first cancels the claim under
   the claim lock, so a bootstrap still pending its

@@ -15175,8 +15175,17 @@ class NativeSupervisorTest(unittest.TestCase):
         # under the claiming owner (its fsync
         # then fails EBADF on the closed
         # descriptor): it re-checks the claim
-        # under the lock, waits for the owner,
-        # and the owner's fsync completes first.
+        # under the lock and waits for the claim
+        # to resolve. Since r50-1 the resolution
+        # is cancel-wins: the failed claim's
+        # plain-store cancellation completed with
+        # a terminal outcome while the bootstrap
+        # was mid-section, so the bootstrap
+        # un-claims on its post-store re-check
+        # and never fsyncs the duplicate; the
+        # harvest closes it only after the claim
+        # resolved, and the retry attempt's fsync
+        # proves durability.
         body = (
             "from opg.native_supervisor import "
             "_FsyncWorker\n"
@@ -15312,12 +15321,16 @@ class NativeSupervisorTest(unittest.TestCase):
         first_fsync = next(
             (i for i, ev in enumerate(order)
              if ev[0] == "fsync-enter"), None)
+        t1_released = next(
+            (i for i, ev in enumerate(order)
+             if ev[0] == "t1-released"), None)
         self.assertIsNotNone(first_fsync)
+        self.assertIsNotNone(t1_released)
         self.assertTrue(
             first_main_close is None
-            or first_fsync < first_main_close,
+            or t1_released < first_main_close,
             "harvest closed the duplicate before "
-            "the claiming owner's fsync ran: %r"
+            "the pending claim resolved: %r"
             % (order,))
         self.assertTrue(result["durable"])
         self.assertTrue(result["proven"])
@@ -15947,6 +15960,99 @@ class NativeSupervisorTest(unittest.TestCase):
             "ran: %r" % (order,))
         self.assertTrue(result["durable"])
         self.assertTrue(result["proven"])
+
+    def test_r50_1_plain_cancel_mid_claim_section_unclaims(
+            self):
+        # r50-1 (red-team): a plain-store
+        # cancellation (the failed-claim fallback,
+        # whose lock entry faulted) completes while
+        # a bootstrap is mid-claim-section — after
+        # its cancelled check, before its claim
+        # store. The cancellation's claimed
+        # re-checks read the claim not yet landed
+        # and it stamps a terminal outcome, so the
+        # harvest re-check and the duplicate-close
+        # fallback treat cancelled + unclaimed +
+        # terminal as proof no claim can land. The
+        # bootstrap must not then store its claim
+        # and run the fsync under that proof (on a
+        # duplicate the close may already have
+        # closed and a later attempt reused): it
+        # re-checks the cancellation after the
+        # claim store, un-claims, and takes the
+        # cancelled exit without running the
+        # target.
+        from opg.native_supervisor import _FsyncWorker
+        paused = threading.Event()
+        release = threading.Event()
+        ran = []
+
+        class ClaimHook:
+            def __bool__(self):
+                if not paused.is_set():
+                    paused.set()
+                    release.wait(10)
+                return False
+
+        done = threading.Event()
+        outcome = {}
+        worker = _FsyncWorker(
+            target=lambda: ran.append(True),
+            done=done, outcome=outcome)
+        worker._claimed = ClaimHook()
+        thread = threading.Thread(
+            target=worker._bootstrap)
+        thread.start()
+        self.assertTrue(
+            paused.wait(5),
+            "bootstrap never paused mid-claim")
+        # The plain-store cancellation completes:
+        # cancelled stamped, outcome recorded,
+        # done signaled, terminal outcome stamped.
+        worker._cancelled = True
+        outcome["error"] = OSError(
+            5, "claim failed closed (injected)")
+        done.set()
+        worker._terminal_outcome = True
+        release.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(
+            ran, [],
+            "target ran under a completed "
+            "plain-store cancellation")
+        self.assertFalse(worker._claimed)
+        self.assertTrue(worker._cancelled)
+        self.assertTrue(worker._terminal_outcome)
+        self.assertTrue(done.is_set())
+
+    def test_r50_2_hung_fsync_settles_bounded(self):
+        # r50-2 (red-team): a worker whose fsync
+        # syscall never returns produces no
+        # completion, no error, and no done signal,
+        # so the witness fallback never fires and
+        # the harvest wait strands forever (with
+        # the supervisor mutex behind it). The
+        # total harvest wait is bounded: past the
+        # cycle bound the attempt settles
+        # fail-closed with ambiguity noted, the
+        # bounded attempt sequence retries, and
+        # the sync fails closed instead of
+        # hanging.
+        body = (
+            "never = threading.Event()\n"
+            "with mock.patch.object(\n"
+            "        os, 'fsync',\n"
+            "        lambda fd: never.wait(120)):\n"
+            "    run()\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=120)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertFalse(result["durable"])
+        self.assertTrue(result["unknown"])
+        self.assertTrue(result["denial_unknown"])
+        self.assertFalse(result["proven"])
 
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):

@@ -1349,6 +1349,36 @@ class _FsyncWorker:
                             and not self._claimed:
                         self._claimed = True
                         owner = True
+                    if owner and self._cancelled:
+                        # A plain-store cancellation
+                        # (the failed-claim fallback,
+                        # whose lock entry faulted)
+                        # landed while this claim
+                        # section was mid-flight —
+                        # after the cancelled check
+                        # above but before the claim
+                        # store: the cancellation's
+                        # own claimed re-checks read
+                        # the claim not yet landed
+                        # and it completed with a
+                        # terminal outcome, so this
+                        # bootstrap must not run the
+                        # target under a cancellation
+                        # the harvest's re-check and
+                        # the close fallback already
+                        # treat as proof no claim can
+                        # land (r50-1). Un-claim and
+                        # take the cancelled exit,
+                        # which signals and stamps
+                        # the terminal outcome
+                        # itself. A cancellation
+                        # store landing after this
+                        # re-check instead observes
+                        # the landed claim in its
+                        # own re-checks and defers
+                        # to this owner.
+                        self._claimed = False
+                        owner = False
                     if owner:
                         self._launched_marker.set()
                 break
@@ -2939,7 +2969,12 @@ class NativeSupervisor:
             # wait is bounded (r48-4): a persistent
             # fault in start, the done read or wait,
             # or the lock re-check fails the attempt
-            # closed instead of spinning the harvest.
+            # closed instead of spinning the harvest,
+            # and the total wait is bounded too
+            # (r50-2): a worker whose syscall never
+            # returns settles fail-closed past the
+            # cycle bound instead of stranding the
+            # harvest on a signal no thread sets.
             # Interrupts delivered while waiting are
             # absorbed and noted; the loop re-enters
             # until the outcome is classified, the
@@ -2994,6 +3029,7 @@ class NativeSupervisor:
 
             resolve_failures = 0
             witness_cycles = 0
+            wait_cycles = 0
             outer_failures = 0
             while True:
                 try:
@@ -3064,7 +3100,64 @@ class NativeSupervisor:
                                 witness_cycles += 1
                             else:
                                 witness_cycles = 0
-                            if witness_cycles >= 200:
+                            # Total-wait bound (r50-2):
+                            # the witness bound above
+                            # only fires once a witness
+                            # appears, so a worker
+                            # whose syscall never
+                            # returns — a hung fsync
+                            # producing no completion,
+                            # error, or done signal —
+                            # would strand the harvest
+                            # (and the supervisor
+                            # mutex behind it) forever.
+                            # Past the same cycle bound
+                            # with no terminal outcome
+                            # the harvest settles
+                            # fail-closed exactly like
+                            # the witness fallback:
+                            # ambiguity noted, the
+                            # duplicate leaked to its
+                            # possibly live owner, and
+                            # the bounded attempt
+                            # sequence retries. A late
+                            # completion from the
+                            # abandoned owner is safe:
+                            # its stamp covers only
+                            # its own attempt's bound
+                            # sequence and the retry
+                            # re-syncs. The bound counts
+                            # only cycles with the
+                            # claim landed: it bounds
+                            # the syscall wait, not
+                            # the claim wait — an
+                            # unclaimed bootstrap's
+                            # claim section is bounded
+                            # once scheduled and its
+                            # claim or cancellation
+                            # settles the harvest
+                            # through the flags, so
+                            # waiting for it is
+                            # correct, while a claimed
+                            # owner is in the target
+                            # whose return the bound
+                            # governs. The bound is a
+                            # hang backstop, not a
+                            # slow-storage deadline:
+                            # 400 claimed cycles
+                            # (~20 s of timed waits)
+                            # is far past a legitimate
+                            # directory fsync, so a
+                            # slow-but-live syscall is
+                            # awaited and only a
+                            # syscall that never
+                            # returns settles here.
+                            if worker._claimed:
+                                wait_cycles += 1
+                            else:
+                                wait_cycles = 0
+                            if witness_cycles >= 200 \
+                                    or wait_cycles >= 400:
                                 settle = True
                                 forced = True
                     if settle:
