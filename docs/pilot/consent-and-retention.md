@@ -576,7 +576,21 @@ restored counterpart, and member passes
 count only passes actually consumed —
 the identity probe's iterator is the
 first pass's iterator, never a discarded
-extra iteration. Tail
+extra iteration. Collection consults the
+retained evidence keyed by the iterator
+it obtains, so a nested one-shot wrapper
+the scan already drained rebuilds from
+its retained members, and the audit's
+expected leaves derive from the
+pre-rebuild scan, never from the rebuilt
+value alone. Both of the probe's
+iterators queue as passes in order, so a
+reference appearing only on the second
+iteration still triggers. Discovery
+that raises — acquiring its iterator or
+traversing it — is inconclusive, so the
+shared location stays exposed at its
+restored counterpart. Tail
 and excursion matching consume atomic
 escape units, so a long backslash run
 matches in linear time.

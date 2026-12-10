@@ -6002,6 +6002,16 @@ class ConsentFixture:
         # re-iterating a one-shot source
         # the snapshot already spent.
         _snapshot_cache = {}
+        # Round 51 (Sol r49 defect 1):
+        # retained iterator evidence is
+        # keyed by iterator identity, so
+        # the iterator objects are pinned
+        # for the correction call — a
+        # freed iterator's id must never
+        # be reused by a fresh iterator
+        # that would inherit the retained
+        # members.
+        _iterator_refs = {}
 
         def _snapshot_key(value):
             try:
@@ -6086,6 +6096,11 @@ class ConsentFixture:
                     # reports complete.
                     retained = _iterator_members.get(
                         id(iterator))
+                    if retained is not None and \
+                            _iterator_refs.get(
+                                id(iterator)) \
+                            is not iterator:
+                        retained = None
                     if retained is not None:
                         members, complete = retained
                         overflow = (
@@ -6105,6 +6120,8 @@ class ConsentFixture:
                         _iterator_members[
                             id(iterator)] = (
                                 members, complete)
+                        _iterator_refs[
+                            id(iterator)] = iterator
                     if overflow:
                         key = ("seq", "overflow",
                                id(value))
@@ -6237,7 +6254,8 @@ class ConsentFixture:
         def _collect_members(item, charge=None,
                              preserve=False,
                              uncapped=False,
-                             first_iterator=None):
+                             first_iterator=None,
+                             queued_iterators=None):
             # Round 41: members across repeated
             # passes, keeping members read before
             # a failure. With preserve, the first
@@ -6395,19 +6413,29 @@ class ConsentFixture:
             # past a pass the merge should
             # read, so pass accounting counts
             # only passes actually consumed.
-            if first_iterator is None \
+            # Round 51 (Sol r49 defect 2):
+            # iterators a probe already
+            # obtained queue as the first
+            # passes in order — when the
+            # probe's two iterators differ,
+            # the pass sequence is first,
+            # second, then fresh iterators,
+            # so no __iter__ call is ever
+            # discarded unconsumed.
+            queue = []
+            if queued_iterators:
+                queue.extend(queued_iterators)
+            elif first_iterator is not None:
+                queue.append(first_iterator)
+            if not queue \
                     and id(item) in _snapshot_cache:
                 try:
-                    first_iterator = iter(item)
+                    queue.append(iter(item))
                 except BaseException:
                     return members, False
-            if first_iterator is not None \
-                    and id(item) in _snapshot_cache \
-                    and first_iterator is \
-                    _snapshot_cache[id(item)][4]:
-                _one_shot_items.add(id(item))
-                retained, retained_complete = (
-                    _snapshot_cache[id(item)][:2])
+
+            def retained_result(retained,
+                                retained_complete):
                 if pull_cap is not None \
                         and len(retained) \
                         >= pull_cap:
@@ -6425,10 +6453,17 @@ class ConsentFixture:
                             id(member))
                         deduped.append(member)
                 return deduped, retained_complete
+
+            if queue \
+                    and id(item) in _snapshot_cache \
+                    and queue[0] is \
+                    _snapshot_cache[id(item)][4]:
+                _one_shot_items.add(id(item))
+                return retained_result(
+                    *_snapshot_cache[id(item)][:2])
             for pass_index in range(passes):
-                if pass_index == 0 \
-                        and first_iterator is not None:
-                    iterator = first_iterator
+                if pass_index < len(queue):
+                    iterator = queue[pass_index]
                 else:
                     try:
                         iterator = iter(item)
@@ -6437,6 +6472,31 @@ class ConsentFixture:
                         break
                 if pass_index == 0:
                     first_pass_iterator = iterator
+                    # Round 51 (Sol r49 defect
+                    # 1): collection consults
+                    # the retained evidence
+                    # keyed by the iterator it
+                    # obtained before reading
+                    # the live iterator — a
+                    # nested one-shot wrapper
+                    # the scan already drained
+                    # (its iterator cached, the
+                    # wrapper itself never
+                    # snapshotted) collects
+                    # from the retained
+                    # members instead of
+                    # finding the iterator
+                    # spent.
+                    if _iterator_refs.get(
+                            id(iterator)) \
+                            is iterator \
+                            and id(iterator) \
+                            in _iterator_members \
+                            and iterator is not item:
+                        _one_shot_items.add(id(item))
+                        return retained_result(
+                            *_iterator_members[
+                                id(iterator)])
                 elif iterator is first_pass_iterator:
                     _one_shot_items.add(id(item))
                 pass_members = []
@@ -8225,8 +8285,17 @@ class ConsentFixture:
 
             def push_stream(source, member_generated,
                             passes, pair_mode=False,
-                            iterator=None):
-                if iterator is None:
+                            iterator=None, queued=None):
+                # Round 51 (Sol r49 defect 2):
+                # queued probe iterators are
+                # the stream's first passes
+                # in order; fresh iterators
+                # follow only after the queue
+                # is consumed.
+                rest = list(queued) if queued else []
+                if rest:
+                    iterator = rest.pop(0)
+                elif iterator is None:
                     try:
                         iterator = iter(
                             source.items() if pair_mode
@@ -8234,7 +8303,7 @@ class ConsentFixture:
                     except BaseException:
                         return
                 stack.append((1, [iterator, passes, set(),
-                                  pair_mode, source],
+                                  pair_mode, source, rest],
                               member_generated, False))
 
             def process(item, generated, precharged=False):
@@ -8364,9 +8433,9 @@ class ConsentFixture:
                         is_iterator = _type_attr(
                             item, "__next__") is not None
                         shared = None
-                        first = None
+                        queue = []
                         if not is_iterator:
-                            shared, first = (
+                            shared, queue = (
                                 _shared_iterator(item))
                         if is_iterator or shared is not None:
                             # Round 42 (Sol r39
@@ -8396,7 +8465,7 @@ class ConsentFixture:
                             return False
                         push_stream(
                             item, member_generated, 3,
-                            iterator=first)
+                            queued=queue)
                         return False
                     try:
                         if text_names_trash(str(item)):
@@ -8468,13 +8537,17 @@ class ConsentFixture:
                         if state[1] > 0:
                             state[1] -= 1
                         if state[1] > 0:
-                            try:
-                                state[0] = iter(
-                                    state[4].items()
-                                    if state[3]
-                                    else state[4])
-                            except BaseException:
-                                state[1] = 0
+                            if len(state) > 5 \
+                                    and state[5]:
+                                state[0] = state[5].pop(0)
+                            else:
+                                try:
+                                    state[0] = iter(
+                                        state[4].items()
+                                        if state[3]
+                                        else state[4])
+                                except BaseException:
+                                    state[1] = 0
                         if state[1] > 0:
                             stack.append(
                                 (1, state, generated, False))
@@ -8572,24 +8645,43 @@ class ConsentFixture:
             # snapshot's iterator settles
             # sharing with that one call when
             # a snapshot exists.
+            # Round 51 (Sol r49 defect 2):
+            # returns (shared, queue) — when
+            # the probe's two iterators
+            # differ, BOTH queue as passes
+            # in order, so the second call
+            # is consumed as the second
+            # pass instead of discarded.
+            # Exact containers mint a fresh
+            # iterator per call by
+            # construction, so one call
+            # settles sharing there.
             try:
                 first = iter(item)
             except BaseException:
-                return None, None
+                return None, []
             if _type_attr(first, "__next__") is None:
-                return None, first
+                return None, [first]
+            if first is item:
+                return first, [first]
             if id(item) in _snapshot_cache:
                 if first is _snapshot_cache[
                         id(item)][4]:
-                    return first, first
-                return None, first
+                    return first, [first]
+                return None, [first]
+            if type(item) in (
+                    tuple, list, set, frozenset) or (
+                    type(item).__name__ == "deque"
+                    and type(item).__module__
+                    == "collections"):
+                return None, [first]
             try:
                 second = iter(item)
             except BaseException:
-                return None, first
+                return None, [first]
             if first is second:
-                return first, first
-            return None, first
+                return first, [first]
+            return None, [first, second]
 
         def _cached_members(item):
             # Round 40: an iterator location is
@@ -8601,9 +8693,12 @@ class ConsentFixture:
             # readable iterator location keeps
             # its readable members. Returns
             # (members, complete).
-            if id(item) not in _iterator_members:
+            if id(item) not in _iterator_members \
+                    or _iterator_refs.get(id(item)) \
+                    is not item:
                 _iterator_members[id(item)] = (
                     _collect_members(item, preserve=True))
+                _iterator_refs[id(item)] = item
             return _iterator_members[id(item)]
 
         def _location_scan(value):
@@ -8696,7 +8791,7 @@ class ConsentFixture:
                             members, complete = (
                                 _cached_members(item))
                         else:
-                            shared, first = (
+                            shared, queue = (
                                 _shared_iterator(item))
                             if shared is not None:
                                 members, complete = (
@@ -8706,7 +8801,7 @@ class ConsentFixture:
                                 members, complete = (
                                     _collect_members(
                                         item, preserve=True,
-                                        first_iterator=first))
+                                        queued_iterators=queue))
                         if not complete:
                             readable = False
                             incomplete = True
@@ -8877,7 +8972,7 @@ class ConsentFixture:
                             members, complete = (
                                 _cached_members(item))
                         else:
-                            shared, first = (
+                            shared, queue = (
                                 _shared_iterator(item))
                             if shared is not None:
                                 members, complete = (
@@ -8887,7 +8982,7 @@ class ConsentFixture:
                                 members, complete = (
                                     _collect_members(
                                         item, preserve=True,
-                                        first_iterator=first))
+                                        queued_iterators=queue))
                         if not complete \
                                 and len(members) > 20999:
                             failed = True
@@ -9441,7 +9536,62 @@ class ConsentFixture:
                     f"restored at {backup_path}: the "
                     f"original failure named the "
                     f"quarantine path")
+            # Round 51 (Sol r49 defect 1):
+            # the audit's expected leaves
+            # derive from the pre-rebuild
+            # scan of the original location
+            # — each leaf key transformed
+            # through the same rewrite the
+            # leaf rebuild applies — unioned
+            # with the rebuilt value's scan,
+            # never from the rebuilt value
+            # alone: a rebuild that lost a
+            # retained child cannot lower
+            # the expectation to match its
+            # own loss.
+            def _transform_leaf_key(key):
+                kind = key[0]
+                if kind == "str":
+                    text = key[1]
+                    restored = restored_for(text)
+                    if restored is not None:
+                        return ("str", str(restored))
+                    rewritten, changed = (
+                        rewrite_text(text))
+                    return ("str",
+                            rewritten if changed
+                            else text)
+                if kind == "path":
+                    text = key[1]
+                    restored = restored_for(text)
+                    if restored is not None:
+                        return ("path", str(restored))
+                    rewritten, changed = (
+                        rewrite_text(text))
+                    return ("path",
+                            rewritten if changed
+                            else text)
+                if kind == "bytes":
+                    raw = key[1]
+                    text = os.fsdecode(raw)
+                    restored = restored_for(text)
+                    if restored is not None:
+                        return ("bytes",
+                                os.fsencode(restored))
+                    rewritten, changed = (
+                        rewrite_text(text))
+                    if changed:
+                        return ("bytes",
+                                os.fsencode(rewritten))
+                    return key
+                if kind == "other" \
+                        and text_names_trash(key[2]):
+                    return ("str",
+                            rewrite_text(key[2])[0])
+                return key
+
             intended_locations = {}
+            intended_location_leaves = {}
             for attr in ("stranded_locations",
                          "placeholder_location"):
                 try:
@@ -9450,13 +9600,28 @@ class ConsentFixture:
                     continue
                 except BaseException:
                     continue
-                intended_locations[attr] = \
-                    rewrite_location_value(locations)
-            intended_location_leaves = {}
-            for attr, value in intended_locations.items():
-                _readable, _names, leaves = (
-                    _location_scan(value))
-                intended_location_leaves[attr] = leaves
+                _readable, _names, original_leaves = (
+                    _location_scan(locations))
+                rebuilt = rewrite_location_value(
+                    locations)
+                intended_locations[attr] = rebuilt
+                _readable, _names, rebuilt_leaves = (
+                    _location_scan(rebuilt))
+                expected = {}
+                for key, count in \
+                        original_leaves.items():
+                    transformed = _transform_leaf_key(
+                        key)
+                    expected[transformed] = (
+                        expected.get(transformed, 0)
+                        + count)
+                for key, count in \
+                        rebuilt_leaves.items():
+                    if count > expected.get(key, 0):
+                        expected[key] = count
+                from collections import Counter
+                intended_location_leaves[attr] = (
+                    Counter(expected))
             # Round 43 (Sol r41B defect 2): a
             # location shared between args and a
             # location attribute stays exposed
@@ -9465,8 +9630,42 @@ class ConsentFixture:
             # of vanishing when construction
             # replaces args with the message.
             intended_args_extra = []
+            # Round 51 (Sol r49 defects 2-3):
+            # discovery identifies a shared
+            # iterator by the iterator one
+            # iter() call obtains — two
+            # wrappers over one iterator
+            # yield the same object — and
+            # consumes that iterator through
+            # the retained cache, so no
+            # probe iteration is discarded
+            # and a spent shared iterator
+            # reuses its retained members.
+            # An iter() call that raises
+            # leaves sharing unknown, which
+            # the caller treats as an
+            # incomplete scan.
+            def _discovery_iterator_id(item):
+                if _type_is(
+                        item, (str, bytes, bytearray,
+                               os.PathLike)) \
+                        or _buffer_bytes(item) \
+                        is not None:
+                    return None
+                if _type_attr(item, "__iter__") \
+                        is None \
+                        and _type_attr(
+                            item, "__next__") is None:
+                    return None
+                iterator = iter(item)
+                if _type_attr(iterator, "__next__") \
+                        is None:
+                    return None
+                _cached_members(iterator)
+                return id(iterator)
+
             try:
-                args_values, _h = _repeated(
+                args_values, args_hostile = _repeated(
                     lambda: getattr(error, "args", ()))
                 arg_ids = set()
                 # Round 44 (Sol r42B defect 2):
@@ -9482,7 +9681,12 @@ class ConsentFixture:
                 # discovered instead of falling
                 # past a snapshot bound.
                 pull_budget = 5000000
-                discovery_incomplete = False
+                # Round 51 (Sol r49 defect 3):
+                # an args read that raised
+                # leaves the streamed span
+                # unknown, so discovery is
+                # incomplete from the start.
+                discovery_incomplete = args_hostile
                 for args_value in args_values:
                     if not _type_is(
                             args_value, (tuple, list)):
@@ -9521,6 +9725,15 @@ class ConsentFixture:
                             arg_iterator = iter(
                                 args_value)
                         except BaseException:
+                            # Round 51 (Sol r49
+                            # defect 3): iterator
+                            # acquisition that
+                            # raises interrupts
+                            # the scan — the
+                            # partial identity
+                            # set is inconclusive,
+                            # never conclusive.
+                            discovery_incomplete = True
                             break
                         if id(args_value) \
                                 in _snapshot_cache \
@@ -9532,6 +9745,26 @@ class ConsentFixture:
                                     id(args_value)][0])
                             if not _snapshot_cache[
                                     id(args_value)][1]:
+                                discovery_incomplete = True
+                            arg_iterator = iter(
+                                retained_args)
+                        elif _iterator_refs.get(
+                                id(arg_iterator)) \
+                                is arg_iterator \
+                                and id(arg_iterator) \
+                                in _iterator_members:
+                            # Round 51: an args
+                            # source the trigger
+                            # scan already drained
+                            # through the shared
+                            # cache discovers from
+                            # its retained members
+                            # the same way.
+                            retained_args, \
+                                retained_complete = (
+                                    _iterator_members[
+                                        id(arg_iterator)])
+                            if not retained_complete:
                                 discovery_incomplete = True
                             arg_iterator = iter(
                                 retained_args)
@@ -9551,23 +9784,37 @@ class ConsentFixture:
                                 # sharing lay past
                                 # the bound.
                                 arg_ids.add(id(member))
-                                shared, _first = (
-                                    _shared_iterator(
-                                        member))
-                                if shared is not None:
+                                try:
+                                    iterator_id = (
+                                        _discovery_iterator_id(
+                                            member))
+                                except BaseException:
+                                    discovery_incomplete = True
+                                    break
+                                if iterator_id \
+                                        is not None:
                                     arg_ids.add(
-                                        id(shared))
+                                        iterator_id)
                                 if not exact_args:
                                     pull_budget -= 1
                                     if pull_budget < 0:
                                         discovery_incomplete = True
                                         break
                         except BaseException:
-                            break
-                        if pull_budget < 0:
+                            # Round 51 (Sol r49
+                            # defect 3): traversal
+                            # that raises before
+                            # reaching a shared
+                            # location interrupts
+                            # the scan the same
+                            # way.
+                            discovery_incomplete = True
+                        if discovery_incomplete:
                             break
                         if retained_args is not None:
                             break
+                    if discovery_incomplete:
+                        break
                 if discovery_incomplete:
                     # Round 46 (Sol r44A2 defect
                     # 4): an incomplete scan is
@@ -9596,19 +9843,47 @@ class ConsentFixture:
                             raw_location = getattr(
                                 error, attr)
                         except BaseException:
+                            # Round 51 (Sol r49
+                            # defect 3): a location
+                            # that cannot be read
+                            # back for the sharing
+                            # check stays exposed
+                            # rather than omitted
+                            # on an interrupted
+                            # check.
+                            intended_args_extra.append(
+                                intended_locations[attr])
                             continue
                         location_ids = {
                             id(raw_location)}
-                        shared, _first = (
-                            _shared_iterator(
-                                raw_location))
-                        if shared is not None:
-                            location_ids.add(id(shared))
+                        try:
+                            iterator_id = (
+                                _discovery_iterator_id(
+                                    raw_location))
+                        except BaseException:
+                            intended_args_extra.append(
+                                intended_locations[attr])
+                            continue
+                        if iterator_id is not None:
+                            location_ids.add(iterator_id)
                         if location_ids & arg_ids:
                             intended_args_extra.append(
                                 intended_locations[attr])
             except BaseException:
-                intended_args_extra = []
+                # Round 51 (Sol r49 defect 3):
+                # any other interruption of
+                # discovery is inconclusive
+                # the same way — every
+                # intended location stays
+                # exposed instead of the
+                # partial scan silently
+                # omitting them all.
+                intended_args_extra = [
+                    intended_locations[attr]
+                    for attr in (
+                        "stranded_locations",
+                        "placeholder_location")
+                    if attr in intended_locations]
             # Round 40: the corrected error
             # carries the original notes rewritten
             # to the restored tree; unreadable
@@ -26251,6 +26526,176 @@ class ConsentDryRunTest(unittest.TestCase):
             "second wrapper overwrote "
             "retained evidence")
 
+    def test_nested_one_shot_location_keeps_child(
+            self):
+        # Round 51 (Sol r49 defect 1):
+        # a one-shot wrapper nested in
+        # an ordinary location list was
+        # drained by the scan, rebuilt
+        # empty from its spent iterator,
+        # and the audit derived its
+        # expected leaves from the
+        # rebuilt value, so the loss
+        # passed. Collection consults
+        # the retained evidence keyed by
+        # the obtained iterator, and
+        # the audit baseline derives
+        # from the pre-rebuild scan.
+        trash = Path("/q51")
+        backup = Path("/r51")
+        shared = iter(["/q51/child"])
+
+        class Wrap(list):
+            def __iter__(self):
+                return shared
+
+            def __repr__(self):
+                return "clean"
+
+        error = OSError("failed /q51")
+        error.placeholder_location = [Wrap()]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            [list(inner) for inner in
+             corrected.placeholder_location],
+            [["/r51/child"]],
+            "nested one-shot location lost "
+            "its retained child")
+
+    def test_trigger_streaming_consumes_second_pass(
+            self):
+        # Round 51 (Sol r49 defect 2):
+        # the sharing probe obtained
+        # two iterators and returned
+        # only the first, so streaming
+        # consumed calls 1, 3, and 4
+        # and a quarantine reference
+        # appearing only on the second
+        # __iter__ call never triggered.
+        # Both probe iterators queue as
+        # passes in order.
+        trash = Path("/q51")
+        backup = Path("/r51")
+
+        class SecondCall(list):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def __iter__(self):
+                self.calls += 1
+                if self.calls == 2:
+                    return iter(["/q51/child"])
+                return iter(["clean"])
+
+            def __repr__(self):
+                return "clean"
+
+        error = OSError("clean")
+        error.args = (SecondCall(),)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "second-pass quarantine "
+            "reference was discarded "
+            "unconsumed")
+
+    def test_discovery_exception_keeps_location(
+            self):
+        # Round 51 (Sol r49 defect 3):
+        # generated args exposing a
+        # shared location during the
+        # trigger scan raised during
+        # corrected-args discovery, and
+        # the interrupted scan treated
+        # its partial identity set as
+        # conclusive, omitting the
+        # location. Any discovery
+        # interruption — iterator
+        # acquisition or traversal —
+        # takes the conservative
+        # fallback.
+        trash = Path("/q51")
+        backup = Path("/r51")
+
+        class ArgsErr(OSError):
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        shared = iter(["/q51/child"])
+
+        class RaiseOnAcquire(list):
+            def __init__(self):
+                super().__init__()
+                self._generator = self._make()
+                self.calls = 0
+
+            def _make(self):
+                yield shared
+                yield None
+
+            def __iter__(self):
+                self.calls += 1
+                if self.calls >= 3:
+                    raise RuntimeError("boom")
+                return self._generator
+
+            def __repr__(self):
+                return "clean"
+
+        error = ArgsErr("failed /q51")
+        error.args = RaiseOnAcquire()
+        error.placeholder_location = shared
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            ("/r51/child",), corrected.args,
+            "discovery acquisition failure "
+            "omitted the shared location")
+        shared = iter(["/q51/child"])
+
+        class RaiseOnTraverse(list):
+            # The trigger scan streams
+            # pass 5 and reaches the
+            # shared location; discovery
+            # re-reads args (calls 6-9)
+            # and scans call 10, whose
+            # pass raises before reaching
+            # the shared location.
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def _raise_before_shared(self):
+                yield None
+                raise RuntimeError("boom")
+
+            def __iter__(self):
+                self.calls += 1
+                if self.calls >= 10:
+                    return self._raise_before_shared()
+                return iter([None, shared])
+
+            def __repr__(self):
+                return "clean"
+
+        error = ArgsErr("failed /q51")
+        error.args = RaiseOnTraverse()
+        error.placeholder_location = shared
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            ("/r51/child",), corrected.args,
+            "discovery traversal failure "
+            "omitted the shared location")
+
     def test_tail_backslash_run_matches_promptly(
             self):
         # Round 49 (Sol r44B-loop defect 4):
@@ -26845,6 +27290,10 @@ class DocumentTieInTest(unittest.TestCase):
                        "Separation is classified before the quoted\nfast path",
                        "root prefix is checked on the\ndecoded readings",
                        "retains\nthe members it pulled",
+                       "nested one-shot wrapper",
+                       "never from the rebuilt\nvalue alone",
+                       "Both of the probe's\niterators queue as passes",
+                       "Discovery\nthat raises",
                        "atomic\nescape units",
                        "any character a\nliteral must escape",
                        "exhausts its\npull budget is inconclusive",
