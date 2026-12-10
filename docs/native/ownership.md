@@ -2370,38 +2370,60 @@ and waits; it holds no lease descriptor and never writes state.
 The request is a bounded JSON object (64 KiB) carrying paths, a
 worker-side provider factory selector (`module:attr`), JSON config
 value data, and the lease binding values. The worker validates
-the request completely before any mutation, resolves and
-constructs providers locally (import and construction are
-mutation-free), and only then opens the flock. Arbitrary closures,
-live clients, and lock descriptors never cross the boundary.
+the request completely before any mutation — paths are bounded,
+NUL-free file paths naming different files for lock and state
+(publication replaces the state pathname, so a state path naming
+the lock inode is rejected), config numbers are finite, and the
+plan digest is an exact 64-character lowercase hex string. It
+then resolves and constructs providers locally (import and
+construction are mutation-free and complete before the first
+lease-owned open), and only then pins directories and opens the
+flock. Arbitrary closures, live clients, and lock descriptors
+never cross the boundary.
 
 The child's inherited descriptor set is exactly its standard
 streams (pipes created by the parent): `close_fds` is on, no
 descriptors are passed, and every worker open is `CLOEXEC`. The
 reply is a bounded JSON object on stdout, usable only after
-confirmed worker exit with status 0 and strict result validation.
-A missing, malformed, or interrupted reply — nonzero exit,
-timeout kill, oversized or invalid output — is an unknown outcome
-whenever the operation could have started; durable state under a
-fresh flock inspection is then the only authority, and the
-request is never replayed automatically. A launch failure before
-the process started is a refusal.
+confirmed worker exit with status 0 and strict result validation:
+each operation's success outcome must carry the exact state and
+runner facts that operation can produce, so a malformed success
+reply (for example an `initialize` reply claiming `completed`
+with `running` state) is an unknown outcome, never a success.
+Reply collection enforces the 64 KiB cap during capture — stdout
+past the cap kills the worker, and stderr is drained and
+discarded past the cap so a flooding worker can neither exhaust
+parent memory nor block on a full pipe. A missing, malformed, or
+interrupted reply — nonzero exit, timeout kill, oversized or
+invalid output, an interrupted collection, a reply too deeply
+nested to parse — is an unknown outcome whenever the operation
+could have started; durable state under a fresh flock inspection
+is then the only authority, and the request is never replayed
+automatically. A launch failure before the process started is a
+refusal.
 
 From before the first lease-owned open through process exit, the
 worker prohibits raw fork, fork-only multiprocessing, and
 `posix_spawn` routes that could retain the descriptor table past
 worker exit (`CLOEXEC` closes descriptors at exec and cannot
-enforce this rule). The Python guard provides regression
-coverage; native provider process creation remains part of the
-production audit in ticket 4. Parent death, a broken reply
-channel, and timeout reporting confer no authority to write
-state. A live hung worker retains ownership; the external
-hard-timeout boundary of section 5 can kill it.
+enforce this rule). The guard closes every Python fork route
+reachable by provider code — `os.fork` and the `posix` module's
+alias, `forkpty`, `posix_spawn`/`posix_spawnp` on both modules,
+and fork/forkserver multiprocessing contexts (including the
+default context). The Python guard provides regression coverage;
+native provider process creation remains part of the production
+audit in ticket 4. Parent death, a broken reply channel, and
+timeout reporting confer no authority to write state. A live hung
+worker retains ownership; the external hard-timeout boundary of
+section 5 can kill it.
 
 ### 7.2 Bounded raw descriptors and the stable flock
 
 The worker pins the lock and state directories (one pin when the
-configured paths share a directory), verifies each pinned
+configured directories resolve to the same directory identity —
+resolution follows symlinks and `..` through the filesystem,
+never lexical path collapsing, so `D/alias/../state` pins the
+directory the pathname actually names), verifies each pinned
 identity against its pathname, and opens the stable regular lock
 inode descriptor-relative with `CLOEXEC` and `O_NOFOLLOW`, takes
 the exclusive `flock` (nonblocking: a held flock reports
@@ -2410,36 +2432,47 @@ There is no duplication, transfer, explicit unlock, or close
 wrapper anywhere in the worker path; kernel teardown at exit is
 the only release. The lock inode is never unlinked or replaced,
 across initialization, runs, and (later) reset and migration.
-Path identities — directory, lock inode, and state record — are
-re-confirmed before any grant and after every publication; a
-detected identity change or unsafe file type fails closed.
+Path identities — both directories, the lock inode, and the
+state record — are re-verified with no-follow probes of the full
+configured paths (never stats relative to a pinned directory fd,
+which would keep confirming a directory moved aside and
+replaced, and never symlink-following stats) after recovery
+fsyncs, before and after every publication, and immediately
+before runner entry; a detected identity change or unsafe file
+type fails closed before any grant or runner entry.
 
 Retained handles are raw integers with no finalizers. If an open
 may have allocated a descriptor before raising, the operation
 ends and the worker exits: no search by number, no retry, no
-cleanup close, no further world action. Fallback is permitted
-only after an unambiguous syscall failure proving no descriptor
-was allocated — the expected `EEXIST` from exclusive lock-inode
-creation is the canonical case.
+cleanup close, no further world action. Initialization probes
+for a preexisting lock inode with a plain open first; only an
+unambiguous `ENOENT` probe proceeds to exclusive creation, and
+any exception from the exclusive-create open itself — including
+an `EEXIST` raised after a real open allocated a descriptor —
+ends the operation with no fallback open.
 
-Published per-operation open budgets (counting every open the
-worker attempts from the first lease-owned open; interpreter
-startup opens and the inherited standard streams are outside the
-budget):
+Published per-operation open budgets (counting every substrate
+open the worker attempts from the first lease-owned open;
+provider factory imports and construction complete before the
+first pin, interpreter startup opens precede it too, and the
+inherited standard streams are not worker opens, so all three
+are outside the budget; opens a provider itself performs inside
+the episode are provider behavior under the ticket 4 audit, not
+substrate opens):
 
 | Operation | Bound | Accounting |
 |---|---|---|
 | run | 8 | 2 directory pins (1 shared) + 1 lock + 1 authoritative read + up to 4 publication temps (`leased → running → cleaned → idle`) |
-| initialize | 6 | 2 pins (1 shared) + 1 exclusive-create attempt + 1 `EEXIST` fallback open + 1 read on the fallback branch + 1 temp on the fresh branch |
+| initialize | 6 | 2 pins (1 shared) + 1 existence-probe open; fresh branch + 1 exclusive-create attempt + 1 temp (5 split, 4 shared); preexisting branch + 1 read (4 split, 3 shared) |
 | inspect | 4 | 2 pins (1 shared) + 1 lock + 1 read |
 | migration (ticket 6, reserved) | 8 | 2 pins + 1 lock + up to 4 legacy reads + 1 temp |
 
 Shorter run branches: unavailable flock = pins + lock; denied
 state = pins + lock + read + at most 1 quarantine temp;
 running-publication failure = pins + lock + read + 2 temps with
-the runner never invoked; quarantine after runner failure =
-pins + lock + read + 3 temps; definitive pre-mutation refusal =
-pins + lock + read + 3 temps (`leased`, `running`, `idle`).
+the runner never invoked; quarantine after runner failure or a
+runner-entry refusal = pins + lock + read + 3 temps (`leased`,
+`running`, `quarantined`).
 
 ### 7.3 One authoritative state record
 
@@ -2451,17 +2484,40 @@ bounded diagnostic detail, the lease binding (required exactly
 on `leased`/`running`/`cleaned`: plan digest, horizon ticks,
 expected ticks = horizon + priming tick, timeout), and a reset
 correlation (only on `idle`; written by ticket 5). Validation —
-bounded input, exact fields, types and values, allowed
-combinations, supported version — completes before any grant.
-Normal workers consult only this pathname; legacy siblings and
-temp files supply no substitute state.
+bounded input, strict JSON with duplicate fields rejected at
+every level, exact fields, exact types and values (the integer
+2 is not the float 2.0; the plan digest must fullmatch 64
+lowercase hex characters, trailing newline included in the
+rejection), allowed combinations, supported version — completes
+before any grant. Normal workers consult only this pathname;
+legacy siblings and temp files supply no substitute state.
 
-Publication under the flock: exclusive same-directory temp,
-complete write, synchronous temp `fsync`, atomic replace,
-synchronous state-directory `fsync`, then path-identity
-confirmation. Any failure is an uncertain storage result and
-ends the operation. Temp pathname cleanup under the same flock
-is best-effort and carries no authority.
+Publication under the flock: pre-replace identity verification
+of both directories, the lock inode, and the state entry
+against the exact predecessor this worker read (or its continued
+absence for fresh `idle`), exclusive same-directory temp,
+complete write, synchronous temp `fsync`, the same identity and
+predecessor recheck immediately before atomic replace,
+synchronous state-directory `fsync`, then post-replace identity
+confirmation. A replaced predecessor is never overwritten.
+Failures before replace is attempted (temp creation, write,
+temp fsync, identity or predecessor recheck) have a known
+no-effect result on the authoritative pathname: before runner
+entry they are a definitive refusal, after runner entry the
+outcome is unknown. Failures from replace onward are uncertain
+storage results reported as an unknown outcome — the reply never
+asserts a state (such as `idle` or `quarantined`) whose
+publication did not confirm. Temp pathname cleanup under the
+same flock is best-effort and carries no authority.
+
+Once the runner has been entered, no exception type — including
+a provider's `LeaseRefused` — proves the world unmutated or
+cleanup complete, so a runner-entry refusal preserves a denying
+record exactly like any other runner failure; only positive
+cleanup verification publishes `cleaned` and then `idle`. A
+definitive pre-mutation refusal that may restore `idle` is
+provable only before runner entry (ticket 4's domain checks),
+never from inside the runner.
 
 Recovery replays the single record under a newly acquired flock.
 Before granting on a visible `idle`, the worker fsyncs the exact
@@ -2477,32 +2533,126 @@ rewritten.
 Only explicit initialization creates fresh `idle`: it requires
 exclusive creation of the lock inode, durable lock-directory
 evidence, and absence of authoritative or legacy evidence under
-the flock. Normal run and inspect operations never create a lock
-inode; a preexisting inode, including an empty one, makes
-missing state a denial.
+the flock, probed no-follow so that any existing entry —
+including a dangling symlink at the authoritative or any legacy
+pathname — blocks fresh initialization. Normal run and inspect
+operations never create a lock inode; a preexisting inode,
+including an empty one, makes missing state a denial.
 
 ### 7.4 Crash-prefix successor decisions (implemented boundaries)
 
 Process-kill and fault-injection tests exercise worker death;
 host-crash outcomes follow the stated filesystem premises
 (atomic same-directory replace, fsync ordering) and are modeled,
-not crash-tested. For every publication prefix, the successor
-re-acquires the flock, validates the visible record, and
-establishes durability before any grant:
+not crash-tested. Every implemented publication runs the same
+prefix sequence:
+
+1. **temp creation** — exclusive temp open in the pinned state
+   directory.
+2. **temp write** — complete record bytes written to the temp.
+3. **temp fsync** — the temp is made durable; it is not yet
+   installed and carries no authority.
+4. **pre-replace identity** — directories, lock inode, and the
+   state entry are re-verified; the entry must still be the
+   exact predecessor read (or still absent for fresh `idle`).
+5. **replace with uncertain effect** — atomic rename of the
+   temp onto the state pathname; a failure here may or may not
+   have installed the new record.
+6. **directory fsync** — the state directory entry is made
+   durable; until it succeeds, a host crash may recover the old
+   entry, the new entry, or no valid entry.
+7. **post-replace identity** — the configured paths are
+   re-verified against the installed record.
+8. **reply loss** — the record is durable; only the reply or
+   process exit is outstanding, and the live flock still
+   excludes rivals until exit.
+
+For every prefix, the successor re-acquires the flock, validates
+the visible record strictly, and establishes durability (fsync
+of the exact record and its directory, then identity
+confirmation) before any grant. Absent, corrupt, unsupported,
+unreadable, or identity-mismatched evidence always denies and
+is never rewritten by a run. The table gives, per publication
+and prefix, the visible authority after worker death, the
+crash-recovered authority after a host crash, and the only
+allowed successor action.
+
+**Lock-inode creation (initialization preamble).**
+
+| Prefix | Visible | Crash-recovered | Successor action |
+|---|---|---|---|
+| Before lock-inode creation | No lock, no state | Same | Run/inspect deny; explicit initialization may proceed only after proving freshness. |
+| Inode created, lock-directory fsync outstanding | Lock present, state absent | Inode may be lost (back to before-creation) or present with absent state | Present lock + absent state denies run and re-initialization; lost inode returns to the row above. |
+| Lock-directory fsync done, before first publication | Lock present (durable), state absent | Same | Denies; the first `idle` publication below governs from temp creation on. |
+
+**Fresh `idle` publication (initialization; predecessor: absent).**
+
+| Prefix | Visible | Crash-recovered | Successor action |
+|---|---|---|---|
+| temp creation / temp write / temp fsync | State absent (temp inert) | State absent | Deny; preexisting lock makes missing state a denial, never a fresh grant. |
+| pre-replace identity | State absent, or an external entry that failed the recheck | Same | Deny; an external entry is judged on its own validity and never overwritten by initialization. |
+| replace with uncertain effect | Absent or valid `idle` | Absent, `idle`, or invalid entry | Absent/invalid denies; valid `idle` grants only after durability establishment under flock. |
+| directory fsync | Valid `idle` | Absent, `idle`, or invalid entry | Same as replace row until the successor establishes durability itself. |
+| post-replace identity / reply loss | Durable valid `idle` | Durable valid `idle` | Grant after durability establishment and predecessor exit; identity failure at the successor fails closed. |
+
+**`idle → leased` (grant; predecessor: validated durable `idle`).**
+
+| Prefix | Visible | Crash-recovered | Successor action |
+|---|---|---|---|
+| temp creation / temp write / temp fsync | Old `idle` | Old `idle` | May grant after durability establishment; no mutation was authorized and the runner was never entered. |
+| pre-replace identity | Old `idle`, or a replacement entry | Same | Old `idle` as above; a replacement entry is judged on its own validity, never overwritten. |
+| replace with uncertain effect | Old `idle` or `leased` | `idle`, `leased`, or invalid entry | `idle` may grant after durability establishment; `leased` denies and may be recorded as quarantine; invalid denies. |
+| directory fsync | `leased` | `idle`, `leased`, or invalid entry | Same as replace row. |
+| post-replace identity / reply loss | Durable `leased` | Durable `leased` | Deny; explicit reset required (ticket 5). |
+
+**`leased → running` (predecessor: `leased`; includes death before runner entry).**
+
+| Prefix | Visible | Crash-recovered | Successor action |
+|---|---|---|---|
+| temp creation / temp write / temp fsync | `leased` | `leased` | Deny; runner never entered, but `leased` is a denying state. |
+| pre-replace identity | `leased`, or a replacement entry | Same | Deny; replacement judged on its own validity. |
+| replace with uncertain effect | `leased` or `running` | Either, or invalid entry | Deny in all cases; the runner is entered only after a successful publication and the pre-entry identity gate. |
+| directory fsync | `running` | `leased`, `running`, or invalid entry | Deny in all cases. |
+| post-replace identity / reply loss | Durable `running` | Durable `running` | Deny; mutation may or may not have occurred, so the episode is never replayed. |
+
+**`running → cleaned` (predecessor: `running`; published only after positive cleanup verification by the live worker).**
+
+| Prefix | Visible | Crash-recovered | Successor action |
+|---|---|---|---|
+| temp creation / temp write / temp fsync | `running` | `running` | Deny; verification evidence died with the predecessor and cannot be inherited. |
+| pre-replace identity | `running`, or a replacement entry | Same | Deny. |
+| replace with uncertain effect | `running` or `cleaned` | Either, or invalid entry | Deny in all cases; `cleaned` on restart is a denying state, not a grant. |
+| directory fsync | `cleaned` | `running`, `cleaned`, or invalid entry | Deny in all cases. |
+| post-replace identity / reply loss | Durable `cleaned` | Durable `cleaned` | Deny; only the live verified worker may continue to `idle`. |
+
+**`cleaned → idle` (predecessor: `cleaned`).**
+
+| Prefix | Visible | Crash-recovered | Successor action |
+|---|---|---|---|
+| temp creation / temp write / temp fsync | `cleaned` | `cleaned` | Deny. |
+| pre-replace identity | `cleaned`, or a replacement entry | Same | Deny; replacement judged on its own validity. |
+| replace with uncertain effect | `cleaned` or valid `idle` | Either, or invalid entry | `cleaned`/invalid denies; valid `idle` grants only after durability establishment and predecessor flock release. |
+| directory fsync | Valid `idle` | `cleaned`, `idle`, or invalid entry | Same as replace row. |
+| post-replace identity / reply loss | Durable valid `idle` | Durable valid `idle` | Grant after durability establishment; reply loss does not replay the episode. |
+
+**Quarantine publication — recovery of an interrupted lease (`leased`/`running`/`cleaned → quarantined`) and runner-failure quarantine (`running → quarantined`, including runner-entry refusal and unverified cleanup).**
+
+| Prefix | Visible | Crash-recovered | Successor action |
+|---|---|---|---|
+| temp creation / temp write / temp fsync | Predecessor denying record | Same | Deny; a failed quarantine write never makes the predecessor grantable. |
+| pre-replace identity | Predecessor, or a replacement entry (e.g. an unsupported record swapped in after the read) | Same | Deny; the replacement is preserved unrewritten — quarantine never overwrites a predecessor it did not read. |
+| replace with uncertain effect | Predecessor or `quarantined` | Either, or invalid entry | Deny in all cases; the publishing worker reports the publication as uncertain, never as an asserted `quarantined`. |
+| directory fsync | `quarantined` | Predecessor, `quarantined`, or invalid entry | Deny in all cases. |
+| post-replace identity / reply loss | Durable `quarantined` | Durable `quarantined` | Deny; explicit reset required (ticket 5); the episode is never replayed. |
+
+**Recovery and successor interruption.**
 
 | Boundary | Successor decision |
 |---|---|
-| Before lock-inode creation | Run/inspect refuse; explicit initialization may proceed only after proving freshness. |
-| Lock inode created, before durable first `idle` | Existing lock plus absent/invalid state denies; a valid visible first `idle` is usable only after durability establishment. |
-| `idle → leased` | Old `idle` can still grant after durability establishment (no mutation was authorized); recovered `leased` denies. |
-| `leased → running` (incl. death before runner entry) | Both deny; the runner is entered only after durable `running`. |
-| Runner entry → verification / quarantine | `running` and `quarantined` deny; a failed quarantine write cannot make the old record grantable. |
-| `running → cleaned` | Both deny on restart; `cleaned` is published only after positive verification. |
-| `cleaned → idle` | Old `cleaned` denies; new `idle` is eligible only after durability establishment and predecessor flock release, including after reply loss. |
-| Successor interrupted during validation/durability | No grant or mutation by that successor; the next worker repeats locked inspection. |
+| recovery fsync failure (record or directory fsync, or identity confirmation, fails while establishing an `idle` grant) | Grant refused; the record is unchanged; the next worker repeats locked inspection and durability establishment. |
+| Successor interrupted during validation or durability establishment | No grant or mutation by that successor; the next worker repeats locked inspection. |
+| Directory or lock-entry identity lost at any re-verification | The live worker refuses before granting or entering the runner; successors re-pin the configured paths and judge what they name, failing closed on mismatch. |
 
 Reset (ticket 5), legacy cutover (ticket 6), the entry-point
-switch and legacy deletion (ticket 7), and the final crash proof
-(ticket 8) extend this table; the full proof enumerates each
-publication prefix (temp creation/write, temp fsync, replace
-with uncertain effect, directory fsync, reply) separately.
+switch and legacy deletion (ticket 7), and the final sign-off
+(ticket 8) extend this table with their own publications.

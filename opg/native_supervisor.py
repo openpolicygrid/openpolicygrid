@@ -21482,6 +21482,27 @@ class NativeSupervisor:
     def _worker_outcome_or_raise(cls, result):
         outcome = result["outcome"]
         if outcome in ("completed", "initialized", "inspected"):
+            # Defense in depth behind _validate_worker_result: a
+            # success outcome must carry the state its operation
+            # can produce, or it is an unknown outcome.
+            consistent = (
+                (outcome == "completed" and result["op"] == "run"
+                 and result["state"] == "idle"
+                 and result["runner_invoked"] is True)
+                or (outcome == "initialized"
+                    and result["op"] == "initialize"
+                    and result["state"] == "idle"
+                    and result["runner_invoked"] is False)
+                or (outcome == "inspected"
+                    and result["op"] == "inspect"
+                    and result["runner_invoked"] is False
+                    and type(result["grantable"]) is bool
+                    and (not result["grantable"]
+                         or result["state"] == "idle")))
+            if not consistent:
+                raise WorkerOutcomeUnknown(
+                    "worker success reply is internally inconsistent; "
+                    "inspect durable state before any retry")
             return result
         detail = result.get("detail") or outcome
         if outcome == "unavailable":
@@ -23218,12 +23239,18 @@ _UNAMBIGUOUS_OPEN_ERRNOS = frozenset((
 # counts cover every open the worker itself attempts through
 # ``_WorkerFiles`` from the first lease-owned open to process exit:
 # directory pins, lock opens, the authoritative read, and one
-# exclusive temp open per publication. Interpreter startup opens
-# (imports) happen before the first lease-owned open, are closed by
-# the interpreter, and are outside this budget; the inherited
-# standard streams (fds 0, 1, 2, pipes created by the parent) are
-# not worker opens. A single pinned directory serves both paths
-# when the configured lock and state directories coincide.
+# exclusive temp open per publication. Provider factory imports
+# and construction complete before the first pin (see
+# ``_execute_worker_request``), so no factory open can occur after
+# pinning; interpreter startup opens likewise happen before the
+# first lease-owned open, are closed by the interpreter, and are
+# outside this budget. The inherited standard streams (fds 0, 1, 2,
+# pipes created by the parent) are not worker opens. Opens a
+# provider itself performs inside ``run_episode`` are provider
+# behavior under the ticket 4 process-creation audit, not worker
+# substrate opens. A single pinned directory serves both paths
+# when the configured lock and state directories resolve to the
+# same directory identity.
 #
 # run (bound 8): 2 directory pins (1 when shared) + 1 lock open
 #   + 1 authoritative read + up to 4 publication temps on
@@ -23233,11 +23260,12 @@ _UNAMBIGUOUS_OPEN_ERRNOS = frozenset((
 #   failure = pins + lock + read + 2 temps (leased, running) with
 #   the runner never invoked; quarantine after runner failure =
 #   pins + lock + read + 3 temps (leased, running, quarantined).
-# initialize (bound 6): 2 pins (1 when shared) + 1 exclusive-create
-#   lock attempt + 1 fallback lock open after an unambiguous EEXIST
-#   + 1 authoritative read on the fallback branch + 1 publication
-#   temp on the fresh branch (the fresh branch uses no fallback
-#   open and no read: 4 attempts split-directory, 3 shared).
+# initialize (bound 6): 2 pins (1 when shared) + 1 existence-probe
+#   lock open; the fresh branch adds 1 exclusive-create attempt
+#   (any exception from it ends the operation — there is no
+#   fallback after an ambiguous allocation) + 1 publication temp
+#   (5 attempts split-directory, 4 shared); the preexisting branch
+#   adds 1 authoritative read (4 split, 3 shared).
 # inspect (bound 4): 2 pins (1 when shared) + 1 lock open + 1 read.
 # migration (ticket 6, reserved bound 8): 2 pins + 1 lock open
 #   + up to 4 legacy record reads + 1 publication temp.
@@ -23277,9 +23305,22 @@ class _AmbiguousOpen(Exception):
 class _PublicationUncertain(Exception):
     """A state publication's storage result is uncertain.
 
-    The operation stops; the visible record (old or new) governs
-    successors, which must establish durability under a fresh flock
-    before granting.
+    Raised only once ``replace`` has been attempted: the visible
+    record may be the old or the new one. The operation stops and
+    reports an unknown outcome; successors judge the visible record
+    and must establish durability under a fresh flock before
+    granting.
+    """
+
+
+class _PublicationFailed(Exception):
+    """A state publication failed before ``replace`` was attempted.
+
+    Temp creation/write/fsync failures and pre-replace identity or
+    predecessor rechecks have a known no-effect result on the
+    authoritative pathname: this worker changed no record. Before
+    the runner is entered that is a definitive refusal; after the
+    runner is entered the world outcome is still unknown.
     """
 
 
@@ -23350,12 +23391,47 @@ def _bounded_runner_echo(result):
     if not isinstance(result, dict):
         return None
     try:
-        encoded = json.dumps(result)
-    except (TypeError, ValueError):
+        encoded = json.dumps(result, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
         return None
     if len(encoded.encode("utf-8")) > _WORKER_RUNNER_ECHO_MAX_BYTES:
         return None
-    return json.loads(encoded)
+    return _strict_json_loads(encoded)
+
+
+def _strict_json_loads(text):
+    """Parse JSON rejecting duplicate object keys at every level.
+
+    Standard decoding keeps the last duplicate field, which would
+    let ambiguous evidence (``"state":"running","state":"idle"``)
+    validate as grantable. Duplicate keys raise ``ValueError``;
+    deep nesting raises ``RecursionError`` from the parser.
+    """
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON field {key!r}")
+            obj[key] = value
+        return obj
+
+    return json.loads(text, object_pairs_hook=no_duplicates)
+
+
+def _validate_config_value(value):
+    """Reject non-finite numbers and non-string keys in config data."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if type(key) is not str:
+                raise _WorkerRefused("config keys must be strings")
+            _validate_config_value(item)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_config_value(item)
+    elif type(value) is float and not math.isfinite(value):
+        raise _WorkerRefused("config numbers must be finite")
+    elif value is not None and type(value) not in (str, int, float, bool):
+        raise _WorkerRefused("config must be JSON value data")
 
 
 # -- request / result / record validation ---------------------------------
@@ -23369,7 +23445,7 @@ def _validate_worker_binding(lease):
     plan_sha256 = lease.get("plan_sha256")
     if plan_sha256 is not None and (
             type(plan_sha256) is not str
-            or not _WORKER_PLAN_SHA256_RE.match(plan_sha256)):
+            or not _WORKER_PLAN_SHA256_RE.fullmatch(plan_sha256)):
         raise _WorkerRefused("plan_sha256 must be a lowercase hex digest")
     horizon = lease.get("horizon_ticks")
     if type(horizon) is not int or not 1 <= horizon <= 1_000_000:
@@ -23379,7 +23455,9 @@ def _validate_worker_binding(lease):
             or not math.isfinite(timeout) or not 0 < timeout <= 86_400:
         raise _WorkerRefused("timeout_seconds must be finite and positive")
     expected = horizon + PRIMING_TICKS
-    if "expected_ticks" in lease and lease["expected_ticks"] != expected:
+    if "expected_ticks" in lease and (
+            type(lease["expected_ticks"]) is not int
+            or lease["expected_ticks"] != expected):
         raise _WorkerRefused(
             "expected_ticks must equal horizon_ticks + priming tick")
     return {
@@ -23403,30 +23481,45 @@ def _validate_worker_request(data):
         raise _WorkerRefused(f"unknown worker operation {op!r}")
     lock_path = data.get("lock_path")
     if type(lock_path) is not str or not lock_path \
-            or len(lock_path) > _WORKER_PATH_MAX_CHARS:
-        raise _WorkerRefused("lock_path must be a nonempty bounded string")
+            or len(lock_path) > _WORKER_PATH_MAX_CHARS \
+            or "\0" in lock_path \
+            or Path(lock_path).name in ("", ".", ".."):
+        raise _WorkerRefused(
+            "lock_path must be a bounded file path without NUL bytes")
     state_path = data.get("state_path")
     if state_path is None:
         state_path = lock_path + ".state.json"
     elif type(state_path) is not str or not state_path \
-            or len(state_path) > _WORKER_PATH_MAX_CHARS:
-        raise _WorkerRefused("state_path must be a nonempty bounded string")
+            or len(state_path) > _WORKER_PATH_MAX_CHARS \
+            or "\0" in state_path \
+            or Path(state_path).name in ("", ".", ".."):
+        raise _WorkerRefused(
+            "state_path must be a bounded file path without NUL bytes")
+    if os.path.realpath(lock_path) == os.path.realpath(state_path):
+        # Publication replaces the state pathname; a state path
+        # naming the lock inode would replace the flocked inode
+        # under a live worker and let a rival flock the successor.
+        raise _WorkerRefused(
+            "lock_path and state_path must name different files")
     config = data.get("config", {})
     if not isinstance(config, dict):
         raise _WorkerRefused("config must be a JSON object")
     try:
-        config_encoded = json.dumps(config).encode("utf-8")
-    except (TypeError, ValueError):
+        _validate_config_value(config)
+        config_encoded = json.dumps(config, allow_nan=False).encode("utf-8")
+    except _WorkerRefused:
+        raise
+    except (TypeError, ValueError, RecursionError):
         raise _WorkerRefused("config must be JSON value data") from None
     if len(config_encoded) > _WORKER_CONFIG_MAX_BYTES:
         raise _WorkerRefused("config exceeds the bounded request size")
-    config = json.loads(config_encoded.decode("utf-8"))
+    config = _strict_json_loads(config_encoded.decode("utf-8"))
     factory = data.get("factory")
     lease = data.get("lease")
     binding = None
     if op == "run":
         if type(factory) is not str or len(factory) > _WORKER_FACTORY_MAX_CHARS \
-                or not _WORKER_FACTORY_RE.match(factory):
+                or not _WORKER_FACTORY_RE.fullmatch(factory):
             raise _WorkerRefused(
                 "factory must be a bounded 'module:attr' selector")
         binding = _validate_worker_binding(lease)
@@ -23461,6 +23554,47 @@ def _validate_worker_result(data, expected_op):
     if data["grantable"] is not None \
             and type(data["grantable"]) is not bool:
         raise ValueError("worker result grantable flag must be boolean")
+    # Per-operation consistency: a success outcome must carry the
+    # exact state and runner facts that operation can produce. A
+    # malformed success reply is an unknown outcome, never a
+    # success the dispatcher may act on.
+    outcome = data["outcome"]
+    state = data["state"]
+    runner = data["runner_invoked"]
+    if runner and expected_op != "run":
+        raise ValueError("only a run can report an invoked runner")
+    if data["result"] is not None:
+        if expected_op != "run" or outcome not in (
+                "completed", "denied", "unknown"):
+            raise ValueError("result payload on an operation without one")
+        try:
+            encoded = json.dumps(data["result"], allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            raise ValueError(
+                "worker result payload is not bounded JSON data") from None
+        if len(encoded.encode("utf-8")) > _WORKER_RUNNER_ECHO_MAX_BYTES:
+            raise ValueError("worker result payload exceeds the bound")
+    if outcome == "completed":
+        if expected_op != "run" or state != "idle" or not runner:
+            raise ValueError("completed requires a verified run to idle")
+    elif outcome == "initialized":
+        if expected_op != "initialize" or state != "idle" or runner:
+            raise ValueError("initialized requires fresh idle")
+    elif outcome == "inspected":
+        if expected_op != "inspect" or runner \
+                or type(data["grantable"]) is not bool:
+            raise ValueError("inspected requires an inspection verdict")
+        if data["grantable"] and state != "idle":
+            raise ValueError("only an idle record can be grantable")
+    elif outcome == "denied":
+        if state not in (None, "quarantined"):
+            raise ValueError("denied asserts no other state")
+        if state == "quarantined" and expected_op != "run":
+            raise ValueError("only a run can quarantine")
+    elif state is not None:
+        raise ValueError(f"{outcome} asserts no state")
+    if outcome != "inspected" and data["grantable"] is not None:
+        raise ValueError("grantable is an inspection-only field")
     return data
 
 
@@ -23497,14 +23631,11 @@ def _validate_worker_record(data):
             raise _StateDenied(
                 "corrupt", f"{state} record lacks an exact lease binding")
         try:
-            binding = _validate_worker_binding(
-                {k: lease[k] for k in
-                 ("plan_sha256", "horizon_ticks", "timeout_seconds")})
+            # Full binding, expected_ticks included: exact types
+            # are enforced there (2.0 is not the integer 2).
+            binding = _validate_worker_binding(dict(lease))
         except _WorkerRefused as exc:
             raise _StateDenied("corrupt", str(exc)) from None
-        if lease["expected_ticks"] != binding["expected_ticks"]:
-            raise _StateDenied(
-                "corrupt", "lease binding tick count is inconsistent")
         lease = binding
     elif lease is not None:
         raise _StateDenied(
@@ -23560,16 +23691,44 @@ class _WorkerFiles:
         self.lock_identity = None
         self.state_fd = None
         self.state_identity = None
-        shared = os.path.abspath(str(self.lock_dir_path)) == \
-            os.path.abspath(str(self.state_dir_path))
         self.lock_dir_fd, self.lock_dir_identity = self._pin_dir(
             self.lock_dir_path)
+        # Shared-directory decision by resolved identity, never by
+        # lexical path collapsing: ``D/alias/../state`` resolves
+        # through the symlink, and abspath would pin ``D`` while
+        # the configured pathname names ``E``.
+        shared = False
+        try:
+            state_dir_info = os.stat(str(self.state_dir_path))
+            shared = (state_dir_info.st_dev, state_dir_info.st_ino) == \
+                self.lock_dir_identity
+        except OSError:
+            shared = False
         if shared:
             self.state_dir_fd = self.lock_dir_fd
             self.state_dir_identity = self.lock_dir_identity
         else:
             self.state_dir_fd, self.state_dir_identity = self._pin_dir(
                 self.state_dir_path)
+        if self.lock_dir_identity == self.state_dir_identity \
+                and self.lock_name == self.state_name:
+            raise _WorkerRefused(
+                "lock_path and state_path must name different files")
+        lock_entry = self._entry_identity(
+            self.lock_name, self.lock_dir_fd)
+        state_entry = self._entry_identity(
+            self.state_name, self.state_dir_fd)
+        if lock_entry is not None and lock_entry == state_entry:
+            raise _WorkerRefused(
+                "lock_path and state_path must name different files")
+
+    @staticmethod
+    def _entry_identity(name, dir_fd):
+        try:
+            info = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            return None
+        return (info.st_dev, info.st_ino)
 
     def _open(self, name, flags, mode=0o600, *, dir_fd=None):
         """Open one retained raw descriptor or end the operation.
@@ -23621,20 +23780,32 @@ class _WorkerFiles:
         if not _stat.S_ISDIR(info.st_mode):
             raise _WorkerRefused(f"{dir_path} is not a directory")
         identity = (info.st_dev, info.st_ino)
-        self._require_path_identity(dir_path, identity, "directory")
+        self._require_path_identity(
+            dir_path, identity, "directory", expect_dir=True)
         return fd, identity
 
     @staticmethod
-    def _require_path_identity(path, identity, label, *, dir_fd=None):
+    def _require_path_identity(path, identity, label, *, expect_dir=False):
+        """Confirm a configured pathname still names the pinned object.
+
+        The probe is a no-follow ``lstat`` of the full configured
+        path — never a stat relative to a pinned directory fd,
+        which would keep confirming the old directory after the
+        configured path was moved aside and replaced, and never a
+        symlink-following stat, which a symlink swapped onto the
+        retained inode would pass.
+        """
         try:
-            if dir_fd is None:
-                info = os.stat(str(path))
-            else:
-                info = os.stat(str(path), dir_fd=dir_fd)
+            info = os.lstat(str(path))
         except OSError as exc:
             raise _WorkerRefused(
                 f"{label} path identity cannot be confirmed: {exc}"
             ) from None
+        if expect_dir:
+            if not _stat.S_ISDIR(info.st_mode):
+                raise _WorkerRefused(f"{label} path is not a directory")
+        elif not _stat.S_ISREG(info.st_mode):
+            raise _WorkerRefused(f"{label} path is not a regular file")
         if (info.st_dev, info.st_ino) != identity:
             raise _WorkerRefused(
                 f"{label} path no longer names the pinned object")
@@ -23642,33 +23813,65 @@ class _WorkerFiles:
     def verify_dir_identity(self, which):
         if which == "lock":
             self._require_path_identity(
-                self.lock_dir_path, self.lock_dir_identity, "lock directory")
+                self.lock_dir_path, self.lock_dir_identity,
+                "lock directory", expect_dir=True)
         else:
             self._require_path_identity(
                 self.state_dir_path, self.state_dir_identity,
-                "state directory")
+                "state directory", expect_dir=True)
 
     def verify_lock_identity(self):
         self._require_path_identity(
-            self.lock_name, self.lock_identity, "lock inode",
-            dir_fd=self.lock_dir_fd)
+            self.lock_path, self.lock_identity, "lock inode")
 
     def verify_state_identity(self):
         self._require_path_identity(
-            self.state_name, self.state_identity, "state record",
-            dir_fd=self.state_dir_fd)
+            self.state_path, self.state_identity, "state record")
+
+    def verify_all_identities(self):
+        """Re-verify every configured identity before a grant/action."""
+        self.verify_dir_identity("lock")
+        self.verify_dir_identity("state")
+        if self.lock_identity is not None:
+            self.verify_lock_identity()
+        if self.state_identity is not None:
+            self.verify_state_identity()
+
+    def capture_state_entry(self):
+        """Identity of the state entry inside the pinned directory.
+
+        Returns None only when the entry is absent. A present
+        entry of the wrong type, or an unprobeable entry, refuses:
+        publication must never replace an entry it cannot identify
+        as its predecessor.
+        """
+        try:
+            info = os.lstat(self.state_name, dir_fd=self.state_dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise _WorkerRefused(
+                f"state entry cannot be identified: {exc}") from None
+        if not _stat.S_ISREG(info.st_mode):
+            raise _WorkerRefused("state entry is not a regular file")
+        return (info.st_dev, info.st_ino)
 
 
 def _acquire_worker_lock(files, *, create=False):
     """Open the stable lock inode and take the exclusive flock.
 
     Normal operations never create the inode: a missing lock file
-    denies. Initialization passes ``create=True`` and exclusively
-    creates it; the expected ``EEXIST`` is the one unambiguous
-    fallback, opening the preexisting inode so the caller can deny
-    fresh initialization under the flock. The raw descriptor is
-    retained until process exit; there is no unlock or close.
-    Returns True only when this call created the inode.
+    denies. Initialization passes ``create=True``: it first probes
+    for a preexisting inode with a plain open (success means the
+    inode preexists and fresh initialization will deny under the
+    flock), and only an unambiguous ``ENOENT`` probe proceeds to
+    exclusive creation. Any exception from the exclusive-create
+    open itself — including an ``EEXIST`` raised after a real open
+    allocated a descriptor Python never received — is ambiguous
+    and ends the operation; there is no fallback open after it.
+    The raw descriptor is retained until process exit; there is no
+    unlock or close. Returns True only when this call created the
+    inode.
     """
     if fcntl is None:
         raise _WorkerRefused("flock requires a POSIX host")
@@ -23676,17 +23879,22 @@ def _acquire_worker_lock(files, *, create=False):
     created = False
     if create:
         try:
-            fd = files._open(files.lock_name,
-                             flags | os.O_CREAT | os.O_EXCL,
-                             dir_fd=files.lock_dir_fd)
-            created = True
-            files.mutation_possible = True
-        except _OpenFailed as exc:
-            if exc.errno != errno.EEXIST:
-                raise _WorkerDenied(
-                    f"lock inode cannot be created: {exc.error}") from None
             fd = files._open(files.lock_name, flags,
                              dir_fd=files.lock_dir_fd)
+        except _OpenFailed as exc:
+            if exc.errno != errno.ENOENT:
+                raise _WorkerDenied(
+                    f"lock inode cannot be opened: {exc.error}") from None
+            try:
+                fd = files._open(files.lock_name,
+                                 flags | os.O_CREAT | os.O_EXCL,
+                                 dir_fd=files.lock_dir_fd)
+            except _OpenFailed as create_exc:
+                raise _AmbiguousOpen(
+                    "exclusive lock creation failed ambiguously: "
+                    f"{create_exc.error}") from None
+            created = True
+            files.mutation_possible = True
     else:
         try:
             fd = files._open(files.lock_name, flags,
@@ -23719,6 +23927,7 @@ def _acquire_worker_lock(files, *, create=False):
             f"flock interrupted: {exc!r}") from None
     files.verify_lock_identity()
     files.verify_dir_identity("lock")
+    files.verify_dir_identity("state")
     if created:
         # Durable prior-use evidence: the lock directory entry must
         # survive a crash before any state is published against it.
@@ -23785,27 +23994,59 @@ def _read_worker_state(files):
     if total > _RECORD_MAX_BYTES:
         raise _StateDenied("corrupt", "state record exceeds the size bound")
     try:
-        data = json.loads(b"".join(chunks).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        data = _strict_json_loads(b"".join(chunks).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise _StateDenied(
-            "corrupt", "state record is not valid JSON") from None
-    return _validate_worker_record(data)
+            "corrupt", "state record is not valid strict JSON") from None
+    record = _validate_worker_record(data)
+    try:
+        # The read must still describe the configured paths: an
+        # entry or directory swapped during the read invalidates
+        # the evidence before any decision is based on it.
+        files.verify_all_identities()
+    except _WorkerRefused as exc:
+        raise _StateDenied("identity", str(exc)) from None
+    return record
 
 
-def _publish_worker_state(files, record):
+def _publish_worker_state(files, record, *, expect_absent=False):
     """Publish one transition through the authoritative pathname.
 
     Exclusive same-directory temp, complete write, synchronous temp
     fsync, atomic replace, synchronous state-directory fsync — all
     descriptor-relative to the pinned state directory, under the
-    flock. Any failure or interruption is an uncertain storage
-    result: the operation stops and successors judge the visible
-    record. Pathname cleanup of the temp under the same flock is
-    best-effort and carries no grant authority.
+    flock. Configured identities (both directories, the lock
+    inode, the state entry) are re-verified before the temp is
+    created and again immediately before ``replace``, and the
+    state entry must still be the exact predecessor this worker
+    read (or still absent for fresh initialization): a replaced
+    predecessor is never overwritten. Failures before ``replace``
+    is attempted raise ``_PublicationFailed`` (known no effect on
+    the authoritative pathname); failures from ``replace`` onward
+    raise ``_PublicationUncertain``. Pathname cleanup of the temp
+    under the same flock is best-effort and carries no grant
+    authority.
     """
     record = _validate_worker_record(record)
     data = json.dumps(record, sort_keys=True,
                       separators=(",", ":")).encode("utf-8")
+
+    def require_predecessor():
+        files.verify_all_identities()
+        predecessor = files.capture_state_entry()
+        if files.state_identity is not None \
+                and predecessor != files.state_identity:
+            raise _WorkerRefused(
+                "state entry no longer names the predecessor record")
+        if expect_absent and predecessor is not None:
+            raise _WorkerRefused(
+                "state entry appeared before fresh publication")
+        return predecessor
+
+    try:
+        predecessor = require_predecessor()
+    except _WorkerRefused as exc:
+        raise _PublicationFailed(str(exc)) from None
     files._temp_counter += 1
     # Pid plus per-operation counter: unique among live workers,
     # and minting the name attempts no opens of its own, keeping
@@ -23822,11 +24063,22 @@ def _publish_worker_state(files, record):
             | os.O_NOFOLLOW,
             dir_fd=files.state_dir_fd)
     except _OpenFailed as exc:
-        raise _PublicationUncertain(
+        raise _PublicationFailed(
             f"publication temp cannot be created: {exc.error}") from None
     try:
         _write_all(fd, data)
         os.fsync(fd)
+        if require_predecessor() != predecessor:
+            raise _WorkerRefused(
+                "state entry changed during publication")
+    except BaseException as exc:
+        try:
+            os.unlink(temp_name, dir_fd=files.state_dir_fd)
+        except BaseException:
+            pass
+        raise _PublicationFailed(
+            f"state publication failed before replace: {exc!r}") from None
+    try:
         os.replace(temp_name, files.state_name,
                    src_dir_fd=files.state_dir_fd,
                    dst_dir_fd=files.state_dir_fd)
@@ -23843,7 +24095,6 @@ def _publish_worker_state(files, record):
         raise _PublicationUncertain(
             f"state directory fsync uncertain: {exc!r}") from None
     try:
-        files.verify_dir_identity("state")
         info = os.fstat(fd)
     except BaseException as exc:
         raise _PublicationUncertain(
@@ -23851,7 +24102,7 @@ def _publish_worker_state(files, record):
     files.state_fd = fd
     files.state_identity = (info.st_dev, info.st_ino)
     try:
-        files.verify_state_identity()
+        files.verify_all_identities()
     except _WorkerRefused as exc:
         raise _PublicationUncertain(str(exc)) from None
 
@@ -23873,9 +24124,10 @@ def _establish_state_durability(files, record):
     except BaseException as exc:
         raise _WorkerRefused(
             f"state durability cannot be established: {exc!r}") from None
-    files.verify_dir_identity("state")
-    files.verify_state_identity()
-    files.verify_lock_identity()
+    # Re-verify every configured identity after the fsyncs: a
+    # directory or entry swapped during recovery must refuse the
+    # grant, not ride the pinned descriptors to the runner.
+    files.verify_all_identities()
 
 
 def _initialize_worker(files):
@@ -23906,7 +24158,10 @@ def _initialize_worker(files):
     )
     for name, label in evidence:
         try:
-            os.stat(name, dir_fd=files.state_dir_fd)
+            # No-follow probe: any existing entry — including a
+            # dangling symlink, whose target stat would report
+            # ENOENT — is prior-use evidence blocking fresh init.
+            os.lstat(name, dir_fd=files.state_dir_fd)
         except FileNotFoundError:
             continue
         except OSError as exc:
@@ -23916,7 +24171,7 @@ def _initialize_worker(files):
             f"{label} is present; fresh initialization is refused")
     record = _make_worker_record(
         "idle", "initialized by explicit worker initialization")
-    _publish_worker_state(files, record)
+    _publish_worker_state(files, record, expect_absent=True)
     return record
 
 
@@ -23969,13 +24224,12 @@ def _run_worker_lease(files, providers, binding, progress):
         ) from None
     state = record["state"]
     if state in _INTERRUPTED_STATES:
-        try:
-            _publish_worker_state(files, _make_worker_record(
-                "quarantined",
-                f"recovered interrupted lease in state {state}; "
-                "world restoration unproven"))
-        except _PublicationUncertain:
-            pass  # the predecessor record still denies
+        _quarantine_worker(
+            files,
+            f"recovered interrupted lease in state {state}; "
+            "world restoration unproven")
+        # Whether the quarantine record landed or the predecessor
+        # still stands, the grant is denied either way.
         raise _WorkerDenied(
             f"interrupted lease in state {state} requires explicit reset")
     if state == "quarantined":
@@ -23988,37 +24242,43 @@ def _run_worker_lease(files, providers, binding, progress):
     # runner is never invoked; leased/running both deny successors.
     _publish_worker_state(files, _make_worker_record(
         "running", "gated episode running", lease=binding))
+    # Final identity gate immediately before runner entry: the
+    # worker must still hold the flock on the inode the configured
+    # lock path names, in the configured directories.
+    files.verify_all_identities()
     progress["runner_invoked"] = True
     try:
         result = providers.run_episode(dict(binding))
-    except LeaseRefused as exc:
-        # Definitive pre-mutation refusal: the provider states the
-        # episode never started, so the worker may restore durable
-        # idle while it still owns the flock. An uncertain restore
-        # leaves leased/running denying successors, which is safe.
-        try:
-            _publish_worker_state(files, _make_worker_record(
-                "idle", f"definitive pre-mutation refusal: {exc}"))
-        except _PublicationUncertain:
-            pass
-        return _worker_result(
-            "run", "refused", state="idle",
-            detail=f"definitive pre-mutation refusal: {exc}",
-            runner_invoked=True)
     except BaseException as exc:
-        _quarantine_worker(files,
-                           f"runner failed: {type(exc).__name__}: {exc}")
+        # The runner was entered, so no exception type — including
+        # LeaseRefused — proves the world unmutated or cleanup
+        # complete. Preserve a denying record; only positive
+        # cleanup verification (below) may restore idle. A
+        # definitive refusal is provable only before runner entry
+        # (ticket 4's domain checks), never from inside the runner.
+        detail = (f"runner failed without verified cleanup: "
+                  f"{type(exc).__name__}: {exc}")
+        if _quarantine_worker(files, detail):
+            return _worker_result(
+                "run", "denied", state="quarantined", detail=detail,
+                runner_invoked=True)
         return _worker_result(
-            "run", "denied", state="quarantined",
-            detail=f"runner failed without verified cleanup: {exc}",
+            "run", "unknown",
+            detail=f"{detail}; quarantine publication uncertain, "
+                   "inspect durable state before any retry",
             runner_invoked=True)
     if not isinstance(result, dict) \
             or result.get("cleanup_status") != "complete":
-        _quarantine_worker(
-            files, "runner result lacks positive cleanup confirmation")
+        detail = "runner result lacks positive cleanup confirmation"
+        if _quarantine_worker(files, detail):
+            return _worker_result(
+                "run", "denied", state="quarantined", detail=detail,
+                runner_invoked=True,
+                result=_bounded_runner_echo(result))
         return _worker_result(
-            "run", "denied", state="quarantined",
-            detail="runner result lacks positive cleanup confirmation",
+            "run", "unknown",
+            detail=f"{detail}; quarantine publication uncertain, "
+                   "inspect durable state before any retry",
             runner_invoked=True,
             result=_bounded_runner_echo(result))
     try:
@@ -24026,10 +24286,16 @@ def _run_worker_lease(files, providers, binding, progress):
     except BaseException:
         verified = False
     if verified is not True:
-        _quarantine_worker(files, "cleanup verification failed")
+        detail = "cleanup verification failed"
+        if _quarantine_worker(files, detail):
+            return _worker_result(
+                "run", "denied", state="quarantined", detail=detail,
+                runner_invoked=True,
+                result=_bounded_runner_echo(result))
         return _worker_result(
-            "run", "denied", state="quarantined",
-            detail="cleanup verification failed",
+            "run", "unknown",
+            detail=f"{detail}; quarantine publication uncertain, "
+                   "inspect durable state before any retry",
             runner_invoked=True,
             result=_bounded_runner_echo(result))
     _publish_worker_state(files, _make_worker_record(
@@ -24044,11 +24310,18 @@ def _run_worker_lease(files, providers, binding, progress):
 
 
 def _quarantine_worker(files, detail):
+    """Publish quarantine; True only when durably installed.
+
+    On failure the predecessor record still denies every
+    successor, but the caller must not assert the quarantined
+    state it could not install.
+    """
     try:
         _publish_worker_state(files, _make_worker_record(
             "quarantined", detail))
-    except _PublicationUncertain:
-        pass  # the running record still denies every successor
+    except (_PublicationUncertain, _PublicationFailed):
+        return False
+    return True
 
 
 # -- provider factory, fork guard, launcher (ticket 1) ---------------------
@@ -24121,10 +24394,16 @@ def _install_fork_guard():
             "fork is prohibited inside the lease worker")
 
     replaced = {}
-    for name in ("fork", "forkpty", "posix_spawn", "posix_spawnp"):
-        if hasattr(os, name):
-            replaced[name] = getattr(os, name)
-            setattr(os, name, _forbidden)
+    # Patch every Python fork route reachable by provider code:
+    # ``os.fork`` alone leaves the ``posix`` module's alias
+    # callable, and a forked descendant would retain the flock's
+    # open file description and the reply pipes past worker exit.
+    import posix
+    for module, prefix in ((os, "os"), (posix, "posix")):
+        for name in ("fork", "forkpty", "posix_spawn", "posix_spawnp"):
+            if hasattr(module, name):
+                replaced[f"{prefix}.{name}"] = getattr(module, name)
+                setattr(module, name, _forbidden)
     try:
         import multiprocessing
     except ImportError:
@@ -24133,7 +24412,13 @@ def _install_fork_guard():
         original_get_context = multiprocessing.get_context
 
         def _guarded_get_context(method=None):
-            if method in ("fork", "forkserver"):
+            effective = method
+            if effective is None:
+                try:
+                    effective = multiprocessing.get_start_method()
+                except Exception:
+                    effective = None
+            if effective in ("fork", "forkserver"):
                 raise SupervisorError(
                     "fork-based multiprocessing is prohibited "
                     "inside the lease worker")
@@ -24141,6 +24426,18 @@ def _install_fork_guard():
 
         replaced["multiprocessing.get_context"] = original_get_context
         multiprocessing.get_context = _guarded_get_context
+        original_set_start_method = multiprocessing.set_start_method
+
+        def _guarded_set_start_method(method, force=False):
+            if method in ("fork", "forkserver"):
+                raise SupervisorError(
+                    "fork-based multiprocessing is prohibited "
+                    "inside the lease worker")
+            return original_set_start_method(method, force=force)
+
+        replaced["multiprocessing.set_start_method"] = \
+            original_set_start_method
+        multiprocessing.set_start_method = _guarded_set_start_method
     return replaced
 
 
@@ -24163,6 +24460,15 @@ def _execute_worker_request(request, *, providers=None, _fork_guard=False):
         op = req.op
         if _fork_guard:
             _install_fork_guard()
+        if req.op == "run":
+            # Factory import and construction complete before the
+            # first lease-owned open, so the published descriptor
+            # budget covers every substrate open after pinning and
+            # an invalid factory rejects before any mutation.
+            if providers is None:
+                providers = _resolve_worker_factory(
+                    req.factory, req.config)
+            _validate_provider(providers)
         files = _WorkerFiles(req.lock_path, req.state_path,
                              budget=_WORKER_OPEN_BUDGET[req.op])
         if req.op == "initialize":
@@ -24175,9 +24481,6 @@ def _execute_worker_request(request, *, providers=None, _fork_guard=False):
             return _worker_result(
                 "inspect", "inspected", state=info["state"],
                 detail=info["detail"], grantable=info["grantable"])
-        if providers is None:
-            providers = _resolve_worker_factory(req.factory, req.config)
-        _validate_provider(providers)
         return _run_worker_lease(files, providers, req.binding, progress)
     except _WorkerUnavailable as exc:
         return _worker_result(op, "unavailable", detail=str(exc),
@@ -24194,14 +24497,24 @@ def _execute_worker_request(request, *, providers=None, _fork_guard=False):
             detail=f"ambiguous descriptor open; worker exits: {exc}",
             runner_invoked=progress["runner_invoked"])
     except _PublicationUncertain as exc:
+        # Replace was attempted: the visible record may be old or
+        # new, so no definite outcome can be asserted.
+        return _worker_result(
+            op, "unknown",
+            detail=f"storage result uncertain; inspect durable state "
+                   f"before any retry: {exc}",
+            runner_invoked=progress["runner_invoked"])
+    except _PublicationFailed as exc:
         if progress["runner_invoked"]:
             return _worker_result(
                 op, "unknown",
-                detail=f"storage result uncertain after mutation: {exc}",
+                detail=f"publication failed after the runner was "
+                       f"entered: {exc}",
                 runner_invoked=True)
         return _worker_result(
             op, "refused",
-            detail=f"storage result uncertain before mutation: {exc}",
+            detail=f"publication failed before replace; the "
+                   f"authoritative record is unchanged: {exc}",
             runner_invoked=False)
     except BaseException as exc:
         mutation_possible = progress["runner_invoked"] or (
@@ -24254,31 +24567,141 @@ def _launch_worker(request, *, timeout_seconds=None):
     except OSError as exc:
         return _worker_result(req.op, "refused",
                               detail=f"worker launch failed: {exc}")
-    try:
-        out, _err = proc.communicate(payload, timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+    collected = _collect_worker_reply(proc, payload, timeout_seconds)
+    if collected["status"] == "timeout":
         return _worker_result(
             req.op, "unknown",
             detail="worker exceeded its time budget and was killed; "
                    "inspect durable state before any retry")
+    if collected["status"] == "overflow":
+        return _worker_result(
+            req.op, "unknown",
+            detail="worker reply exceeds the bound; inspect durable "
+                   "state before any retry")
+    if collected["status"] == "interrupted":
+        return _worker_result(
+            req.op, "unknown",
+            detail="worker reply collection was interrupted; inspect "
+                   "durable state before any retry")
     if proc.returncode != 0:
         return _worker_result(
             req.op, "unknown",
             detail=f"worker exited with status {proc.returncode}; "
                    "inspect durable state before any retry")
-    if len(out) > _WORKER_RESULT_MAX_BYTES:
-        return _worker_result(
-            req.op, "unknown", detail="worker reply exceeds the bound")
     try:
-        data = json.loads(out.decode("utf-8"))
+        data = _strict_json_loads(collected["stdout"].decode("utf-8"))
         return _validate_worker_result(data, req.op)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return _worker_result(
             req.op, "unknown",
             detail="worker reply is missing or malformed; "
                    "inspect durable state before any retry")
+
+
+def _collect_worker_reply(proc, payload, timeout_seconds):
+    """Collect the worker reply with the size cap enforced live.
+
+    Stdout is stored only up to the reply bound; the moment the
+    worker produces more, it is killed and the outcome is unknown.
+    Stderr is drained and discarded past a small bound so a
+    flooding worker can neither exhaust parent memory nor block
+    on a full pipe. The reply bytes are returned only after the
+    worker's exit is confirmed. Interruption of collection kills
+    the worker and reports an interrupted (unknown) outcome —
+    never an escaped exception and never a safe-to-repeat result.
+    """
+    import selectors
+
+    stdout_cap = _WORKER_RESULT_MAX_BYTES
+    stderr_cap = _WORKER_RESULT_MAX_BYTES
+    out_chunks = []
+    out_total = 0
+    err_total = 0
+    deadline = None if timeout_seconds is None \
+        else monotonic() + timeout_seconds
+
+    def write_payload():
+        try:
+            view = memoryview(payload)
+            while view:
+                written = os.write(proc.stdin.fileno(), view)
+                view = view[written:]
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    writer = threading.Thread(target=write_payload, daemon=True)
+    writer.start()
+    selector = selectors.DefaultSelector()
+    status = "exited"
+    try:
+        for stream, kind in ((proc.stdout, "stdout"),
+                             (proc.stderr, "stderr")):
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream.fileno(), selectors.EVENT_READ, kind)
+        open_streams = 2
+        while open_streams:
+            wait = None
+            if deadline is not None:
+                wait = deadline - monotonic()
+                if wait <= 0:
+                    status = "timeout"
+                    break
+            events = selector.select(wait)
+            if not events:
+                status = "timeout"
+                break
+            for key, _mask in events:
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fd)
+                    open_streams -= 1
+                    continue
+                if key.data == "stdout":
+                    out_total += len(chunk)
+                    if out_total > stdout_cap:
+                        status = "overflow"
+                        open_streams = 0
+                        break
+                    out_chunks.append(chunk)
+                else:
+                    err_total += len(chunk)
+                    # Drain and discard: bounded memory regardless
+                    # of how much the worker writes to stderr.
+                    if err_total > stderr_cap:
+                        err_total = stderr_cap
+            if status != "exited":
+                break
+    except (InterruptedError, RecursionError):
+        status = "interrupted"
+    except (OSError, ValueError):
+        status = "interrupted"
+    finally:
+        selector.close()
+    if status != "exited":
+        try:
+            proc.kill()
+        except (OSError, ValueError):
+            pass
+    try:
+        proc.wait()
+    except (OSError, ValueError, InterruptedError):
+        if status == "exited":
+            status = "interrupted"
+    writer.join(timeout=5)
+    for stream in (proc.stdout, proc.stderr):
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+    return {"status": status, "stdout": b"".join(out_chunks)}
 
 
 def _emit_worker_result(result):
@@ -24322,8 +24745,8 @@ def _worker_main():
             os._exit(3)
         os._exit(0)
     try:
-        request = json.loads(b"".join(chunks).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        request = _strict_json_loads(b"".join(chunks).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
         request = None
     if request is None:
         result = _worker_result(
