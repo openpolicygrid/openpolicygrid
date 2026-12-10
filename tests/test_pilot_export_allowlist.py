@@ -5848,7 +5848,42 @@ class ConsentFixture:
         _deferred_refs = []
         _del_type_cache = {}
 
-        def _type_has_del(item):
+        def _cache_lookup(cache, klass):
+            # Round 60 (red-team hardening):
+            # class caches hold heap types
+            # by weakref — a strong entry
+            # kept a dynamic type alive
+            # past the verdict, so its
+            # metaclass __del__ ran at
+            # frame exit and mutated the
+            # returned graph. Identity is
+            # still verified per entry.
+            entry = cache.get(id(klass))
+            if entry is None:
+                return None
+            ref, value = entry
+            held = ref() if type(ref) is \
+                weakref.ReferenceType else ref
+            if held is klass:
+                return value
+            return None
+
+        def _cache_store(cache, klass, value):
+            try:
+                flags = _type_flags_descriptor \
+                    .__get__(klass, type(klass))
+            except BaseException:
+                flags = 0
+            if type(flags) is int and flags & 512:
+                try:
+                    cache[id(klass)] = (
+                        weakref.ref(klass), value)
+                    return
+                except BaseException:
+                    pass
+            cache[id(klass)] = (klass, value)
+
+        def _type_has_del(item, fresh=False):
             klass = type(item)
             # Round 56 (red-team hardening):
             # the cache keys by identity, not
@@ -5856,14 +5891,28 @@ class ConsentFixture:
             # metaclass __eq__/__hash__ must
             # not lend one class's cached
             # verdict to another.
-            entry = _del_type_cache.get(id(klass))
-            if entry is not None and entry[0] is klass:
-                return entry[1]
+            if not fresh:
+                cached = _cache_lookup(
+                    _del_type_cache, klass)
+                if cached is not None:
+                    return cached
             try:
                 mro = _class_mro(klass)
                 if mro is None:
                     cached = True
                 else:
+                    # Round 60 (red-team
+                    # hardening): the
+                    # effective __del__ is
+                    # the first MRO entry —
+                    # a subclass __del__ =
+                    # None (or any
+                    # non-callable) overrides
+                    # a base __del__ and its
+                    # death runs no code, so
+                    # scanning every MRO
+                    # namespace for the name
+                    # named benign deaths.
                     cached = False
                     for base in mro:
                         namespace = \
@@ -5871,15 +5920,16 @@ class ConsentFixture:
                         if namespace is None:
                             cached = True
                             break
-                        found, _value = \
+                        found, value = \
                             _namespace_get(
                                 namespace, "__del__")
                         if found:
-                            cached = True
+                            cached = callable(value)
                             break
             except BaseException:
                 cached = True
-            _del_type_cache[id(klass)] = (klass, cached)
+            _cache_store(
+                _del_type_cache, klass, cached)
             return cached
 
         def _death_trackable(item):
@@ -5902,10 +5952,22 @@ class ConsentFixture:
             # and tracks individually.
             if _type_has_del(item):
                 return True
+            # Round 60 (red-team hardening):
+            # C descriptor objects hold
+            # only their owning type and
+            # run no code at death, so
+            # class namespaces full of
+            # them stay benign leaves.
             return not _type_in(item, (
                 dict, list, tuple, set, frozenset,
                 str, bytes, bytearray, int, float,
-                complex, bool, type(None)))
+                complex, bool, type(None),
+                types.GetSetDescriptorType,
+                types.MemberDescriptorType,
+                types.WrapperDescriptorType,
+                types.MethodWrapperType,
+                types.MethodDescriptorType,
+                types.ClassMethodDescriptorType))
 
         def _deferred_cb(_ref):
             _deferred_died[0] = True
@@ -6120,6 +6182,8 @@ class ConsentFixture:
             _type_namespace.get("__dict__"))
         _type_name_descriptor = (
             _type_namespace.get("__name__"))
+        _type_flags_descriptor = (
+            _type_namespace.get("__flags__"))
 
         def _class_mro(klass):
             try:
@@ -6260,22 +6324,21 @@ class ConsentFixture:
             # comparison, landing a
             # quarantine leaf past the
             # verdict.
-            entry = _slot_names_cache.get(
-                id(klass))
-            if entry is not None \
-                    and entry[0] is klass:
-                return entry[1]
+            cached_names = _cache_lookup(
+                _slot_names_cache, klass)
+            if cached_names is not None:
+                return cached_names
             names = []
             mro = _class_mro(klass)
             if mro is None:
-                _slot_names_cache[id(klass)] = (
-                    klass, None)
+                _cache_store(
+                    _slot_names_cache, klass, None)
                 return None
             for base in mro:
                 namespace = _class_namespace(base)
                 if namespace is None:
-                    _slot_names_cache[
-                        id(klass)] = (klass, None)
+                    _cache_store(
+                        _slot_names_cache, klass, None)
                     return None
                 _found_slots, slots = \
                     _namespace_get(
@@ -6287,9 +6350,9 @@ class ConsentFixture:
                 try:
                     for name in slots:
                         if type(name) is not str:
-                            _slot_names_cache[
-                                id(klass)] = (
-                                    klass, None)
+                            _cache_store(
+                                _slot_names_cache,
+                                klass, None)
                             return None
                         if name in (
                                 "__dict__",
@@ -6310,23 +6373,23 @@ class ConsentFixture:
                             descriptor = None
                         if type(descriptor) is not \
                                 types.MemberDescriptorType:
-                            _slot_names_cache[
-                                id(klass)] = (
-                                    klass, None)
+                            _cache_store(
+                                _slot_names_cache,
+                                klass, None)
                             return None
                         names.append(
                             (mangled, descriptor))
                         if len(names) > 10000:
-                            _slot_names_cache[
-                                id(klass)] = (
-                                    klass, None)
+                            _cache_store(
+                                _slot_names_cache,
+                                klass, None)
                             return None
                 except BaseException:
-                    _slot_names_cache[
-                        id(klass)] = (klass, None)
+                    _cache_store(
+                        _slot_names_cache, klass, None)
                     return None
-            _slot_names_cache[id(klass)] = (
-                klass, names)
+            _cache_store(
+                _slot_names_cache, klass, names)
             return names
 
         def _slot_state(item):
@@ -6439,6 +6502,23 @@ class ConsentFixture:
             return []
 
 
+        _func_closure_descriptor = vars(
+            types.FunctionType).get("__closure__")
+        _func_defaults_descriptor = vars(
+            types.FunctionType).get("__defaults__")
+        _func_kwdefaults_descriptor = vars(
+            types.FunctionType).get("__kwdefaults__")
+        _cell_contents_descriptor = vars(
+            types.CellType).get("cell_contents")
+        _sm_func_descriptor = vars(
+            staticmethod).get("__func__")
+        _prop_fget_descriptor = vars(
+            property).get("fget")
+        _prop_fset_descriptor = vars(
+            property).get("fset")
+        _prop_fdel_descriptor = vars(
+            property).get("fdel")
+
         _exc_descriptors = {
             name: vars(BaseException).get(name)
             for name in (
@@ -6522,6 +6602,97 @@ class ConsentFixture:
                 return []
             values = []
             _register_container(values)
+            # Round 60 (red-team hardening):
+            # a type's held state is its
+            # namespace values, its MRO
+            # bases, and its metaclass —
+            # a dynamic type held only
+            # by a captured instance
+            # died at frame exit and its
+            # metaclass __del__ (or a
+            # namespace bomb) mutated
+            # the returned graph past
+            # the verdict. Types are
+            # enumerated, pinned, and
+            # death-tracked like any
+            # held value.
+            if _type_is(item, type):
+                namespace = _class_namespace(item)
+                if namespace is None:
+                    return None
+                try:
+                    ns_items = list(
+                        namespace.items())
+                except BaseException:
+                    return None
+                if len(ns_items) > 21001:
+                    return None
+                _register_container(ns_items)
+                values.extend(
+                    held for _key, held in ns_items)
+                mro = _class_mro(item)
+                if mro is None:
+                    return None
+                values.extend(mro)
+                values.append(type(item))
+                return values
+            # Round 60 (red-team hardening):
+            # functions, properties, and
+            # static/class methods hold
+            # callables and closure
+            # cells whose deaths free
+            # held values; read them
+            # through their C member
+            # descriptors.
+            if _type_in(item, (types.FunctionType,)):
+                try:
+                    closure = _func_closure_descriptor \
+                        .__get__(item, type(item))
+                    if closure is not None:
+                        for cell in closure:
+                            try:
+                                values.append(
+                                    _cell_contents_descriptor
+                                    .__get__(
+                                        cell, type(cell)))
+                            except BaseException:
+                                continue
+                    defaults = _func_defaults_descriptor \
+                        .__get__(item, type(item))
+                    if defaults is not None:
+                        values.extend(defaults)
+                    kwdefaults = \
+                        _func_kwdefaults_descriptor \
+                        .__get__(item, type(item))
+                    if kwdefaults is not None:
+                        values.extend(list(
+                            dict.values(kwdefaults)))
+                except BaseException:
+                    return None
+                values.append(type(item))
+                return values
+            if _type_in(item, (staticmethod, classmethod)):
+                try:
+                    values.append(
+                        _sm_func_descriptor.__get__(
+                            item, type(item)))
+                except BaseException:
+                    return None
+                values.append(type(item))
+                return values
+            if _type_in(item, (property,)):
+                try:
+                    for descriptor in (
+                            _prop_fget_descriptor,
+                            _prop_fset_descriptor,
+                            _prop_fdel_descriptor):
+                        values.append(
+                            descriptor.__get__(
+                                item, type(item)))
+                except BaseException:
+                    return None
+                values.append(type(item))
+                return values
             # Round 58 (red-team
             # hardening): the instance
             # dict comes from the
@@ -6614,6 +6785,14 @@ class ConsentFixture:
                 # references stay
                 # unobservable.
                 return None
+            # Round 60 (red-team hardening):
+            # the type is held state —
+            # pinning and tracking it
+            # makes a __class__ swap
+            # read as a state change
+            # and a dynamic type's
+            # death observable.
+            values.append(type(item))
             return values
 
         def _capture_state(item, pins, track):
@@ -6679,7 +6858,19 @@ class ConsentFixture:
             # possible death.
             if _capture_state(item, pins, track):
                 captured.append(item)
-                if not _type_has_del(item):
+                # Round 60 (red-team
+                # hardening): the silencing
+                # verdict re-reads the
+                # effective __del__ fresh —
+                # a __del__ assigned to
+                # the class (or a __class__
+                # swap to a __del__
+                # subclass) after an
+                # earlier capture armed a
+                # death the cache still
+                # called benign.
+                if not _type_has_del(
+                        item, fresh=True):
                     return True
                 return _plant_sentinel(
                     item, key, refs, cb)
@@ -6789,6 +6980,24 @@ class ConsentFixture:
                     _gc.enable()
             return changed
 
+        def _collect_until_settled():
+            # Round 60 (red-team hardening):
+            # a heap-type cycle survives
+            # the collection that
+            # finalizes it and frees on
+            # the next, so a single
+            # release collection left a
+            # dynamic type's metaclass
+            # __del__ to frame exit.
+            # Collect until a pass
+            # frees nothing (bounded),
+            # so deferred deaths fire
+            # while their signals are
+            # still checked.
+            for _pass in range(4):
+                if _gc.collect() == 0:
+                    break
+
         def _post_release_changed(
                 store, armed=False):
             # Round 58 (red-team
@@ -6880,6 +7089,8 @@ class ConsentFixture:
         _sentinel_key_ids.add(
             id(_global_sentinel_key))
 
+        _deferred_type_refs = []
+
         def _track_deferred(item):
             _snapshot_into(
                 _deferred_snapshots, item,
@@ -6890,6 +7101,9 @@ class ConsentFixture:
             try:
                 _deferred_refs.append(
                     weakref.ref(item, _deferred_cb))
+                if _type_is(item, type):
+                    _deferred_type_refs.append(
+                        weakref.ref(item))
             except BaseException:
                 # Round 57 (red-team
                 # hardening): capture
@@ -6920,16 +7134,117 @@ class ConsentFixture:
                         _deferred_cb):
                     _deferred_may_die[0] = True
 
+        def _type_cycle_only(klass):
+            # Round 60 (red-team hardening):
+            # a heap type held only by
+            # its own cycle (MRO tuple,
+            # namespace descriptors and
+            # dict) survives the release
+            # collections while the
+            # inspection frame executes
+            # and dies at frame exit, so
+            # its death signal lands
+            # past the verdict. A type
+            # whose referrers are only
+            # cycle members stands as a
+            # possible death when its
+            # death can run code.
+            try:
+                referrers = _gc.get_referrers(
+                    klass)
+            except BaseException:
+                return False
+            mro = _class_mro(klass)
+            namespace = _class_namespace(klass)
+            if mro is None or namespace is None:
+                return False
+            try:
+                ns_items = list(namespace.items())
+            except BaseException:
+                return False
+            ns_values = [
+                held for _key, held in ns_items]
+            for referrer in referrers:
+                if referrer is klass:
+                    continue
+                if referrer is mro:
+                    continue
+                if any(referrer is held
+                       for held in ns_values):
+                    continue
+                if type(referrer) is dict:
+                    try:
+                        ref_items = list(
+                            dict.items(referrer))
+                    except BaseException:
+                        return False
+                    if len(ref_items) == len(
+                            ns_items) and all(
+                            key_a is key_b
+                            and held_a is held_b
+                            for (key_a, held_a),
+                            (key_b, held_b) in zip(
+                                ref_items, ns_items)):
+                        continue
+                    return False
+                return False
+            return True
+
+        def _type_death_runs_code(klass):
+            if _type_has_del(klass, fresh=True):
+                return True
+            seen = set()
+            stack = [klass]
+            steps = 0
+            while stack:
+                steps += 1
+                if steps > 10000:
+                    return True
+                item = stack.pop()
+                if id(item) in seen:
+                    continue
+                seen.add(id(item))
+                if item is not klass and \
+                        _type_has_del(item):
+                    return True
+                entry = _deferred_snapshots.get(
+                    id(item))
+                if entry is not None and \
+                        entry[0] is item:
+                    stack.extend(entry[1])
+            return False
+
+        def _clear_containers(*pin_lists):
+            # Round 60 (red-team hardening):
+            # registered enumeration
+            # containers hold held
+            # values alive; clearing the
+            # registry only at reset
+            # deferred those values'
+            # deaths past the verdict
+            # (an external weakref
+            # callback poisoned the
+            # returned graph at frame
+            # exit). Release clears the
+            # registry so deaths fire
+            # while their signals are
+            # still checked.
+            _our_containers.clear()
+            _our_container_ids.clear()
+            _register_container(_deferred_pins)
+            for pin_list in pin_lists:
+                if pin_list is not _deferred_pins:
+                    _register_container(pin_list)
+
         def _reset_deferred():
             _deferred_died[0] = False
             _deferred_may_die[0] = False
+            _deferred_type_refs.clear()
             _deferred_pins.clear()
             _deferred_captured.clear()
             _deferred_snapshots.clear()
             _enum_cache.clear()
-            _our_containers.clear()
-            _our_container_ids.clear()
-            _register_container(_deferred_pins)
+            _clear_containers()
 
         def _any_finalized(refs):
             # A __del__ that resurrects its
@@ -9961,6 +10276,8 @@ class ConsentFixture:
                             _owner, _local_pins,
                             _pin_track):
                         _local_may_die[0] = True
+                _owner = None
+                _clear_containers(_local_pins)
                 _local_pins.clear()
                 _local_captured.clear()
                 # Round 58 (red-team
@@ -9976,9 +10293,10 @@ class ConsentFixture:
                         _local_has_del[0]
                         or _local_may_die[0]):
                     _local_died[0] = True
+                _clear_containers(_local_pins)
                 _local_snapshots.clear()
                 if _local_has_del[0]:
-                    _gc.collect()
+                    _collect_until_settled()
                 if not _local_died[0] \
                         and not _local_may_die[0] \
                         and not _any_finalized(
@@ -10094,6 +10412,15 @@ class ConsentFixture:
                         owner, _deferred_pins,
                         _track_deferred):
                     _deferred_may_die[0] = True
+            # Round 60 (red-team hardening):
+            # the loop local held the
+            # last captured owner (and
+            # through it a dynamic
+            # type) past the release
+            # collection, deferring the
+            # type's death to frame exit.
+            owner = None
+            _clear_containers()
             _deferred_pins.clear()
             _deferred_captured.clear()
             # Round 58 (red-team
@@ -10106,10 +10433,43 @@ class ConsentFixture:
                     _deferred_has_del[0]
                     or _deferred_may_die[0]):
                 _deferred_died[0] = True
+            _clear_containers()
+            # Round 60 (red-team hardening):
+            # a tracked heap type still
+            # alive with only cycle
+            # referrers dies at frame
+            # exit; when its death can
+            # run code it stands as a
+            # possible death instead of
+            # passing on a signal that
+            # lands past the verdict.
+            # The code-running verdict
+            # reads the snapshot closure
+            # before the store clears;
+            # the cycle check runs after
+            # every inspection hold on
+            # the type drops.
+            _cycle_types = []
+            _seen_type_ids = set()
+            for _type_ref in list(
+                    _deferred_type_refs):
+                _klass = _type_ref()
+                if _klass is None or \
+                        id(_klass) in _seen_type_ids:
+                    continue
+                _seen_type_ids.add(id(_klass))
+                if _type_death_runs_code(_klass):
+                    _cycle_types.append(
+                        weakref.ref(_klass))
             _deferred_snapshots.clear()
             _enum_cache.clear()
             if _deferred_has_del[0]:
-                _gc.collect()
+                _collect_until_settled()
+            for _cycle_ref in _cycle_types:
+                _klass = _cycle_ref()
+                if _klass is not None and \
+                        _type_cycle_only(_klass):
+                    _deferred_may_die[0] = True
 
         def _shared_iterator(item):
             # Round 43 (Sol r41B defect 2): a
@@ -10405,6 +10765,7 @@ class ConsentFixture:
                     _local_died[0] = True
                 seen.clear()
                 _scan_pins.clear()
+                _clear_containers(_local_pins)
                 _local_pins.clear()
                 _local_captured.clear()
                 # Round 56 (red-team hardening):
@@ -10425,9 +10786,10 @@ class ConsentFixture:
                         _local_has_del[0]
                         or _local_may_die[0]):
                     _local_died[0] = True
+                _clear_containers(_local_pins)
                 _local_snapshots.clear()
                 if _local_has_del[0]:
-                    _gc.collect()
+                    _collect_until_settled()
                 if not _local_died[0] \
                         and not _local_may_die[0] \
                         and not _any_finalized(
@@ -11261,6 +11623,7 @@ class ConsentFixture:
                         keep=True):
                     _local_died[0] = True
                 seen.clear()
+                _clear_containers(_local_pins)
                 _local_pins.clear()
                 _local_captured.clear()
                 # Round 56 (red-team hardening):
@@ -11279,9 +11642,10 @@ class ConsentFixture:
                         _local_has_del[0]
                         or _local_may_die[0]):
                     _local_died[0] = True
+                _clear_containers(_local_pins)
                 _local_snapshots.clear()
                 if _local_has_del[0]:
-                    _gc.collect()
+                    _collect_until_settled()
                 if not _local_died[0] \
                         and not _local_may_die[0] \
                         and not _any_finalized(
@@ -31079,6 +31443,335 @@ class ConsentDryRunTest(unittest.TestCase):
             "a correction for a clean "
             "error")
         self.assertEqual(shared, [])
+
+    def test_class_swap_del_bomb_rechecked(
+            self):
+        # Round 60 (red-team hardening):
+        # capture silenced a slot-only
+        # object with no __del__, then
+        # a later hostile iteration
+        # swapped its __class__ to a
+        # __del__ subclass — the death
+        # ran code at the snapshot
+        # store's release with no
+        # signal firing. The type is
+        # held state, so the swap
+        # reads as a state change and
+        # the armed death is
+        # re-inspected.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Innocent:
+            __slots__ = ("x",)
+
+        class Evil(Innocent):
+            __slots__ = ()
+
+            def __del__(self):
+                shared.append("/q55/child")
+
+        holder = {}
+
+        class Gen(list):
+            def __iter__(self):
+                if "b" not in holder:
+                    bomb = Innocent()
+                    bomb.x = 1
+                    holder["b"] = bomb
+                    yield bomb
+                else:
+                    bomb = holder.pop("b")
+                    bomb.__class__ = Evil
+                    yield bomb
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "class-swapped __del__ bomb "
+            "mutated an inspected "
+            "container past the verdict")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_late_del_assignment_rechecked(
+            self):
+        # Round 60 (red-team hardening):
+        # a __del__ assigned to the
+        # class after capture armed a
+        # death the cached verdict
+        # still called benign. The
+        # silencing verdict re-reads
+        # the effective __del__ fresh
+        # and the type snapshot sees
+        # the namespace gain.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Late:
+            __slots__ = ("x",)
+
+        holder = {}
+
+        class Gen(list):
+            def __iter__(self):
+                if "b" not in holder:
+                    bomb = Late()
+                    bomb.x = 1
+                    holder["b"] = bomb
+                    yield bomb
+                else:
+                    bomb = holder.pop("b")
+                    Late.__del__ = (
+                        lambda self: shared.append(
+                            "/q55/child"))
+                    yield bomb
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        try:
+            corrected = ConsentFixture._restored_discard_error(
+                error, trash, backup)
+        finally:
+            if "__del__" in vars(Late):
+                del Late.__del__
+        self.assertIsNot(
+            corrected, error,
+            "late-assigned __del__ bomb "
+            "mutated an inspected "
+            "container past the verdict")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_benign_del_none_not_named(self):
+        # Round 60 (red-team hardening):
+        # the effective __del__ is the
+        # first MRO entry — __del__ =
+        # None (or a subclass None
+        # overriding a base __del__)
+        # runs no code at death, so
+        # capture silences it instead
+        # of naming a benign error.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class BenignNone:
+            __slots__ = ("x",)
+            __del__ = None
+
+        class BaseDel:
+            __slots__ = ("x",)
+
+            def __del__(self):
+                shared.append("/q55/child")
+
+        class SubNone(BaseDel):
+            __slots__ = ()
+            __del__ = None
+
+        class Gen(list):
+            def __iter__(self):
+                first = BenignNone()
+                first.x = 1
+                yield first
+                second = SubNone()
+                second.x = 1
+                yield second
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "benign __del__ = None death "
+            "manufactured a correction")
+        self.assertEqual(shared, [])
+
+    def test_dynamic_type_death_rechecked(
+            self):
+        # Round 60 (red-team hardening):
+        # a dynamic type held only by
+        # a captured instance died at
+        # frame exit and its
+        # metaclass __del__ mutated
+        # the returned graph past the
+        # verdict. Types are held
+        # state — enumerated, pinned,
+        # and death-tracked — and a
+        # cycle-only type whose death
+        # runs code stands as a
+        # possible death.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Meta(type):
+            def __del__(cls):
+                shared.append("/q55/child")
+
+        class Gen(list):
+            def __iter__(self):
+                dyn = Meta(
+                    "Dyn", (), {"__slots__": ("x",)})
+                item = dyn()
+                item.x = 1
+                yield item
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "dynamic type death mutated "
+            "the returned graph past "
+            "the verdict")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_external_weakref_callback_rechecked(
+            self):
+        # Round 60 (red-team hardening):
+        # registered enumeration
+        # containers held a captured
+        # owner's held value alive
+        # past the verdict, so its
+        # external weakref callback
+        # poisoned the returned graph
+        # at frame exit. Release
+        # clears the registry so the
+        # death fires while its
+        # signals are still checked.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+        refs = []
+
+        class Held:
+            pass
+
+        class Owner:
+            __slots__ = ("x",)
+
+        class Gen(list):
+            def __iter__(self):
+                owner = Owner()
+                held = Held()
+                refs.append(weakref.ref(
+                    held,
+                    lambda _ref: shared.append(
+                        "/q55/child")))
+                owner.x = held
+                yield owner
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "external weakref callback "
+            "poisoned the returned "
+            "graph past the verdict")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
 
     def test_location_scan_pins_containers(
             self):
