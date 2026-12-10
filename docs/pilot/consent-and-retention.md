@@ -665,7 +665,24 @@ referrers are the owner, the
 current stack, and inspection
 containers — a dict shared with a
 keeper outlives its owner and
-observes nothing. Held state is also
+observes nothing. A death whose
+effective __del__ is present but
+non-callable still enters the
+finalizer and raises into the
+unraisable hook, so the correction
+guards that hook for the whole
+call and re-asserts it before every
+retention drop; a hook replaced
+during a release stands as a
+possible death. Sentinels are
+stripped after the verdict by
+C-storage traversal and by the
+plant registry, so a sentinel in a
+dict held only behind a stream is
+still removed, while an entry the
+graph planted under a copied
+sentinel key is graph state and
+stays. Held state is also
 snapshotted when an object is
 pinned: state that gains, loses,
 or hides values by release time —
