@@ -2200,6 +2200,45 @@ instead of proceeding on kcmp alone, and the not-landed marker
 requires a conclusive flags verification against that baseline,
 withholding the marker when the reads fault.
 
+Fix round 68 (Sol R52) closes the boundary windows each proof
+mechanism opened at its own publication edge. Recovery
+references are pending-first: reap registration writes a
+verified attribute channel beside the pending set before the
+first claim attempt, the incomplete-release mark reports
+read-back proof and an unconfirmed mark keeps the
+registration, an enter-only claim-lock acquisition records a
+pending intent before entering, and an unpublished guard
+publishes through verified channels ending in a preallocated
+pending list the finish gate and replay consult. Stamp
+lookups go through one accessor over the stamp registry — the
+drop and finish gate no longer consult the worker-dup registry
+— and every scan and read is tri-state: an exhausted orphan
+scan, registry read, or receipt state is unknown, never empty
+or landed, and completeness flags set only after the record
+they describe is evaluated. A capture scan processes every
+record naming the description, and a record holding an orphan
+slot stays reachable whether or not its restored mark landed.
+Heal suppression rides in the receipt itself, unioned at every
+entry, so a nested cleanup that drops the parameter still
+cannot heal a live outer stamp; a spent placeholder restore
+entry clears behind its landed cleanup, and the restored
+shortcut requires the witness stamp to name the description
+before it proves landing. A stamp attempt stores its
+generation floor before its proof, retiring every older proof
+in the receipt state, and an unlandable floor aborts the
+attempt before any marker is consumed or close armed. Guard
+cleanup exhaustion reports unlanded, the box clears only
+behind a landed close or a confirmed publication, and the
+cleanup finally publishes only a cleanly read,
+identity-verified receipt. Compatibility claim-lock ownership
+is one atomic observation under an ownership mutex: witness,
+probe, and hold record judge the same lock state, the probe
+reconciles a landed-then-raised acquire through a balanced
+release before retrying, a held lock with this thread recorded
+proves the hold on nonrecursive locks, and the witness
+releases only a hold its own acquire proved, retrying past
+any finite fault count instead of terminating while owning.
+
 **NOT RUN — host evidence pending.** The following require an
 owner-approved dedicated GPU host (T02) and are T24 qualification work,
 not established by this card:

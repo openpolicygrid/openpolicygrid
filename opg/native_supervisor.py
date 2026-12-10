@@ -1047,15 +1047,31 @@ class _HostLock:
         # replacing the caller's
         # ReleaseIncompleteError and
         # leaving the hold unmarked.
+        # The result is reported (r68-2):
+        # True when the mark is stored
+        # and read back, or moot (no
+        # live hold for this token);
+        # False when the store exhausts,
+        # so a caller holding the only
+        # other recovery reference keeps
+        # it instead of discarding on
+        # an unconfirmed mark.
         for _ in range(8):
             try:
                 if self._fd is not None \
                         and token is self._token:
                     self._release_incomplete_ref = \
                         weakref.ref(token)
-                return
+                    if self._release_incomplete_ref \
+                            is not None \
+                            and self._release_incomplete_ref() \
+                            is token:
+                        return True
+                    continue
+                return True
             except BaseException:
                 continue
+        return False
 
     def release(self, token=None):
         """Release the flock only for its current owner.
@@ -1255,6 +1271,30 @@ class _FsyncWorker:
         # stranded hold is adopted by the
         # next caller instead of blocking it.
         self._claim_lock_hold = []
+        # Ownership mutex + pending record
+        # (r68-5): compatibility-lock
+        # ownership used to derive from a
+        # witness observation and a
+        # recursive probe taken as two
+        # separate observations, so a
+        # handoff between them fabricated
+        # ownership, a nonrecursive hold
+        # read as another thread's, and
+        # the probe's own landed-then-
+        # raised acquire added a hold per
+        # drain iteration. Every
+        # compatibility acquire, release,
+        # witness, and probe now runs
+        # under this mutex as one atomic
+        # observation against the hold
+        # record, and an enter-only
+        # acquisition records a pending
+        # intent before entering so a
+        # landed-then-raised entry is
+        # never an unrecorded hold.
+        self._claim_lock_mutex = \
+            threading.RLock()
+        self._claim_lock_pending = []
         # First claim-lock acquisition fault
         # (r63-12): the bounded acquire retries
         # past interrupts, but a swallowed
@@ -1406,21 +1446,30 @@ class _FsyncWorker:
         return False
 
     def _record_claim_lock_hold(self):
+        # Record this thread's hold
+        # under the ownership mutex
+        # (r68-5), bounded and never
+        # raising: a recovered
+        # hold-record fault is still an
+        # attempt interrupt (r65-14),
+        # noted like an acquisition
+        # fault so a clean fsync
+        # classification does not lose
+        # it.
         ident = threading.get_ident()
-        for _ in range(8):
-            try:
-                if ident not in self._claim_lock_hold:
-                    self._claim_lock_hold.append(ident)
-                return
-            except BaseException as exc:
-                # A recovered hold-record
-                # fault is still an attempt
-                # interrupt (r65-14): noting
-                # it keeps a clean fsync
-                # classification from losing
-                # the recovered interrupt.
-                self._note_claim_lock_fault(exc)
-                continue
+        if not self._claim_mutex_acquire():
+            return
+        try:
+            for _ in range(8):
+                try:
+                    if ident not in self._claim_lock_hold:
+                        self._claim_lock_hold.append(ident)
+                    return
+                except BaseException as exc:
+                    self._note_claim_lock_fault(exc)
+                    continue
+        finally:
+            self._claim_mutex_release()
 
     def _note_claim_lock_fault(self, exc):
         # Record the first acquisition fault
@@ -1468,25 +1517,134 @@ class _FsyncWorker:
             return True
         acquire = getattr(
             self._claim_lock, "acquire", None)
+        release = getattr(
+            self._claim_lock, "release", None)
+        ident = threading.get_ident()
         if acquire is None:
             # A lock without a timed acquire
             # (a test double): fall back to its
-            # context-manager entry, whose
-            # blocking semantics the re-check
-            # relied on before timed attempts
-            # existed. The production lock is
-            # a threading.RLock and always
-            # takes the timed path.
+            # context-manager entry. The
+            # production lock is a
+            # threading.RLock and always
+            # takes the timed path. A pending
+            # intent records before entering
+            # (r68-8): an entry that lands
+            # and then raises used to strand
+            # a hold no record counted. The
+            # faulted entry now reconciles
+            # under the ownership mutex —
+            # another recorded holder proves
+            # it never landed, and with no
+            # other holder the entry exits;
+            # an entry that cannot reconcile
+            # stays pending so the release
+            # drain still exits it.
+            if not self._claim_mutex_acquire():
+                return False
+            try:
+                self._claim_pending_add_locked(
+                    ident)
+            finally:
+                self._claim_mutex_release()
             try:
                 self._claim_lock.__enter__()
-                self._record_claim_lock_hold()
-                return True
             except BaseException as exc:
                 self._note_claim_lock_fault(exc)
-                return self._claim_lock_held()
-        for _ in range(8):
+                if not self._claim_mutex_acquire():
+                    return False
+                try:
+                    holders, _pending, read = \
+                        self._claim_holders_locked()
+                    if read and holders:
+                        self._claim_pending_remove_locked(
+                            ident)
+                        return False
+                    for _ in range(8):
+                        try:
+                            self._claim_lock.__exit__(
+                                None, None, None)
+                            self._claim_pending_remove_locked(
+                                ident)
+                            return False
+                        except RuntimeError as exit_exc:
+                            self._note_claim_lock_fault(
+                                exit_exc)
+                            self._claim_pending_remove_locked(
+                                ident)
+                            return False
+                        except BaseException as exit_exc:
+                            self._note_claim_lock_fault(
+                                exit_exc)
+                    return False
+                finally:
+                    self._claim_mutex_release()
+            if not self._claim_mutex_acquire():
+                return True
             try:
-                if acquire(timeout=0.05):
+                self._claim_pending_remove_locked(
+                    ident)
+                self._record_claim_lock_hold()
+            finally:
+                self._claim_mutex_release()
+            return True
+
+        def release_fn():
+            if release is not None:
+                release()
+            else:
+                self._claim_lock.__exit__(
+                    None, None, None)
+
+        def acquire_fn():
+            return acquire(blocking=False)
+
+        for _ in range(8):
+            # Each attempt is one critical
+            # section under the ownership
+            # mutex (r68-5): the holder
+            # snapshot, the timed acquire,
+            # and any reconciliation of a
+            # landed-then-raised acquire
+            # observe the same lock state,
+            # so no handoff between them
+            # can fabricate ownership.
+            if not self._claim_mutex_acquire():
+                return False
+            try:
+                holders, _pending, _read = \
+                    self._claim_holders_locked()
+                try:
+                    landed = acquire(timeout=0.05)
+                except BaseException as exc:
+                    self._note_claim_lock_fault(exc)
+                    if holders:
+                        # Another holder was
+                        # recorded in this
+                        # section: the acquire
+                        # cannot have landed.
+                        continue
+                    # The lock was free: the
+                    # acquire may have
+                    # landed. Release the
+                    # possible landing to a
+                    # proven zero, then
+                    # acquire cleanly.
+                    if not self._claim_release_balanced(
+                            release_fn, acquire_fn,
+                            1):
+                        return self._claim_lock_held_locked()
+                    try:
+                        landed = acquire(
+                            blocking=False)
+                    except BaseException as retry_exc:
+                        self._note_claim_lock_fault(
+                            retry_exc)
+                        continue
+                    if landed:
+                        self._record_claim_lock_hold()
+                        return True
+                    continue
+                if landed:
                     self._record_claim_lock_hold()
                     for _ in range(8):
                         try:
@@ -1496,231 +1654,448 @@ class _FsyncWorker:
                                 exc)
                             continue
                     return True
+            finally:
+                self._claim_mutex_release()
+        return self._claim_lock_held()
+
+    def _claim_mutex(self):
+        mutex = getattr(
+            self, "_claim_lock_mutex", None)
+        if mutex is None:
+            mutex = threading.RLock()
+            self._claim_lock_mutex = mutex
+            self._claim_lock_pending = []
+        return mutex
+
+    def _claim_mutex_acquire(self):
+        # Take the ownership mutex
+        # (r68-5), bounded and never
+        # raising: every compatibility
+        # ownership observation runs
+        # under it, so a witness, a
+        # probe, and the hold record
+        # are read as one atomic state
+        # and no supervisor thread can
+        # hand the claim lock off
+        # between them.
+        mutex = self._claim_mutex()
+        for _ in range(64):
+            try:
+                mutex.acquire()
+                return True
             except BaseException as exc:
                 self._note_claim_lock_fault(exc)
-                # The acquisition may have
-                # landed before the fault (the
-                # lock is re-entrant, so a
-                # retry by this thread succeeds
-                # either way and the hold
-                # record adopts it); a recorded
-                # hold returns at once.
-                if self._claim_lock_held():
+        return False
+
+    def _claim_mutex_release(self):
+        mutex = self._claim_mutex()
+        for _ in range(64):
+            try:
+                mutex.release()
+                return
+            except BaseException as exc:
+                self._note_claim_lock_fault(exc)
+
+    def _claim_holders_locked(self):
+        # (holders, pending, read): the
+        # recorded holder idents and
+        # pending enter-only intents,
+        # read under the ownership
+        # mutex (r68-5). Exhaustion is
+        # unknown, never empty.
+        for _ in range(8):
+            try:
+                return (
+                    set(self._claim_lock_hold),
+                    set(self._claim_lock_pending),
+                    True)
+            except BaseException as exc:
+                self._note_claim_lock_fault(exc)
+        return set(), set(), False
+
+    def _claim_record_add_locked(self, ident):
+        for _ in range(8):
+            try:
+                if ident not in \
+                        self._claim_lock_hold:
+                    self._claim_lock_hold.append(
+                        ident)
+                return True
+            except BaseException as exc:
+                self._note_claim_lock_fault(exc)
+        return False
+
+    def _claim_record_remove_locked(self, ident):
+        for _ in range(8):
+            try:
+                while ident in \
+                        self._claim_lock_hold:
+                    self._claim_lock_hold.remove(
+                        ident)
+                return True
+            except BaseException as exc:
+                self._note_claim_lock_fault(exc)
+        return False
+
+    def _claim_pending_add_locked(self, ident):
+        for _ in range(8):
+            try:
+                if ident not in \
+                        self._claim_lock_pending:
+                    self._claim_lock_pending \
+                        .append(ident)
+                return True
+            except BaseException as exc:
+                self._note_claim_lock_fault(exc)
+        return False
+
+    def _claim_pending_remove_locked(self, ident):
+        for _ in range(8):
+            try:
+                while ident in \
+                        self._claim_lock_pending:
+                    self._claim_lock_pending \
+                        .remove(ident)
+                return True
+            except BaseException as exc:
+                self._note_claim_lock_fault(exc)
+        return False
+
+    def _claim_release_balanced(self, release_fn,
+                                acquire_fn, holds,
+                                _unbounded=False):
+        # Release ``holds`` holds of the
+        # claim lock acquired by this
+        # thread, proving the count
+        # reaches zero (r68-7/9): a
+        # release that lands and then
+        # raises and a release faulted
+        # before taking effect look
+        # alike, so a RuntimeError is
+        # reconciled with a balanced
+        # acquire/release pair instead
+        # of a verdict — three
+        # RuntimeErrors each separated
+        # by a clean pair prove the
+        # count empty, and normal
+        # releases decrement it. The
+        # daemon witness retries
+        # without bound — it must
+        # never terminate while owning
+        # the lock — and its join
+        # bounds the caller's wait;
+        # main-thread callers bound
+        # the loop and report
+        # unproven past it.
+        runtime_pairs = 0
+        attempts = 0
+        while holds > 0:
+            attempts += 1
+            if not _unbounded and attempts > 512:
+                return False
+            if _unbounded and attempts > 64:
+                # Yield between retries
+                # past the transient-fault
+                # range so a persistently
+                # faulted release cannot
+                # spin the witness thread:
+                # a bare yield first, a
+                # timed wait once faults
+                # persist far past any
+                # transient range.
+                try:
+                    threading.Event().wait(
+                        0.001
+                        if attempts > 10000
+                        else 0)
+                except BaseException:
+                    pass
+            try:
+                release_fn()
+            except RuntimeError as exc:
+                self._note_claim_lock_fault(exc)
+                if acquire_fn is None:
+                    return True
+                got = None
+                for _ in range(8):
+                    try:
+                        got = acquire_fn()
+                        break
+                    except BaseException as probe_exc:
+                        self._note_claim_lock_fault(
+                            probe_exc)
+                if got is not True:
+                    continue
+                # A clean pair: the probe
+                # hold releases normally.
+                for _ in range(8):
+                    try:
+                        release_fn()
+                        break
+                    except BaseException as pair_exc:
+                        self._note_claim_lock_fault(
+                            pair_exc)
+                else:
+                    continue
+                runtime_pairs += 1
+                if runtime_pairs >= 3:
                     return True
                 continue
-        return self._claim_lock_held()
+            except BaseException as exc:
+                self._note_claim_lock_fault(exc)
+                continue
+            holds -= 1
+        return True
 
     def _claim_lock_probe_recursive(self):
         # Whether this thread already
         # holds the compatibility claim
-        # lock (r67-12): a nonblocking
-        # acquire succeeds at once only
-        # for a re-entrant holder (or a
-        # free lock, which the witness
-        # check before the probe
-        # excludes); the probe hold
-        # releases before returning, so
-        # the lock state is unchanged.
-        # True: this thread holds.
-        # False: another thread holds.
-        # None: the probe faulted past
-        # its bound and proves nothing.
+        # lock (r67-12), balanced
+        # (r68-7): the probe acquire
+        # used to land, raise, retry,
+        # and release once, adding a
+        # hold on every drain
+        # iteration. A faulted probe
+        # acquire now reconciles its
+        # possible landing through the
+        # balanced release before any
+        # retry, so the probe never
+        # changes the hold count.
+        # Runs under the ownership
+        # mutex (r68-5). True: this
+        # thread holds. False: another
+        # thread holds (or the lock is
+        # free and this thread does
+        # not). None: unproven.
         acquire = getattr(
             self._claim_lock, "acquire", None)
         release = getattr(
             self._claim_lock, "release", None)
         if acquire is None:
             return None
+
+        def release_fn():
+            if release is not None:
+                release()
+            else:
+                self._claim_lock.__exit__(
+                    None, None, None)
+
+        def acquire_fn():
+            return acquire(blocking=False)
+
         for _ in range(8):
             try:
                 if not acquire(blocking=False):
                     return False
-                break
             except BaseException as exc:
                 self._note_claim_lock_fault(exc)
-        else:
+                # The acquire may have
+                # landed: reconcile to a
+                # proven zero before
+                # retrying, so the retry
+                # cannot stack a second
+                # hold on the first.
+                if self._claim_release_balanced(
+                        release_fn, acquire_fn, 1):
+                    continue
+                return None
+            if self._claim_release_balanced(
+                    release_fn, acquire_fn, 1):
+                return True
             return None
-        for _ in range(8):
-            try:
-                if release is not None:
-                    release()
-                else:
-                    self._claim_lock.__exit__(
-                        None, None, None)
-                return True
-            except RuntimeError as exc:
-                # The probe hold is gone:
-                # the acquire landed and
-                # its release already
-                # returned through a
-                # faulted boundary, or the
-                # lock was never held.
-                # Either way this thread
-                # holds nothing extra.
-                self._note_claim_lock_fault(exc)
-                return True
-            except BaseException as exc:
-                self._note_claim_lock_fault(exc)
-        return True
+        return None
 
     def _claim_lock_held_compat(self):
         # Ownership derivation for a
         # compatibility lock with no
-        # _is_owned (r67-12): the hold
-        # record alone used to answer,
-        # so an acquisition that
-        # landed and then raised
-        # before recording left the
-        # record short one hold, and
-        # the release fast path
-        # cleared the record while a
-        # recursive hold survived.
-        # Ownership now derives from
-        # the lock itself: a witness
-        # proving the lock free clears
-        # a stale record; a held lock
-        # plus a recursive probe
-        # proves this thread's hold
-        # (adopting an unrecorded
-        # landing); a held lock the
-        # probe cannot enter proves
-        # another thread's hold and
-        # clears a stale record. An
-        # enter-only lock cannot
-        # probe: the witness-free
-        # check still clears stale
-        # records, and the record
-        # answers otherwise.
+        # _is_owned (r67-12, r68-5):
+        # the witness, the probe, and
+        # the hold record are read as
+        # one atomic observation under
+        # the ownership mutex. The
+        # two-observation derivation
+        # fabricated ownership when a
+        # holder released between the
+        # witness and the probe, and
+        # rejected a real nonrecursive
+        # hold because the owner's own
+        # probe acquire also fails. A
+        # witness proving the lock
+        # free clears a stale record;
+        # a held lock with this
+        # thread recorded proves this
+        # thread's hold; a held lock
+        # with another thread recorded
+        # proves theirs; a held lock
+        # with no record resolves
+        # through the balanced probe.
         ident = threading.get_ident()
-        recorded = False
-        for _ in range(8):
-            try:
-                recorded = ident in \
-                    self._claim_lock_hold
-                break
-            except BaseException as exc:
-                self._note_claim_lock_fault(exc)
         if getattr(
                 self._claim_lock, "acquire",
                 None) is None:
             # An enter-only lock cannot
-            # witness-probe from a held
-            # check: its entry may block
-            # or pause while holding, and
-            # a witness stranded inside
-            # the entry would hold the
-            # claim lock against the
-            # very claim this check
-            # guards. The record answers;
-            # the release drain still
-            # witness-proves on its
-            # fault branches.
-            return recorded
+            # probe: the record and any
+            # pending intent answer
+            # (r68-8). A pending intent
+            # means an entry may have
+            # landed, so the release
+            # drain still runs.
+            if not self._claim_mutex_acquire():
+                return False
+            try:
+                holders, pending, read = \
+                    self._claim_holders_locked()
+                if not read:
+                    return False
+                return ident in holders \
+                    or ident in pending
+            finally:
+                self._claim_mutex_release()
+        if not self._claim_mutex_acquire():
+            return False
+        try:
+            return self._claim_lock_held_locked()
+        finally:
+            self._claim_mutex_release()
+
+    def _claim_lock_held_locked(self):
+        # _claim_lock_held_compat with
+        # the ownership mutex held
+        # (r68-5).
+        ident = threading.get_ident()
+        holders, pending, read = \
+            self._claim_holders_locked()
+        if not read:
+            return False
         if self._claim_lock_free_witness():
-            if recorded:
-                for _ in range(8):
-                    try:
-                        while ident in \
-                                self._claim_lock_hold:
-                            self._claim_lock_hold \
-                                .remove(ident)
-                        break
-                    except BaseException as exc:
-                        self._note_claim_lock_fault(
-                            exc)
+            if ident in holders:
+                self._claim_record_remove_locked(
+                    ident)
+            if ident in pending:
+                self._claim_pending_remove_locked(
+                    ident)
+            return False
+        if ident in holders:
+            return True
+        if holders:
             return False
         probe = self._claim_lock_probe_recursive()
-        if probe is False:
-            if recorded:
-                for _ in range(8):
-                    try:
-                        while ident in \
-                                self._claim_lock_hold:
-                            self._claim_lock_hold \
-                                .remove(ident)
-                        break
-                    except BaseException as exc:
-                        self._note_claim_lock_fault(
-                            exc)
-            return False
         if probe is True:
-            if not recorded:
-                self._record_claim_lock_hold()
+            self._claim_record_add_locked(ident)
             return True
-        return recorded
+        if probe is False:
+            return False
+        return ident in pending
 
     def _claim_lock_free_witness(self):
-        # Prove the claim lock free with a
-        # witness thread (r66-13): the
-        # witness acquires the lock
-        # nonblocking (or enters it) and
-        # releases it, which only a lock
-        # no thread holds permits. A
-        # witness that cannot acquire
-        # proves nothing and reports
-        # False; a witness that acquires
-        # retries its release until it
-        # returns normally before
-        # reporting proof, so the proof
-        # never strands the witness's
-        # own hold. Bounded by the join;
-        # an enter-only witness blocked
-        # past the join enters and exits
-        # harmlessly once the lock frees.
-        # The witness never returns
-        # while holding (r67-13): an
-        # acquisition that landed and
-        # then raised used to exit the
-        # witness with its hold
-        # stranded — an owner-enforcing
-        # wrapper then barred every
-        # other thread from releasing
-        # it. A faulted acquisition
-        # now falls through to the
-        # release attempts, whose
-        # success proves the lock was
-        # free and whose RuntimeError
-        # proves the acquisition never
-        # landed; the release retries
-        # past the join bound in the
-        # background until one of
-        # those proofs lands.
+        return self._claim_witness_state() == "free"
+
+    def _claim_witness_state(self):
+        # Witness verdict on the claim
+        # lock (r66-13), atomic under
+        # the ownership mutex (r68-5):
+        # the caller holds the mutex,
+        # so no supervisor thread can
+        # acquire or release the claim
+        # lock between the witness and
+        # the caller's next
+        # observation. "free": the
+        # witness acquired and
+        # released the lock. "held":
+        # the witness acquire returned
+        # False cleanly. "unknown":
+        # the acquire faulted or the
+        # join timed out. The witness
+        # releases only a hold its own
+        # acquire proved (r68-10): a
+        # faulted acquire with a
+        # holder recorded never
+        # attempts a release, so it
+        # cannot free that thread's
+        # hold on an ownerless lock; a
+        # faulted acquire with no
+        # holder recorded retries the
+        # acquire to learn whether the
+        # first attempt landed. A
+        # witness that holds releases
+        # through the balanced loop
+        # (r68-9), which retries past
+        # any finite fault count
+        # instead of terminating while
+        # owning the lock; the join
+        # bounds only the caller's
+        # wait for proof.
         lock = self._claim_lock
         acquire = getattr(lock, "acquire", None)
         release = getattr(lock, "release", None)
-        proven = []
+        holders, _pending, _read = \
+            self._claim_holders_locked()
+        verdict = []
 
         def witness():
-            try:
-                if acquire is not None:
-                    if not acquire(blocking=False):
-                        return
-                else:
-                    lock.__enter__()
-            except BaseException:
-                pass
-            for _ in range(512):
+            holds = 0
+            if acquire is None:
                 try:
-                    if release is not None:
-                        release()
-                    else:
-                        lock.__exit__(
-                            None, None, None)
-                    proven.append(True)
-                    return
+                    lock.__enter__()
+                    holds = 1
                 except BaseException:
-                    # A release fault proves
-                    # nothing by itself: a
-                    # not-owned RuntimeError
-                    # and a landed-then-raised
-                    # release look alike, so
-                    # the witness retries —
-                    # a hold it owns releases
-                    # on a later attempt, and
-                    # a hold it never took
-                    # exhausts the bound
-                    # without proof.
-                    continue
+                    if holders:
+                        verdict.append("unknown")
+                        return
+                    holds = 1
+            else:
+                try:
+                    if not acquire(blocking=False):
+                        verdict.append("held")
+                        return
+                    holds = 1
+                except BaseException:
+                    if holders:
+                        verdict.append("unknown")
+                        return
+                    # No holder recorded:
+                    # the faulted acquire
+                    # may have landed. A
+                    # retry acquire that
+                    # returns False proves
+                    # the first attempt
+                    # landed on a
+                    # nonrecursive lock; a
+                    # retry that returns
+                    # True adds a second
+                    # hold; repeated faults
+                    # prove nothing.
+                    for _ in range(8):
+                        try:
+                            if acquire(blocking=False):
+                                holds = 2
+                            else:
+                                holds = 1
+                            break
+                        except BaseException:
+                            continue
+                    else:
+                        verdict.append("unknown")
+                        return
+
+            def release_fn():
+                if release is not None:
+                    release()
+                else:
+                    lock.__exit__(
+                        None, None, None)
+
+            def acquire_fn():
+                return acquire(blocking=False)
+
+            if self._claim_release_balanced(
+                    release_fn,
+                    acquire_fn
+                    if acquire is not None
+                    else None,
+                    holds, _unbounded=True):
+                verdict.append("free")
 
         try:
             thread = threading.Thread(
@@ -1729,8 +2104,59 @@ class _FsyncWorker:
             thread.join(0.25)
         except BaseException as exc:
             self._note_claim_lock_fault(exc)
-            return False
-        return bool(proven)
+            return "unknown"
+        if verdict:
+            return verdict[0]
+        return "unknown"
+
+    def _claim_main_free_probe(self):
+        # This thread's balanced free
+        # probe (r68-5): a nonblocking
+        # acquire that succeeds and
+        # releases proves the lock was
+        # free or this thread's
+        # reentrant hold; paired with
+        # a witness "unknown" verdict
+        # (the witness acquire
+        # faulted, so a reentrant hold
+        # of this thread's would have
+        # read "held") it proves the
+        # lock free. True: probe
+        # succeeded balanced. False:
+        # the lock is held. None:
+        # unproven.
+        acquire = getattr(
+            self._claim_lock, "acquire", None)
+        release = getattr(
+            self._claim_lock, "release", None)
+        if acquire is None:
+            return None
+
+        def release_fn():
+            if release is not None:
+                release()
+            else:
+                self._claim_lock.__exit__(
+                    None, None, None)
+
+        def acquire_fn():
+            return acquire(blocking=False)
+
+        for _ in range(8):
+            try:
+                if not acquire(blocking=False):
+                    return False
+            except BaseException as exc:
+                self._note_claim_lock_fault(exc)
+                if self._claim_release_balanced(
+                        release_fn, acquire_fn, 1):
+                    continue
+                return None
+            if self._claim_release_balanced(
+                    release_fn, acquire_fn, 1):
+                return True
+            return None
+        return None
 
     def _release_claim_lock(self):
         # Release this thread's hold fully
@@ -1761,6 +2187,18 @@ class _FsyncWorker:
             self._claim_lock, "release", None)
         is_owned = getattr(
             self._claim_lock, "_is_owned", None)
+        if is_owned is None:
+            # Compatibility locks drain
+            # under the ownership mutex
+            # (r68-5): the witness and
+            # probe observations that end
+            # the drain are taken in the
+            # same critical section as
+            # the releases they judge, so
+            # a handoff cannot fabricate
+            # the proof.
+            self._release_claim_lock_compat()
+            return
         if is_owned is None and not \
                 self._claim_lock_held():
             # No ownership proof and no
@@ -1930,6 +2368,100 @@ class _FsyncWorker:
             except BaseException as exc:
                 self._note_claim_lock_fault(exc)
                 continue
+
+    def _release_claim_lock_compat(self):
+        # Drain this thread's holds of a
+        # compatibility claim lock
+        # (r68-5): the whole drain runs
+        # under the ownership mutex, so
+        # the witness proof, the probe,
+        # and the hold record judge the
+        # same lock state the releases
+        # produced. The record clears
+        # only on proof: a witness
+        # proving the lock free, or the
+        # lock held with no record of
+        # this thread left (another
+        # thread's hold, drained past).
+        # Past the bound unproven, the
+        # record stands so a later
+        # acquisition adopts the hold.
+        release = getattr(
+            self._claim_lock, "release", None)
+        ident = threading.get_ident()
+        if not self._claim_mutex_acquire():
+            return
+        try:
+            holders, pending, read = \
+                self._claim_holders_locked()
+            if read and ident not in holders \
+                    and ident not in pending:
+                if not self._claim_lock_held_locked():
+                    return
+            released = False
+            for _ in range(16):
+                try:
+                    if release is not None:
+                        release()
+                    else:
+                        self._claim_lock.__exit__(
+                            None, None, None)
+                except BaseException as exc:
+                    self._note_claim_lock_fault(exc)
+                # One proof sequence judges
+                # every release outcome
+                # (r68-5): the witness
+                # verdict, the holder
+                # record, and this thread's
+                # balanced probe are read
+                # in this same critical
+                # section. A witness "free"
+                # ends the drain; another
+                # recorded holder with none
+                # of this thread's left ends
+                # it; a probe success with
+                # a witness "unknown" (the
+                # witness acquire faulted
+                # on a lock this thread's
+                # release had already
+                # freed) ends it; a probe
+                # success with a witness
+                # "held" is this thread's
+                # reentrant hold and the
+                # drain releases the next.
+                state = self._claim_witness_state()
+                if state == "free":
+                    released = True
+                    break
+                holders, pending, read = \
+                    self._claim_holders_locked()
+                if read and holders \
+                        and ident not in holders:
+                    released = True
+                    break
+                probe = self._claim_main_free_probe()
+                if probe is True \
+                        and state == "unknown":
+                    released = True
+                    break
+                if read and ident not in holders \
+                        and ident not in pending \
+                        and probe is False:
+                    # Held with no record
+                    # of this thread's and
+                    # the probe cannot
+                    # enter: another
+                    # thread's hold.
+                    released = True
+                    break
+                continue
+            if released:
+                self._claim_record_remove_locked(
+                    ident)
+                self._claim_pending_remove_locked(
+                    ident)
+        finally:
+            self._claim_mutex_release()
 
     def _release_claim_lock_bounded(self):
         # Release the claim lock past faults
@@ -2495,6 +3027,13 @@ class NativeSupervisor:
         self._binding = None
         self._pending_lease = None
         self._reap_pending = set()
+        # The attribute channel for reap
+        # registration (r68-1): a plain
+        # attribute store the drain also
+        # consults, so a registration
+        # whose set add exhausts still
+        # leaves the lease findable.
+        self._reap_last_lease = None
         # Committed reset generation and attempt nonce: the values
         # the commit record, the init marker, and the state record
         # must agree on for claims. _max_generation is the highest
@@ -6481,6 +7020,17 @@ class NativeSupervisor:
     # only once restoration is proven.
     _stranded_stamp_records = {}
     _stranded_stamp_seq = [0]
+    # Preallocated pending-guard
+    # channel (r68-5): a guard whose
+    # receipt publication and stamp
+    # publication both exhaust still
+    # needs a recovery reference the
+    # target's replay and finish gate
+    # consult. Entries are
+    # (guard_fd, guard_receipt,
+    # id(target_receipt)); a landed
+    # reclaim removes its entry.
+    _pending_guard_orphans = []
     # Registry capacity (r65-7): a
     # landed close whose description no
     # alias survives marks its record
@@ -6619,6 +7169,106 @@ class NativeSupervisor:
         return False
 
     @classmethod
+    def _stranded_stamp_get_strict(cls, sentinel):
+        # (record, read): the stamp
+        # record keyed by sentinel, the
+        # single accessor for stamp
+        # lookups (r68-6): the drop and
+        # the finish gate used to
+        # consult the worker-dup
+        # registry keyed by descriptor
+        # number, so a stamp record's
+        # orphans never reclaimed on
+        # those paths and the gate
+        # published landed over a live
+        # guard. Exhaustion is unknown,
+        # never absence.
+        for _ in range(8):
+            try:
+                return cls \
+                    ._stranded_stamp_records.get(
+                        sentinel), True
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        return None, False
+
+    @classmethod
+    def _mark_stamp_restored(cls, record):
+        # Mark a stamp record restored
+        # with read-back proof
+        # (r68-3): the mark keeps a
+        # record whose orphan reclaim
+        # failed reachable at the
+        # resting offset, and an
+        # exhausted mark used to leave
+        # the record keyed only by its
+        # healed sentinel. False on
+        # exhaustion; the capture scan
+        # also treats a record holding
+        # an orphan slot as reachable,
+        # so the mark is not the only
+        # channel.
+        for _ in range(8):
+            try:
+                record["restored"] = True
+                if record.get("restored") is True:
+                    return True
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        return False
+
+    @classmethod
+    def _record_has_orphan(cls, record):
+        # Whether a stamp record holds
+        # an orphan slot (r68-3): a
+        # slot read that exhausts
+        # counts as present, never
+        # empty.
+        for slot_key in ("restore",
+                         "guard_orphan"):
+            for _ in range(8):
+                try:
+                    if record.get(slot_key) \
+                            is not None:
+                        return True
+                    break
+                except BaseException as exc:
+                    cls._note_close_interrupt(exc)
+            else:
+                return True
+        return False
+
+    @classmethod
+    def _publish_pending_guard(
+            cls, guard_fd, guard_receipt,
+            target_receipt):
+        # Publish an unpublished guard
+        # into the preallocated
+        # pending channel (r68-5) with
+        # identity read-back: the last
+        # recovery reference for a
+        # guard whose receipt and stamp
+        # publications exhausted. True
+        # only when the entry reads
+        # back present.
+        entry = (
+            guard_fd, guard_receipt,
+            id(target_receipt)
+            if target_receipt is not None
+            else None)
+        for _ in range(8):
+            try:
+                cls._pending_guard_orphans.append(
+                    entry)
+                for candidate in cls \
+                        ._pending_guard_orphans:
+                    if candidate is entry:
+                        return True
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        return False
+
+    @classmethod
     def _drop_stranded_stamp(
             cls, sentinel, stamped_identity,
             _suppress=None):
@@ -6647,21 +7297,17 @@ class NativeSupervisor:
         # the record stays reachable
         # for the next capture.
         record, record_read = cls \
-            ._stranded_registry_get_strict(
+            ._stranded_stamp_get_strict(
                 sentinel)
-        if record_read and record is not None \
+        if not record_read:
+            return False
+        if record is not None \
                 and record.get("identity") \
                 == stamped_identity:
             if not cls._reclaim_orphaned_restore(
                     record, _suppress,
                     _record_key=sentinel):
-                for _ in range(8):
-                    try:
-                        record["restored"] = True
-                        break
-                    except BaseException as exc:
-                        cls._note_close_interrupt(
-                            exc)
+                cls._mark_stamp_restored(record)
                 return False
         for _ in range(8):
             try:
@@ -6710,9 +7356,17 @@ class NativeSupervisor:
                         or record["identity"] \
                         != stamped_identity:
                     return False
-                record["restore"] = (
+                entry = (
                     restore_fd, restore_receipt)
-                return True
+                record["restore"] = entry
+                # Read-back proof (r68-5):
+                # a store that lands and
+                # then raises reports
+                # success only when the
+                # slot reads back holding
+                # this entry.
+                if record.get("restore") is entry:
+                    return True
             except BaseException as exc:
                 cls._note_close_interrupt(exc)
         return False
@@ -6823,12 +7477,15 @@ class NativeSupervisor:
                         or record["identity"] \
                         != stamped_identity:
                     return False
-                record["guard_orphan"] = (
+                entry = (
                     guard_fd, guard_receipt,
                     id(target_receipt)
                     if target_receipt is not None
                     else None)
-                return True
+                record["guard_orphan"] = entry
+                if record.get("guard_orphan") \
+                        is entry:
+                    return True
             except BaseException as exc:
                 cls._note_close_interrupt(exc)
         return False
@@ -6886,39 +7543,58 @@ class NativeSupervisor:
             # offset, and the retained
             # record used to become
             # unreachable with its live
-            # handle. The restored flag
-            # marks such records; a scan
-            # for one naming this
-            # description retries the
-            # reclaim and drops the
-            # record once it lands.
-            record = None
+            # handle. Reachability no
+            # longer rests on the restored
+            # mark alone (r68-3): a
+            # record holding an orphan
+            # slot is reachable whether
+            # or not its mark landed, so
+            # a mark that exhausts cannot
+            # strand the record. Every
+            # matching record is
+            # processed (r68-4): the scan
+            # used to stop at the first
+            # match, and one record whose
+            # reclaim kept failing
+            # starved every later record
+            # naming the same
+            # description. A record drops
+            # only when its reclaim lands
+            # and restoration is proven —
+            # the sampled offset is the
+            # record's original.
+            matches = []
             for _ in range(8):
                 try:
-                    for key, candidate in list(
+                    matches = [
+                        (key, candidate)
+                        for key, candidate in list(
                             cls
                             ._stranded_stamp_records
-                            .items()):
-                        if key not in suppress \
-                                and candidate.get(
-                                    "restored") \
-                                and candidate[
-                                    "identity"][:3] \
-                                == identity[:3]:
-                            record = candidate
-                            record_key = key
-                            break
+                            .items())
+                        if key not in suppress
+                        and candidate[
+                            "identity"][:3]
+                        == identity[:3]
+                        and (candidate.get(
+                                "restored")
+                            or cls
+                            ._record_has_orphan(
+                                candidate))]
                     break
                 except BaseException as exc:
                     cls._note_close_interrupt(exc)
-            if record is None:
-                return identity
-            if cls._reclaim_orphaned_restore(
-                    record, suppress,
-                    _record_key=record_key):
-                cls._drop_stranded_stamp(
-                    record_key,
-                    record["identity"])
+            for key, candidate in matches:
+                if cls._reclaim_orphaned_restore(
+                        candidate, suppress,
+                        _record_key=key) \
+                        and identity[3] \
+                        == candidate.get(
+                            "original_offset"):
+                    cls._drop_stranded_stamp(
+                        key,
+                        candidate["identity"],
+                        suppress)
             return identity
         original = record["original_offset"]
         for _ in range(8):
@@ -6961,15 +7637,10 @@ class NativeSupervisor:
                     _record_key=identity[3]):
                 cls._drop_stranded_stamp(
                     identity[3],
-                    record["identity"])
+                    record["identity"],
+                    suppress)
             else:
-                for _ in range(8):
-                    try:
-                        record["restored"] = True
-                        break
-                    except BaseException as exc:
-                        cls._note_close_interrupt(
-                            exc)
+                cls._mark_stamp_restored(record)
             return fresh
         # Restoration unproven: keep the
         # record for the next capture and
@@ -7608,8 +8279,18 @@ class NativeSupervisor:
         # receipt's landed outcome here
         # instead of fresh-closing the
         # number a rival reused.
-        guard = entry["fd"]
-        guard_receipt = entry["receipt"]
+        try:
+            guard = entry["fd"]
+            guard_receipt = entry["receipt"]
+        except BaseException as exc:
+            # An unreadable entry is
+            # unknown, never absent
+            # (r68-3): recovery claims
+            # nothing and the box keeps
+            # the slot for a later
+            # recovery.
+            cls._note_close_interrupt(exc)
+            return None
         # The receipt state reads strict
         # (r65-10): exhausted landed
         # reads used to fall through to
@@ -7669,7 +8350,14 @@ class NativeSupervisor:
             if guard_noted is not None:
                 cls._note_close_interrupt(
                     guard_noted)
-            cls._clear_guard_box(box)
+            # The box clears only
+            # behind a landed close
+            # (r68-3): clearing past an
+            # unlanded cleanup dropped
+            # the last reference to a
+            # live boxed slot.
+            if _landed:
+                cls._clear_guard_box(box)
             return None
         return guard
 
@@ -8006,6 +8694,20 @@ class NativeSupervisor:
                                 if slot_noted is not None:
                                     cls._note_close_interrupt(
                                         slot_noted)
+                                if not _landed:
+                                    # The slot stays
+                                    # boxed for
+                                    # recovery
+                                    # (r68-3): an
+                                    # unlanded
+                                    # cleanup keeps
+                                    # its recovery
+                                    # reference
+                                    # instead of
+                                    # dropping it.
+                                    cls._store_guard_box(
+                                        _guard_box,
+                                        entry)
                                 continue
                         dup2_landed = False
                         for _ in range(4):
@@ -8081,7 +8783,17 @@ class NativeSupervisor:
                         if slot_noted is not None:
                             cls._note_close_interrupt(
                                 slot_noted)
-                        cls._clear_guard_box(_guard_box)
+                        # The box clears only
+                        # behind a landed
+                        # placeholder close
+                        # (r68-3); an unlanded
+                        # one keeps the boxed
+                        # slot for recovery
+                        # instead of dropping
+                        # its last reference.
+                        if _landed:
+                            cls._clear_guard_box(
+                                _guard_box)
                         return None
                     finally:
                         _close_unadopted_slot()
@@ -8351,6 +9063,42 @@ class NativeSupervisor:
                         proof.get("stamp_restored"))
                     stamp_generation = proof.get(
                         "generation")
+                    # The generation floor
+                    # (r68-11): a stamp
+                    # attempt stores its
+                    # generation floor
+                    # before its proof, so a
+                    # proof older than the
+                    # floor is a prior
+                    # attempt's and reads as
+                    # no proof — a bump
+                    # store that exhausted
+                    # used to leave the
+                    # prior attempt's
+                    # positive proof usable
+                    # by the new attempt's
+                    # replay.
+                    floor = receipt.get(
+                        "stamp_generation_floor")
+                    if isinstance(floor, int) \
+                            and not isinstance(
+                                stamp_generation,
+                                int):
+                        stamped_identity = None
+                        identity = None
+                        original_offset = None
+                        sentinel = None
+                        stamp_proven = False
+                        stamp_restored = False
+                    elif isinstance(floor, int) \
+                            and stamp_generation \
+                            < floor:
+                        stamped_identity = None
+                        identity = None
+                        original_offset = None
+                        sentinel = None
+                        stamp_proven = False
+                        stamp_restored = False
                 else:
                     stamped_identity = receipt.get(
                         "stamped_identity")
@@ -8366,6 +9114,24 @@ class NativeSupervisor:
                         receipt.get(
                             "stamp_restored"))
                     stamp_generation = None
+                    if isinstance(
+                            receipt.get(
+                                "stamp_generation_floor"),
+                            int):
+                        # A floor with no
+                        # proof (r68-11): the
+                        # attempt's proof
+                        # store exhausted
+                        # behind its floor,
+                        # and the legacy
+                        # mirror fields are
+                        # a prior attempt's.
+                        stamped_identity = None
+                        identity = None
+                        original_offset = None
+                        sentinel = None
+                        stamp_proven = False
+                        stamp_restored = False
                 return {
                     "started": bool(
                         receipt.get("started")),
@@ -8423,7 +9189,8 @@ class NativeSupervisor:
 
     @classmethod
     def _stamp_description(
-            cls, fd, identity, receipt, noted):
+            cls, fd, identity, receipt, noted,
+            _heal_suppress=None):
         # Stamp a randomized sentinel offset
         # on fd's description and prove it
         # landed (r61-11, r63-4, r64-5): the
@@ -8484,8 +9251,17 @@ class NativeSupervisor:
             prior, prior_read = cls \
                 ._stamp_proof_read(receipt)
             if not prior_read:
+                # Abort (r68-11): with
+                # the prior proof
+                # unreadable, no floor
+                # can retire it, and an
+                # armed close now would
+                # let replay count the
+                # resting tuple landed
+                # behind the prior
+                # attempt's proof.
                 return (None, None, False,
-                        noted, False)
+                        noted, False, True)
             generation = 1
             if prior is not None:
                 prior_generation = prior.get(
@@ -8494,6 +9270,24 @@ class NativeSupervisor:
                         prior_generation, int):
                     generation = \
                         prior_generation + 1
+            # The generation floor lands
+            # before the proof (r68-11):
+            # once the floor reads back,
+            # _receipt_state retires
+            # every older proof, so a
+            # proof store that exhausts
+            # leaves no usable prior
+            # proof. A floor that cannot
+            # land aborts the attempt
+            # before any marker is
+            # consumed or any close
+            # armed.
+            if not cls._receipt_store(
+                    receipt,
+                    "stamp_generation_floor",
+                    generation):
+                return (None, None, False,
+                        noted, False, True)
             proof = {
                 "generation": generation,
                 "identity": identity,
@@ -8506,7 +9300,7 @@ class NativeSupervisor:
             if not cls._stamp_proof_store(
                     receipt, proof):
                 return (None, None, False,
-                        noted, False)
+                        noted, False, False)
         sentinel = None
         stamped_identity = None
         stamp_may_have_landed = False
@@ -8675,7 +9469,8 @@ class NativeSupervisor:
                         break
                     cls._drop_stranded_stamp(
                         candidate,
-                        candidate_identity)
+                        candidate_identity,
+                        _heal_suppress)
                     if receipt is not None:
                         proof = dict(
                             proof,
@@ -8745,7 +9540,8 @@ class NativeSupervisor:
                                     candidate_identity):
                             cls._drop_stranded_stamp(
                                 candidate,
-                                candidate_identity)
+                                candidate_identity,
+                                _heal_suppress)
                             if receipt is not None:
                                 proof = dict(
                                     proof,
@@ -8778,7 +9574,7 @@ class NativeSupervisor:
                         break
         return (stamped_identity, sentinel,
                 stamp_may_have_landed, noted,
-                stamp_proven)
+                stamp_proven, False)
 
     @classmethod
     def _record_not_landed_proven(cls, receipt):
@@ -8907,11 +9703,20 @@ class NativeSupervisor:
                 record = cls \
                     ._stranded_stamp_records.get(
                         probe[3])
-                displaced_read = True
                 if record is not None \
                         and record["identity"][:3] \
                         == probe[:3]:
                     displaced = True
+                # Completeness marks only
+                # after the record is
+                # evaluated (r68-9): the
+                # flag used to set before
+                # the identity check, so
+                # a fault inside the check
+                # left a completed-read
+                # verdict the evaluation
+                # never produced.
+                displaced_read = True
                 break
             except BaseException as exc:
                 cls._note_close_interrupt(exc)
@@ -8956,19 +9761,38 @@ class NativeSupervisor:
                 # a restore handle and no
                 # not-landed marker proves
                 # the close landed
-                # (r67-6): the fallback
-                # restores only behind a
-                # landed close or a
-                # recorded marker, and the
-                # pre-restored no-alias
-                # intent — the one path
-                # that records restored
-                # before its close — has
-                # no restore handle. The
-                # displaced number is a
-                # foreign reopen, never
-                # this close's descriptor.
-                return False
+                # (r67-6) — but only when
+                # the handle is a live
+                # alias of this
+                # description (r68-10): a
+                # spent placeholder handle
+                # whose close landed, with
+                # the pre-restore intent
+                # recorded, used to prove
+                # landing over the live
+                # displaced target. The
+                # placeholder's stamp
+                # names its own
+                # description, never this
+                # one, so the shortcut
+                # requires the witness
+                # stamp to name this
+                # description; anything
+                # else falls through to
+                # the witness proof below.
+                shortcut_state = cls \
+                    ._receipt_state(restore[1]) \
+                    if restore[1] is not None \
+                    else None
+                if shortcut_state is None:
+                    return None
+                shortcut_stamped = \
+                    shortcut_state[
+                        "stamped_identity"]
+                if shortcut_stamped is not None \
+                        and shortcut_stamped[:3] \
+                        == stamped_identity[:3]:
+                    return False
             # The kcmp witness must be a
             # live alias, proven before
             # kcmp runs (r67-6): the gate
@@ -9481,6 +10305,21 @@ class NativeSupervisor:
                         if noted is None:
                             noted = slot_noted
                         slot_closed = slot_landed
+                        if slot_landed:
+                            # A spent placeholder
+                            # leaves no restore
+                            # entry (r68-10): the
+                            # entry used to stand
+                            # behind the recorded
+                            # pre-restore intent,
+                            # and the displaced
+                            # verdict read the
+                            # pair as landing
+                            # proof over the live
+                            # target.
+                            cls._receipt_store(
+                                receipt, "restore",
+                                None)
                         if not slot_landed:
                             restore_unlanded = True
                     else:
@@ -9525,6 +10364,10 @@ class NativeSupervisor:
                             if noted is None:
                                 noted = slot_noted
                             slot_closed = slot_landed
+                            if slot_landed:
+                                cls._receipt_store(
+                                    receipt, "restore",
+                                    None)
                             if not slot_landed:
                                 restore_unlanded = True
                 except OSError:
@@ -9539,6 +10382,21 @@ class NativeSupervisor:
                         if noted is None:
                             noted = slot_noted
                         slot_closed = slot_landed
+                        if slot_landed:
+                            # A spent placeholder
+                            # leaves no restore
+                            # entry (r68-10): the
+                            # entry used to stand
+                            # behind the recorded
+                            # pre-restore intent,
+                            # and the displaced
+                            # verdict read the
+                            # pair as landing
+                            # proof over the live
+                            # target.
+                            cls._receipt_store(
+                                receipt, "restore",
+                                None)
                         if not slot_landed:
                             restore_unlanded = True
                 except BaseException as exc:
@@ -9564,6 +10422,21 @@ class NativeSupervisor:
                         if noted is None:
                             noted = slot_noted
                         slot_closed = slot_landed
+                        if slot_landed:
+                            # A spent placeholder
+                            # leaves no restore
+                            # entry (r68-10): the
+                            # entry used to stand
+                            # behind the recorded
+                            # pre-restore intent,
+                            # and the displaced
+                            # verdict read the
+                            # pair as landing
+                            # proof over the live
+                            # target.
+                            cls._receipt_store(
+                                receipt, "restore",
+                                None)
                         if not slot_landed:
                             restore_unlanded = True
             # Arm the receipt before the
@@ -9893,7 +10766,8 @@ class NativeSupervisor:
                         restored_proven = True
             if restored_proven:
                 cls._drop_stranded_stamp(
-                    sentinel, stamped_identity)
+                    sentinel, stamped_identity,
+                    _heal_suppress)
             # An unproven restoration keeps
             # its record live (r66-9): the
             # landed close proved only that
@@ -9953,7 +10827,7 @@ class NativeSupervisor:
                         slot,
                         _guard_depth + 1,
                         _receipt=restore_receipt,
-                                _heal_suppress=_heal_suppress)
+                                _heal_suppress=child_suppress)
                 if noted is None:
                     noted = slot_noted
                 if not slot_landed:
@@ -10034,14 +10908,24 @@ class NativeSupervisor:
             # A guard whose publication
             # exhausted published into
             # its stamp record tagged
-            # with this receipt (r67-2):
-            # reclaim it here so replay
-            # never reports landed over
-            # the open guard while no
+            # with this receipt (r67-2),
+            # or into the preallocated
+            # pending channel when the
+            # stamp publication also
+            # exhausted (r68-5): reclaim
+            # it here so replay never
+            # reports landed over the
+            # open guard while no
             # capture has healed the
-            # stamp yet.
+            # stamp yet. The scans are
+            # strict (r68-7): an
+            # exhausted scan is unknown,
+            # never empty — it used to
+            # report a successful reclaim
+            # with the guard still open.
             orphan_record = None
             orphan_entry = None
+            scan_read = False
             for _ in range(8):
                 try:
                     for candidate in list(
@@ -10058,31 +10942,72 @@ class NativeSupervisor:
                                 candidate
                             orphan_entry = entry
                             break
+                    scan_read = True
                     break
                 except BaseException as exc:
                     cls._note_close_interrupt(exc)
-            if orphan_entry is None:
+            if not scan_read:
+                return False
+            pending_entry = None
+            pending_read = False
+            for _ in range(8):
+                try:
+                    for entry in list(
+                            cls
+                            ._pending_guard_orphans):
+                        if entry[2] \
+                                == id(receipt):
+                            pending_entry = entry
+                            break
+                    pending_read = True
+                    break
+                except BaseException as exc:
+                    cls._note_close_interrupt(exc)
+            if not pending_read:
+                return False
+            if orphan_entry is None \
+                    and pending_entry is None:
                 return True
-            landed, _noted = cls \
-                ._close_descriptor_verified(
-                    orphan_entry[0],
-                    _guard_depth + 1,
-                    _receipt=orphan_entry[1],
-                    _heal_suppress=_heal_suppress)
-            if landed:
-                for _ in range(8):
-                    try:
-                        if orphan_record.get(
-                                "guard_orphan") \
-                                is orphan_entry:
-                            orphan_record[
-                                "guard_orphan"] = \
-                                None
-                        break
-                    except BaseException as exc:
-                        cls._note_close_interrupt(
-                            exc)
-            return landed
+            if orphan_entry is not None:
+                landed, _noted = cls \
+                    ._close_descriptor_verified(
+                        orphan_entry[0],
+                        _guard_depth + 1,
+                        _receipt=orphan_entry[1],
+                        _heal_suppress=_heal_suppress)
+                if landed:
+                    for _ in range(8):
+                        try:
+                            if orphan_record.get(
+                                    "guard_orphan") \
+                                    is orphan_entry:
+                                orphan_record[
+                                    "guard_orphan"] = \
+                                    None
+                            break
+                        except BaseException as exc:
+                            cls._note_close_interrupt(
+                                exc)
+                if not landed:
+                    return False
+            if pending_entry is not None:
+                landed, _noted = cls \
+                    ._close_descriptor_verified(
+                        pending_entry[0],
+                        _guard_depth + 1,
+                        _receipt=pending_entry[1],
+                        _heal_suppress=_heal_suppress)
+                if landed:
+                    for _ in range(8):
+                        try:
+                            cls._pending_guard_orphans \
+                                .remove(pending_entry)
+                            break
+                        except BaseException as exc:
+                            cls._note_close_interrupt(
+                                exc)
+                return landed
+            return True
         guard_fd, guard_receipt = guard_entry
         landed, _noted = cls \
             ._close_descriptor_verified(
@@ -10150,6 +11075,30 @@ class NativeSupervisor:
         # close's still-live stamp.
         _heal_suppress = cls \
             ._heal_suppress_set(_heal_suppress)
+        # Suppression rides in the
+        # receipt (r68-8): a threaded
+        # parameter is one forgotten
+        # argument away from a nested
+        # cleanup healing a live outer
+        # stamp, so the receipt carries
+        # the union and every entry
+        # unions the parameter with the
+        # carried set and stores the
+        # union back. A replay or child
+        # close that drops the
+        # parameter still suppresses.
+        if _receipt is not None:
+            carried, carried_read = cls \
+                ._receipt_get_strict(
+                    _receipt, "heal_suppress")
+            if carried_read \
+                    and carried is not None:
+                _heal_suppress = \
+                    _heal_suppress | cls \
+                    ._heal_suppress_set(carried)
+            cls._receipt_store(
+                _receipt, "heal_suppress",
+                _heal_suppress)
         # Set when this close's guard
         # close does not land (r67-2):
         # _finish folds it into every
@@ -10264,16 +11213,23 @@ class NativeSupervisor:
                 # reachable.
                 finish_state = cls \
                     ._receipt_state(_receipt)
-                if finish_state is not None \
-                        and finish_state[
-                            "sentinel"] is not None:
+                if finish_state is None:
+                    # An unreadable receipt
+                    # state is unknown, never
+                    # orphan-free (r68-6):
+                    # the gate used to skip
+                    # and publish landed.
+                    landed = False
+                elif finish_state[
+                        "sentinel"] is not None:
                     finish_record, finish_read \
                         = cls \
-                        ._stranded_registry_get_strict(
+                        ._stranded_stamp_get_strict(
                             finish_state[
                                 "sentinel"])
-                    if finish_read \
-                            and finish_record \
+                    if not finish_read:
+                        landed = False
+                    elif finish_record \
                             is not None \
                             and finish_record.get(
                                 "identity") \
@@ -10286,6 +11242,11 @@ class NativeSupervisor:
                                 _record_key=
                                 finish_state[
                                     "sentinel"])
+                # The pending-channel guard
+                # tagged with this receipt
+                # already gated landing in
+                # the guard reclaim above
+                # (r68-5).
             if landed and registry_entry is not None:
                 cls._stranded_registry_drop(
                     fd, registry_entry)
@@ -10924,11 +11885,13 @@ class NativeSupervisor:
         guard_closed = False
         guard_publish_failed = False
         guard_published = False
+        adopted_receipt = None
         landed = False
         stamped_identity = None
         sentinel = None
         original_offset = None
         stamp_proven = False
+        stamp_abort = False
         try:
             for _ in range(
                     8 if _guard_depth < 2 else 0):
@@ -10980,9 +11943,13 @@ class NativeSupervisor:
                     try:
                         entry = guard_box.get(
                             "guard")
-                        if entry is not None:
+                        if entry is not None \
+                                and entry["fd"] \
+                                == guard:
                             guard_receipt = \
                                 entry["receipt"]
+                            adopted_receipt = \
+                                guard_receipt
                         adopted = True
                         break
                     except BaseException as exc:
@@ -11100,12 +12067,36 @@ class NativeSupervisor:
                          sentinel,
                          _stamp_may,
                          noted,
-                         stamp_proven) = cls \
+                         stamp_proven,
+                         stamp_abort) = cls \
                             ._stamp_description(
                                 fd, identity,
-                                _receipt, noted)
+                                _receipt, noted,
+                                _heal_suppress)
+                        if sentinel is not None:
+                            _heal_suppress = \
+                                _heal_suppress \
+                                | {sentinel}
+                            cls._receipt_store(
+                                _receipt,
+                                "heal_suppress",
+                                _heal_suppress)
                 landed = False
-                if cls._arm_close(_receipt):
+                if stamp_abort:
+                    # The generation floor
+                    # could not retire the
+                    # prior proof (r68-11):
+                    # arming a close now
+                    # would let replay count
+                    # the resting tuple
+                    # landed behind that
+                    # proof over the live
+                    # descriptor. The
+                    # attempt reports
+                    # unlanded and consumes
+                    # nothing.
+                    pass
+                elif cls._arm_close(_receipt):
                     failures = 0
                     while True:
                         try:
@@ -11353,7 +12344,8 @@ class NativeSupervisor:
                                     == original_offset:
                                 cls._drop_stranded_stamp(
                                     sentinel,
-                                    stamped_identity)
+                                    stamped_identity,
+                                    _heal_suppress)
                                 break
         finally:
             if guard is None \
@@ -11399,24 +12391,54 @@ class NativeSupervisor:
                 # publish; the box clears
                 # only behind a confirmed
                 # publication.
+                # The finally publishes
+                # only a receipt it read
+                # cleanly and verified
+                # (r68-4): the adoption
+                # loop used to proceed
+                # past eight faulted reads
+                # and publish the frame's
+                # initial empty receipt,
+                # then clear the box —
+                # publishing the wrong
+                # receipt and discarding
+                # the real one. An
+                # unconfirmed adoption
+                # publishes nothing and
+                # keeps the box.
+                adoption_clean = False
+                entry_matched = False
                 for _ in range(8):
                     try:
                         entry = guard_box.get(
                             "guard")
-                        if entry is not None:
+                        if entry is not None \
+                                and entry["fd"] \
+                                == guard:
                             guard_receipt = \
                                 entry["receipt"]
+                            entry_matched = True
+                        adoption_clean = True
                         break
                     except BaseException as exc:
                         cls._note_close_interrupt(
                             exc)
-                guard_published = cls \
-                    ._receipt_store(
-                        _receipt, "guard",
-                        (guard, guard_receipt))
-                if guard_published:
-                    cls._clear_guard_box(
-                        guard_box)
+                if adopted_receipt is not None:
+                    if guard_receipt \
+                            is not adopted_receipt:
+                        adoption_clean = False
+                elif not entry_matched:
+                    adoption_clean = False
+                if not adoption_clean:
+                    guard_publish_failed = True
+                else:
+                    guard_published = cls \
+                        ._receipt_store(
+                            _receipt, "guard",
+                            (guard, guard_receipt))
+                    if guard_published:
+                        cls._clear_guard_box(
+                            guard_box)
             if guard is not None \
                     and not guard_closed:
                 # The guard close must not
@@ -11449,19 +12471,41 @@ class NativeSupervisor:
                 # being discarded with the
                 # frame.
                 heal_suppress = _heal_suppress
-                if not landed \
-                        and stamped_identity \
-                        is not None:
-                    marker_state = cls \
-                        ._receipt_state(_receipt) \
-                        if _receipt is not None \
-                        else None
-                    if marker_state is None \
-                            or not marker_state[
-                                "not_landed_proven"]:
-                        heal_suppress = \
-                            _heal_suppress \
-                            | {sentinel}
+                if stamped_identity is not None:
+                    # This close's own
+                    # sentinel suppresses
+                    # the guard close only
+                    # while the outcome is
+                    # unproven (r68-8): the
+                    # receipt-carried set
+                    # gained the sentinel at
+                    # stamp time, and
+                    # carrying it past a
+                    # proven outcome kept
+                    # the guard close's
+                    # capture from healing
+                    # the stamp, so its
+                    # proof recorded the
+                    # sentinel as its
+                    # original offset and
+                    # replay read the
+                    # resting tuple as
+                    # gone.
+                    heal_suppress = \
+                        _heal_suppress \
+                        - {sentinel}
+                    if not landed:
+                        marker_state = cls \
+                            ._receipt_state(
+                                _receipt) \
+                            if _receipt is not None \
+                            else None
+                        if marker_state is None \
+                                or not marker_state[
+                                    "not_landed_proven"]:
+                            heal_suppress = \
+                                heal_suppress \
+                                | {sentinel}
                 for _ in range(8):
                     try:
                         _guard_landed, guard_noted = \
@@ -11482,6 +12526,17 @@ class NativeSupervisor:
                             exc)
                         if noted is None:
                             noted = exc
+                if not guard_closed:
+                    # Cleanup exhaustion is
+                    # unlanded (r68-5): eight
+                    # faulted cleanup calls
+                    # used to leave
+                    # guard_unlanded False,
+                    # and the close could
+                    # report landed over the
+                    # open guard.
+                    guard_unlanded = True
+                    landed = False
                 if guard_unlanded \
                         and _receipt is not None \
                         and not guard_published:
@@ -11509,6 +12564,22 @@ class NativeSupervisor:
                         cls._clear_guard_box(
                             guard_box)
                     else:
+                        # Publication falls
+                        # through verified
+                        # channels (r68-5):
+                        # the guard's stamp
+                        # record, then the
+                        # target's, then the
+                        # preallocated
+                        # pending channel —
+                        # each read back
+                        # before the next is
+                        # skipped, so the
+                        # last recovery
+                        # reference survives
+                        # any one channel's
+                        # exhaustion.
+                        orphan_published = False
                         guard_state = cls \
                             ._receipt_state(
                                 guard_receipt)
@@ -11519,14 +12590,76 @@ class NativeSupervisor:
                                 and guard_state[
                                     "stamped_identity"] \
                                 is not None:
-                            cls._publish_orphaned_guard(
+                            orphan_published = cls \
+                                ._publish_orphaned_guard(
+                                    guard_state[
+                                        "sentinel"],
+                                    guard_state[
+                                        "stamped_identity"],
+                                    guard,
+                                    guard_receipt,
+                                    _receipt)
+                        if not orphan_published:
+                            target_state = cls \
+                                ._receipt_state(
+                                    _receipt)
+                            if target_state \
+                                    is not None \
+                                    and target_state[
+                                        "sentinel"] \
+                                    is not None \
+                                    and target_state[
+                                        "stamped_identity"] \
+                                    is not None:
+                                orphan_published = \
+                                    cls._publish_orphaned_guard(
+                                        target_state[
+                                            "sentinel"],
+                                        target_state[
+                                            "stamped_identity"],
+                                        guard,
+                                        guard_receipt,
+                                        _receipt)
+                        if not orphan_published:
+                            cls._publish_pending_guard(
+                                guard,
+                                guard_receipt,
+                                _receipt)
+                if guard_unlanded \
+                        and _receipt is None:
+                    # A receipt-free close's
+                    # unlanded guard publishes
+                    # into its stamp record
+                    # (r68-5), the durable
+                    # proof object a capture
+                    # reclaims from; the
+                    # pending channel is the
+                    # fallback.
+                    orphan_published = False
+                    guard_state = cls \
+                        ._receipt_state(
+                            guard_receipt)
+                    if guard_state is not None \
+                            and guard_state[
+                                "sentinel"] \
+                            is not None \
+                            and guard_state[
+                                "stamped_identity"] \
+                            is not None:
+                        orphan_published = cls \
+                            ._publish_orphaned_guard(
                                 guard_state[
                                     "sentinel"],
                                 guard_state[
                                     "stamped_identity"],
                                 guard,
                                 guard_receipt,
-                                _receipt)
+                                None)
+                    if not orphan_published:
+                        cls._publish_pending_guard(
+                            guard,
+                            guard_receipt,
+                            None)
         if guard is not None \
                 and not guard_publish_failed:
             return _finish(landed, noted)
@@ -11593,9 +12726,28 @@ class NativeSupervisor:
             original_offset = identity[3]
             (stamped_identity, sentinel,
              stamp_may_have_landed, noted,
-             stamp_proven) = \
+             stamp_proven, stamp_abort) = \
                 cls._stamp_description(
-                    fd, identity, _receipt, noted)
+                    fd, identity, _receipt, noted,
+                    _heal_suppress)
+            if stamp_abort:
+                # The generation floor
+                # could not retire the
+                # prior proof (r68-11):
+                # the single armed close
+                # below would consume the
+                # marker and let replay
+                # count the resting tuple
+                # landed behind the prior
+                # proof. Report unlanded
+                # with nothing consumed.
+                return _finish(False, noted)
+            if sentinel is not None:
+                _heal_suppress = \
+                    _heal_suppress | {sentinel}
+                cls._receipt_store(
+                    _receipt, "heal_suppress",
+                    _heal_suppress)
             if stamped_identity is not None:
                 if guard_unlanded \
                         and guard is not None \
@@ -11625,12 +12777,17 @@ class NativeSupervisor:
                         cls._clear_guard_box(
                             guard_box)
                     else:
-                        cls._publish_orphaned_guard(
-                            sentinel,
-                            stamped_identity,
-                            guard,
-                            guard_receipt,
-                            _receipt)
+                        if not cls \
+                                ._publish_orphaned_guard(
+                                    sentinel,
+                                    stamped_identity,
+                                    guard,
+                                    guard_receipt,
+                                    _receipt):
+                            cls._publish_pending_guard(
+                                guard,
+                                guard_receipt,
+                                _receipt)
                 landed, noted = \
                     cls._close_stamped_fallback(
                         fd, stamped_identity,
@@ -20251,12 +21408,7 @@ class NativeSupervisor:
         # leaves it for the drain that
         # status() and acquire_lease()
         # run on entry.
-        for _ in range(8):
-            try:
-                self._reap_pending.add(lease)
-                break
-            except BaseException:
-                continue
+        registered = self._reap_register(lease)
         for _ in range(8):
             try:
                 with self._mutex:
@@ -20307,13 +21459,84 @@ class NativeSupervisor:
                         self._reap_pending.discard(
                             lease)
                         return
-                    self._lock.mark_release_incomplete(
-                        lease._lock_token)
-                    self._reap_pending.discard(
-                        lease)
+                    marked = \
+                        self._lock.mark_release_incomplete(
+                            lease._lock_token)
+                    if marked or registered:
+                        # The recovery
+                        # reference is
+                        # confirmed in at
+                        # least one channel
+                        # (r68-2): the mark
+                        # lets every lock
+                        # observation reap,
+                        # and a confirmed
+                        # registration lets
+                        # the drain re-run
+                        # this reaper. An
+                        # unconfirmed mark
+                        # with no confirmed
+                        # registration keeps
+                        # the pending entry:
+                        # discarding it was
+                        # the last reference.
+                        self._reap_pending.discard(
+                            lease)
                     return
             except BaseException:
                 continue
+        # Claim exhaustion (r68-1): the
+        # registration written before
+        # the first attempt is the
+        # recovery reference, and the
+        # drain re-runs this reaper
+        # from it. With no confirmed
+        # registration, one last mark
+        # attempt runs: the reaping
+        # stamp may already stand, and
+        # a confirmed mark lets lock
+        # observations reap the hold.
+        if not registered:
+            try:
+                self._lock.mark_release_incomplete(
+                    lease._lock_token)
+            except BaseException:
+                pass
+
+    def _reap_register(self, lease):
+        # Register a lease for reap
+        # recovery before the first
+        # claim attempt (r68-1), with
+        # read-back proof: the set add
+        # used to exhaust silently, and
+        # a claim loop that then set
+        # the reaping stamp and
+        # exhausted left the lease in
+        # no channel the drain could
+        # find. Registration writes
+        # two channels — the pending
+        # set and a plain attribute —
+        # and reports True only when
+        # one reads back holding this
+        # lease.
+        confirmed = False
+        for _ in range(8):
+            try:
+                self._reap_pending.add(lease)
+                if lease in self._reap_pending:
+                    confirmed = True
+                    break
+            except BaseException:
+                continue
+        for _ in range(8):
+            try:
+                self._reap_last_lease = lease
+                if self._reap_last_lease is lease:
+                    confirmed = True
+                    break
+            except BaseException:
+                continue
+        return confirmed
 
     def _drain_reap_pending(self):
         # Re-run the reaper for every lease
@@ -20335,6 +21558,22 @@ class NativeSupervisor:
                 continue
         else:
             return
+        # The attribute channel (r68-1):
+        # a lease whose set registration
+        # exhausted is still drained
+        # while its reaping stamp
+        # stands.
+        for _ in range(8):
+            try:
+                last = self._reap_last_lease
+                if last is not None \
+                        and last._run_invocation \
+                        is Lease._REAPING \
+                        and last not in pending:
+                    pending.append(last)
+                break
+            except BaseException:
+                continue
         for lease in pending:
             try:
                 self._reap_unclaimed_run(lease)
