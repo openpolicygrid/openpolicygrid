@@ -12724,6 +12724,739 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertTrue(
             outcome.get("denial_classification_pending"))
 
+    # -- Sol round 41 regressions (fix round 42) -------------------------
+
+    def test_returned_fsync_proof_survives_stamp_interrupt(
+            self):
+        # Sol r41-1: the first fsync returns; an
+        # interrupt lands before the completion stamp
+        # is stored (on entry to the stamp, or
+        # between its two stores), and both retries
+        # fail EIO. Recovery must publish the
+        # start-bound sequence-1 proof, grant stamp
+        # included.
+        import contextlib
+        import errno
+        import sys
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        for mode in ("line", "opcode"):
+            with self.subTest(mode=mode):
+                box = {"landed": True, "durable": False,
+                       "mutation_seq": 1,
+                       "mutation_seqs": {key: 1},
+                       "mutation_dirs": {key: identity},
+                       "mutations": {key: "landed"}}
+                sink = {"record_dir_identity": identity,
+                        "generation": 1,
+                        "grant_event_seq": 7,
+                        "denial_unknown_dirs": set()}
+                real_fsync = os.fsync
+                calls = {"count": 0}
+                state = {"armed": False, "fired": False,
+                         "opcodes": 0}
+
+                def fsync(fd):
+                    calls["count"] += 1
+                    if calls["count"] == 1:
+                        result = real_fsync(fd)
+                        state["armed"] = True
+                        return result
+                    raise OSError(
+                        errno.EIO,
+                        "retry fsync EIO (injected)")
+
+                def tracer(frame, event, arg):
+                    if frame.f_code.co_name == "_fsync_dir":
+                        frame.f_trace_opcodes = True
+                        if state["armed"] \
+                                and not state["fired"]:
+                            if mode == "line" \
+                                    and event == "line":
+                                state["fired"] = True
+                                raise KeyboardInterrupt(
+                                    "interrupt before "
+                                    "completion stamp "
+                                    "(injected)")
+                            if mode == "opcode" \
+                                    and event == "opcode":
+                                state["opcodes"] += 1
+                                if state["opcodes"] >= 5:
+                                    state["fired"] = True
+                                    raise KeyboardInterrupt(
+                                        "interrupt between "
+                                        "completion stores "
+                                        "(injected)")
+                    return tracer
+
+                with contextlib.contextmanager(
+                        self._fsync_box_sink)(
+                            box, sink, fsync):
+                    sys.settrace(tracer)
+                    try:
+                        with self.assertRaises(
+                                KeyboardInterrupt):
+                            NativeSupervisor._fsync_dir(
+                                parent)
+                    finally:
+                        sys.settrace(None)
+                self.assertTrue(state["fired"])
+                self.assertEqual(calls["count"], 3)
+                self.assertTrue(box["durable"])
+                self.assertEqual(
+                    box["durable_mutation_seqs"][identity],
+                    1)
+                self.assertEqual(
+                    box.get("grant_event_seq_at_completion"),
+                    7)
+                self.assertFalse(box["unknown"])
+                self.assertTrue(sink.get("denial_durable"))
+                self.assertTrue(
+                    NativeSupervisor
+                    ._denial_fsync_proven(sink))
+
+    def test_retry_loop_header_interrupt_keeps_ambiguity(
+            self):
+        # Sol r41-2: the first fsync wrapper raises
+        # after its syscall may have completed; a
+        # second interrupt lands at the retry loop
+        # header, before the next attempt's guard.
+        # The first attempt's ambiguity must survive
+        # in the box and sink.
+        import contextlib
+        import errno
+        import linecache
+        import sys
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        real_fsync = os.fsync
+        calls = {"count": 0}
+
+        def fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                real_fsync(fd)
+                raise KeyboardInterrupt(
+                    "interrupt after syscall (injected)")
+            raise OSError(
+                errno.EIO, "retry fsync EIO (injected)")
+
+        state = {"headers": 0, "fired": False}
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name == "_fsync_dir" \
+                    and event == "line":
+                text = linecache.getline(
+                    frame.f_code.co_filename,
+                    frame.f_lineno).strip()
+                if text == "for _ in range(3):":
+                    state["headers"] += 1
+                    if state["headers"] == 2:
+                        state["fired"] = True
+                        raise KeyboardInterrupt(
+                            "interrupt at loop header "
+                            "(injected)")
+            return tracer
+
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync):
+            sys.settrace(tracer)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(parent)
+            finally:
+                sys.settrace(None)
+        self.assertTrue(state["fired"])
+        self.assertEqual(calls["count"], 1)
+        self.assertTrue(box["unknown"])
+        self.assertTrue(sink.get("denial_unknown"))
+        self.assertIn(identity,
+                      sink.get("denial_unknown_dirs", set()))
+
+    def test_unbounded_ambiguity_keeps_pending_beside_proof(
+            self):
+        # Sol r41-3: an fsync completes bound to
+        # sequence 1, an interrupt preempts its
+        # stamp, the second fsync interrupts and
+        # its handler cannot even sample the
+        # mutation sequence (unbounded ambiguity),
+        # and the last retry fails EIO. The
+        # sequence-1 proof, the unbounded
+        # ambiguity, and pending classification
+        # must coexist; the recorder must not
+        # clear pending merely because the current
+        # sequence equals the covered sequence.
+        import contextlib
+        import errno
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+
+        class InterruptingBox(dict):
+            armed_stamp = False
+            armed_handler = False
+
+            def get(self, key_arg, default=None):
+                if self.armed_stamp and key_arg == \
+                        "durable_mutation_seqs":
+                    self.armed_stamp = False
+                    raise KeyboardInterrupt(
+                        "interrupt before stamp "
+                        "(injected)")
+                if self.armed_handler and key_arg == \
+                        "mutation_seq":
+                    self.armed_handler = False
+                    raise KeyboardInterrupt(
+                        "interrupt sampling sequence "
+                        "(injected)")
+                return super().get(key_arg, default)
+
+        box = InterruptingBox(
+            {"landed": True, "durable": False,
+             "mutation_seq": 1,
+             "mutation_seqs": {key: 1},
+             "mutation_dirs": {key: identity},
+             "mutations": {key: "landed"}})
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        real_fsync = os.fsync
+        calls = {"count": 0}
+
+        def fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                result = real_fsync(fd)
+                box.armed_stamp = True
+                return result
+            if calls["count"] == 2:
+                real_fsync(fd)
+                box.armed_handler = True
+                raise KeyboardInterrupt(
+                    "interrupt after second syscall "
+                    "(injected)")
+            raise OSError(
+                errno.EIO, "retry fsync EIO (injected)")
+
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync):
+            with self.assertRaises(KeyboardInterrupt):
+                NativeSupervisor._fsync_dir(parent)
+        self.assertEqual(calls["count"], 3)
+        self.assertTrue(box["durable"])
+        self.assertEqual(
+            box["durable_mutation_seqs"][identity], 1)
+        self.assertTrue(box["unknown"])
+        self.assertTrue(sink.get("denial_durable"))
+        self.assertIn(
+            "write:state.json.quarantine.json",
+            sink.get("denial_fsync_covered", []))
+        self.assertTrue(sink.get("denial_unknown"))
+        self.assertTrue(
+            sink.get("denial_classification_pending"))
+
+    def test_aggregate_fallback_credits_retry_over_prior(
+            self):
+        # Sol r41-4a: a prior not_landed record
+        # for a key must not veto the sequenced
+        # landing a retry recorded before its
+        # record replacement was preempted.
+        identity = (1, 10)
+        key = ("write", "quarantine", "t")
+        box = {"durable": True,
+               "fsync_dir_identity": identity,
+               "durable_mutation_seqs": {identity: 1},
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "not_landed"},
+               "landed": True}
+        sink = {"record_dir_identity": identity}
+        self.assertTrue(
+            NativeSupervisor
+            ._box_denial_completion_covers(box))
+        NativeSupervisor._record_denial_fsync_completion(
+            sink, box)
+        self.assertTrue(sink.get("denial_durable"))
+        self.assertEqual(
+            sink.get("denial_fsync_covered"),
+            ["aggregate"])
+        self.assertFalse(
+            sink.get("denial_classification_pending"))
+
+    def test_aggregate_fallback_unsequenced_stays_pending(
+            self):
+        # Sol r41-4b: a separate unsequenced
+        # landed record must not veto a sequenced
+        # aggregate landing's proof; the
+        # unsequenced record stays pending. A
+        # later landing past the covered sequence
+        # likewise keeps the proof with pending
+        # classification.
+        identity = (1, 10)
+        sequenced = ("write", "quarantine", "t")
+        unsequenced = ("unlink", "commit", "t")
+        box = {"durable": True,
+               "fsync_dir_identity": identity,
+               "durable_mutation_seqs": {identity: 1},
+               "mutation_seq": 1,
+               "mutation_seqs": {sequenced: 1},
+               "mutation_dirs": {sequenced: identity,
+                                 unsequenced: identity},
+               "mutations": {unsequenced: "landed"},
+               "landed": True}
+        sink = {"record_dir_identity": identity}
+        self.assertTrue(
+            NativeSupervisor
+            ._box_denial_completion_covers(box))
+        NativeSupervisor._record_denial_fsync_completion(
+            sink, box)
+        self.assertTrue(sink.get("denial_durable"))
+        self.assertTrue(
+            sink.get("denial_classification_pending"))
+        later = ("write", "state", "t")
+        box2 = {"durable": True,
+                "fsync_dir_identity": identity,
+                "durable_mutation_seqs": {identity: 1},
+                "mutation_seq": 2,
+                "mutation_seqs": {sequenced: 1,
+                                  later: 2},
+                "mutation_dirs": {sequenced: identity,
+                                  later: identity},
+                "mutations": {later: "landed"},
+                "landed": True}
+        sink2 = {"record_dir_identity": identity}
+        self.assertTrue(
+            NativeSupervisor
+            ._box_denial_completion_covers(box2))
+        NativeSupervisor._record_denial_fsync_completion(
+            sink2, box2)
+        self.assertTrue(sink2.get("denial_durable"))
+        self.assertTrue(
+            sink2.get("denial_classification_pending"))
+
+    def _pin_return_probe(self, predicate):
+        import inspect
+        real_pin = NativeSupervisor._pin_dir
+        state = {"armed": True, "pin_fd": None,
+                 "raise_at_return": False}
+
+        def pin_dir(cls, parent_arg):
+            caller = inspect.currentframe().f_back
+            if state["armed"] and predicate(caller):
+                pin = real_pin(parent_arg)
+                state["pin_fd"] = pin["fd"]
+                state["raise_at_return"] = True
+                return pin
+            return real_pin(parent_arg)
+
+        def tracer(frame, event, arg):
+            if state["raise_at_return"] \
+                    and event == "return" \
+                    and frame.f_code is pin_dir.__code__:
+                state["raise_at_return"] = False
+                state["armed"] = False
+                raise KeyboardInterrupt(
+                    "interrupt at pin return (injected)")
+            return tracer
+
+        return pin_dir, tracer, state
+
+    def _fresh_site_state(self, name):
+        import contextlib
+        saved = (self.lock_path, self.state_path,
+                 self.init_marker_path,
+                 self.quarantine_marker_path,
+                 self.commit_record_path,
+                 self.world, self.clock)
+
+        @contextlib.contextmanager
+        def manager():
+            site_dir = os.path.join(self.tmp.name, name)
+            os.makedirs(site_dir, exist_ok=True)
+            self.lock_path = os.path.join(
+                site_dir, "native.lock")
+            self.state_path = self.lock_path + ".state.json"
+            self.init_marker_path = \
+                self.state_path + ".init.json"
+            self.quarantine_marker_path = \
+                self.state_path + ".quarantine.json"
+            self.commit_record_path = \
+                self.state_path + ".commit.json"
+            self.world = FakeWorld()
+            self.clock = FakeClock()
+            try:
+                yield
+            finally:
+                (self.lock_path, self.state_path,
+                 self.init_marker_path,
+                 self.quarantine_marker_path,
+                 self.commit_record_path,
+                 self.world, self.clock) = saved
+
+        return manager()
+
+    def test_pin_return_interrupt_releases_at_all_callers(
+            self):
+        # Sol r41-5: a pin acquisition interrupted
+        # at its return boundary — entry
+        # registered, assignment preempted — must
+        # release the descriptor at every pin
+        # caller, not strand it for a later
+        # same-thread sync to adopt.
+        import errno
+        import sys
+        from pathlib import Path
+
+        def caller_named(name):
+            return lambda frame: \
+                frame.f_code.co_name == name
+
+        def fallback_confirmation(frame):
+            return frame.f_code.co_name == \
+                "_fail_closed_after_unproven_commit" \
+                and "marker_interrupted" in frame.f_locals \
+                and "recovered_landing" \
+                not in frame.f_locals \
+                and "expected_identities" \
+                not in frame.f_locals
+
+        def fallback_recovery(frame):
+            return frame.f_code.co_name == \
+                "_fail_closed_after_unproven_commit" \
+                and "recovered_landing" in frame.f_locals
+
+        def first_persist_pin():
+            seen = {"count": 0}
+
+            def predicate(frame):
+                if frame.f_code.co_name != \
+                        "_persist_state_inner_body":
+                    return False
+                seen["count"] += 1
+                return seen["count"] == 1
+
+            return predicate
+
+        def quarantine(supervisor):
+            with supervisor.acquire_lease(
+                    horizon_ticks=4) as lease:
+                with self.assertRaises(TimeoutError):
+                    lease.run(
+                        self.world.make_runner(
+                            failure=TimeoutError(
+                                "deadline")),
+                        timeout_seconds=30,
+                        expected_ticks=5)
+
+        def drive_bound_dest():
+            self.clean_run()
+            result = NativeSupervisor \
+                ._bound_dest_identity(
+                    Path(self.state_path))
+            self.assertEqual(result[1], "unknown")
+
+        def drive_atomic_write():
+            supervisor = self.supervisor()
+            self.clean_run(supervisor)
+            supervisor._write_state_record(
+                "idle", "pin probe")
+
+        def drive_unlink():
+            supervisor = self.supervisor()
+            self.clean_run(supervisor)
+            supervisor._unlink_record(
+                supervisor._commit_record_path)
+
+        def drive_evidence_count():
+            supervisor = self.supervisor()
+            self.clean_run(supervisor)
+            self.assertEqual(
+                supervisor._evidence_record_count(), 0)
+
+        def drive_rollback_confirm():
+            supervisor = self.supervisor()
+            self.clean_run(supervisor)
+            supervisor._rollback_confirm_fsync()
+
+        def fallback_outcome(supervisor):
+            return {
+                "state": "landed",
+                "generation": supervisor._generation,
+                "attempt": supervisor._attempt,
+                "committed_generation": 0,
+                "committed_attempt": supervisor._attempt,
+                "target_state": "idle",
+                "target_detail": "",
+                "committed": False,
+                "record_dir_identity": self._identity_of(
+                    os.path.dirname(self.state_path))}
+
+        def drive_fallback_confirmation():
+            supervisor = self.supervisor()
+            self.clean_run(supervisor)
+            outcome = fallback_outcome(supervisor)
+
+            def load(instance, dir_fd=None):
+                instance._records_unreadable = True
+                instance._unreadable_records = frozenset(
+                    {"commit"})
+                instance._inspected_dir_identity = \
+                    self._identity_of(
+                        os.path.dirname(self.state_path))
+                return "quarantined", "unreadable (injected)"
+
+            replace, unlink, stat = \
+                self._fallback_denial_mocks(load)
+            sink_local = \
+                NativeSupervisor._ambiguity_sink_local
+            sink_local.box = outcome
+            try:
+                with mock.patch.object(
+                        os, "replace", replace), \
+                        mock.patch.object(
+                            os, "unlink", unlink), \
+                        mock.patch.object(
+                            os, "stat", stat):
+                    supervisor \
+                        ._fail_closed_after_unproven_commit(
+                            supervisor._generation,
+                            supervisor._attempt,
+                            "idle", "", outcome,
+                            denial_unknown=False)
+            finally:
+                sink_local.box = None
+
+        def drive_fallback_recovery():
+            supervisor = self.supervisor()
+            self.clean_run(supervisor)
+            outcome = fallback_outcome(supervisor)
+            real_replace = os.replace
+            real_unlink = os.unlink
+            real_record = NativeSupervisor \
+                ._record_mutation_classification
+            done = {"replace": False, "record": False}
+
+            def replace(src, dst, *args, **kwargs):
+                if str(dst).endswith(".quarantine.json") \
+                        and not done["replace"]:
+                    done["replace"] = True
+                    result = real_replace(
+                        src, dst, *args, **kwargs)
+                    raise OSError(
+                        errno.EIO,
+                        "replace EIO after landing")
+                return real_replace(src, dst, *args, **kwargs)
+
+            def unlink(path, *args, **kwargs):
+                if str(path).endswith(".commit.json"):
+                    raise OSError(
+                        errno.EIO,
+                        "commit unlink EIO (injected)")
+                return real_unlink(path, *args, **kwargs)
+
+            def partial_record(box, key, classification,
+                               dir_identity=None):
+                if classification == "landed" \
+                        and key[1].endswith(
+                            ".quarantine.json") \
+                        and not done["record"]:
+                    done["record"] = True
+                    raise KeyboardInterrupt(
+                        "interrupt at marker "
+                        "classification (injected)")
+                return real_record(
+                    box, key, classification,
+                    dir_identity=dir_identity)
+
+            def load(instance, dir_fd=None):
+                instance._records_unreadable = True
+                instance._unreadable_records = frozenset(
+                    {"commit"})
+                instance._inspected_dir_identity = \
+                    self._identity_of(
+                        os.path.dirname(self.state_path))
+                return "quarantined", "unreadable (injected)"
+
+            sink_local = \
+                NativeSupervisor._ambiguity_sink_local
+            sink_local.box = outcome
+            try:
+                with mock.patch.object(
+                        os, "replace", replace), \
+                        mock.patch.object(
+                            os, "unlink", unlink), \
+                        mock.patch.object(
+                            NativeSupervisor,
+                            "_record_mutation_classification",
+                            staticmethod(partial_record)), \
+                        mock.patch.object(
+                            NativeSupervisor,
+                            "_load_state", load):
+                    supervisor \
+                        ._fail_closed_after_unproven_commit(
+                            supervisor._generation,
+                            supervisor._attempt,
+                            "idle", "", outcome,
+                            denial_unknown=False)
+            finally:
+                sink_local.box = None
+            self.assertTrue(done["replace"])
+            self.assertTrue(done["record"])
+
+        def drive_grant_mutations():
+            supervisor = self.supervisor()
+            self.clean_run(supervisor)
+            supervisor._run_grant_mutations(
+                supervisor._generation,
+                supervisor._attempt, "idle", "")
+
+        def drive_trio_reassertion():
+            supervisor = self.supervisor()
+            self.clean_run(supervisor)
+            result = supervisor._reassert_trio_durably(
+                supervisor._generation,
+                supervisor._attempt, "idle", "")
+            self.assertEqual(result, "durable")
+
+        def drive_trio_verification():
+            supervisor = self.supervisor()
+            self.clean_run(supervisor)
+            self.assertFalse(
+                supervisor._sealed_trio_verified(
+                    supervisor._generation,
+                    supervisor._attempt, "idle"))
+
+        def drive_sealed_reassertion():
+            supervisor = self.supervisor()
+            self.clean_run(supervisor)
+            self.assertTrue(
+                supervisor._reassert_sealed_commit(
+                    supervisor._generation,
+                    supervisor._attempt, "idle", "", {}))
+
+        def drive_preseal_recovery():
+            supervisor = self.supervisor()
+            quarantine(supervisor)
+            real_fsync = os.fsync
+            real_write_commit = \
+                supervisor._write_commit_record
+            import stat as stat_module
+            state = {"fail_dirs": False}
+
+            def fsync(fd):
+                if state["fail_dirs"] and \
+                        stat_module.S_ISDIR(
+                            os.fstat(fd).st_mode):
+                    raise OSError(
+                        errno.EIO,
+                        "dir fsync EIO (injected)")
+                return real_fsync(fd)
+
+            def write_commit(*args, **kwargs):
+                state["fail_dirs"] = True
+                try:
+                    return real_write_commit(
+                        *args, **kwargs)
+                finally:
+                    state["fail_dirs"] = False
+
+            with mock.patch.object(os, "fsync", fsync), \
+                    mock.patch.object(
+                        supervisor, "_write_commit_record",
+                        write_commit), \
+                    mock.patch.object(
+                        supervisor,
+                        "_decide_reset_failure",
+                        return_value=False):
+                supervisor.operator_reset(
+                    "preseal recovery pin probe")
+
+        def drive_preseal_marker_unlink():
+            supervisor = self.supervisor()
+            quarantine(supervisor)
+            supervisor.operator_reset(
+                "preseal marker pin probe")
+
+        sites = [
+            ("bound_dest",
+             caller_named("_bound_dest_identity"),
+             drive_bound_dest),
+            ("atomic_write",
+             caller_named("_write_json_atomic"),
+             drive_atomic_write),
+            ("record_unlink",
+             caller_named("_unlink_record"),
+             drive_unlink),
+            ("evidence_count",
+             caller_named("_evidence_record_count"),
+             drive_evidence_count),
+            ("rollback_confirmation",
+             caller_named("_rollback_confirm_fsync"),
+             drive_rollback_confirm),
+            ("fallback_confirmation",
+             fallback_confirmation,
+             drive_fallback_confirmation),
+            ("fallback_recovery",
+             fallback_recovery,
+             drive_fallback_recovery),
+            ("grant_mutations",
+             caller_named("_run_grant_mutations"),
+             drive_grant_mutations),
+            ("trio_reassertion",
+             caller_named("_reassert_trio_durably"),
+             drive_trio_reassertion),
+            ("trio_verification",
+             caller_named("_sealed_trio_verified"),
+             drive_trio_verification),
+            ("sealed_reassertion",
+             caller_named("_reassert_sealed_commit"),
+             drive_sealed_reassertion),
+            ("preseal_recovery",
+             first_persist_pin(),
+             drive_preseal_recovery),
+            ("preseal_marker_unlink",
+             first_persist_pin(),
+             drive_preseal_marker_unlink),
+        ]
+        for name, predicate, drive in sites:
+            with self.subTest(site=name), \
+                    self._fresh_site_state(name):
+                pin_dir, tracer, state = \
+                    self._pin_return_probe(predicate)
+                parent = os.path.dirname(self.state_path)
+                with mock.patch.object(
+                        NativeSupervisor, "_pin_dir",
+                        classmethod(pin_dir)):
+                    sys.settrace(tracer)
+                    try:
+                        try:
+                            drive()
+                        except BaseException:
+                            pass
+                    finally:
+                        sys.settrace(None)
+                self.assertIsNotNone(
+                    state["pin_fd"],
+                    f"pin site {name} never reached")
+                self.assertIsNone(
+                    NativeSupervisor._pinned_dir_fd(parent))
+                with self.assertRaises(OSError):
+                    os.fstat(state["pin_fd"])
+
 
 if __name__ == "__main__":
     unittest.main()

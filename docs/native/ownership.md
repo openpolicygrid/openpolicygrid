@@ -389,27 +389,44 @@ Transitions to quarantine:
   a landing past the covered sequence keeps the directory's
   ambiguity recorded in the box and the shared sink, with the
   classification pending, instead of vanishing beside the older
-  completion's proof. The completed attempt's bound sequences
-  are stamped before its completion flag, and recovery keys on
-  the stamp itself, so an interrupt landing between the flag
-  and the stamp cannot discard a returned fsync's proof; the
-  retry initialization runs inside the attempt guard, so an
-  interrupt delivered between attempts is one more failed
-  attempt the recovery publication classifies, never a bare
-  exit that drops an earlier attempt's ambiguity. Publishing
-  an older completion likewise never closes a newer landing's
+  completion's proof. The fsync runs in a worker thread that
+  stamps the completion holder with the attempt's bound
+  sequences the moment the syscall returns; interrupts are
+  delivered to the calling thread, never to the worker, so
+  no interrupt point exists between the syscall's return and
+  the stamp — an interrupt on entry to the stamp, between
+  its stores, or at the retry loop's own header finds the
+  start-bound proof already recorded, and recovery keys on
+  the holder itself. The retry initialization runs inside
+  the attempt guard and the loop header is guarded the same
+  way, so an interrupt delivered between attempts or as
+  control returns to the header is one more failed attempt
+  the recovery publication classifies, never a bare exit
+  that drops an earlier attempt's ambiguity; the
+  publication itself is idempotent and retried past
+  interrupts delivered inside it. Publishing an older
+  completion likewise never closes a newer landing's
   classification: the pending flag is recorded before the
-  completion recorder runs, and the recorder preserves it in
-  the same update as the proof whenever a landing or
-  ambiguity past the covered sequence stands, so an interrupt
-  at the recorder's return leaves proof, ambiguity, and
-  pending classification coexisting. A landed record carrying
-  no sequence entry is explicitly unsequenced — no completion
-  can be shown to reach it — and the aggregate fallback
-  credits only a landing whose sequence and directory
-  recorded while its per-mutation record was preempted,
-  never an unsequenced record beside another directory's
-  sequenced landing.
+  completion recorder runs, and the recorder preserves it
+  in the same update as the proof whenever a landing or
+  ambiguity past the covered sequence stands, so an
+  interrupt at the recorder's return leaves proof,
+  ambiguity, and pending classification coexisting.
+  Ambiguity whose sequence reach could not even be sampled
+  is unbounded: it is event-stamped past the completions it
+  stands against, and the recorder keeps the classification
+  pending beside a proof it postdates however the current
+  sequence compares to the covered one, while a completion
+  whose attempt started after the marker arose settles it.
+  The aggregate fallback attributes a landing by its own
+  sequence and directory entries: a retry's sequenced
+  landing credits even when the prior attempt's not_landed
+  record still stands in place of the preempted record
+  replacement, and neither the box's whole sequence nor a
+  separate record vetoes it — a landed record carrying no
+  sequence entry is explicitly unsequenced, no completion
+  can be shown to reach it, and it stays pending beside
+  the sequenced landing's proof instead of discarding it.
   The binding covers landings recovered from destination
   evidence rather than from a mutation's own completion: a
   landing whose classification an interrupt preempted is
@@ -481,10 +498,16 @@ Transitions to quarantine:
   pin entry is registered, before the caller's cleanup could
   be entered — still releases the pin instead of stranding a
   descriptor a later same-thread sync would adopt after the
-  path moved. Seal classification retries and the fallback's
-  verification rounds register their pin cleanup the same
-  way, reclaiming the orphaned entry an interrupted
-  acquisition registered before the round retries. Reset outcome
+  path moved. Every pin caller registers its cleanup the
+  same way — the atomic write, the record unlink, the
+  evidence count, rollback and fallback confirmation and
+  recovery, the grant mutations, trio and sealed
+  re-assertion and verification, both pre-seal pin sites,
+  seal classification retries, and the fallback's
+  verification rounds all snapshot the pin stack before
+  acquiring and reclaim the orphaned entry an interrupted
+  acquisition registered, so no acquisition return
+  boundary anywhere strands a descriptor. Reset outcome
   decisions classify the seal before any rollback mutation
   runs — rollback unlinks the commit record, and a durable
   seal classified only afterwards would read as missing — and
