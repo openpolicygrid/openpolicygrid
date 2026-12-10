@@ -6964,6 +6964,18 @@ class ConsentFixture:
             # A chunk starting with a slash is
             # a separate path and stops the
             # scan.
+            # Round 47 (Sol r45A): a chunk
+            # beginning with an escape that
+            # decodes to a slash is a separate
+            # path start exactly like a raw
+            # slash — separation follows the
+            # decoded reading, so quoted
+            # prose carrying an escaped
+            # absolute path is not read as
+            # one space-bearing spelling. A
+            # chunk merely bearing an escaped
+            # slash past its first character
+            # still joins (round 45).
             index = end
             while index < len(text) \
                     and text[index] == " ":
@@ -6980,6 +6992,12 @@ class ConsentFixture:
                 if not chunk:
                     return False
                 if chunk.startswith("/"):
+                    return False
+                if "\\" in chunk and any(
+                        variant != chunk
+                        and variant.startswith("/")
+                        for variant in
+                        _decode_variants(chunk)):
                     return False
                 if "/" in chunk or "\\" in chunk:
                     return True
@@ -7316,7 +7334,33 @@ class ConsentFixture:
                 if core[index] == " " and not \
                         _space_continuation(core, index):
                     return False
-            return "/" in core or "\\" in core
+            if "/" not in core and "\\" not in core:
+                return False
+            # Round 47 (Sol r45A): a whole
+            # spelling must begin as a path
+            # under its decoded readings —
+            # an absolute start, a dot or
+            # dotdot segment, or the first
+            # segment of the quarantine or
+            # restored tree. Prose whose
+            # first segment is none of those
+            # is longer text carrying a
+            # spelling, not one spelling.
+            backup_segments = _segments(
+                backup_text)[1]
+            for variant in _decode_variants(core):
+                if variant.startswith("/"):
+                    return True
+                first = variant.split("/", 1)[0]
+                if first in (".", ".."):
+                    return True
+                if trash_segments \
+                        and first == trash_segments[0]:
+                    return True
+                if backup_segments \
+                        and first == backup_segments[0]:
+                    return True
+            return False
 
         def _quoted_pass(text, depth):
             pieces = []
@@ -7404,8 +7448,41 @@ class ConsentFixture:
                         decoded_core = decoded_core[
                             len(_phrase):]
                     if _whole_spelling(decoded_core):
-                        inner_changed = False
-                        inner = decoded
+                        # Round 47 (Sol r45A): a
+                        # whole spelling is
+                        # adjudicated as that
+                        # path at the denoted
+                        # level — one denoting
+                        # the quarantine tree
+                        # takes its restored
+                        # counterpart directly,
+                        # never re-tokenized, so
+                        # a restored root bearing
+                        # the tree's spelling is
+                        # not rewritten twice;
+                        # one denoting the
+                        # restored tree, an
+                        # outside path, or an
+                        # escaping traversal
+                        # (the decoded veto)
+                        # stands as denoted.
+                        counterpart = _token_restored(
+                            decoded_core,
+                            trash_segments,
+                            backup_text,
+                            decode=True,
+                            absolute=trash_absolute)
+                        if counterpart is None:
+                            inner_changed = False
+                            inner = decoded
+                        else:
+                            inner = (
+                                "tree restored at "
+                                if decoded.startswith(
+                                    _phrase) else ""
+                            ) + counterpart
+                            inner_changed = (
+                                inner != decoded)
                     else:
                         inner, inner_changed = (
                             _rewrite_exact(
@@ -7427,24 +7504,60 @@ class ConsentFixture:
                     # the token passes, which
                     # rewrite the spellings it
                     # carries.
+                    # Round 47 (Sol r45A): a
+                    # whole spelling denoting
+                    # the quarantine tree is
+                    # adjudicated to its
+                    # restored counterpart at
+                    # that level instead of
+                    # being protected past the
+                    # rewrite; only a spelling
+                    # denoting the restored
+                    # tree, an outside path, or
+                    # an escaping traversal is
+                    # protected as denoted.
                     protect = depth == 0
                     if not protect:
-                        denoted_core = _decode_escapes(
+                        denoted = _decode_escapes(
                             content,
                             "bytes" if bytes_style
                             else "char")
+                        denoted_core = denoted
                         if denoted_core.startswith(
                                 _phrase):
                             denoted_core = (
                                 denoted_core[
                                     len(_phrase):])
-                        protect = _whole_spelling(
-                            denoted_core)
-                    if protect:
-                        protected.append(
-                            (match.start() + shift,
-                             match.end() + shift))
-                    continue
+                        if _whole_spelling(
+                                denoted_core):
+                            counterpart = (
+                                _token_restored(
+                                    denoted_core,
+                                    trash_segments,
+                                    backup_text,
+                                    decode=True,
+                                    absolute=(
+                                        trash_absolute)))
+                            if counterpart is None:
+                                protect = True
+                            else:
+                                inner = (
+                                    "tree restored at "
+                                    if denoted.startswith(
+                                        _phrase)
+                                    else ""
+                                ) + counterpart
+                                restored = (
+                                    _encode_quoted_literal(
+                                        inner,
+                                        match.group(1),
+                                        bytes_style))
+                    if restored is None:
+                        if protect:
+                            protected.append(
+                                (match.start() + shift,
+                                 match.end() + shift))
+                        continue
                 quote = match.group(1)
                 if isinstance(restored, tuple):
                     restored, quote = restored
@@ -25254,6 +25367,88 @@ class ConsentDryRunTest(unittest.TestCase):
             str(corrected),
             "restored tree not named")
 
+    def test_quoted_prose_escaped_absolute_path_rewritten(
+            self):
+        # Round 47 (Sol r45A): a chunk
+        # beginning with a raw slash was a
+        # separate path, but a chunk
+        # beginning with an escaped slash
+        # counted as a continuation, so
+        # quoted prose denoting an escaped
+        # absolute path was classified as
+        # one whole spelling and the
+        # denoted token pass never ran.
+        # Separation follows the decoded
+        # reading; a whole spelling must
+        # begin as a path and adjudicates
+        # to its restored counterpart at
+        # the denoted level.
+        trash = Path("/q47")
+        backup = Path("/b47")
+        for spelling in (
+                r"failed at 'see \\x2fq47/file'",
+                r"failed at 'see \\/q47/file'",
+                r"failed at 'see \\u002fq47/file'",
+                r"failed at 'see \\U0000002fq47/file'",
+                r"failed at 'see \x2fq47/file'"):
+            error = OSError(spelling)
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIsNot(
+                corrected, error,
+                "quoted prose escaped path "
+                "escaped correction")
+            self.assertIn(
+                "'see /b47/file'", str(corrected),
+                "quoted prose escaped path "
+                "was not rewritten at the "
+                "denoted level")
+        error = OSError(
+            r"failed at 'see \\x2fq47\\x2f..\\x2foutside'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "quoted prose escaped traversal "
+            "was corrected")
+        error = OSError(r"failed at '\\x2fq47/file'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            "'/b47/file'", str(corrected),
+            "whole escaped spelling was not "
+            "adjudicated at the denoted "
+            "level")
+        error = OSError(
+            r"failed at '\\x2fq47/my dir/file'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            "'/b47/my dir/file'", str(corrected),
+            "whole space-bearing escaped "
+            "spelling was not rewritten")
+        error = OSError(
+            r"failed at 'see \\x2fq47/my dir/file'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            "'see /b47/my dir/file'",
+            str(corrected),
+            "prose space-bearing escaped "
+            "path was not rewritten")
+        error = OSError(r"failed at 'see \\x2fq47/file'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, Path("/b47 /q47"))
+        self.assertNotIn(
+            "/b47 /b47", str(corrected),
+            "quoted prose literal was "
+            "rewritten twice")
+        self.assertIn(
+            "tree restored at /b47 /q47",
+            str(corrected),
+            "restored tree not named")
+
     def test_quoted_str_spelling_escapes_control_root(
             self):
         # Round 46 (Sol r44A2 defect 3): a
@@ -25799,6 +25994,9 @@ class DocumentTieInTest(unittest.TestCase):
                        "whole-path\nrepresentation of an escaped traversal",
                        "same\ndecoded veto",
                        "never re-tokenized as prose",
+                       "escaped slash is a separate\npath start",
+                       "whole spelling must begin as a path",
+                       "denoting the restored tree stays protected",
                        "any character a\nliteral must escape",
                        "exhausts its\npull budget is inconclusive",
                        "valid literal under the quote",

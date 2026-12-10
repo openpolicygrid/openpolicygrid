@@ -527,7 +527,16 @@ propagates as the original failure, and the
 structured restore probe applies the same
 decoded veto. At the denoted level a
 whole-spelling literal is adjudicated as that
-path, never re-tokenized as prose.
+path, never re-tokenized as prose. A chunk
+beginning with an escaped slash is a separate
+path start the same way a raw slash is, so
+quoted prose carrying an escaped absolute
+path rewrites at the denoted level instead of
+being read as one space-bearing spelling; a
+whole spelling must begin as a path, and one
+denoting the quarantine tree takes its
+restored counterpart at that level while one
+denoting the restored tree stays protected.
 Surrogate-pair escapes combine
 into the astral character they denote, and a
 bytes spelling decodes as bytes so a restored
