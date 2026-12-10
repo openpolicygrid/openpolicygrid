@@ -6552,6 +6552,187 @@ async function assertLatchRaces(script) {
     assert.equal(out.confirmSeq, 33); // at E's tickless receipt
   }
 
+  // Sol r39 defect (residual h, tick-zero variant): a
+  // tickless ending must defer past same-room
+  // continuations exactly as a ticked ending does. B
+  // recovers at tick 0; a second /world is issued
+  // while B is still at tick 0; B's tickless 503 is
+  // delivered before the second tick-0 body is
+  // released. The held body is B's own snapshot, so
+  // the page stays Ended with roles disabled and
+  // the generation does not advance; only a fresh
+  // post-confirmation snapshot recovers. Pre-fix
+  // the tickless stop ended B at its first
+  // snapshot, the held tick-0 body started a new
+  // room (tick 0 qualifies even at reference 0),
+  // and late-body recovery re-enabled controls at
+  // generation 2.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(0); // B recovers at tick 0
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+    const genB = vm.runInContext('roomGeneration', r.ctx);
+    const held = r.world(); // B's next snapshot, held
+    await r.issue('B-status').answer(s503()); // tickless stop first
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await held.answer(0); // B's own tick-0 body: no resurrection
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('roomGeneration', r.ctx), genB);
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 0);
+    await r.world().answer(0); // fresh snapshot recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+    assert.equal(vm.runInContext('roomGeneration', r.ctx), genB + 1);
+  }
+
+  // Sol r39 defect, positive-tick variant: two
+  // same-room continuations issued before B's
+  // tickless receipt raise B's tickless reference
+  // to 5; neither body may split into a successor
+  // room. Pre-fix the tick-3 body started a room
+  // below the raised reference and late-body
+  // recovery re-enabled controls at tick 3.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.world().answer(2); // B recovers at tick 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    const w3 = r.world(), w5 = r.world();
+    await r.issue('B-status').answer(s503()); // tickless stop first
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await w3.answer(3); // B continuation: stays Ended
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await w5.answer(5); // B continuation: B ends at tick 5
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 5);
+    await r.world().answer(0); // fresh snapshot recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r39 control: a genuine successor tick-0
+  // snapshot issued before the predecessor's
+  // confirming poll was requested still recovers
+  // when its body delivers after the receipt. The
+  // predecessor ends at tick 5 on termination
+  // evidence alone; the tick-0 body regresses
+  // below that final tick, so it is the successor
+  // room's snapshot, never a continuation.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    await r.issue('B-term').answer(term(5)); // B ends at 5, unconfirmed
+    const succ = r.world(); // successor snapshot issued first
+    await r.issue('B-confirm').answer(s503()); // then B's confirmation
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await succ.answer(0); // body after receipt: successor recovers
+    assert.equal(r.roomElements.status.textContent,
+      'Waiting · Watching the room at tick 0.');
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r39 defect, synthetic end-search deferral:
+  // B starts at tick 0 (request 10), its tick-0
+  // continuation is request 14, B's tickless 503
+  // is request 16 delivered at 17, and the
+  // successor snapshot is request 18. The
+  // continuation stays with B, so the successor
+  // starts at 18 confirming at 17. Pre-fix B
+  // ended at its first snapshot and request 14
+  // started the successor room.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 0, gen: 0},
+          {seq: 14, tick: 0, gen: 1},
+          {seq: 18, tick: 0, gen: 1}],
+        stops: [{seq: 16, tick: null, is503: true, gen: 1, receiptSeq: 17}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.R, 0); // B ended at tick 0
+    assert.equal(out.roomStart, 10); // B is the ended room
+    assert.equal(out.liveStart, 18); // successor starts at 18
+    assert.equal(out.confirmSeq, 17); // at B's tickless receipt
+  }
+
+  // Sol r39 defect, synthetic advanceBefore path:
+  // B is left live by a ticked deferral (tick-9
+  // termination at request 16, tick-0 continuation
+  // at 14); B's tickless 503 (request 12,
+  // delivered 15) then ends B in advanceBefore
+  // when the continuation replays. The
+  // continuation was issued before that receipt,
+  // so it stays with B and the successor starts
+  // at 18 under B's corrected final tick 9.
+  // Pre-fix the continuation started a new room
+  // that the tick-9 report then ended, leaving
+  // no live successor.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 0, gen: 0},
+          {seq: 14, tick: 0, gen: 1},
+          {seq: 18, tick: 0, gen: 1}],
+        stops: [{seq: 12, tick: null, is503: true, gen: 1, receiptSeq: 15},
+          {seq: 16, tick: 9, gen: 1, receiptSeq: 17}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.R, 9); // B's corrected final tick
+    assert.equal(out.roomStart, 10); // B is the ended room
+    assert.equal(out.liveStart, 18); // successor starts at 18
+    assert.equal(out.confirmSeq, 15); // at B's tickless receipt
+  }
+
+  // Sol r39 defect, synthetic pre-latch guard: a
+  // tick-0 snapshot issued before the latch
+  // (request 10, latch at 20) against a base
+  // room that ended at tick 0 is the base room's
+  // own snapshot, never a successor candidate;
+  // the successor starts at the post-latch
+  // snapshot (request 30). Pre-fix request 10
+  // started the successor room.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 0, startSeq: 20, baseConfirm503Seq: Infinity,
+        confirmed503AtStart: false, baseGen: 0,
+        candidates: [{seq: 10, tick: 0, receiptSeq: 30},
+          {seq: 30, tick: 0, receiptSeq: 31}],
+        stops: [{seq: 22, tick: null, is503: true, receiptSeq: 25}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R};
+    })()`, r.ctx);
+    assert.equal(out.R, 0);
+    assert.equal(out.liveStart, 30); // successor starts post-latch
+    assert.equal(out.confirmSeq, 25);
+  }
+
   // Sol r30 defect 2: a late first snapshot must not
   // invalidate an in-flight poll for the same recovered
   // room. Snapshots at ticks 3 and 5 are issued in that

@@ -654,18 +654,40 @@ function adjudicate(ep){
    }
    available.add(t.seq);
   };
+  // The simulated live room, for continuation
+  // membership: a candidate issued before the
+  // room's ending evidence was delivered, at or
+  // after its running latest tick (and at or
+  // below a ticked ending's final tick), is the
+  // room's continuation — replay defers ticked
+  // and tickless endings past it alike — so it
+  // records no start however its tick compares
+  // with the reference. At tick 0 against a
+  // tick-0-ended room the tick alone cannot
+  // tell a continuation from a successor; the
+  // ending receipt's delivery order can.
+  let simRoom=null;
   for(const c2 of sortedCandidates){
    if(c2.seq<=ep.startSeq)continue;
    const startR0=Rprev;
    while(stopIdx<tickedStops.length
     &&tickedStops[stopIdx].seq<c2.seq)
     processStop(tickedStops[stopIdx++]);
+   if(simRoom&&c2.tick>=simRoom.latestTick
+    &&c2.seq<simRoom.bound
+    &&(simRoom.endTick===null||c2.tick<=simRoom.endTick)){
+    simRoom.latestTick=c2.tick;
+    Rprev=Rsim;
+    continue;
+   }
    if(c2.tick===0||c2.tick<Rsim){
     starts.push({seq:c2.seq,startR0});
-    const {ref,endSeq,endTick}=eventualCandidateFinal(c2.seq,c2.tick,consumed,available);
+    const {ref,endSeq,endTick,ticklessBound}=eventualCandidateFinal(c2.seq,c2.tick,consumed,available);
     if(endSeq!==null)consumed.add(endSeq);
     Rsim=endSeq!==null?endTick:ref;
-   }
+    simRoom={latestTick:c2.tick,endTick,
+     bound:endSeq!==null?endSeq:ticklessBound};
+   }else simRoom=null;
    Rprev=Rsim;
   }
   return starts;
@@ -922,7 +944,7 @@ function adjudicate(ep){
     ||(t.tick===endStop.tick&&t.seq<endStop.seq))endStop=t;
   }
   const spent=[];
-  let ref;
+  let ref, ticklessBound=Infinity;
   if(endStop){ref=endStop.tick;spent.push(endStop.seq);}
   else{
    ref=startTick;
@@ -930,7 +952,7 @@ function adjudicate(ep){
    // earliest-delivered qualifying receipts; snapshots issued
    // after every one of them was delivered prove nothing
    // about this room's final tick, so they never raise it.
-   let ticklessBound=Infinity,endReceipt=Infinity;
+   let endReceipt=Infinity;
    for(const t of stops){
     if(!t.is503||t.tick!==null||t.seq<=startSeq||!ticklessEndsRooms(t))continue;
     if((t.receiptSeq??Infinity)<endReceipt)endReceipt=t.receiptSeq??Infinity;
@@ -973,7 +995,7 @@ function adjudicate(ep){
    if(!cNext||t.tick>cNext.tick){ref=t.tick;spent.push(t.seq);}
   }
   return {ref,spent,endSeq:endStop?endStop.seq:null,
-   endTick:endStop?endStop.tick:null};
+   endTick:endStop?endStop.tick:null,ticklessBound};
  };
  // The implied-room intervals after a room's boundary,
  // simulated from the stops and candidates themselves —
@@ -997,15 +1019,30 @@ function adjudicate(ep){
    ...sortedCandidates.filter(c2=>c2.seq>boundary).map(c2=>({seq:c2.seq,cand:c2})),
    ...stops.filter(t=>!t.loss&&t.tick!==null&&t.seq>boundary).map(t=>({seq:t.seq,stop:t})),
   ].sort((a,b)=>a.seq-b.seq);
+  let simRoom=null;
   for(const ev of events){
    if(ev.cand){
     const c2=ev.cand;
+    // A continuation of the simulated live room
+    // (issued before its ending evidence was
+    // delivered, tick run non-decreasing) is
+    // not a candidate start, at tick 0 or any
+    // other tick: replay defers ticked and
+    // tickless endings past it alike.
+    if(simRoom&&c2.tick>=simRoom.latestTick
+     &&c2.seq<simRoom.bound
+     &&(simRoom.endTick===null||c2.tick<=simRoom.endTick)){
+     simRoom.latestTick=c2.tick;
+     continue;
+    }
     if(c2.tick===0||c2.tick<Rsim){
      candidateStarts.push(c2.seq);
-     const {ref,spent}=eventualCandidateFinal(c2.seq,c2.tick,consumed,available);
+     const {ref,spent,endSeq,endTick,ticklessBound}=eventualCandidateFinal(c2.seq,c2.tick,consumed,available);
      for(const seq of spent)consumed.add(seq);
      Rsim=ref;
-    }
+     simRoom={latestTick:c2.tick,endTick,
+      bound:endSeq!==null?endSeq:ticklessBound};
+    }else simRoom=null;
     continue;
    }
    const t=ev.stop;
@@ -1071,15 +1108,30 @@ function adjudicate(ep){
    ...sortedCandidates.filter(c2=>c2.seq>boundary).map(c2=>({seq:c2.seq,cand:c2})),
    ...stops.filter(t=>!t.loss&&t.tick!==null&&t.seq>boundary).map(t=>({seq:t.seq,stop:t})),
   ].sort((a,b)=>a.seq-b.seq);
+  let simRoom=null;
   for(const ev of events){
    if(ev.cand){
     const c2=ev.cand;
+    // Continuation membership as in
+    // simulatedRoomStarts: a candidate issued
+    // before the simulated room's ending
+    // evidence was delivered, tick run
+    // non-decreasing, stays with that room and
+    // closes nothing as a new start.
+    if(simRoom&&c2.tick>=simRoom.latestTick
+     &&c2.seq<simRoom.bound
+     &&(simRoom.endTick===null||c2.tick<=simRoom.endTick)){
+     simRoom.latestTick=c2.tick;
+     continue;
+    }
     if(c2.tick===0||c2.tick<Rsim){
-     const {ref,spent}=eventualCandidateFinal(c2.seq,c2.tick,consumed,available);
+     const {ref,spent,endSeq,endTick,ticklessBound}=eventualCandidateFinal(c2.seq,c2.tick,consumed,available);
      if(ref>T)return c2.seq;
      for(const seq of spent)consumed.add(seq);
      Rsim=ref;
-    }
+     simRoom={latestTick:c2.tick,endTick,
+      bound:endSeq!==null?endSeq:ticklessBound};
+    }else simRoom=null;
     continue;
    }
    const t=ev.stop;
@@ -1810,6 +1862,41 @@ function adjudicate(ep){
   // corrected final above that final tick end
   // this room instead of confirming its own.
   if(liveBefore&&!live)candidateStartR=R;
+  // A snapshot issued at or before the latch
+  // against a base room that ended at tick 0
+  // is that room's own snapshot, never a
+  // successor candidate: pre-end responses are
+  // not candidates, and at reference 0 the
+  // tick-0 start condition would otherwise
+  // resurrect the ended room as its own
+  // successor. A tick-0 snapshot issued after
+  // the latch is successor evidence and starts
+  // the next room normally.
+  if(!live&&c.seq<=ep.startSeq&&c.tick===0&&R===0)continue;
+  // When advanceBefore ends the live room on a
+  // tickless stop, a candidate issued before
+  // that stop's receipt was delivered, at or
+  // after the room's latest tick, is the
+  // room's own continuation snapshot: the
+  // tickless reference already spans it, so it
+  // stays with the ended room instead of
+  // starting a successor room at the ended
+  // reference — at tick 0 it would otherwise
+  // qualify as a new room and late-body
+  // recovery would re-enable roles on the
+  // ended room's own snapshot. A candidate
+  // issued after the receipt is successor
+  // evidence and starts the next room.
+  if(liveBefore&&!live&&RRoomStart===liveBefore.startSeq
+   &&c.tick>=liveBefore.latestTick){
+   const ticklessEnd=stops
+    .filter(t=>t.tick===null&&t.seq>liveBefore.startSeq
+     &&RStopSet.has(stopToken(t)))
+    .sort((a,b)=>(a.receiptSeq??Infinity)-(b.receiptSeq??Infinity)
+     ||a.seq-b.seq)[0];
+   if(ticklessEnd&&c.seq<Math.max(ticklessEnd.seq,
+    (ticklessEnd.receiptSeq??0)+1))continue;
+  }
   if(live){
    if(c.tick>=live.latestTick){live.latestSeq=c.seq;live.latestTick=c.tick;continue;}
    // Tick regression: a new room. The regressed room's stop has no
@@ -1988,35 +2075,46 @@ function adjudicate(ep){
      }
      end=s;break;
     }
-    // A ticked ending stop requested after a
-    // same-room continuation snapshot does not
-    // end the room at its first snapshot: the
-    // continuation was issued while this room
-    // was the live room, so the room stays live
-    // through it and the stop ends the room in
-    // advanceBefore (or the sweep) with the
-    // continuation as its latest snapshot.
-    // Ending the room here would split the
-    // continuation into a separate room at the
-    // next candidate — a room with no ending
-    // evidence of its own, regressed
-    // unconfirmed by the candidate after it —
-    // and the room's own ending report would
-    // confirm a predecessor the continuation
-    // never belonged to. A snapshot whose tick
-    // regresses below the room's running latest
-    // tick is a later room's, not a
-    // continuation, and a snapshot above the
-    // stop's tick contradicts the stop's final
-    // tick; neither defers the ending.
+    // An ending stop requested after a same-room
+    // continuation snapshot does not end the room
+    // at its first snapshot: the continuation was
+    // issued while this room was the live room,
+    // so the room stays live through it and the
+    // stop ends the room in advanceBefore (or
+    // the sweep) with the continuation as its
+    // latest snapshot. Ending the room here
+    // would split the continuation into a
+    // separate room at the next candidate — a
+    // room with no ending evidence of its own,
+    // regressed unconfirmed by the candidate
+    // after it — and the room's own ending
+    // report would confirm a predecessor the
+    // continuation never belonged to. A snapshot
+    // whose tick regresses below the room's
+    // running latest tick is a later room's, not
+    // a continuation, and a snapshot above a
+    // ticked stop's tick contradicts the stop's
+    // final tick; neither defers the ending. A
+    // tickless ending defers the same way: its
+    // reference already spans same-room
+    // snapshots issued before its receipt was
+    // delivered, so a continuation issued before
+    // that delivery belongs to this room however
+    // its tick compares — at tick 0 the split
+    // continuation would otherwise qualify as a
+    // new room at the ended reference 0 and
+    // late-body recovery would re-enable roles
+    // on the room's own snapshot.
     let deferredEnd=null;
-    if(end&&end.tick!==null){
+    if(end){
+     const endBound=end.tick!==null?end.seq
+      :Math.max(end.seq,spentSeq,(end.receiptSeq??0)+1);
      let latest=c.tick;
      for(const c2 of sortedCandidates){
       if(c2.seq<=c.seq)continue;
-      if(c2.seq>=end.seq||c2.tick<latest)break;
+      if(c2.seq>=endBound||c2.tick<latest)break;
       latest=c2.tick;
-      if(c2.tick<=end.tick){deferredEnd=end;end=null;break;}
+      if(end.tick===null||c2.tick<=end.tick){deferredEnd=end;end=null;break;}
      }
     }
     if(end){
