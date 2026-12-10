@@ -16230,6 +16230,120 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertFalse(result["denial_unknown"])
         self.assertTrue(result["proven"])
 
+    def test_r52_1_harvest_escape_redrives_bounded(self):
+        # r52-1 (red-team): a persistent interrupt
+        # escaping the harvest's own outer handler
+        # — struck at the handler's counter line
+        # after a fault inside the harvest wait —
+        # re-enters the harvest substate with every
+        # internal bound (witness, claimed, total,
+        # outer) reset, so the cycle bounds never
+        # accumulate and a hung fsync strands the
+        # sync (and the supervisor mutex behind
+        # it) forever. Stage re-drives of an
+        # existing substate are bounded: past the
+        # bound the attempt fails, the bounded
+        # sequence classifies it, and the sync
+        # fails closed instead of hanging.
+        body = (
+            "import linecache\n"
+            "never = threading.Event()\n"
+            "fired = {'worker_line': 0, "
+            "'outer_line': 0}\n"
+            "def on_line(code, lineno):\n"
+            "    if code.co_name != "
+            "'_harvest_entry':\n"
+            "        return\n"
+            "    text = linecache.getline(\n"
+            "        code.co_filename, "
+            "lineno).strip()\n"
+            "    if text == 'worker = "
+            "entry[\"worker\"]':\n"
+            "        fired['worker_line'] += 1\n"
+            "        raise KeyboardInterrupt(\n"
+            "            'harvest worker line KI "
+            "(injected)')\n"
+            "    if text == 'outer_failures "
+            "+= 1':\n"
+            "        fired['outer_line'] += 1\n"
+            "        raise KeyboardInterrupt(\n"
+            "            'harvest outer handler KI "
+            "(injected)')\n"
+            "mon = sys.monitoring\n"
+            "mon.use_tool_id(3, 'r52-harvest-probe')\n"
+            "mon.register_callback(\n"
+            "    3, mon.events.LINE, on_line)\n"
+            "mon.set_events(3, mon.events.LINE)\n"
+            "try:\n"
+            "    with mock.patch.object(\n"
+            "            os, 'fsync',\n"
+            "            lambda fd: never.wait(120)):\n"
+            "        run()\n"
+            "finally:\n"
+            "    mon.set_events(3, 0)\n"
+            "    mon.free_tool_id(3)\n"
+            "result['fired_outer'] = "
+            "fired['outer_line']\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=60)
+        self.assertGreaterEqual(
+            result["fired_outer"], 8)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertFalse(result["durable"])
+        self.assertTrue(result["unknown"])
+        self.assertTrue(result["denial_unknown"])
+        self.assertFalse(result["proven"])
+
+    def test_r52_2_run_escape_redrives_bounded(self):
+        # r52-1 (red-team), run substate: a
+        # persistent interrupt at the run phase's
+        # harvest assignment re-enters the run
+        # substate forever — the worker is already
+        # created and started, so no progress
+        # marker ever lands and the harvest is
+        # never reached, however cleanly the
+        # worker's fsync completes. The same
+        # re-drive bound fails the attempt past
+        # the bound; settling then harvests the
+        # completed workers and publishes their
+        # proof instead of hanging.
+        body = (
+            "import linecache\n"
+            "fired = {'n': 0}\n"
+            "def on_line(code, lineno):\n"
+            "    if code.co_name != '_fsync_dir':\n"
+            "        return\n"
+            "    text = linecache.getline(\n"
+            "        code.co_filename, "
+            "lineno).strip()\n"
+            "    if text == 'attempt_phase = "
+            "\"harvest\"':\n"
+            "        fired['n'] += 1\n"
+            "        raise KeyboardInterrupt(\n"
+            "            'run harvest assignment KI "
+            "(injected)')\n"
+            "mon = sys.monitoring\n"
+            "mon.use_tool_id(3, 'r52-run-probe')\n"
+            "mon.register_callback(\n"
+            "    3, mon.events.LINE, on_line)\n"
+            "mon.set_events(3, mon.events.LINE)\n"
+            "try:\n"
+            "    run()\n"
+            "finally:\n"
+            "    mon.set_events(3, 0)\n"
+            "    mon.free_tool_id(3)\n"
+            "result['fired'] = fired['n']\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=60)
+        self.assertGreaterEqual(result["fired"], 8)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+        self.assertFalse(result["unknown"])
+        self.assertFalse(result["denial_unknown"])
+        self.assertTrue(result["proven"])
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside

@@ -2240,6 +2240,7 @@ class NativeSupervisor:
         publish_done = False
         settling_failures = 0
         closing_failures = 0
+        redrive_failures = 0
         outstanding = []
         current_entry = None
         current_entry_attempt = -1
@@ -3850,6 +3851,7 @@ class NativeSupervisor:
                                 # still runs.
                                 attempt_phase = "bind"
                                 attempt_index += 1
+                                redrive_failures = 0
                                 if attempt_index >= 3:
                                     stage = "settling"
                             elif attempt_phase == "bind" \
@@ -3861,6 +3863,7 @@ class NativeSupervisor:
                                 # the retry sequence
                                 # classifies it.
                                 attempt_index += 1
+                                redrive_failures = 0
                                 if attempt_index >= 3:
                                     stage = "settling"
                             elif attempt_phase == "run" \
@@ -3883,8 +3886,45 @@ class NativeSupervisor:
                                 # re-derivation, r46-2).
                                 attempt_phase = "bind"
                                 attempt_index += 1
+                                redrive_failures = 0
                                 if attempt_index >= 3:
                                     stage = "settling"
+                            else:
+                                # Re-drives of an
+                                # existing substate are
+                                # bounded (r52-1): an
+                                # interrupt escaping a
+                                # substate before its
+                                # progress marker lands
+                                # — inside the harvest's
+                                # own handler, or at a
+                                # phase assignment —
+                                # re-enters the same
+                                # substate with its
+                                # internal counters
+                                # reset, so a persistent
+                                # fault at that line
+                                # would reset every
+                                # internal bound and
+                                # strand the sync (and
+                                # the supervisor mutex
+                                # behind it) forever.
+                                # Finite escapes still
+                                # re-drive and recover
+                                # (dup re-derivation,
+                                # r46-2); past the bound
+                                # the attempt fails and
+                                # the bounded sequence
+                                # classifies it, exactly
+                                # like a preempted
+                                # binding.
+                                redrive_failures += 1
+                                if redrive_failures >= 8:
+                                    attempt_phase = "bind"
+                                    attempt_index += 1
+                                    redrive_failures = 0
+                                    if attempt_index >= 3:
+                                        stage = "settling"
                         elif stage == "settling":
                             _note_propagation_interrupt(exc)
                             settling_failures += 1

@@ -564,7 +564,16 @@ Transitions to quarantine:
   cleanup helper is defined before the first
   fallible setup step, so a setup failure closes
   the descriptor and propagates its own interrupt
-  unmasked. Every retry in the machine is bounded:
+  unmasked. Re-drives of an existing substate are
+  bounded beside the substates' own counters: an
+  interrupt escaping a substate before its progress
+  marker lands re-enters it with its internal
+  counters reset, so a persistent fault at that
+  line would reset every internal bound and strand
+  the sync; finite escapes still re-drive and
+  recover, and past the re-drive bound the attempt
+  fails into the bounded sequence instead. Every
+  retry in the machine is bounded:
   a recorder that raises on every call gives up
   its obligation (the box proof stamped by the
   minimal publication already proves denial through
