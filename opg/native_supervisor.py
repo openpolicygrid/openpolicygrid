@@ -2639,7 +2639,22 @@ class NativeSupervisor:
             # Bounded (r47-4): a persistently
             # interrupted close leaks the descriptor
             # and returns with the interrupt noted,
-            # instead of spinning its caller.
+            # instead of spinning its caller. The
+            # retry is description-verified (r56-1):
+            # an interrupt delivered after the close
+            # syscall landed but before its success
+            # registered would otherwise retry the
+            # close against a descriptor number a
+            # rival has already reused, closing the
+            # rival's descriptor. The description
+            # identity (device, inode, flags, file
+            # offset) is captured before the first
+            # close; a retry proceeds only while the
+            # number still names that description —
+            # gone (EBADF) or different means the
+            # close landed and the number is no
+            # longer this call's to touch.
+            identity = _fd_description_identity(fd)
             failures = 0
             while True:
                 try:
@@ -2652,6 +2667,51 @@ class NativeSupervisor:
                     failures += 1
                     if failures >= 8:
                         return
+                    if identity is not None \
+                            and not _fd_description_matches(
+                                fd, identity):
+                        return
+
+        def _fd_description_identity(fd):
+            # (device, inode, flags, offset) naming
+            # one open description, or None when it
+            # cannot be captured (the descriptor is
+            # already gone or verification fails):
+            # callers treat None as unverifiable and
+            # keep their bounded-retry posture.
+            try:
+                stat = os.fstat(fd)
+                flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+                offset = os.lseek(fd, 0, os.SEEK_CUR)
+                return (stat.st_dev, stat.st_ino,
+                        flags, offset)
+            except BaseException:
+                return None
+
+        def _fd_description_matches(fd, identity):
+            # Whether ``fd`` still names the captured
+            # description. Gone (EBADF) and different
+            # both answer False: the owned close
+            # landed, and a reused number belongs to
+            # its new owner. A verification failure
+            # other than EBADF answers True (retry
+            # the close): it proves nothing either
+            # way, and the bounded retry leaks
+            # rather than spins.
+            try:
+                stat = os.fstat(fd)
+                if (stat.st_dev, stat.st_ino) \
+                        != identity[:2]:
+                    return False
+                if fcntl.fcntl(fd, fcntl.F_GETFL) \
+                        != identity[2]:
+                    return False
+                return os.lseek(fd, 0, os.SEEK_CUR) \
+                    == identity[3]
+            except OSError as exc:
+                return exc.errno != errno.EBADF
+            except BaseException:
+                return True
 
         def _adopt_dup(entry):
             # Re-derive ownership of a duplicate whose
@@ -2779,6 +2839,26 @@ class NativeSupervisor:
             # entry reaches a terminal state (the
             # offset is irrelevant to every
             # descriptor-relative operation meanwhile).
+            def _restore_dup_offset():
+                # Restore dir_fd's saved offset,
+                # retrying past finite interrupts
+                # (r56-2): a single faulted restore
+                # would otherwise leave the stamped
+                # sentinel offset on a descriptor
+                # that may be the caller's pin,
+                # polluting its file position for
+                # every later user of that pin.
+                for _ in range(3):
+                    try:
+                        os.lseek(
+                            dir_fd,
+                            entry.get(
+                                "dup_saved_offset", 0),
+                            os.SEEK_SET)
+                        return
+                    except BaseException:
+                        pass
+
             with cls._fd_reclaim_lock:
                 if "dup_sentinel" not in entry:
                     try:
@@ -2792,22 +2872,33 @@ class NativeSupervisor:
                         entry["dup_sentinel"] = sentinel
                     except BaseException:
                         entry["dup_sentinel"] = None
+                        # The stamp may have landed
+                        # before the fault preempted
+                        # its registration: restore
+                        # the saved offset now so a
+                        # faulted stamp never leaves
+                        # the sentinel offset behind
+                        # (r56-2). Adoption without a
+                        # sentinel ignores the offset,
+                        # so restoring cannot weaken
+                        # it.
+                        if "dup_saved_offset" in entry:
+                            _restore_dup_offset()
                 try:
                     _acquire_dup_locked(entry)
                 finally:
-                    if entry.get("dup_sentinel") \
-                            is not None and (
-                                entry["fd"] is not None
-                                or _entry_error(entry)
-                                is not None):
-                        try:
-                            os.lseek(
-                                dir_fd,
-                                entry.get(
-                                    "dup_saved_offset", 0),
-                                os.SEEK_SET)
-                        except BaseException:
-                            pass
+                    # Restore whenever a saved offset
+                    # exists and the entry is
+                    # terminal — including the
+                    # stamp-faulted case, whose
+                    # sentinel is None but whose
+                    # stamp may still have moved
+                    # dir_fd (r56-2).
+                    if "dup_saved_offset" in entry and (
+                            entry["fd"] is not None
+                            or _entry_error(entry)
+                            is not None):
+                        _restore_dup_offset()
 
         def _acquire_dup_locked(entry):
             # Acquire the worker's duplicate with no
@@ -2916,7 +3007,20 @@ class NativeSupervisor:
             # forever — the leaked number is never
             # reused while open, so no later close
             # can hit a wrong descriptor, and the
-            # noted interrupt still propagates.
+            # noted interrupt still propagates. The
+            # retry is description-verified (r56-3):
+            # an interrupt delivered after the close
+            # landed but before fd_closed registered
+            # would otherwise retry against a number
+            # a rival has reused. The duplicate's
+            # description identity is captured
+            # before the first close; a retry
+            # proceeds only while the number still
+            # names that description — gone or
+            # different means the close landed.
+            identity = _fd_description_identity(
+                entry["fd"]) \
+                if entry["fd"] is not None else None
             failures = 0
             while entry["fd"] is not None \
                     and not entry["fd_closed"]:
@@ -2928,6 +3032,10 @@ class NativeSupervisor:
                     _note_propagation_interrupt(exc)
                     failures += 1
                     if failures >= 8:
+                        entry["fd_closed"] = True
+                    elif identity is not None \
+                            and not _fd_description_matches(
+                                entry["fd"], identity):
                         entry["fd_closed"] = True
                 else:
                     entry["fd_closed"] = True
@@ -3615,7 +3723,19 @@ class NativeSupervisor:
                 # the reclaim itself), under the
                 # reclaim lock and with the same
                 # identification filter (r55-1).
-                for candidate in setup_fd_slot:
+                # Drain the slot before closing
+                # (r56-5): an interrupt between the
+                # closes and dir_fd_closed marking
+                # re-enters this step, and re-closing
+                # a recorded number with a fresh
+                # identity capture would close a
+                # rival that reused it. Drained
+                # candidates an interrupt strands
+                # leak instead — the fail-closed
+                # side of the trade.
+                drained = list(setup_fd_slot)
+                setup_fd_slot.clear()
+                for candidate in drained:
                     _close_fd_quietly(candidate)
                 if setup_may_have_leaked \
                         and setup_snapshot is not None:
@@ -3632,6 +3752,12 @@ class NativeSupervisor:
                 # here is closed here.
                 dir_fd_closed = True
                 return
+            # Description-verified retry (r56-5):
+            # an interrupt after the close landed
+            # but before dir_fd_closed registered
+            # must not retry against a number a
+            # rival has reused.
+            identity = _fd_description_identity(dir_fd)
             failures = 0
             while not dir_fd_closed:
                 try:
@@ -3645,6 +3771,10 @@ class NativeSupervisor:
                         # Bounded (r47-4): leak the
                         # directory descriptor rather
                         # than spin closing forever.
+                        dir_fd_closed = True
+                    elif identity is not None \
+                            and not _fd_description_matches(
+                                dir_fd, identity):
                         dir_fd_closed = True
                 else:
                     dir_fd_closed = True
@@ -3807,6 +3937,17 @@ class NativeSupervisor:
                                             # waiting on a
                                             # worker spinning
                                             # in its finally.
+                                            # Description-
+                                            # verified retry
+                                            # (r56-3): an
+                                            # interrupt after
+                                            # the close landed
+                                            # must not retry
+                                            # against a number
+                                            # a rival reused.
+                                            identity = \
+                                                _fd_description_identity(
+                                                    _entry["fd"])
                                             failures = 0
                                             while True:
                                                 try:
@@ -3819,6 +3960,13 @@ class NativeSupervisor:
                                                     failures += 1
                                                     if failures \
                                                             >= 8:
+                                                        break
+                                                    if identity \
+                                                            is not None \
+                                                            and not \
+                                                            _fd_description_matches(
+                                                                _entry["fd"],
+                                                                identity):
                                                         break
                                             _entry[
                                                 "fd_closed"] = True
@@ -4455,7 +4603,23 @@ class NativeSupervisor:
         landing records made under it, so a close
         failure must not replace that outcome.
         """
+        # The descriptor closes only when this
+        # call actually removed the entry
+        # (r56-4): a release retry after an
+        # interrupt that followed a completed
+        # unpin would otherwise close the number
+        # a second time, hitting a rival that
+        # reused it. Removal faults past the
+        # bound raise instead of closing: the
+        # entry stays on the stack with its
+        # descriptor still open (a live pin a
+        # later release can still reclaim),
+        # never stranded closed for a later
+        # sync to adopt after reuse. The
+        # bounded release retries the whole
+        # release on that raise.
         failures = 0
+        removed = False
         while True:
             try:
                 stack = getattr(
@@ -4465,16 +4629,18 @@ class NativeSupervisor:
                             len(stack) - 1, -1, -1):
                         if stack[index] is entry:
                             del stack[index]
+                            removed = True
                             break
                 break
             except BaseException:
                 failures += 1
                 if failures >= 8:
-                    break
-        try:
-            os.close(entry["fd"])
-        except BaseException:
-            pass
+                    raise
+        if removed:
+            try:
+                os.close(entry["fd"])
+            except BaseException:
+                pass
 
     @classmethod
     def _pin_stack_snapshot(cls):

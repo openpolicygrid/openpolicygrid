@@ -515,7 +515,24 @@ Transitions to quarantine:
   candidate matching the sampled directory identity
   and the setup open's description flags, leaking
   bounded rather than closing a descriptor it
-  cannot prove it owns. The caller harvests the
+  cannot prove it owns. Close retries are
+  description-verified (r56-1/3/5): every bounded
+  close retry — reclaim closes, the worker's and
+  harvest's duplicate closes, and the setup
+  directory close — captures the descriptor's
+  open-description identity (device, inode, flags,
+  offset) before its first close and retries only
+  while the number still names that description,
+  so an interrupt delivered after a close landed
+  never retries against a number a rival has
+  reused; the setup slot is drained before its
+  closes so a re-entered closing step cannot
+  re-close recorded numbers. A sentinel stamp
+  whose registration an interrupt preempts still
+  restores the saved offset once the entry is
+  terminal (r56-2), so a faulted stamp never
+  leaves the sentinel offset on a caller's pin.
+  The caller harvests the
   worker through its terminal flags, absorbing
   interrupts while it waits: the outcome is
   classified and the minimal evidence published
@@ -788,7 +805,15 @@ Transitions to quarantine:
   release reclaims every orphaned entry absent from
   its snapshot, so repeated release-entry faults
   cannot grow the pin stack or strand a stale pin
-  for a later sync to adopt. Reset outcome
+  for a later sync to adopt. A pin's descriptor
+  closes only when its release actually removed
+  the entry (r56-4): a release retry after an
+  interrupt that followed a completed unpin never
+  closes the number again, and removal faults past
+  the bound raise into the bounded release retry
+  with the entry still on the stack and its
+  descriptor still open — never stranded closed
+  for a later sync to adopt after reuse. Reset outcome
   decisions classify the seal before any rollback mutation
   runs — rollback unlinks the commit record, and a durable
   seal classified only afterwards would read as missing — and

@@ -16895,6 +16895,325 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(
             len(os.listdir("/proc/self/fd")), fds_before)
 
+    def test_r56_1_reclaim_close_retry_closes_no_rival(
+            self):
+        # r56-1 (red-team round 12): the reclaim
+        # close lands but an interrupt preempts
+        # its success registering, and a rival
+        # reuses the descriptor number before the
+        # bounded retry. The retry must verify
+        # the number still names the owned
+        # description before closing again:
+        # closing the rival's descriptor wedges
+        # its holder.
+        body = (
+            "real_open = os.open\n"
+            "real_close = os.close\n"
+            "rival = {}\n"
+            "state = {'fired': False}\n"
+            "def open_mock(path, flags, mode=0o777, "
+            "*, dir_fd=None):\n"
+            "    if not state.get('opened') "
+            "and dir_fd is None "
+            "and str(path) == parent "
+            "and flags & os.O_DIRECTORY:\n"
+            "        state['opened'] = True\n"
+            "        own = real_open(path, flags, "
+            "mode)\n"
+            "        rival['own'] = own\n"
+            "        raise KeyboardInterrupt("
+            "'setup open return preempted "
+            "(injected)')\n"
+            "    if dir_fd is not None:\n"
+            "        return real_open(path, flags, "
+            "mode, dir_fd=dir_fd)\n"
+            "    return real_open(path, flags, mode)\n"
+            "def close_mock(fd):\n"
+            "    if not state['fired'] "
+            "and rival.get('own') == fd:\n"
+            "        state['fired'] = True\n"
+            "        real_close(fd)\n"
+            "        rival['dir_fd'] = real_open("
+            "parent, os.O_RDONLY "
+            "| os.O_DIRECTORY)\n"
+            "        raise KeyboardInterrupt("
+            "'reclaim close return preempted "
+            "(injected)')\n"
+            "    return real_close(fd)\n"
+            "def alive(fd):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "        return True\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "with mock.patch.object(os, 'open', "
+            "open_mock), mock.patch.object("
+            "os, 'close', close_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['rival_reused'] = ("
+            "rival.get('dir_fd') == rival.get('own'))\n"
+            "result['rival_alive'] = alive("
+            "rival['dir_fd'])\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertTrue(result["rival_reused"])
+        self.assertTrue(result["rival_alive"])
+
+    def test_r56_2_stamp_fault_restores_pin_offset(
+            self):
+        # r56-2 (red-team round 12): the sentinel
+        # stamp lands on the caller's pin but an
+        # interrupt preempts its registration, so
+        # the entry proceeds sentinel-less. The
+        # stamped offset must still be restored
+        # once the entry is terminal: leaving it
+        # pollutes the pin's file position for
+        # every later user of that pin.
+        body = (
+            "real_lseek = os.lseek\n"
+            "state = {'fired': False}\n"
+            "pin = NativeSupervisor._pin_dir(parent)\n"
+            "pin_fd = pin['fd']\n"
+            "def lseek_mock(fd, offset, whence):\n"
+            "    if not state['fired'] "
+            "and fd == pin_fd and offset > 0 "
+            "and whence == os.SEEK_SET:\n"
+            "        state['fired'] = True\n"
+            "        real_lseek(fd, offset, whence)\n"
+            "        raise KeyboardInterrupt("
+            "'sentinel stamp return preempted "
+            "(injected)')\n"
+            "    return real_lseek(fd, offset, "
+            "whence)\n"
+            "with mock.patch.object(os, 'lseek', "
+            "lseek_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['pin_offset'] = real_lseek("
+            "pin_fd, 0, os.SEEK_CUR)\n"
+            "NativeSupervisor._unpin_dir(pin)\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertTrue(result["durable"])
+        self.assertEqual(result["pin_offset"], 0)
+
+    def test_r56_3_entry_close_retry_closes_no_rival(
+            self):
+        # r56-3 (red-team round 12): the entry
+        # duplicate's close lands but an
+        # interrupt preempts fd_closed marking,
+        # and a rival reuses the number before
+        # the retry. The retry must verify the
+        # number still names the duplicate's
+        # description: an unverified retry closes
+        # the rival's descriptor.
+        body = (
+            "real_open = os.open\n"
+            "real_close = os.close\n"
+            "real_dup = os.dup\n"
+            "rival = {}\n"
+            "state = {'fired': False}\n"
+            "def dup_mock(fd):\n"
+            "    own = real_dup(fd)\n"
+            "    rival['own'] = own\n"
+            "    return own\n"
+            "def close_mock(fd):\n"
+            "    if not state['fired'] "
+            "and rival.get('own') == fd:\n"
+            "        state['fired'] = True\n"
+            "        real_close(fd)\n"
+            "        rival['dir_fd'] = real_open("
+            "parent, os.O_RDONLY "
+            "| os.O_DIRECTORY)\n"
+            "        raise KeyboardInterrupt("
+            "'entry close return preempted "
+            "(injected)')\n"
+            "    return real_close(fd)\n"
+            "def alive(fd):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "        return True\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "with mock.patch.object(os, 'dup', "
+            "dup_mock), mock.patch.object("
+            "os, 'close', close_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['rival_reused'] = ("
+            "rival.get('dir_fd') == rival.get('own'))\n"
+            "result['rival_alive'] = alive("
+            "rival['dir_fd'])\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertTrue(result["rival_reused"])
+        self.assertTrue(result["rival_alive"])
+        self.assertTrue(result["durable"])
+
+    def test_r56_4_release_retry_closes_no_rival(
+            self):
+        # r56-4 (red-team round 12): a pin
+        # release unpins and closes, then an
+        # interrupt makes the bounded release
+        # retry the whole release. The retry
+        # must not close the pin's descriptor
+        # number again: a rival may have reused
+        # it in between.
+        from pathlib import Path
+
+        path = Path(self.state_path)
+        parent = os.path.dirname(self.state_path)
+        real_unpin = NativeSupervisor._unpin_dir
+        rival = {}
+        state = {"fired": False}
+
+        def unpin(entry):
+            real_unpin(entry)
+            if not state["fired"]:
+                state["fired"] = True
+                rival["fd"] = os.open(
+                    parent,
+                    os.O_RDONLY | os.O_DIRECTORY)
+                rival["reused"] = (
+                    rival["fd"] == entry["fd"])
+                raise KeyboardInterrupt(
+                    "release retry preempted "
+                    "(injected)")
+
+        with mock.patch.object(
+                NativeSupervisor, "_unpin_dir",
+                classmethod(
+                    lambda cls, e: unpin(e))):
+            with self.assertRaises(KeyboardInterrupt):
+                NativeSupervisor._write_json_atomic(
+                    path, {"schema": "x",
+                           "attempt": "a"})
+        self.assertTrue(state["fired"])
+        self.assertTrue(rival["reused"])
+        try:
+            os.fstat(rival["fd"])
+        except OSError:
+            self.fail("release retry closed the "
+                      "rival descriptor")
+        os.close(rival["fd"])
+        stack = getattr(
+            NativeSupervisor._pinned_dir_local,
+            "stack", [])
+        self.assertEqual(stack, [])
+
+    def test_r56_4_unpin_removal_fault_keeps_pin_live(
+            self):
+        # r56-4 (red-team round 12): persistent
+        # interrupts at the pin stack removal
+        # must not leave the entry stranded on
+        # the stack with its descriptor closed —
+        # a later sync would adopt the closed
+        # number after reuse. Either the entry
+        # leaves the stack with its descriptor
+        # closed exactly once, or it stays with
+        # the descriptor still open.
+        from pathlib import Path
+
+        parent = os.path.dirname(self.state_path)
+        pin = NativeSupervisor._pin_dir(parent)
+        stack = NativeSupervisor._pinned_dir_local.stack
+        real_stack = stack
+
+        class FaultyStack(list):
+            faults = 8
+
+            def __getitem__(self, index):
+                if FaultyStack.faults > 0:
+                    FaultyStack.faults -= 1
+                    raise KeyboardInterrupt(
+                        "stack removal preempted "
+                        "(injected)")
+                return super().__getitem__(index)
+
+        faulty = FaultyStack(real_stack)
+        NativeSupervisor._pinned_dir_local.stack = faulty
+        try:
+            try:
+                NativeSupervisor._release_pin_bounded(
+                    pin, [])
+            except KeyboardInterrupt:
+                pass
+            on_stack = any(
+                entry is pin for entry in faulty)
+            try:
+                os.fstat(pin["fd"])
+                fd_open = True
+            except OSError:
+                fd_open = False
+            self.assertEqual(on_stack, fd_open)
+            if fd_open:
+                NativeSupervisor._unpin_dir(pin)
+        finally:
+            NativeSupervisor._pinned_dir_local.stack = \
+                real_stack
+            real_stack[:] = [
+                entry for entry in real_stack
+                if entry is not pin]
+
+    def test_r56_5_dir_close_retry_closes_no_rival(
+            self):
+        # r56-5 (red-team round 12): the setup
+        # directory descriptor's close lands but
+        # an interrupt preempts dir_fd_closed
+        # marking, and a rival reuses the number
+        # before the retry. The retry must verify
+        # the number still names the owned
+        # description before closing again.
+        body = (
+            "real_open = os.open\n"
+            "real_close = os.close\n"
+            "rival = {}\n"
+            "state = {'fired': False}\n"
+            "def open_mock(path, flags, mode=0o777, "
+            "*, dir_fd=None):\n"
+            "    fd = real_open(path, flags, mode, "
+            "dir_fd=dir_fd) if dir_fd is not None "
+            "else real_open(path, flags, mode)\n"
+            "    if dir_fd is None "
+            "and str(path) == parent "
+            "and flags & os.O_DIRECTORY "
+            "and 'own' not in rival:\n"
+            "        rival['own'] = fd\n"
+            "    return fd\n"
+            "def close_mock(fd):\n"
+            "    if not state['fired'] "
+            "and rival.get('own') == fd:\n"
+            "        state['fired'] = True\n"
+            "        real_close(fd)\n"
+            "        rival['dir_fd'] = real_open("
+            "parent, os.O_RDONLY "
+            "| os.O_DIRECTORY)\n"
+            "        raise KeyboardInterrupt("
+            "'dir close return preempted "
+            "(injected)')\n"
+            "    return real_close(fd)\n"
+            "def alive(fd):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "        return True\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "with mock.patch.object(os, 'open', "
+            "open_mock), mock.patch.object("
+            "os, 'close', close_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['rival_reused'] = ("
+            "rival.get('dir_fd') == rival.get('own'))\n"
+            "result['rival_alive'] = alive("
+            "rival['dir_fd'])\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertTrue(result["rival_reused"])
+        self.assertTrue(result["rival_alive"])
+        self.assertTrue(result["durable"])
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside
