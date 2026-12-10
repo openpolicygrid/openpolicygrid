@@ -318,7 +318,18 @@ Transitions to quarantine:
   that was already validated; the deadline comparison itself
   is additionally guarded so any comparison exception
   quarantines and releases like a clock fault. The flock is
-  released on every clock-fault path.
+  released on every clock-fault path. The run's final
+  mutex block is boundary-guarded (r61-22): an
+  interrupt delivered just before the block begins
+  never entered its release finally, and the
+  consumed, started lease's `close()` returns
+  without releasing, so the live process retained
+  the flock and blocked a cooperating contender
+  from recovering the persisted `running` record;
+  an escape at that boundary now releases through
+  the ownership-checked, boundary-retried release
+  and records an incomplete release for reaping
+  instead of stranding the hold.
 - **Verification failure.** Snapshotted settings subset not restored,
   handles changed, foreign tick owners reported, tick/snapshot
   mismatch, a frame advance or guard record that does not match the
@@ -430,7 +441,23 @@ Transitions to quarantine:
   Done alone never settles a worker entry: a failed
   claim signals done before a concurrent bootstrap's
   claim lands, so the terminal flags are the settle
-  witness and the re-check observes the claim. The
+  witness and the re-check observes the claim.
+  Claim publication is a single store of the
+  bootstrap's token (r61-20), and ownership is
+  derived from the token's identity after every
+  fault: an interrupt between the claim store and
+  a separate owner store used to leave a claimed
+  worker with no responsible bootstrap and no
+  terminal flag, permanently leaking its
+  duplicate. Harvest-side claim-lock acquisition
+  is timed and bounded (r61-19): a bootstrap
+  paused inside its claim section holds the lock,
+  and a blocking acquire in the harvest's close
+  path stranded the call past its cycle bound —
+  the retry count advanced only on exceptions,
+  never on a blocked acquisition — so timed-out
+  attempts count toward the bound and the
+  plain-read fallback or leak posture decides. The
   claim store itself re-checks the cancellation: a
   plain-store cancellation (the failed-claim
   fallback whose lock entry faulted) that completes
@@ -537,7 +564,32 @@ Transitions to quarantine:
   proven, with bounded capture and verification
   retries; a verification that itself faults
   proves nothing and the retry leaks instead of
-  closing blind (r57-2/3). Interrupts the
+  closing blind (r57-2/3). The fallback tuple
+  is generation-bearing (r61-11): before
+  closing, the fallback stamps a randomized
+  nonzero offset sentinel on the description
+  and verifies the stamp landed, so a retry
+  proves this description by its sentinel —
+  an independent reopen of the same directory
+  at the freed number sits at offset 0 and
+  mismatches, where the bare tuple matched it
+  exactly and the retry closed the rival.
+  When the stamp cannot be proven (an
+  unseekable descriptor, a persistent stamp
+  fault), a faulted attempt leaks instead of
+  retrying on the bare tuple. Caller
+  re-entries replay a close receipt (r61-12):
+  the verified close stamps the caller's
+  receipt started before its first attempt
+  and the outcome before returning, so an
+  interrupt between the helper's return and
+  the caller's closed-marking replays the
+  recorded outcome instead of capturing a
+  fresh guard — a guard duped from a reused
+  number proves the rival's description and
+  would close it. A re-entry with no landed
+  proof leaks unless the number is provably
+  gone. Interrupts the
   capture, guard-scan, guard-dup, verification,
   and probe helpers absorb are noted into the
   close's recorded interrupt (r58-1) — a faulted
@@ -554,20 +606,34 @@ Transitions to quarantine:
   close and leaking its guard — the take's
   captured note is sticky across its retries,
   so a clear that lands and then faults cannot
-  reset it away (r60-1), and guard acquisition
+  reset it away (r60-1), the take and peek
+  note faults raised inside themselves, so an
+  interrupt at the take's clear or return with
+  the store empty is captured and returned
+  instead of swallowed, and the close's entry
+  clear discards only the note predating the
+  close, re-noting interrupts the clear itself
+  raised (r61-1), and guard acquisition
   itself retries escapes bounded, so a probe
   or lock-boundary escape cannot abort the
-  close before any close attempt (r60-3) — and a verdict
+  close before any close attempt (r60-3) —
+  with the proven guard boxed the moment its
+  number is known and recovered across return
+  and lock-release boundaries, so a retry
+  adopts the landed dup instead of leaking it
+  and re-duping (r61-3) — and a verdict
   syscall answering EINTR, EAGAIN, or EPERM is
   unverifiable — the close leaks fail-closed
   with its guard closed rather than retrying
   blind. The kcmp
   probe caches unavailability only on a
   definitive answer (r58-2, extended r59-2): a
-  transient pipe EMFILE or EINTR (r60-2), a
+  transient pipe EMFILE, EINTR (r60-2), or
+  ENOMEM (r61-2), a
   probe interrupt, a
   transient syscall errno (EINTR/EAGAIN), or a
-  transient libc load failure leaves it
+  transient libc load failure (descriptor or
+  memory exhaustion included) leaves it
   unprobed for the next close instead of
   demoting every later close to tuple
   verification forever, and guard acquisition
@@ -611,7 +677,22 @@ Transitions to quarantine:
   the stamp prefers a slot record naming the
   offset actually on the description, so a
   stale dict record can never shadow the
-  current stranded record (r60-4). A landed verified close removes
+  current stranded record (r60-4); slots are
+  never evicted while their descriptor lives
+  (r61-21) — any eviction of a live record,
+  fixed-slot or oldest-first, loses that
+  owner's recovery record and its next stamp
+  saves the stranded sentinel as its restore
+  target — so the slot list grows when every
+  slot is occupied, reusing only a slot whose
+  descriptor is provably gone (EBADF) when
+  growth itself faults; and a stamp that
+  finds no record but a nonzero offset on a
+  directory descriptor restores to 0, the
+  pre-stamp offset of every directory
+  descriptor here, so a record lost past
+  every registration bound still cannot make
+  the sentinel permanent. A landed verified close removes
   exactly the registry entry it snapshotted at
   entry (r59-4), so entries for dead
   descriptions do not accumulate until a later
@@ -623,7 +704,51 @@ Transitions to quarantine:
   close preempted before landing retries instead
   of leaking the pin descriptor with its entry
   already off the stack, and the pin-acquisition
-  failure close likewise. Each unpin in a release
+  failure close likewise — gated on proven
+  removal (r61-15): the acquisition rollback
+  retries its stack removal bounded and closes
+  only when removal is proven, because a
+  swallowed removal fault followed by an
+  unconditional close left a closed descriptor
+  on the pin stack whose orphan release could
+  close a rival that reused the number; an
+  unproven removal leaves the descriptor open
+  under its entry for the removal-gated orphan
+  release. The worker's duplicate close records
+  the helper's noted interrupt as its outcome
+  (r61-18): discarding it let the bootstrap
+  record no error and the harvest publish a
+  clean result for a cancelled call. A failed
+  descriptor listing marks the snapshot unknown
+  (r61-16), never empty: an empty snapshot made
+  every descriptor look new and adoption could
+  claim a pre-existing independent open, so an
+  unknown snapshot retries bounded and fails
+  the attempt closed. The setup reclaim decides
+  inside its lock window (r61-13): the leak
+  marker is set inside the guarded region, the
+  decision retries bounded under the lock and
+  records its candidate in the setup slot, the
+  snapshot refreshes at every attempt window so
+  a pin opened between windows predates the
+  decision diff, and closing never rescans a
+  stale snapshot — an undecided reclaim leaks
+  bounded instead of claiming a later
+  supervisor's pin. The borrowed-pin marker is
+  recorded inside the setup open before it
+  returns (r61-14), so no split assignment can
+  enter closing with a pin number and no
+  borrowed marker. The kcmp probe's pipe pair
+  is acquired under the reclaim lock against a
+  pre-pipe snapshot (r61-17): an interrupt
+  after the syscall allocated both ends but
+  before the assignment received them re-derives
+  the pair from the snapshot diff — claimed
+  only when exactly two new FIFO descriptors
+  appeared — instead of leaking both numbers on
+  every reprobe, and the pair closes in a
+  finally so no escape between assignment and
+  cleanup leaks it. Each unpin in a release
   is isolated (r57-6): one faulting orphan cannot
   abort the release and strand every later orphan
   across the bounded retries; the first noted
