@@ -2002,6 +2002,41 @@ claims denied until operator reset; a fresh directory initializes
 with markers first and a state file without an initialization marker
 is rejected.
 
+Fix round 64 (Sol R48) closes the invocation, stamp, slot, and
+claim-lock handoff windows the R48 verdict named. Run invocation
+tokens are created inside the guarded region and claimed and
+released under the supervisor mutex, so an interrupted run can
+neither strand the flock before publication nor release a second
+invocation's hold; the incomplete-release marker is the held
+token's own weak reference, stored bounded and honored only while
+it names the live hold, so a stale mark cannot reap a newer hold.
+Verified closes arm their receipt through a checked store — an
+unrecordable arm stops the close instead of letting replay
+fresh-close a rival's reopen — and the fallback keeps its stamp
+as generation proof through the close at every depth, restoring
+the resting offset afterwards through the restore handle or,
+at the depth cap, through the descriptor itself while the stamp
+still proves it this close's; a faulted close records
+not-landed proof from its stamp verdict so replay reclaims
+rather than counting an armed resting tuple landed, and a
+landed close with no alias left leaves its stranded-stamp
+record for the next capture on the description to restore. A stamp displaced by a
+later registered stamp on the same description is proven by its
+randomized sentinel and reclaimed, a stranded-stamp record drops
+only once restoration is proven, published-but-unused restore
+slots close through their receipts, and worker, guard, and setup
+reservations receipt-close an assigned-but-unadopted slot from
+layered finallys so a fault at a handler's first statement cannot
+lose the number. Claim-lock releases run through a bounded
+release retried as a unit at every handoff, release faults note
+into the fsync evidence like acquisition faults, a stale hold
+record is refused because ownership derives from the lock
+itself, a release frees only a hold the releasing thread
+provably owns, and a duplicate bootstrap stamps terminal state
+with its own local claim token, never the owner's. A pin
+tombstone is terminal only on a landed close receipt, so an
+armed-but-unlanded pin close keeps its record for replay.
+
 **NOT RUN — host evidence pending.** The following require an
 owner-approved dedicated GPU host (T02) and are T24 qualification work,
 not established by this card:

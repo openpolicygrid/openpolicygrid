@@ -584,7 +584,18 @@ class _HostLock:
         # traceback frames reference the token — must not be
         # able to strand the flock by keeping the token
         # alive past identity-check recovery.
-        self._release_incomplete = False
+        # The incomplete-release marker carries the
+        # marked token's identity (r64-3): a weak
+        # reference to the token whose release
+        # expired, never a bare Boolean. The reaper
+        # honors the marker only while it names
+        # the live hold's token, so a stale mark
+        # stored after its hold was reaped and a
+        # newer hold granted cannot reap the newer
+        # hold — the check-to-store window that
+        # let a Boolean marker attach to the wrong
+        # hold is harmless by construction.
+        self._release_incomplete_ref = None
         # True when the most recent acquire found the lock file
         # already present (created by an earlier holder, however
         # briefly). Fresh initialization consults this: only an
@@ -631,7 +642,7 @@ class _HostLock:
                     self._fd = None
                     self._fd_sentinel = None
                     self._token_ref = None
-                    self._release_incomplete = False
+                    self._release_incomplete_ref = None
                     break
 
     @property
@@ -690,7 +701,7 @@ class _HostLock:
             self._fd = fd
             token = _LockToken()
             self._token = token
-            self._release_incomplete = False
+            self._release_incomplete_ref = None
             self._file_preexisted = preexisted
             # Informational only: who holds the lock. This record is
             # never used as ownership proof and grants no clock
@@ -999,7 +1010,7 @@ class _HostLock:
                 self._fd = None
                 self._fd_sentinel = None
                 self._token = None
-                self._release_incomplete = False
+                self._release_incomplete_ref = None
                 break
 
     def mark_release_incomplete(self, token):
@@ -1022,9 +1033,29 @@ class _HostLock:
         # used to mark the newer hold, and the
         # next lock observation released the
         # newer lease's flock under its runner.
-        if self._fd is not None \
-                and token is self._token:
-            self._release_incomplete = True
+        # The marker is the token's own weak
+        # reference in a single store (r64-3):
+        # an interrupt between the comparison
+        # and the store, with a reap and a
+        # newer grant in between, stores a
+        # reference to the stale token, which
+        # the reaper's identity check ignores.
+        # The mark itself is bounded and
+        # never raising (r64-3): a fault
+        # constructing the reference used
+        # to propagate out of the mark,
+        # replacing the caller's
+        # ReleaseIncompleteError and
+        # leaving the hold unmarked.
+        for _ in range(8):
+            try:
+                if self._fd is not None \
+                        and token is self._token:
+                    self._release_incomplete_ref = \
+                        weakref.ref(token)
+                return
+            except BaseException:
+                continue
 
     def release(self, token=None):
         """Release the flock only for its current owner.
@@ -1076,7 +1107,7 @@ class _HostLock:
                 self._fd = None
                 self._fd_sentinel = None
                 self._token = None
-                self._release_incomplete = False
+                self._release_incomplete_ref = None
                 break
 
     def _reap_dead_token(self):
@@ -1096,9 +1127,12 @@ class _HostLock:
         ReleaseIncompleteError traceback, and recovery must
         not wait for the caller to drop it.
         """
+        live_token = self._token
+        marked = self._release_incomplete_ref
         if self._fd is not None and self._token_ref is not None \
-                and (self._token_ref() is None
-                     or self._release_incomplete):
+                and (live_token is None
+                     or (marked is not None
+                         and marked() is live_token)):
             fd = self._fd
             for _ in range(3):
                 box = {}
@@ -1110,7 +1144,7 @@ class _HostLock:
                     self._fd = None
                     self._fd_sentinel = None
                     self._token_ref = None
-                    self._release_incomplete = False
+                    self._release_incomplete_ref = None
                     break
 
     def owns(self, token):
@@ -1324,9 +1358,39 @@ class _FsyncWorker:
         # exclusion across the bootstrap and
         # harvest threads is preserved.
         ident = threading.get_ident()
+        is_owned = getattr(
+            self._claim_lock, "_is_owned", None)
         for _ in range(8):
             try:
-                return ident in self._claim_lock_hold
+                recorded = ident in \
+                    self._claim_lock_hold
+                if is_owned is None:
+                    return recorded
+                # Ownership is derived from the
+                # lock itself, never from the
+                # record alone (r64-13): a
+                # release whose record-clear
+                # faulted left a stale record,
+                # and the next bounded acquire
+                # returned True from it while
+                # another thread owned the
+                # RLock. A recorded-but-unowned
+                # hold is stale and clears; an
+                # owned-but-unrecorded hold (a
+                # landed acquire whose record
+                # store faulted) adopts.
+                owned = bool(is_owned())
+                if owned and not recorded:
+                    self._claim_lock_hold.append(
+                        ident)
+                    return True
+                if recorded and not owned:
+                    while ident in \
+                            self._claim_lock_hold:
+                        self._claim_lock_hold \
+                            .remove(ident)
+                    return False
+                return owned
             except BaseException:
                 continue
         return False
@@ -1451,6 +1515,19 @@ class _FsyncWorker:
             self._claim_lock, "release", None)
         is_owned = getattr(
             self._claim_lock, "_is_owned", None)
+        if is_owned is None and not \
+                self._claim_lock_held():
+            # No ownership proof and no
+            # recorded hold (r64-12): a
+            # context-manager lock's exit
+            # releases whoever's hold is
+            # live, so an unconditional
+            # release here would free
+            # another thread's claim
+            # section. Nothing of this
+            # thread's is held; the record
+            # is already clear.
+            return
         released = False
         for _ in range(16):
             try:
@@ -1462,7 +1539,16 @@ class _FsyncWorker:
             except RuntimeError:
                 released = True
                 break
-            except BaseException:
+            except BaseException as exc:
+                # A recovered release fault is
+                # still an attempt interrupt
+                # (r64-14): the drain used to
+                # retry past it silently, and
+                # the harvest classified the
+                # fsync clean. Note it like an
+                # acquisition fault so the
+                # outcome records it.
+                self._note_claim_lock_fault(exc)
                 continue
             if is_owned is None:
                 released = True
@@ -1471,7 +1557,8 @@ class _FsyncWorker:
                 if not is_owned():
                     released = True
                     break
-            except BaseException:
+            except BaseException as exc:
+                self._note_claim_lock_fault(exc)
                 continue
         if not released:
             owned = None
@@ -1480,19 +1567,50 @@ class _FsyncWorker:
                     try:
                         owned = is_owned()
                         break
-                    except BaseException:
+                    except BaseException as exc:
+                        self._note_claim_lock_fault(
+                            exc)
                         continue
             if owned is not False:
                 return
-        ident = threading.get_ident()
+        # The record clear is guarded as a
+        # whole (r64-13): an interrupt at the
+        # thread-id read or the loop entry
+        # used to escape with the record
+        # stale; the ownership-derived hold
+        # check now also refuses a stale
+        # record, so the clear is belt and
+        # braces rather than the only guard.
         for _ in range(8):
             try:
-                while ident in self._claim_lock_hold:
+                ident = threading.get_ident()
+                while ident in \
+                        self._claim_lock_hold:
                     self._claim_lock_hold.remove(
                         ident)
                 return
-            except BaseException:
+            except BaseException as exc:
+                self._note_claim_lock_fault(exc)
                 continue
+
+    def _release_claim_lock_bounded(self):
+        # Release the claim lock past faults
+        # in the release path itself
+        # (r64-12): a finally whose first
+        # statement faulted used to strand
+        # the RLock with its hold record
+        # standing, and every other thread
+        # could only time out. The bounded
+        # retry absorbs faults inside the
+        # release; layered finallys at the
+        # call sites absorb a fault at
+        # this call's own boundary.
+        for _ in range(8):
+            try:
+                self._release_claim_lock()
+                return
+            except BaseException as exc:
+                self._note_claim_lock_fault(exc)
 
     def _rollback_claim_publication(self, exc):
         # Undo a plain-store cancellation that
@@ -1538,41 +1656,57 @@ class _FsyncWorker:
         # claim section re-checks
         # _cancelled, so exactly one side
         # publishes).
+        # The release finally is armed before
+        # the acquisition runs (r64-12): an
+        # interrupt at the first test after a
+        # landed acquire used to escape with
+        # the RLock held and its record
+        # standing, and every other thread
+        # could only time out.
         acquired = False
         try:
-            acquired = \
-                self._acquire_claim_lock_bounded()
-        except BaseException:
-            acquired = self._claim_lock_held()
-        if acquired:
-            publish = False
             try:
-                if not self._claimed:
-                    self._cancelled = True
-                    publish = True
+                acquired = \
+                    self._acquire_claim_lock_bounded()
             except BaseException:
-                publish = None
-            finally:
-                self._release_claim_lock()
-            if publish:
-                self._store_outcome(exc)
-                self._signal_done()
-                self._set_terminal_flags()
+                acquired = self._claim_lock_held()
+            if acquired:
+                publish = False
+                try:
+                    if not self._claimed:
+                        self._cancelled = True
+                        publish = True
+                except BaseException:
+                    publish = None
+                if publish:
+                    self._store_outcome(exc)
+                    self._signal_done()
+                    self._set_terminal_flags()
+                    return
+                if publish is False:
+                    return
+            if self._claimed:
                 return
-            if publish is False:
+            self._cancelled = True
+            if self._claimed:
+                self._rollback_claim_publication(
+                    exc)
                 return
-        if self._claimed:
-            return
-        self._cancelled = True
-        if self._claimed:
-            self._rollback_claim_publication(exc)
-            return
-        self._store_outcome(exc)
-        if self._claimed:
-            self._rollback_claim_publication(exc)
-            return
-        self._signal_done()
-        self._set_terminal_flags()
+            self._store_outcome(exc)
+            if self._claimed:
+                self._rollback_claim_publication(
+                    exc)
+                return
+            self._signal_done()
+            self._set_terminal_flags()
+        finally:
+            for _ in range(8):
+                try:
+                    if acquired or self._claim_lock_held():
+                        self._release_claim_lock_bounded()
+                    break
+                except BaseException:
+                    continue
 
     def _fail_claim(self, exc):
         # Fail a claim that cannot land closed:
@@ -1669,27 +1803,44 @@ class _FsyncWorker:
         # token before the thread dies, so a
         # published token never lacks
         # owner-terminal flags.
+        # The claim token is this bootstrap's
+        # own local (r64-15): it used to live
+        # in a shared field a duplicate
+        # bootstrap overwrote, so this
+        # wrapper's finally could stamp the
+        # real owner's token terminal while
+        # the owner still ran its target.
+        claim_token = object()
         try:
-            self._bootstrap()
+            self._bootstrap(claim_token)
         finally:
-            token = getattr(
-                self, "_bootstrap_claim_token", None)
-            if token is not None:
-                for _ in range(8):
-                    try:
-                        self._stamp_terminal_bounded(
-                            token,
-                            OSError(
-                                errno.EIO,
-                                "bootstrap exited "
-                                "without a terminal "
-                                "outcome; failing "
-                                "closed"))
-                        break
-                    except BaseException:
-                        continue
+            # The stamp and the claim-lock
+            # release retry as one unit
+            # (r64-12/15): a fault at this
+            # finally's first statement
+            # used to skip both, stranding
+            # the lock behind a published
+            # token. The token is this
+            # bootstrap's own local, so a
+            # duplicate can never stamp
+            # the real owner's token.
+            for _ in range(8):
+                try:
+                    self._stamp_terminal_bounded(
+                        claim_token,
+                        OSError(
+                            errno.EIO,
+                            "bootstrap exited "
+                            "without a terminal "
+                            "outcome; failing "
+                            "closed"))
+                    break
+                except BaseException:
+                    continue
+            if self._claim_lock_held():
+                self._release_claim_lock_bounded()
 
-    def _bootstrap(self):
+    def _bootstrap(self, claim_token=None):
         # The claim decision retries until it
         # lands (r46-1, r47-1): an interrupt at
         # the lock entry or at the marker set
@@ -1713,8 +1864,8 @@ class _FsyncWorker:
         claim_error = None
         oserror_failures = 0
         interrupt_failures = 0
-        claim_token = object()
-        self._bootstrap_claim_token = claim_token
+        if claim_token is None:
+            claim_token = object()
         try:
             while True:
                 try:
@@ -1755,9 +1906,14 @@ class _FsyncWorker:
                         if owner:
                             self._launched_marker.set()
                     finally:
-                        if acquired \
-                                or self._claim_lock_held():
-                            self._release_claim_lock()
+                        for _ in range(8):
+                            try:
+                                if acquired \
+                                        or self._claim_lock_held():
+                                    self._release_claim_lock_bounded()
+                                break
+                            except BaseException:
+                                continue
                     break
                 except OSError as exc:
                     owner = self._claimed \
@@ -1858,25 +2014,34 @@ class _FsyncWorker:
         # re-drive instead of cancelling a claim it
         # cannot atomically cancel; the harvest's
         # total bound still settles fail-closed.
+        # Release finally armed before the
+        # acquisition (r64-12), as in
+        # _publish_claim_failure.
         acquired = False
         try:
-            acquired = \
-                self._acquire_claim_lock_bounded()
-        except BaseException:
-            acquired = self._claim_lock_held()
-        if not acquired:
-            if self._claimed:
-                self._state = "launched"
-                return self._state
-            return "launching"
-        try:
+            try:
+                acquired = \
+                    self._acquire_claim_lock_bounded()
+            except BaseException:
+                acquired = self._claim_lock_held()
+            if not acquired:
+                if self._claimed:
+                    self._state = "launched"
+                    return self._state
+                return "launching"
             if self._claimed:
                 self._state = "launched"
                 return self._state
             self._cancelled = True
             self._state = "refused"
         finally:
-            self._release_claim_lock()
+            for _ in range(8):
+                try:
+                    if acquired or self._claim_lock_held():
+                        self._release_claim_lock_bounded()
+                    break
+                except BaseException:
+                    continue
         raise RuntimeError("can't start new thread")
 
     def start(self):
@@ -1915,7 +2080,18 @@ class _FsyncWorker:
                             self._MARKER_GRACE_SECONDS):
                         self._state = "launched"
                         return self._state
-            return self._refuse(entry_state)
+            try:
+                return self._refuse(entry_state)
+            finally:
+                # Backstop for a fault at the
+                # refusal's own release finally
+                # (r64-12): release only a
+                # hold this thread provably
+                # owns, so it can only free a
+                # hold the refusal stranded,
+                # never another thread's.
+                if self._claim_lock_held():
+                    self._release_claim_lock_bounded()
         self._ident = ident
         self._state = "launched"
         return self._state
@@ -3161,6 +3337,22 @@ class NativeSupervisor:
             slot = entry.get("dup_slot")
             if slot is None:
                 return None
+            slot_receipt = entry.get(
+                "dup_slot_receipt")
+            if slot_receipt is not None:
+                for _ in range(8):
+                    try:
+                        if slot_receipt.get(
+                                "landed"):
+                            # The slot close
+                            # landed (r64-9): the
+                            # number is free or a
+                            # rival's, never this
+                            # entry's duplicate.
+                            return None
+                        break
+                    except BaseException:
+                        continue
             try:
                 target = os.fstat(dir_fd)
                 target_identity = (
@@ -3191,19 +3383,19 @@ class NativeSupervisor:
         def _adopt_dup_guarded(entry):
             # Adoption retries past interrupts
             # delivered inside it: an interrupt at
-            # the adoption scan (or at its return)
+            # the adoption probe (or at its return)
             # must not strand the duplicate the dup
             # created — adoption is idempotent (the
-            # candidate set is recomputed from the
-            # snapshot diff on every pass, and a
-            # survivor closed as an extra on an
-            # earlier pass no longer appears), so
+            # reserved slot's ownership is
+            # re-derived from the entry record on
+            # every pass, and a slot whose receipted
+            # close landed no longer adopts), so
             # re-running it re-derives the same
             # ownership (r46-2). Retries are bounded
-            # (r47-2): a persistent scan fault
+            # (r47-2): a persistent probe fault
             # returns no adoption to the dup loop,
             # whose own bound then fails the attempt
-            # closed; an OSError escaping the scan
+            # closed; an OSError escaping the probe
             # is terminal for adoption at once.
             failures = 0
             while True:
@@ -3565,6 +3757,27 @@ class NativeSupervisor:
                                     .pop(dir_fd, None)
                                 cls._clear_stranded_fallback(
                                     dir_fd)
+                        elif cls \
+                                ._stranded_stamp_records \
+                                .get(current_offset) \
+                                is not None:
+                            # A fallback close's
+                            # stranded stamp
+                            # (r64-5): restore
+                            # its recorded
+                            # original, never
+                            # the sentinel. The
+                            # fallback record
+                            # stays for its own
+                            # replay; this
+                            # stamp's restore
+                            # returns the offset
+                            # to the same
+                            # original.
+                            saved_offset = cls \
+                                ._stranded_stamp_records[
+                                    current_offset][
+                                        "original_offset"]
                         elif current_offset != 0:
                             # No record, but a
                             # nonzero offset on a
@@ -3651,6 +3864,69 @@ class NativeSupervisor:
                             is not None):
                         _restore_dup_offset()
 
+        def _close_dup_slot(entry):
+            # Close the reserved slot through
+            # its receipt (r64-9): the close
+            # used to be receipt-free with the
+            # entry cleared after it, so an
+            # interrupt between the landed
+            # close and the clear left the
+            # stale number for harvest or a
+            # retry to close or dup2 over a
+            # rival. The receipt records the
+            # landed outcome inside the close,
+            # before any clear: every later
+            # reader replays it instead of
+            # touching the number again.
+            slot = entry.get("dup_slot")
+            if slot is None:
+                return
+            receipt = entry.get("dup_slot_receipt")
+            if receipt is not None:
+                for _ in range(8):
+                    try:
+                        if receipt.get("landed"):
+                            entry["dup_slot"] = None
+                            return
+                        break
+                    except BaseException:
+                        continue
+            if receipt is None:
+                receipt = {}
+                stored = False
+                for _ in range(8):
+                    try:
+                        entry["dup_slot_receipt"] = \
+                            receipt
+                        stored = True
+                        break
+                    except BaseException:
+                        continue
+                if not stored:
+                    # An unrecordable receipt
+                    # must not close (r64-9):
+                    # closing through a
+                    # local receipt the entry
+                    # never recorded let a
+                    # later reader mint a
+                    # fresh receipt against
+                    # a reused number. Leak
+                    # bounded; the entry
+                    # retains the number.
+                    return
+            _landed, noted = cls \
+                ._close_descriptor_verified(
+                    slot, _receipt=receipt)
+            if noted is not None:
+                _note_propagation_interrupt(
+                    noted)
+            for _ in range(8):
+                try:
+                    entry["dup_slot"] = None
+                    break
+                except BaseException:
+                    continue
+
         def _acquire_dup_locked(entry):
             # Acquire the worker's duplicate on a
             # reserved slot (r63-6): a
@@ -3681,54 +3957,177 @@ class NativeSupervisor:
                     if adopted is not None:
                         entry["fd"] = adopted
                         break
-                if entry.get("dup_slot") is None:
-                    slot = None
-                    try:
-                        slot = os.open(
-                            "/dev/null",
-                            os.O_RDONLY
-                            | os.O_CLOEXEC)
-                    except OSError as exc:
-                        _record_entry_error(entry, exc)
-                        return
-                    except BaseException as exc:
-                        _note_attempt_interrupt(exc)
-                        entry["interrupted"] = True
-                        failures += 1
-                        if failures >= 4:
-                            _record_entry_error(
-                                entry,
-                                OSError(
-                                    errno.EIO,
-                                    "dup slot repeatedly "
-                                    "interrupted; "
-                                    "failing closed"))
-                            return
-                        continue
-                    registered = False
+                # A slot whose receipted close
+                # landed is spent (r64-9):
+                # clear it and reserve afresh
+                # instead of dup2-ing over a
+                # number a rival may own.
+                slot_receipt = entry.get(
+                    "dup_slot_receipt")
+                if entry.get("dup_slot") \
+                        is not None \
+                        and slot_receipt is not None:
                     for _ in range(8):
                         try:
-                            entry["dup_slot"] = slot
-                            registered = True
+                            if slot_receipt.get(
+                                    "landed"):
+                                entry["dup_slot"] = \
+                                    None
                             break
                         except BaseException:
                             continue
-                    if not registered:
-                        # The slot number is known
-                        # locally but cannot be
-                        # recorded: close it
-                        # verified and fail closed
-                        # rather than dup2 onto an
-                        # unrecorded number.
-                        _close_fd_quietly(slot)
+                if entry.get("dup_slot") is None:
+                    # The slot receipt is
+                    # preallocated and published
+                    # before the open (r64-8/9):
+                    # every later close of this
+                    # number replays it.
+                    slot_receipt = {}
+                    receipt_stored = False
+                    for _ in range(8):
+                        try:
+                            entry["dup_slot_receipt"] = \
+                                slot_receipt
+                            receipt_stored = True
+                            break
+                        except BaseException:
+                            continue
+                    if not receipt_stored:
                         _record_entry_error(
                             entry,
                             OSError(
                                 errno.EIO,
-                                "dup slot registration "
-                                "failed; failing "
-                                "closed"))
+                                "dup slot receipt "
+                                "publication failed; "
+                                "failing closed"))
                         return
+                    slot = None
+                    registered = False
+                    fault = None
+
+                    def _close_unregistered_slot():
+                        # Receipt-close an
+                        # assigned slot no
+                        # record contains
+                        # (r64-8), idempotent
+                        # through the slot
+                        # receipt: the fault
+                        # handler's own first
+                        # statement used to be
+                        # the last chance to
+                        # close it, and a
+                        # fault there lost
+                        # the number.
+                        if slot is not None \
+                                and entry.get(
+                                    "dup_slot") \
+                                != slot:
+                            for _ in range(8):
+                                try:
+                                    _landed, noted = \
+                                        cls._close_descriptor_verified(
+                                            slot,
+                                            _receipt=slot_receipt)
+                                    break
+                                except BaseException:
+                                    continue
+                            else:
+                                return
+                            if noted is not None:
+                                _note_propagation_interrupt(
+                                    noted)
+
+                    try:
+                        try:
+                            slot = os.open(
+                                "/dev/null",
+                                os.O_RDONLY
+                                | os.O_CLOEXEC)
+                            for _ in range(8):
+                                try:
+                                    entry["dup_slot"] = \
+                                        slot
+                                    registered = True
+                                    break
+                                except BaseException:
+                                    continue
+                        except OSError as exc:
+                            if slot is None:
+                                _record_entry_error(
+                                    entry, exc)
+                                return
+                            fault = exc
+                        except BaseException as exc:
+                            fault = exc
+                        try:
+                            if fault is not None:
+                                # An assigned slot the
+                                # fault kept unregistered
+                                # (r64-8): the open had
+                                # returned into the
+                                # local, the entry record
+                                # was still empty, and
+                                # recovery had no number
+                                # to close. Receipt-close
+                                # it here, under the
+                                # receipt published
+                                # before the open.
+                                _note_attempt_interrupt(
+                                    fault)
+                                entry["interrupted"] = True
+                                failures += 1
+                                if slot is not None \
+                                        and entry.get(
+                                            "dup_slot") \
+                                        != slot:
+                                    _landed, noted = cls \
+                                        ._close_descriptor_verified(
+                                            slot,
+                                            _receipt=slot_receipt)
+                                    if noted is not None:
+                                        _note_propagation_interrupt(
+                                            noted)
+                                if failures >= 4:
+                                    _record_entry_error(
+                                        entry,
+                                        OSError(
+                                            errno.EIO,
+                                            "dup slot repeatedly "
+                                            "interrupted; "
+                                            "failing closed"))
+                                    return
+                                continue
+                            if not registered:
+                                # The slot number is known
+                                # locally but cannot be
+                                # recorded: close it
+                                # through its receipt and
+                                # fail closed rather than
+                                # dup2 onto an unrecorded
+                                # number.
+                                if entry.get("dup_slot") \
+                                        == slot:
+                                    _close_dup_slot(entry)
+                                else:
+                                    _landed, noted = cls \
+                                        ._close_descriptor_verified(
+                                            slot,
+                                            _receipt=slot_receipt)
+                                    if noted is not None:
+                                        _note_propagation_interrupt(
+                                            noted)
+                                _record_entry_error(
+                                    entry,
+                                    OSError(
+                                        errno.EIO,
+                                        "dup slot registration "
+                                        "failed; failing "
+                                        "closed"))
+                                return
+                        finally:
+                            _close_unregistered_slot()
+                    finally:
+                        _close_unregistered_slot()
                 entry["dup_attempted"] = True
                 try:
                     os.dup2(
@@ -3736,9 +4135,7 @@ class NativeSupervisor:
                         inheritable=False)
                     entry["fd"] = entry["dup_slot"]
                 except OSError as exc:
-                    _close_fd_quietly(
-                        entry["dup_slot"])
-                    entry["dup_slot"] = None
+                    _close_dup_slot(entry)
                     _record_entry_error(entry, exc)
                     return
                 except BaseException as exc:
@@ -3750,10 +4147,7 @@ class NativeSupervisor:
                 if entry["fd"] is None:
                     failures += 1
                     if failures >= 4:
-                        slot = entry.get("dup_slot")
-                        if slot is not None:
-                            _close_fd_quietly(slot)
-                            entry["dup_slot"] = None
+                        _close_dup_slot(entry)
                         _record_entry_error(
                             entry,
                             OSError(
@@ -3816,10 +4210,11 @@ class NativeSupervisor:
                 # An unadopted reserved slot
                 # (r63-6): placeholder or
                 # duplicate, the number is this
-                # entry's; close it verified so
-                # no escape path leaks it.
-                _close_fd_quietly(slot)
-                entry["dup_slot"] = None
+                # entry's; close it through
+                # its receipt (r64-9) so a
+                # landed close is never
+                # replayed against a rival.
+                _close_dup_slot(entry)
 
         def _close_or_leak_entry_fd(entry):
             # Close the duplicate only when no
@@ -3871,16 +4266,18 @@ class NativeSupervisor:
                 # finally below adopts the
                 # recorded hold instead of
                 # stranding the lock.
+                # Release finally armed before
+                # the acquisition (r64-12).
                 acquired = False
                 try:
-                    acquired = worker \
-                        ._acquire_claim_lock_bounded()
-                except BaseException:
-                    acquired = \
-                        worker._claim_lock_held()
-                if not acquired:
-                    break
-                try:
+                    try:
+                        acquired = worker \
+                            ._acquire_claim_lock_bounded()
+                    except BaseException:
+                        acquired = \
+                            worker._claim_lock_held()
+                    if not acquired:
+                        break
                     if worker._claimed \
                             and not worker._owner_terminal:
                         entry["fd_closed"] = True
@@ -3890,7 +4287,14 @@ class NativeSupervisor:
                     failures += 1
                     continue
                 finally:
-                    worker._release_claim_lock()
+                    for _ in range(8):
+                        try:
+                            if acquired or worker \
+                                    ._claim_lock_held():
+                                worker._release_claim_lock_bounded()
+                            break
+                        except BaseException:
+                            continue
                 _close_entry_fd(entry)
                 return
             if worker._cancelled \
@@ -4074,7 +4478,12 @@ class NativeSupervisor:
                         recheck_failures = 0
                         return not worker._claimed
                     finally:
-                        worker._release_claim_lock()
+                        for _ in range(8):
+                            try:
+                                worker._release_claim_lock_bounded()
+                                break
+                            except BaseException:
+                                continue
                 recheck_failures += 1
                 if recheck_failures >= 8:
                     return not worker._claimed \
@@ -4593,75 +5002,37 @@ class NativeSupervisor:
                 fd = None
                 appended = False
                 append_fault = None
-                try:
-                    # The leak marker is set
-                    # inside the guarded region
-                    # (r61-13): an interrupt
-                    # between the marker and the
-                    # open used to escape with
-                    # the marker set and no
-                    # reclaim decided, and the
-                    # closing backstop then
-                    # rescanned the stale
-                    # snapshot and could claim a
-                    # later supervisor's pin.
-                    setup_may_have_leaked = True
-                    # The fallback open is
-                    # nonblocking and directory-only,
-                    # like _pin_dir: a FIFO at the
-                    # record path must fail the sync
-                    # closed, never block it.
-                    fd = os.open(
-                        parent,
-                        os.O_RDONLY | os.O_NONBLOCK
-                        | os.O_DIRECTORY | os.O_CLOEXEC)
-                    for _ in range(8):
-                        try:
-                            # Deduplicate the slot
-                            # (r62-3): an append that
-                            # landed before its
-                            # interrupt registered
-                            # used to append the
-                            # number a second time on
-                            # retry, and the drain
-                            # then closed both entries
-                            # — the second close
-                            # obtaining fresh evidence
-                            # for a rival that reused
-                            # the number between the
-                            # closes. Membership is
-                            # re-derived each pass, so
-                            # a landed append is
-                            # adopted, never repeated.
-                            if fd not in setup_fd_slot:
-                                setup_fd_slot.append(fd)
-                            appended = True
-                            break
-                        except BaseException as exc:
-                            append_fault = exc
-                except OSError:
-                    # No descriptor was created;
-                    # nothing can have leaked. (The
-                    # append loop absorbs its own
-                    # faults, so an OSError here is
-                    # the open's.)
-                    setup_may_have_leaked = False
-                    raise
-                except BaseException:
-                    if fd is None:
-                        # The open may have created
-                        # the descriptor before the
-                        # interrupt: decide the
-                        # reclaim now, still under
-                        # the lock.
-                        _setup_decide_reclaim()
-                        raise
-                    # The number is known (r63-9):
-                    # register it bounded so the
-                    # closing drain owns it, or
-                    # receipt-close it (r63-10);
-                    # never propagate with the
-                    # descriptor unowned.
+                setup_closed = False
+
+                def _register_or_close_setup_fd():
+                    # Register the assigned setup
+                    # descriptor with the closing
+                    # drain or receipt-close it
+                    # (r64-11), idempotent: the
+                    # except handler's own first
+                    # statement used to be the
+                    # last chance to own the
+                    # number, and a fault there
+                    # lost an assigned
+                    # descriptor no record
+                    # contained. The leak
+                    # marker clears only once
+                    # the descriptor is owned.
+                    nonlocal appended, setup_closed, \
+                        setup_may_have_leaked
+                    if fd is None or appended \
+                            or setup_closed:
+                        if fd is not None \
+                                and (appended
+                                     or setup_closed):
+                            for _ in range(8):
+                                try:
+                                    setup_may_have_leaked = \
+                                        False
+                                    break
+                                except BaseException:
+                                    continue
+                        return
                     for _ in range(8):
                         try:
                             if fd not in \
@@ -4672,33 +5043,129 @@ class NativeSupervisor:
                         except BaseException:
                             continue
                     if not appended:
-                        _setup_close_known_fd(fd)
-                    setup_may_have_leaked = False
-                    raise
-                if not appended:
-                    # Append exhaustion (r63-10):
-                    # close through the drain's
-                    # receipt, never directly while
-                    # the slot may still hold the
-                    # number.
-                    setup_may_have_leaked = False
-                    _setup_close_known_fd(fd)
-                    raise append_fault
-                setup_may_have_leaked = False
-                if append_fault is not None:
-                    # A recovered append still
-                    # surfaces its interrupt
-                    # (r62-4): consulting the
-                    # fault only when every retry
-                    # failed let an otherwise
-                    # clean fsync report success
-                    # for a cancelled call. The
-                    # descriptor stays registered
-                    # in the slot for the closing
-                    # drain, and the setup stage
-                    # fails with the interrupt.
-                    raise append_fault
-                return fd, False
+                        for _ in range(8):
+                            try:
+                                _setup_close_known_fd(fd)
+                                setup_closed = True
+                                break
+                            except BaseException:
+                                continue
+                    if appended or setup_closed:
+                        for _ in range(8):
+                            try:
+                                setup_may_have_leaked = \
+                                    False
+                                break
+                            except BaseException:
+                                continue
+
+                try:
+                    try:
+                        try:
+                            # The leak marker is set
+                            # inside the guarded region
+                            # (r61-13): an interrupt
+                            # between the marker and the
+                            # open used to escape with
+                            # the marker set and no
+                            # reclaim decided, and the
+                            # closing backstop then
+                            # rescanned the stale
+                            # snapshot and could claim a
+                            # later supervisor's pin.
+                            setup_may_have_leaked = True
+                            # The fallback open is
+                            # nonblocking and directory-only,
+                            # like _pin_dir: a FIFO at the
+                            # record path must fail the sync
+                            # closed, never block it.
+                            fd = os.open(
+                                parent,
+                                os.O_RDONLY | os.O_NONBLOCK
+                                | os.O_DIRECTORY | os.O_CLOEXEC)
+                            for _ in range(8):
+                                try:
+                                    # Deduplicate the slot
+                                    # (r62-3): an append that
+                                    # landed before its
+                                    # interrupt registered
+                                    # used to append the
+                                    # number a second time on
+                                    # retry, and the drain
+                                    # then closed both entries
+                                    # — the second close
+                                    # obtaining fresh evidence
+                                    # for a rival that reused
+                                    # the number between the
+                                    # closes. Membership is
+                                    # re-derived each pass, so
+                                    # a landed append is
+                                    # adopted, never repeated.
+                                    if fd not in setup_fd_slot:
+                                        setup_fd_slot.append(fd)
+                                    appended = True
+                                    break
+                                except BaseException as exc:
+                                    append_fault = exc
+                        except BaseException as exc:
+                            # An OSError is the open's only
+                            # while fd is unassigned
+                            # (r64-11): an OSError injected
+                            # at the append loop's first
+                            # line, after the open returned
+                            # into fd, used to take the
+                            # no-descriptor exit and lose
+                            # an assigned descriptor that
+                            # neither the slot nor the
+                            # drain receipts contained.
+                            # With fd assigned, the
+                            # finally below registers or
+                            # receipt-closes it before
+                            # the fault propagates.
+                            if fd is None \
+                                    and isinstance(
+                                        exc, OSError):
+                                setup_may_have_leaked = \
+                                    False
+                                raise
+                            if fd is None:
+                                # The open may have created
+                                # the descriptor before the
+                                # interrupt: decide the
+                                # reclaim now, still under
+                                # the lock.
+                                _setup_decide_reclaim()
+                                raise
+                            if append_fault is None:
+                                append_fault = exc
+                            raise
+                        if not appended:
+                            # Append exhaustion
+                            # (r63-10): the finally
+                            # closes through the
+                            # drain's receipt, never
+                            # directly while the slot
+                            # may still hold the
+                            # number.
+                            raise append_fault
+                        if append_fault is not None:
+                            # A recovered append still
+                            # surfaces its interrupt
+                            # (r62-4): consulting the
+                            # fault only when every retry
+                            # failed let an otherwise
+                            # clean fsync report success
+                            # for a cancelled call. The
+                            # descriptor stays registered
+                            # in the slot for the closing
+                            # drain, and the setup stage
+                            # fails with the interrupt.
+                            raise append_fault
+                        return fd, False
+                    finally:
+                        _register_or_close_setup_fd()
+                finally:
+                    _register_or_close_setup_fd()
 
         def _close_dir_fd_step():
             nonlocal dir_fd_closed
@@ -4860,6 +5327,7 @@ class NativeSupervisor:
                                         "fd": None,
                                         "fd_snapshot": None,
                                         "dup_slot": None,
+                                        "dup_slot_receipt": None,
                                         "dup_attempted": False,
                                         "done": done_event,
                                         "outcome": outcome,
@@ -5572,6 +6040,109 @@ class NativeSupervisor:
         [None, None, 0] for _ in range(8)]
     _stranded_fallback_seq = [0]
 
+    # Stranded fallback-stamp registry
+    # (r64-5), keyed by sentinel offset:
+    # every fallback stamp registers its
+    # (stamped identity, original offset)
+    # here before the stamp lseek, under
+    # the reclaim lock. A stamp whose
+    # close escaped before restoration —
+    # including receipt-free closes with
+    # no receipt to replay — leaves this
+    # record behind, and the next identity
+    # capture that samples the sentinel
+    # offset restores the original instead
+    # of adopting the sentinel as its
+    # resting offset. The record drops
+    # only once restoration is proven.
+    _stranded_stamp_records = {}
+
+    @classmethod
+    def _register_stranded_stamp(
+            cls, sentinel, stamped_identity,
+            original_offset):
+        record = {
+            "identity": stamped_identity,
+            "original_offset": original_offset}
+        for _ in range(8):
+            try:
+                cls._stranded_stamp_records[
+                    sentinel] = record
+                return True
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        return False
+
+    @classmethod
+    def _drop_stranded_stamp(
+            cls, sentinel, stamped_identity):
+        for _ in range(8):
+            try:
+                record = cls \
+                    ._stranded_stamp_records.get(
+                        sentinel)
+                if record is not None \
+                        and record["identity"] \
+                        == stamped_identity:
+                    cls._stranded_stamp_records.pop(
+                        sentinel, None)
+                return
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+
+    @classmethod
+    def _restore_stranded_stamp(cls, fd, identity):
+        # If the sampled offset is a
+        # registered stranded sentinel for
+        # this description, restore the
+        # recorded original and re-capture
+        # (r64-5). Runs under the reclaim
+        # lock at the fallback capture.
+        record = None
+        for _ in range(8):
+            try:
+                record = cls \
+                    ._stranded_stamp_records.get(
+                        identity[3])
+                break
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        if record is None \
+                or record["identity"][:3] \
+                != identity[:3]:
+            return identity
+        original = record["original_offset"]
+        for _ in range(8):
+            try:
+                os.lseek(
+                    fd, original, os.SEEK_SET)
+                break
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        fresh = cls._fd_description_identity(fd)
+        if fresh is not None \
+                and fresh[:3] == identity[:3] \
+                and fresh[3] == original:
+            # Restoration proven (r64-5): only
+            # now may the record drop. The
+            # record used to drop
+            # unconditionally, so a restore
+            # whose lseek exhausted returned
+            # the sentinel itself as the
+            # captured identity and the next
+            # stamp saved it as the resting
+            # offset.
+            cls._drop_stranded_stamp(
+                identity[3], record["identity"])
+            return fresh
+        # Restoration unproven: keep the
+        # record for the next capture and
+        # report no identity, so the caller
+        # takes its single armed close
+        # instead of stamping over a
+        # sentinel it cannot account for.
+        return None
+
     @classmethod
     def _stranded_fallback_get(cls, fd):
         # The fallback-slot record for fd, or
@@ -6086,13 +6657,14 @@ class NativeSupervisor:
         # escape (bounded, like every other
         # persistent-fault leak here).
         if box is None:
-            return
+            return False
         for _ in range(8):
             try:
                 box["guard"] = guard
-                return
+                return True
             except BaseException as exc:
                 cls._note_close_interrupt(exc)
+        return False
 
     @classmethod
     def _clear_guard_box(cls, box):
@@ -6139,15 +6711,33 @@ class NativeSupervisor:
         # recovers it.
         if box is None:
             return None
-        guard = None
+        entry = None
         for _ in range(8):
             try:
-                guard = box.get("guard")
+                entry = box.get("guard")
                 break
             except BaseException as exc:
                 cls._note_close_interrupt(exc)
-        if guard is None:
+        if entry is None:
             return None
+        # The box holds the slot and its
+        # close receipt in one published
+        # entry (r64-10): a placeholder
+        # close that landed before its
+        # box-clear faulted replays the
+        # receipt's landed outcome here
+        # instead of fresh-closing the
+        # number a rival reused.
+        guard = entry["fd"]
+        guard_receipt = entry["receipt"]
+        for _ in range(8):
+            try:
+                if guard_receipt.get("landed"):
+                    cls._clear_guard_box(box)
+                    return None
+                break
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
         verdict = None
         for _ in range(3):
             verdict = cls._fd_same_description(
@@ -6176,7 +6766,8 @@ class NativeSupervisor:
         if verdict is False:
             _landed, guard_noted = \
                 cls._close_descriptor_verified(
-                    guard, _guard_depth + 1)
+                    guard, _guard_depth + 1,
+                    _receipt=guard_receipt)
             if guard_noted is not None:
                 cls._note_close_interrupt(
                     guard_noted)
@@ -6233,21 +6824,26 @@ class NativeSupervisor:
                                   _guard_box=None):
         """Duplicate fd as a close-verification guard.
 
-        The dup runs under the reclaim lock against
-        a pre-dup snapshot: an interrupt after the
-        dup created the guard but before its number
-        registered re-derives the guard from the
-        snapshot diff, identified exactly by kcmp
-        against fd (r57-1). Returns the guard
-        number, or None when no guard could be
-        proven (kcmp unavailable, snapshot failed,
-        or the dup failed closed) — callers then
-        fall back to tuple verification. Interrupts
-        the acquisition absorbs are noted for the
-        caller's ``noted`` (r58-1), and proven
-        extra guards close through the verified
-        path instead of a single-shot close a
-        preempted attempt would leak.
+        The dup runs under the reclaim lock on a
+        reserved slot: a placeholder descriptor
+        occupies the number, the slot and its
+        close receipt publish in the caller's
+        box in one store, and dup2 replaces the
+        placeholder atomically (r63-6), so the
+        guard's ownership is proven by
+        construction and an escape at any later
+        boundary recovers the number from the
+        box. Returns the guard number, or None
+        when no guard could be proven (kcmp
+        unavailable or the dup failed closed) —
+        callers then fall back to tuple
+        verification. Interrupts the
+        acquisition absorbs are noted for the
+        caller's ``noted`` (r58-1), and a
+        placeholder whose dup2 never landed
+        closes through its receipt instead of
+        a single-shot close a preempted attempt
+        would leak.
         """
         # A transient probe answer (None) retries
         # bounded before degrading this close to
@@ -6312,43 +6908,40 @@ class NativeSupervisor:
                     # recovery; reserve afresh.
                     continue
                 slot = None
-                try:
-                    slot = os.open(
-                        "/dev/null",
-                        os.O_RDONLY | os.O_CLOEXEC)
-                except OSError:
-                    return None
-                except BaseException as exc:
-                    cls._note_close_interrupt(exc)
-                    continue
-                # Box the slot before dup2: an
-                # escape at any later boundary
-                # recovers this number, and the
-                # recovery verdict tells a
-                # landed dup2 (adopt) from the
-                # placeholder (close). The store
-                # is fault-guarded here as well:
-                # its escape must not skip the
-                # dup2 while the slot number is
-                # known locally.
-                try:
-                    cls._store_guard_box(
-                        _guard_box, slot)
-                except BaseException as exc:
-                    cls._note_close_interrupt(exc)
-                dup2_landed = False
-                for _ in range(4):
-                    try:
-                        os.dup2(
-                            fd, slot,
-                            inheritable=False)
-                        dup2_landed = True
-                        break
-                    except OSError:
-                        break
-                    except BaseException as exc:
-                        cls._note_close_interrupt(
-                            exc)
+                entry = None
+                published = False
+                adopted = False
+
+                def _close_unadopted_slot():
+                    # Receipt-close an assigned
+                    # slot no adoption claimed
+                    # (r64-8): the recovery
+                    # block after a faulted
+                    # box store used to be
+                    # the last chance to
+                    # close it, and a fault
+                    # at its first statement
+                    # lost the number. A
+                    # boxed slot whose dup2
+                    # landed stays for
+                    # recovery adoption.
+                    if slot is None or adopted:
+                        return
+                    receipt = entry["receipt"] \
+                        if entry is not None \
+                        else {}
+                    boxed = None
+                    if _guard_box is not None:
+                        for _ in range(8):
+                            try:
+                                boxed = _guard_box.get(
+                                    "guard")
+                                break
+                            except BaseException as exc:
+                                cls._note_close_interrupt(
+                                    exc)
+                    if entry is not None \
+                            and boxed is entry:
                         verdict = None
                         for _ in range(3):
                             verdict = cls \
@@ -6357,58 +6950,182 @@ class NativeSupervisor:
                             if verdict is not None:
                                 break
                         if verdict is True:
-                            dup2_landed = True
-                            break
-                        if verdict is False:
-                            # The dup2 did not
-                            # land, or fd is gone:
-                            # retry the dup2 while
-                            # fd still exists.
-                            try:
-                                os.fstat(fd)
-                            except OSError:
-                                break
-                            except BaseException:
-                                break
-                            continue
-                        # Verdict unverifiable: the
-                        # placeholder identity
-                        # distinguishes a landed
-                        # dup2 (slot names fd's
-                        # file) from the placeholder
-                        # (r63-6).
-                        slot_identity = cls \
-                            ._fd_description_identity(
-                                slot)
-                        fd_identity = cls \
-                            ._fd_description_identity(
-                                fd)
-                        if slot_identity is not None \
-                                and fd_identity \
-                                is not None:
-                            if slot_identity[:2] \
+                            return
+                        if verdict is None:
+                            slot_identity = cls \
+                                ._fd_description_identity(
+                                    slot)
+                            fd_identity = cls \
+                                ._fd_description_identity(
+                                    fd)
+                            if slot_identity is not None \
+                                    and fd_identity \
+                                    is not None \
+                                    and slot_identity[:2] \
                                     == fd_identity[:2]:
+                                return
+                    landed = False
+                    for _ in range(8):
+                        try:
+                            landed, slot_noted = cls \
+                                ._close_descriptor_verified(
+                                    slot,
+                                    _guard_depth + 1,
+                                    _receipt=receipt)
+                            break
+                        except BaseException as exc:
+                            cls._note_close_interrupt(
+                                exc)
+                    else:
+                        return
+                    if slot_noted is not None:
+                        cls._note_close_interrupt(
+                            slot_noted)
+                    if landed:
+                        cls._clear_guard_box(
+                            _guard_box)
+
+                try:
+                    try:
+                        try:
+                            slot = os.open(
+                                "/dev/null",
+                                os.O_RDONLY | os.O_CLOEXEC)
+                            # Box the slot and its
+                            # receipt in one store
+                            # before dup2 (r64-8/10):
+                            # an escape at any later
+                            # boundary recovers this
+                            # number, and the recovery
+                            # verdict tells a landed
+                            # dup2 (adopt) from the
+                            # placeholder (receipted
+                            # close). The open and the
+                            # store share one guarded
+                            # region: an interrupt
+                            # between the open's return
+                            # and the store used to
+                            # lose an assigned slot no
+                            # record contained.
+                            entry = {
+                                "fd": slot, "receipt": {}}
+                            published = cls \
+                                ._store_guard_box(
+                                    _guard_box, entry)
+                        except OSError:
+                            if slot is None:
+                                return None
+                            published = False
+                        except BaseException as exc:
+                            cls._note_close_interrupt(exc)
+                            published = False
+                        if not published:
+                            if slot is None:
+                                continue
+                            boxed = None
+                            if _guard_box is not None:
+                                for _ in range(8):
+                                    try:
+                                        boxed = _guard_box.get(
+                                            "guard")
+                                        break
+                                    except BaseException as exc:
+                                        cls._note_close_interrupt(
+                                            exc)
+                            if boxed is entry:
+                                published = True
+                            else:
+                                receipt = entry["receipt"] \
+                                    if entry is not None \
+                                    else {}
+                                _landed, slot_noted = cls \
+                                    ._close_descriptor_verified(
+                                        slot,
+                                        _guard_depth + 1,
+                                        _receipt=receipt)
+                                if slot_noted is not None:
+                                    cls._note_close_interrupt(
+                                        slot_noted)
+                                continue
+                        dup2_landed = False
+                        for _ in range(4):
+                            try:
+                                os.dup2(
+                                    fd, slot,
+                                    inheritable=False)
                                 dup2_landed = True
                                 break
-                            continue
-                        break
-                if dup2_landed:
-                    return slot
-                # No proven guard on this slot:
-                # close the placeholder through
-                # the verified path and clear
-                # the box, then degrade to tuple
-                # verification (the caller's
-                # fallback) instead of claiming
-                # an unproven descriptor.
-                _landed, slot_noted = cls \
-                    ._close_descriptor_verified(
-                        slot, _guard_depth + 1)
-                if slot_noted is not None:
-                    cls._note_close_interrupt(
-                        slot_noted)
-                cls._clear_guard_box(_guard_box)
-                return None
+                            except OSError:
+                                break
+                            except BaseException as exc:
+                                cls._note_close_interrupt(
+                                    exc)
+                                verdict = None
+                                for _ in range(3):
+                                    verdict = cls \
+                                        ._fd_same_description(
+                                            slot, fd)
+                                    if verdict is not None:
+                                        break
+                                if verdict is True:
+                                    dup2_landed = True
+                                    break
+                                if verdict is False:
+                                    # The dup2 did not
+                                    # land, or fd is gone:
+                                    # retry the dup2 while
+                                    # fd still exists.
+                                    try:
+                                        os.fstat(fd)
+                                    except OSError:
+                                        break
+                                    except BaseException:
+                                        break
+                                    continue
+                                # Verdict unverifiable: the
+                                # placeholder identity
+                                # distinguishes a landed
+                                # dup2 (slot names fd's
+                                # file) from the placeholder
+                                # (r63-6).
+                                slot_identity = cls \
+                                    ._fd_description_identity(
+                                        slot)
+                                fd_identity = cls \
+                                    ._fd_description_identity(
+                                        fd)
+                                if slot_identity is not None \
+                                        and fd_identity \
+                                        is not None:
+                                    if slot_identity[:2] \
+                                            == fd_identity[:2]:
+                                        dup2_landed = True
+                                        break
+                                    continue
+                                break
+                        if dup2_landed:
+                            adopted = True
+                            return slot
+                        # No proven guard on this slot:
+                        # close the placeholder through
+                        # the verified path and clear
+                        # the box, then degrade to tuple
+                        # verification (the caller's
+                        # fallback) instead of claiming
+                        # an unproven descriptor.
+                        _landed, slot_noted = cls \
+                            ._close_descriptor_verified(
+                                slot, _guard_depth + 1,
+                                _receipt=entry["receipt"])
+                        if slot_noted is not None:
+                            cls._note_close_interrupt(
+                                slot_noted)
+                        cls._clear_guard_box(_guard_box)
+                        return None
+                    finally:
+                        _close_unadopted_slot()
+                finally:
+                    _close_unadopted_slot()
             return None
 
     @classmethod
@@ -6512,6 +7229,231 @@ class NativeSupervisor:
         return None
 
     @classmethod
+    def _stamp_description(
+            cls, fd, identity, receipt, noted):
+        # Stamp a randomized sentinel offset
+        # on fd's description and prove it
+        # landed (r61-11, r63-4, r64-5): the
+        # stamp proof records in the receipt
+        # and the stranded-stamp registry
+        # before the lseek, so an interrupt
+        # at any later boundary leaves a
+        # re-entry able to prove and reclaim
+        # the descriptor. An unproven stamp
+        # restores the original offset and
+        # clears its proof before any retry.
+        # Returns (stamped_identity,
+        # sentinel, stamp_may_have_landed,
+        # noted); runs under the reclaim
+        # lock (the caller holds it).
+        original_offset = identity[3]
+        if receipt is not None:
+            cls._receipt_store(
+                receipt, "identity", identity)
+            cls._receipt_store(
+                receipt, "original_offset",
+                original_offset)
+        sentinel = None
+        stamped_identity = None
+        stamp_may_have_landed = False
+        for _ in range(8):
+            try:
+                candidate = int.from_bytes(
+                    os.urandom(6), "little") \
+                    % ((1 << 43) - 1) + 1
+                if candidate == original_offset:
+                    continue
+                candidate_identity = (
+                    identity[0], identity[1],
+                    identity[2], candidate)
+                if receipt is not None:
+                    recorded = \
+                        cls._receipt_store(
+                            receipt, "sentinel",
+                            candidate) and \
+                        cls._receipt_store(
+                            receipt,
+                            "stamped_identity",
+                            candidate_identity)
+                    if not recorded:
+                        break
+                # Register the stamp before
+                # it lands (r64-5): a close
+                # that escapes before
+                # restoration — receipt-free
+                # ones included — leaves
+                # the record for the next
+                # capture to restore from.
+                # An unregistrable stamp
+                # never lands.
+                if not cls \
+                        ._register_stranded_stamp(
+                            candidate,
+                            candidate_identity,
+                            original_offset):
+                    break
+                stamp_may_have_landed = True
+                os.lseek(
+                    fd, candidate, os.SEEK_SET)
+                stamped = \
+                    cls._fd_description_identity(fd)
+                if stamped is not None \
+                        and stamped \
+                        == candidate_identity:
+                    sentinel = candidate
+                    stamped_identity = \
+                        candidate_identity
+                    break
+                # The stamp is unproven:
+                # restore the original offset
+                # and clear the recorded proof
+                # before any retry, so the
+                # shared description never
+                # keeps a sentinel this close
+                # cannot account for.
+                for _ in range(8):
+                    try:
+                        os.lseek(
+                            fd, original_offset,
+                            os.SEEK_SET)
+                        break
+                    except BaseException as exc:
+                        cls._note_close_interrupt(
+                            exc)
+                        if noted is None:
+                            noted = exc
+                cls._drop_stranded_stamp(
+                    candidate,
+                    candidate_identity)
+                if receipt is not None:
+                    cls._receipt_store(
+                        receipt,
+                        "stamped_identity", None)
+                    cls._receipt_store(
+                        receipt, "sentinel",
+                        None)
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+                if noted is None:
+                    noted = exc
+                sentinel = None
+                stamped_identity = None
+                if stamp_may_have_landed:
+                    for _ in range(8):
+                        try:
+                            os.lseek(
+                                fd,
+                                original_offset,
+                                os.SEEK_SET)
+                            break
+                        except BaseException:
+                            continue
+        return (stamped_identity, sentinel,
+                stamp_may_have_landed, noted)
+
+    @classmethod
+    def _record_not_landed_proven(cls, receipt):
+        # Record that a faulted close was
+        # proven not landed (r64-16): the
+        # post-attempt verdict still named
+        # this close's descriptor, so a
+        # replay may fresh-close instead of
+        # counting the armed resting tuple
+        # as landed over a live descriptor.
+        if receipt is None:
+            return
+        cls._receipt_store(
+            receipt, "not_landed_proven", True)
+
+    @classmethod
+    def _displaced_stamp_proven(
+            cls, fd, stamped_identity,
+            original_offset):
+        # Whether fd still names the stamped
+        # description with its offset
+        # displaced by another registered
+        # stamp (r64-5): a worker dup stamp
+        # or a later fallback stamp moves
+        # the shared offset while this
+        # close's descriptor is still open,
+        # and the tuple mismatch then
+        # reads as gone-or-reused. A
+        # registered sentinel on the same
+        # (device, inode, flags) proves
+        # ownership — a rival reopen
+        # cannot reproduce a randomized
+        # 43-bit sentinel — so the resting
+        # offset restores here and the
+        # caller fresh-closes.
+        probe = cls._fd_description_identity(fd)
+        if probe is None \
+                or stamped_identity is None \
+                or probe[:3] \
+                != stamped_identity[:3] \
+                or probe[3] == original_offset:
+            return False
+        displaced = False
+        for _ in range(8):
+            try:
+                record = cls \
+                    ._stranded_stamp_records.get(
+                        probe[3])
+                if record is not None \
+                        and record["identity"][:3] \
+                        == probe[:3]:
+                    displaced = True
+                break
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        if not displaced:
+            dup_record = \
+                cls._stranded_registry_get(fd)
+            if dup_record is not None \
+                    and dup_record.get(
+                        "sentinel") == probe[3]:
+                reg_identity = dup_record.get(
+                    "identity")
+                if reg_identity is None \
+                        or reg_identity[:3] \
+                        == probe[:3]:
+                    displaced = True
+        if not displaced:
+            return False
+        for _ in range(8):
+            try:
+                os.lseek(
+                    fd, original_offset,
+                    os.SEEK_SET)
+                break
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        probe = cls._fd_description_identity(fd)
+        return probe is not None \
+            and probe[:3] == stamped_identity[:3] \
+            and probe[3] == original_offset
+
+    @classmethod
+    def _arm_close(cls, receipt):
+        # Record that a close attempt is
+        # about to run (r64-4): replay
+        # distinguishes an attempted close
+        # (whose resting tuple may name a
+        # rival's reopen) from a stamp that
+        # never landed only through this
+        # marker, so an unrecordable marker
+        # must stop the close instead of
+        # letting it proceed unarmed — the
+        # unchecked store used to exhaust
+        # silently and replay then
+        # fresh-closed a rival. Receipt-free
+        # closes have no replay and always
+        # arm.
+        if receipt is None:
+            return True
+        return cls._receipt_store(
+            receipt, "close_armed", True)
+
+    @classmethod
     def _reclaim_restore_handle(cls, receipt,
                                 _guard_depth):
         # Close a fallback restore handle
@@ -6527,15 +7469,18 @@ class NativeSupervisor:
         # still sits at the sentinel, then
         # closes it verified.
         if receipt is None:
-            return
-        restore_fd = cls._receipt_get(
-            receipt, "restore_fd")
-        if restore_fd is None:
-            return
-        restore_receipt = cls._receipt_get(
-            receipt, "restore_receipt")
-        if restore_receipt is None:
-            restore_receipt = {}
+            return True
+        # The restore handle and its
+        # receipt publish as one entry
+        # (r64-7): reclaim never mints a
+        # fresh receipt for a recorded
+        # number, so a reused number is
+        # never fresh-closed here.
+        restore = cls._receipt_get(
+            receipt, "restore")
+        if restore is None:
+            return True
+        restore_fd, restore_receipt = restore
         sentinel = cls._receipt_get(
             receipt, "sentinel")
         original = cls._receipt_get(
@@ -6555,9 +7500,11 @@ class NativeSupervisor:
                     except BaseException as exc:
                         cls._note_close_interrupt(
                             exc)
-        cls._close_descriptor_verified(
-            restore_fd, _guard_depth + 1,
-            _receipt=restore_receipt)
+        landed, _noted = cls \
+            ._close_descriptor_verified(
+                restore_fd, _guard_depth + 1,
+                _receipt=restore_receipt)
+        return landed
 
     @classmethod
     def _close_stamped_fallback(
@@ -6570,147 +7517,251 @@ class NativeSupervisor:
         # every outcome (r63-3/4/5/6). The
         # restore handle is a reserved slot:
         # a placeholder occupies the number,
-        # the slot is recorded in the receipt
-        # before dup2 replaces the
-        # placeholder atomically, so the
+        # the slot and its receipt publish
+        # in one receipt entry before dup2
+        # replaces the placeholder
+        # atomically (r64-7), so the
         # handle's ownership is proven by
         # construction — a scan could only
         # prove a shared description, which a
-        # foreign alias also has. Stamp,
-        # close, restore, and handle close
-        # share one guarded region: the
-        # finally restores the offset and
-        # closes the handle verified through
-        # its own receipt, so an interrupt
-        # after the stamp cannot leave the
-        # shared offset stamped or the handle
-        # discarded. Runs under the reclaim
-        # lock (the caller holds it).
+        # foreign alias also has. Slot
+        # preparation, stamp close, restore,
+        # and handle close share one guarded
+        # region whose finally is armed
+        # before preparation runs (r64-5):
+        # an interrupt during preparation
+        # used to escape with the shared
+        # offset still stamped and no
+        # restoration armed. The finally
+        # restores only through a descriptor
+        # still proven to name the stamped
+        # description, drops the stranded-
+        # stamp record once restoration is
+        # proven, and a restore handle that
+        # does not land makes the whole
+        # close report unlanded (r64-6) so
+        # the receipt replays its reclaim
+        # instead of claiming completion
+        # over a live handle. Runs under
+        # the reclaim lock (the caller holds
+        # it).
         restore_fd = None
         restore_receipt = {}
-        recorded = cls._receipt_get(
-            receipt, "restore_fd")
-        recorded_receipt = cls._receipt_get(
-            receipt, "restore_receipt")
-        if recorded is not None:
-            probe = cls._fd_description_identity(
-                recorded)
-            if probe is not None \
-                    and probe[:3] \
-                    == stamped_identity[:3] \
-                    and probe[3] == sentinel:
-                restore_fd = recorded
-                restore_receipt = \
-                    recorded_receipt or {}
-            elif probe is not None \
-                    and probe[:2] \
-                    != stamped_identity[:2]:
-                # A placeholder from an earlier
-                # attempt whose dup2 never
-                # landed: close it verified
-                # before reserving afresh.
-                cls._close_descriptor_verified(
-                    recorded, _guard_depth + 1,
-                    _receipt=recorded_receipt or {})
-        if restore_fd is None:
-            slot = None
-            try:
-                slot = os.open(
-                    "/dev/null",
-                    os.O_RDONLY | os.O_CLOEXEC)
-            except OSError:
-                slot = None
-            except BaseException as exc:
-                cls._note_close_interrupt(exc)
-                if noted is None:
-                    noted = exc
-                slot = None
-            if slot is not None:
-                restore_receipt = {}
-                if receipt is not None:
-                    cls._receipt_store(
-                        receipt, "restore_fd", slot)
-                    cls._receipt_store(
-                        receipt, "restore_receipt",
-                        restore_receipt)
-                for _ in range(4):
-                    try:
-                        os.dup2(
-                            fd, slot,
-                            inheritable=False)
-                        restore_fd = slot
-                        break
-                    except OSError:
-                        break
-                    except BaseException as exc:
-                        cls._note_close_interrupt(
-                            exc)
-                        if noted is None:
-                            noted = exc
-                        probe = cls \
-                            ._fd_description_identity(
-                                slot)
-                        if probe is not None \
-                                and probe[:3] \
-                                == stamped_identity[:3] \
-                                and probe[3] \
-                                == sentinel:
-                            restore_fd = slot
-                            break
-                        if probe is not None \
-                                and probe[:2] \
-                                != stamped_identity[:2]:
-                            continue
-                        break
-                if restore_fd is None:
-                    cls._close_descriptor_verified(
-                        slot, _guard_depth + 1,
-                        _receipt=restore_receipt)
+        slot = None
+        slot_closed = False
         landed = False
         offset_restored = False
+        stamp_restored = False
         try:
-            if restore_fd is None:
-                # No restore handle: undo the
-                # stamp on fd itself, then a
-                # single close attempt — a
-                # faulted attempt leaks instead
-                # of retrying on the bare tuple
-                # (r61-11).
-                for _ in range(8):
-                    try:
-                        os.lseek(
-                            fd, original_offset,
-                            os.SEEK_SET)
-                        break
-                    except BaseException as exc:
-                        cls._note_close_interrupt(
-                            exc)
-                        if noted is None:
-                            noted = exc
-                offset_restored = True
-                identity = (
-                    stamped_identity[0],
-                    stamped_identity[1],
-                    stamped_identity[2],
-                    original_offset)
+            # The recorded-handle probe runs
+            # inside the guarded region
+            # (r64-5): it used to run before
+            # the try, so an interrupt at its
+            # placeholder close escaped with
+            # the shared offset still stamped
+            # and no restoration armed.
+            recorded = cls._receipt_get(
+                receipt, "restore")
+            if recorded is not None:
+                rec_fd, rec_receipt = recorded
+                probe = cls._fd_description_identity(
+                    rec_fd)
+                if probe is not None \
+                        and probe[:3] \
+                        == stamped_identity[:3] \
+                        and probe[3] == sentinel:
+                    restore_fd = rec_fd
+                    restore_receipt = rec_receipt
+                elif probe is not None \
+                        and probe[:2] \
+                        != stamped_identity[:2]:
+                    # A placeholder from an earlier
+                    # attempt whose dup2 never
+                    # landed: close it verified
+                    # before reserving afresh.
+                    cls._close_descriptor_verified(
+                        rec_fd, _guard_depth + 1,
+                        _receipt=rec_receipt)
+            # Restore handles stop at depth 3
+            # (r64-6): a restore handle's own
+            # fallback close used to create
+            # another restore handle without
+            # bound. At depth 3 the close
+            # takes the no-restore path —
+            # offset restored on the
+            # descriptor itself before its
+            # single armed close — so the
+            # recursion terminates while
+            # every level's receipt still
+            # proves its close.
+            if restore_fd is None \
+                    and _guard_depth < 3:
+                published = False
                 try:
-                    os.close(fd)
-                    landed = True
+                    slot = os.open(
+                        "/dev/null",
+                        os.O_RDONLY | os.O_CLOEXEC)
+                    restore_receipt = {}
+                    if receipt is not None:
+                        published = \
+                            cls._receipt_store(
+                                receipt, "restore",
+                                (slot,
+                                 restore_receipt))
+                    if receipt is not None \
+                            and not published:
+                        # The handle cannot be
+                        # published (r64-7):
+                        # close the slot through
+                        # its local receipt and
+                        # degrade to the
+                        # no-restore path rather
+                        # than dup2 onto a
+                        # number no record
+                        # contains.
+                        cls._close_descriptor_verified(
+                            slot,
+                            _guard_depth + 1,
+                            _receipt=restore_receipt)
+                        slot_closed = True
+                    else:
+                        for _ in range(4):
+                            try:
+                                os.dup2(
+                                    fd, slot,
+                                    inheritable=False)
+                                restore_fd = slot
+                                break
+                            except OSError:
+                                break
+                            except BaseException as exc:
+                                cls._note_close_interrupt(
+                                    exc)
+                                if noted is None:
+                                    noted = exc
+                                probe = cls \
+                                    ._fd_description_identity(
+                                        slot)
+                                if probe is not None \
+                                        and probe[:3] \
+                                        == stamped_identity[:3] \
+                                        and probe[3] \
+                                        == sentinel:
+                                    restore_fd = slot
+                                    break
+                                if probe is not None \
+                                        and probe[:2] \
+                                        != stamped_identity[:2]:
+                                    continue
+                                break
+                        if restore_fd is None \
+                                and slot is not None:
+                            cls._close_descriptor_verified(
+                                slot,
+                                _guard_depth + 1,
+                                _receipt=restore_receipt)
+                            slot_closed = True
                 except OSError:
-                    landed = True
+                    if slot is not None \
+                            and not published:
+                        cls._close_descriptor_verified(
+                            slot,
+                            _guard_depth + 1,
+                            _receipt=restore_receipt)
+                        slot_closed = True
                 except BaseException as exc:
+                    # An assigned slot the fault
+                    # kept unpublished (r64-8):
+                    # receipt-close it here;
+                    # recovery has no number
+                    # to close otherwise. A
+                    # published slot the fault
+                    # kept unused is closed by
+                    # the finally below.
                     cls._note_close_interrupt(exc)
                     if noted is None:
                         noted = exc
-                    verdict = None
-                    for _ in range(3):
-                        verdict = cls \
-                            ._fd_description_matches(
-                                fd, identity)
-                        if verdict is not None:
+                    if slot is not None \
+                            and not published:
+                        cls._close_descriptor_verified(
+                            slot,
+                            _guard_depth + 1,
+                            _receipt=restore_receipt)
+                        slot_closed = True
+            # Arm the receipt before the
+            # first close attempt (r64-4): a
+            # replay that finds the resting
+            # tuple with the close armed
+            # knows the close was attempted
+            # and never fresh-closes a number
+            # a rival may have reopened. An
+            # unrecordable arm stops the
+            # close (r64-4): the finally
+            # restores the offset and replay
+            # fresh-closes the still-owned
+            # descriptor.
+            if cls._arm_close(receipt):
+                # With a restore handle the
+                # stamp stays on the
+                # description through the
+                # close and the finally
+                # restores through the
+                # handle (r64-6). Without
+                # one (depth cap, or a slot
+                # fault kept unused) no
+                # alias survives a landed
+                # close to restore through,
+                # so the offset restores on
+                # fd itself first — the
+                # stamp already proved the
+                # descriptor ours — and a
+                # faulted close then records
+                # not-landed proof from its
+                # restored-identity verdict
+                # (r64-6/16), so replay
+                # fresh-closes instead of
+                # counting the armed resting
+                # tuple landed over a live
+                # descriptor. A pre-restore
+                # that cannot prove itself
+                # keeps the stamp through
+                # the close instead.
+                verdict_identity = stamped_identity
+                if restore_fd is None:
+                    for _ in range(8):
+                        probe = cls \
+                            ._fd_description_identity(
+                                fd)
+                        if probe is None:
                             break
-                    landed = verdict is False
-            else:
+                        if probe[:3] \
+                                == stamped_identity[:3] \
+                                and probe[3] \
+                                == original_offset:
+                            stamp_restored = True
+                            break
+                        if probe[:3] \
+                                != stamped_identity[:3] \
+                                or probe[3] \
+                                != sentinel:
+                            break
+                        try:
+                            os.lseek(
+                                fd,
+                                original_offset,
+                                os.SEEK_SET)
+                        except BaseException as exc:
+                            cls._note_close_interrupt(
+                                exc)
+                            if noted is None:
+                                noted = exc
+                    if stamp_restored:
+                        offset_restored = True
+                        verdict_identity = (
+                            stamped_identity[0],
+                            stamped_identity[1],
+                            stamped_identity[2],
+                            original_offset)
                 failures = 0
                 while True:
                     try:
@@ -6733,42 +7784,138 @@ class NativeSupervisor:
                             verdict = cls \
                                 ._fd_description_matches(
                                     fd,
-                                    stamped_identity)
+                                    verdict_identity)
                             if verdict is not None:
                                 break
                         if verdict is False:
                             landed = True
                             break
+                        if verdict is True:
+                            cls._record_not_landed_proven(
+                                receipt)
                         if verdict is None:
                             break
+                if not landed:
+                    # Prove the descriptor is
+                    # still this close's for
+                    # replay (r64-16): the
+                    # finally restores the
+                    # offset, so without the
+                    # marker replay would
+                    # count the armed resting
+                    # tuple landed over a
+                    # live descriptor.
+                    for _ in range(3):
+                        verdict = cls \
+                            ._fd_description_matches(
+                                fd,
+                                verdict_identity)
+                        if verdict is not None:
+                            if verdict:
+                                cls._record_not_landed_proven(
+                                    receipt)
+                            break
+                if landed and receipt is not None:
+                    # Record the landing
+                    # inside the fallback
+                    # (r64-4): an interrupt at
+                    # the return boundary used
+                    # to leave the receipt
+                    # unlanded for the outer
+                    # finish to record.
+                    cls._receipt_store(
+                        receipt, "landed", True)
         finally:
+            restored_proven = False
             for _ in range(8):
                 try:
                     if not offset_restored:
                         target = restore_fd \
                             if restore_fd is not None \
                             else fd
-                        try:
-                            os.lseek(
-                                target,
-                                original_offset,
-                                os.SEEK_SET)
-                        except OSError:
-                            pass
+                        probe = cls \
+                            ._fd_description_identity(
+                                target)
+                        if probe is not None \
+                                and probe[:3] \
+                                == stamped_identity[:3] \
+                                and probe[3] \
+                                == sentinel:
+                            try:
+                                os.lseek(
+                                    target,
+                                    original_offset,
+                                    os.SEEK_SET)
+                            except OSError:
+                                pass
+                            # A faulted restore
+                            # lseek retries
+                            # (r64-5): the
+                            # restore used to
+                            # count itself done
+                            # after one swallowed
+                            # OSError, leaving
+                            # the sentinel for
+                            # the record alone
+                            # to heal.
+                            probe = cls \
+                                ._fd_description_identity(
+                                    target)
+                            if probe is not None \
+                                    and probe[:3] \
+                                    == stamped_identity[:3] \
+                                    and probe[3] \
+                                    == sentinel:
+                                continue
                         offset_restored = True
                     break
                 except BaseException as exc:
                     cls._note_close_interrupt(exc)
                     if noted is None:
                         noted = exc
+            target = restore_fd \
+                if restore_fd is not None else fd
+            probe = cls._fd_description_identity(
+                target)
+            if stamp_restored:
+                restored_proven = True
+            if probe is not None \
+                    and probe[:3] \
+                    == stamped_identity[:3] \
+                    and probe[3] == original_offset:
+                restored_proven = True
+            if restored_proven:
+                cls._drop_stranded_stamp(
+                    sentinel, stamped_identity)
             if restore_fd is not None:
-                _landed, restore_noted = cls \
-                    ._close_descriptor_verified(
+                restore_landed, restore_noted = \
+                    cls._close_descriptor_verified(
                         restore_fd,
                         _guard_depth + 1,
                         _receipt=restore_receipt)
                 if noted is None:
                     noted = restore_noted
+                if not restore_landed:
+                    landed = False
+            elif slot is not None \
+                    and not slot_closed:
+                # A published slot the fault
+                # kept unused (r64-7): dup2
+                # never ran, so the
+                # placeholder is still open
+                # and no replay would ever
+                # reclaim it behind a landed
+                # target receipt. Close it
+                # through its receipt here.
+                slot_landed, slot_noted = \
+                    cls._close_descriptor_verified(
+                        slot,
+                        _guard_depth + 1,
+                        _receipt=restore_receipt)
+                if noted is None:
+                    noted = slot_noted
+                if not slot_landed:
+                    landed = False
         return landed, noted
 
     @classmethod
@@ -6997,10 +8144,12 @@ class NativeSupervisor:
             reclaim_fresh = False
             if receipt_started:
                 if receipt_landed:
-                    cls._reclaim_restore_handle(
-                        _receipt, _guard_depth)
+                    restore_landed = cls \
+                        ._reclaim_restore_handle(
+                            _receipt, _guard_depth)
                     return _finish(
-                        True, receipt_noted)
+                        restore_landed,
+                        receipt_noted)
                 stamped_identity = cls._receipt_get(
                     _receipt, "stamped_identity")
                 if stamped_identity is not None:
@@ -7058,20 +8207,116 @@ class NativeSupervisor:
                                             is not None:
                                         break
                             if pre_verdict is True:
+                                if cls._receipt_get(
+                                        _receipt,
+                                        "not_landed_proven"):
+                                    # The faulted
+                                    # close was
+                                    # proven not
+                                    # landed while
+                                    # its guard or
+                                    # stamp lived
+                                    # (r64-16): the
+                                    # resting tuple
+                                    # is this
+                                    # close's own
+                                    # descriptor,
+                                    # so fresh-close
+                                    # instead of
+                                    # counting it
+                                    # landed.
+                                    if not cls \
+                                            ._reclaim_restore_handle(
+                                                _receipt,
+                                                _guard_depth):
+                                        return _finish(
+                                            False,
+                                            receipt_noted)
+                                    reclaim_fresh = True
+                                elif cls._receipt_get(
+                                        _receipt,
+                                        "close_armed"):
+                                    # The close was
+                                    # attempted and
+                                    # the resting
+                                    # tuple now
+                                    # names either
+                                    # our restored
+                                    # descriptor or
+                                    # a rival's
+                                    # reopen of the
+                                    # same directory
+                                    # (r64-4): the
+                                    # tuple cannot
+                                    # tell them
+                                    # apart, so the
+                                    # close counts
+                                    # as landed and
+                                    # the number is
+                                    # never
+                                    # fresh-closed.
+                                    restore_landed = \
+                                        cls._reclaim_restore_handle(
+                                            _receipt,
+                                            _guard_depth)
+                                    return _finish(
+                                        restore_landed,
+                                        receipt_noted)
                                 # The stamp never
                                 # landed: fall
                                 # through to the
                                 # fresh close below.
                                 reclaim_fresh = True
+                            elif cls \
+                                    ._displaced_stamp_proven(
+                                        fd,
+                                        stamped_identity,
+                                        original_offset):
+                                # The descriptor
+                                # still names this
+                                # close's
+                                # description, but
+                                # another stamp
+                                # displaced its
+                                # offset (r64-5):
+                                # the tuple
+                                # mismatch used to
+                                # count as gone or
+                                # reused, reporting
+                                # landed over a
+                                # live descriptor.
+                                # A registered
+                                # sentinel offset
+                                # on the same
+                                # description
+                                # proves ownership
+                                # (a rival cannot
+                                # reproduce a
+                                # randomized
+                                # sentinel), so
+                                # restore the
+                                # resting offset,
+                                # reclaim any
+                                # restore handle,
+                                # and fresh-close.
+                                if not cls \
+                                        ._reclaim_restore_handle(
+                                            _receipt,
+                                            _guard_depth):
+                                    return _finish(
+                                        False,
+                                        receipt_noted)
+                                reclaim_fresh = True
                             else:
                                 # Gone or reused:
                                 # the earlier close
                                 # landed.
-                                cls._reclaim_restore_handle(
-                                    _receipt,
-                                    _guard_depth)
+                                restore_landed = cls \
+                                    ._reclaim_restore_handle(
+                                        _receipt,
+                                        _guard_depth)
                                 return _finish(
-                                    True,
+                                    restore_landed,
                                     receipt_noted)
                         else:
                             cls._reclaim_restore_handle(
@@ -7079,6 +8324,37 @@ class NativeSupervisor:
                                 _guard_depth)
                             return _finish(
                                 False, receipt_noted)
+                if not reclaim_fresh \
+                        and stamped_identity \
+                        is None \
+                        and cls._receipt_get(
+                            _receipt,
+                            "not_landed_proven"):
+                    # Armed but proven not
+                    # landed (r64-16): the
+                    # guard verdicts named
+                    # this descriptor after
+                    # the faulted close, so
+                    # the number was never
+                    # freed. Fresh-close.
+                    reclaim_fresh = True
+                if not reclaim_fresh \
+                        and stamped_identity \
+                        is None \
+                        and not cls._receipt_get(
+                            _receipt, "close_armed"):
+                    # Started but never armed
+                    # (r64-16): the earlier call
+                    # faulted before its first
+                    # close attempt — guard
+                    # setup, capture — so the
+                    # number was never freed and
+                    # still names this close's
+                    # descriptor. Fall through
+                    # to the fresh close instead
+                    # of leaking behind the
+                    # started receipt.
+                    reclaim_fresh = True
                 if not reclaim_fresh:
                     gone = False
                     for _ in range(8):
@@ -7117,15 +8393,20 @@ class NativeSupervisor:
                     # lands closes safely.
                     return _finish(False, receipt_noted)
 
-        if _guard_depth >= 2:
-            try:
-                os.close(fd)
-                return _finish(True, noted)
-            except OSError:
-                return _finish(True, noted)
-            except BaseException as exc:
-                cls._note_close_interrupt(exc)
-                return _finish(False, exc)
+        # Depth-2 closes take the stamped
+        # fallback below instead of a
+        # single attempt (r64-6): a single
+        # pre-landing interrupt used to
+        # leave a started receipt with no
+        # stamp and no landed proof, and
+        # replay never attempted the close
+        # again while the parent reported
+        # landed over the live handle. The
+        # fallback stamps and records its
+        # proof at every depth, so replay
+        # reclaims provably; only guard
+        # acquisition stops at depth 2,
+        # bounding the guard recursion.
         # Guard acquisition behind its own
         # bounded recovery (r61-3): an escape
         # at the wrapper's return boundary used
@@ -7138,7 +8419,7 @@ class NativeSupervisor:
         # it and the close proceeds.
         guard_box = {}
         guard = None
-        for _ in range(8):
+        for _ in range(8 if _guard_depth < 2 else 0):
             try:
                 guard = cls._acquire_close_guard(
                     fd, _guard_depth, guard_box)
@@ -7156,35 +8437,167 @@ class NativeSupervisor:
                     break
         cls._clear_guard_box(guard_box)
         if guard is not None:
-            failures = 0
+            # A receipted guard close stamps
+            # the description like the
+            # fallback (r64-16): the guard
+            # proves retries while it lives,
+            # but a faulted close whose
+            # verdicts exhaust used to leave
+            # a started, armed receipt with
+            # no generation proof, and
+            # replay could only leak behind
+            # it. The stamp survives the
+            # guard's own close, so replay
+            # reclaims provably; the guard
+            # restores the resting offset
+            # after a landed close.
+            stamped_identity = None
+            sentinel = None
+            original_offset = None
+            if _receipt is not None:
+                with cls._fd_reclaim_lock:
+                    identity = None
+                    for _ in range(8):
+                        identity = cls \
+                            ._fd_description_identity(
+                                fd)
+                        if identity is not None:
+                            break
+                    if identity is not None:
+                        identity = cls \
+                            ._restore_stranded_stamp(
+                                fd, identity)
+                    if identity is not None:
+                        original_offset = \
+                            identity[3]
+                        (stamped_identity,
+                         sentinel,
+                         _stamp_may,
+                         noted) = cls \
+                            ._stamp_description(
+                                fd, identity,
+                                _receipt, noted)
             landed = False
-            while True:
-                try:
-                    os.close(fd)
-                    landed = True
-                    break
-                except OSError:
-                    landed = True
-                    break
-                except BaseException as exc:
-                    cls._note_close_interrupt(exc)
-                    if noted is None:
-                        noted = exc
-                    failures += 1
-                    if failures >= 8:
+            if cls._arm_close(_receipt):
+                failures = 0
+                while True:
+                    try:
+                        os.close(fd)
+                        landed = True
                         break
-                    verdict = None
+                    except OSError:
+                        landed = True
+                        break
+                    except BaseException as exc:
+                        cls._note_close_interrupt(exc)
+                        if noted is None:
+                            noted = exc
+                        failures += 1
+                        if failures >= 8:
+                            break
+                        verdict = None
+                        for _ in range(3):
+                            verdict = \
+                                cls._fd_same_description(
+                                    fd, guard)
+                            if verdict is not None:
+                                break
+                        if verdict is False:
+                            landed = True
+                            break
+                        if verdict is None:
+                            break
+                if landed and _receipt is not None:
+                    cls._receipt_store(
+                        _receipt, "landed", True)
+                if not landed:
+                    # Prove the descriptor is
+                    # still this close's for
+                    # replay (r64-16): a
+                    # faulted close whose
+                    # verdicts exhausted
+                    # re-probes ownership
+                    # while the guard lives,
+                    # and the marker lets
+                    # replay fresh-close
+                    # instead of counting
+                    # the armed tuple landed.
+                    proven = False
                     for _ in range(3):
                         verdict = \
                             cls._fd_same_description(
                                 fd, guard)
                         if verdict is not None:
+                            proven = verdict
                             break
-                    if verdict is False:
-                        landed = True
-                        break
-                    if verdict is None:
-                        break
+                    if not proven \
+                            and stamped_identity \
+                            is not None:
+                        # The kcmp verdict
+                        # exhausted, but the
+                        # stamped tuple is
+                        # generation proof of
+                        # its own (r64-16): a
+                        # descriptor still at
+                        # the randomized
+                        # sentinel is this
+                        # close's, so the
+                        # marker records even
+                        # when the guard
+                        # verdict cannot.
+                        for _ in range(3):
+                            verdict = cls \
+                                ._fd_description_matches(
+                                    fd,
+                                    stamped_identity)
+                            if verdict is not None:
+                                proven = verdict
+                                break
+                    if proven:
+                        cls._record_not_landed_proven(
+                            _receipt)
+                if landed \
+                        and stamped_identity \
+                        is not None:
+                    # Restore the resting
+                    # offset through the
+                    # guard alias; the
+                    # stranded-stamp record
+                    # drops only once the
+                    # restoration proves.
+                    for _ in range(8):
+                        probe = cls \
+                            ._fd_description_identity(
+                                guard)
+                        if probe is None \
+                                or probe[:3] \
+                                != stamped_identity[:3] \
+                                or probe[3] \
+                                != sentinel:
+                            break
+                        try:
+                            os.lseek(
+                                guard,
+                                original_offset,
+                                os.SEEK_SET)
+                        except BaseException as exc:
+                            cls._note_close_interrupt(
+                                exc)
+                            if noted is None:
+                                noted = exc
+                            continue
+                        probe = cls \
+                            ._fd_description_identity(
+                                guard)
+                        if probe is not None \
+                                and probe[:3] \
+                                == stamped_identity[:3] \
+                                and probe[3] \
+                                == original_offset:
+                            cls._drop_stranded_stamp(
+                                sentinel,
+                                stamped_identity)
+                            break
             _guard_landed, guard_noted = \
                 cls._close_descriptor_verified(
                     guard, _guard_depth + 1)
@@ -7217,7 +8630,13 @@ class NativeSupervisor:
                     cls._note_close_interrupt(exc)
                     if noted is None:
                         noted = exc
+            if identity is not None:
+                identity = cls \
+                    ._restore_stranded_stamp(
+                        fd, identity)
             if identity is None:
+                if not cls._arm_close(_receipt):
+                    return _finish(False, noted)
                 try:
                     os.close(fd)
                     return _finish(True, noted)
@@ -7245,89 +8664,10 @@ class NativeSupervisor:
             # leaks instead of retrying on the
             # bare tuple.
             original_offset = identity[3]
-            if _receipt is not None:
-                cls._receipt_store(
-                    _receipt, "identity", identity)
-                cls._receipt_store(
-                    _receipt, "original_offset",
-                    original_offset)
-            sentinel = None
-            stamped_identity = None
-            stamp_may_have_landed = False
-            for _ in range(8):
-                try:
-                    candidate = int.from_bytes(
-                        os.urandom(6), "little") \
-                        % ((1 << 43) - 1) + 1
-                    if candidate == original_offset:
-                        continue
-                    candidate_identity = (
-                        identity[0], identity[1],
-                        identity[2], candidate)
-                    if _receipt is not None:
-                        recorded = \
-                            cls._receipt_store(
-                                _receipt, "sentinel",
-                                candidate) and \
-                            cls._receipt_store(
-                                _receipt,
-                                "stamped_identity",
-                                candidate_identity)
-                        if not recorded:
-                            break
-                    stamp_may_have_landed = True
-                    os.lseek(
-                        fd, candidate, os.SEEK_SET)
-                    stamped = \
-                        cls._fd_description_identity(fd)
-                    if stamped is not None \
-                            and stamped \
-                            == candidate_identity:
-                        sentinel = candidate
-                        stamped_identity = \
-                            candidate_identity
-                        break
-                    # The stamp is unproven:
-                    # restore the original offset
-                    # and clear the recorded proof
-                    # before any retry, so the
-                    # shared description never
-                    # keeps a sentinel this close
-                    # cannot account for.
-                    for _ in range(8):
-                        try:
-                            os.lseek(
-                                fd, original_offset,
-                                os.SEEK_SET)
-                            break
-                        except BaseException as exc:
-                            cls._note_close_interrupt(
-                                exc)
-                            if noted is None:
-                                noted = exc
-                    if _receipt is not None:
-                        cls._receipt_store(
-                            _receipt,
-                            "stamped_identity", None)
-                        cls._receipt_store(
-                            _receipt, "sentinel",
-                            None)
-                except BaseException as exc:
-                    cls._note_close_interrupt(exc)
-                    if noted is None:
-                        noted = exc
-                    sentinel = None
-                    stamped_identity = None
-                    if stamp_may_have_landed:
-                        for _ in range(8):
-                            try:
-                                os.lseek(
-                                    fd,
-                                    original_offset,
-                                    os.SEEK_SET)
-                                break
-                            except BaseException:
-                                continue
+            (stamped_identity, sentinel,
+             stamp_may_have_landed, noted) = \
+                cls._stamp_description(
+                    fd, identity, _receipt, noted)
             if stamped_identity is not None:
                 landed, noted = \
                     cls._close_stamped_fallback(
@@ -7347,6 +8687,8 @@ class NativeSupervisor:
                         cls._note_close_interrupt(exc)
                         if noted is None:
                             noted = exc
+            if not cls._arm_close(_receipt):
+                return _finish(False, noted)
             try:
                 os.close(fd)
                 return _finish(True, noted)
@@ -7636,9 +8978,22 @@ class NativeSupervisor:
         if not terminal:
             for _ in range(8):
                 try:
+                    # Terminal means landed
+                    # (r64-16): a started
+                    # receipt whose close
+                    # faulted before its first
+                    # attempt used to count as
+                    # terminal, and the
+                    # tombstone — the only
+                    # record reaching the
+                    # still-open descriptor —
+                    # was deleted. An unlanded
+                    # receipt keeps the
+                    # tombstone stacked for
+                    # the bounded release's
+                    # replay.
                     terminal = bool(
-                        receipt.get("landed")
-                        or receipt.get("started"))
+                        receipt.get("landed"))
                     receipt_noted = \
                         receipt.get("noted")
                     break
@@ -15401,8 +16756,19 @@ class NativeSupervisor:
         # before re-raising; the inner paths
         # that already released make it a
         # no-op.
-        invocation = object()
+        # The invocation token is created
+        # inside the guarded region
+        # (r64-2): an interrupt at its
+        # creation used to escape before
+        # the guard existed, stranding
+        # the flock behind an unused
+        # lease. A faulted creation
+        # leaves invocation None, and
+        # the guard's unclaimed-lease
+        # branch still releases.
+        invocation = None
         try:
+            invocation = object()
             return self._execute_inner(
                 lease, run_episode,
                 timeout_seconds=timeout_seconds,
@@ -15423,17 +16789,53 @@ class NativeSupervisor:
                     # token, and releasing on the
                     # token alone freed the flock
                     # under the active runner.
-                    if lease._run_invocation \
-                            is not invocation:
+                    # The identity check and the
+                    # release now run under the
+                    # supervisor mutex (r64-1):
+                    # the check used to pass
+                    # outside the mutex, a second
+                    # invocation could claim and
+                    # start running in the gap,
+                    # and the resumed guard then
+                    # released on the shared token
+                    # under the active runner.
+                    # Under the mutex the claim
+                    # cannot change between the
+                    # check and the release.
+                    with self._mutex:
+                        if lease._run_invocation \
+                                is invocation:
+                            pass
+                        elif lease._run_invocation \
+                                is None \
+                                and not lease._consumed:
+                            # The escape beat the
+                            # invocation stamp
+                            # (r64-2): no invocation
+                            # claimed the lease, so
+                            # this guard claims it —
+                            # stamp and consume in
+                            # the same critical
+                            # section — and releases
+                            # below. The flock used
+                            # to strand behind an
+                            # unused lease no
+                            # contender could recover.
+                            if invocation is not None:
+                                lease._run_invocation = \
+                                    invocation
+                            lease._consumed = True
+                        else:
+                            break
+                        if not self._lock.owns(
+                                lease._lock_token):
+                            break
+                        if self._release_lock_retry(
+                                lease._lock_token):
+                            break
+                        self._lock.mark_release_incomplete(
+                            lease._lock_token)
                         break
-                    if not self._lock.owns(
-                            lease._lock_token):
-                        break
-                    if self._release_lock_retry(
-                            lease._lock_token):
-                        break
-                    self._lock.mark_release_incomplete(lease._lock_token)
-                    break
                 except BaseException:
                     continue
             raise
@@ -15693,14 +17095,25 @@ class NativeSupervisor:
             # instead of being stranded.
             for _ in range(8):
                 try:
-                    if not self._lock.owns(
-                            lease._lock_token):
+                    # The identity check and
+                    # release run under the
+                    # supervisor mutex
+                    # (r64-1), as in the
+                    # escape guard: the
+                    # claim cannot change
+                    # between them.
+                    with self._mutex:
+                        if lease._run_invocation \
+                                is not invocation:
+                            break
+                        if not self._lock.owns(
+                                lease._lock_token):
+                            break
+                        if self._release_lock_retry(
+                                lease._lock_token):
+                            break
+                        self._lock.mark_release_incomplete(lease._lock_token)
                         break
-                    if self._release_lock_retry(
-                            lease._lock_token):
-                        break
-                    self._lock.mark_release_incomplete(lease._lock_token)
-                    break
                 except BaseException:
                     continue
             raise
