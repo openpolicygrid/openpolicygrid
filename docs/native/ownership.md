@@ -2066,10 +2066,10 @@ registry presence alone, so a later operation's sentinel cannot
 authorize closing its descriptor. Stamp records survive a failed
 restoration: an unproven stamp keeps its candidate proof and
 registry record until a probe proves the stamp landed, the
-restoration landed, or the description is gone; records whose
-description provably closed with no alias surviving are marked
-dead and evicted oldest-first past a capacity, while live
-records are never evicted. Guard closes run through receipts in
+restoration landed, or the description is gone; a record stays
+live until a capture through a surviving alias restores from it,
+and registration refuses new stamps at capacity instead of
+evicting a record an alias may still capture from. Guard closes run through receipts in
 a finally armed before the guard branch, slot receipts are
 preallocated before their opens so layered finallys replay one
 receipt instead of minting fresh closes, and adoption everywhere
@@ -2091,6 +2091,66 @@ pre-restored depth-cap close whose outcome faulted), a
 foreign dup2 onto a reserved slot out of scope, operator
 storage replacement acceptable, and sentinel collision
 negligible by randomization.
+
+Fix round 66 (Sol R50) closes the boundary windows the round-65
+proofs opened at their own publication edges. The public-run
+reaper's claim is one stable stamp, so a reaper retry recognizes
+its interrupted claim and resumes the release instead of reading
+the stamp as a real invocation's. The guard's proof objects exist
+before acquisition runs, acquisition itself runs inside the
+cleanup finally, and the guard publishes into the target receipt
+in one store the moment it is acquired; an unpublishable guard
+never guards a close, an unlanded guard close keeps the whole
+close unlanded for replay, and a fresh attempt reclaims a prior
+recorded guard before publishing over its entry. Guard cleanup
+never heals an in-flight close's stamp: while the target outcome
+is unproven — not landed, no not-landed marker — the guard close
+and every nested guard or restore-handle close suppress healing
+of that sentinel, so the stamp stays as replay's generation
+proof instead of the resting tuple reading as landed over a live
+descriptor. Replay is non-destructive: an unverifiable verdict, a
+pre-restored ambiguity, or an unproven stamp preserves the
+restore handle, the guard, and the stamp exactly as recorded and
+fails closed, reclaiming children only once the target outcome
+is proven, and landing itself gates on the recorded children
+reclaiming, so no landed outcome publishes over a live child
+whose only record a tombstone removal would discard. The
+not-landed marker follows its checked store: an exhausted store
+leaves the stamp on the description for replay instead of
+restoring without a durable marker. A displaced stamp verdict is
+tri-state — continuity proven and restored, number proven not
+this close's, or displaced with continuity unproven — and the
+unproven case fails closed instead of completing a live target;
+continuity through the restore handle requires a live witness,
+never a spent slot. Restore adoption gates on the child receipt
+before any tuple probe: a landed slot is spent and replacement
+reserves a fresh number, an armed slot resolves through its own
+replay first, and an unreadable receipt fails closed. Stamp
+publication stores the unproven flags first and the stamped
+identity last, proven means recorded True, and the
+may-have-landed flag sets before registration so an interrupted
+candidate retires instead of abandoning a registry record.
+Stamp records are never marked dead on a landed close's say-so —
+a surviving alias outside the receipt may still carry the
+sentinel — and growth is bounded at registration, which refuses
+new stamps when the registry holds only live records. A worker
+slot clear that exhausts fails the attempt closed before any
+dup2. A receipt-free close publishes its restore handle into
+the stamp record, and the next capture that heals the stamp
+reclaims it. Compatibility claim-lock releases prove
+nonownership through a witness thread that acquires and releases
+the lock, never through a same-thread probe a reentrant wrapper
+answers by adding a recursive hold. Descriptor identity carries
+the per-descriptor flags alongside the description tuple, so an
+ordinary dup of a surviving alias onto a just-freed number —
+same description, same sentinel, descriptor flags cleared by
+dup — proves the owned close landed instead of retrying into
+the replacement, in the fallback retry, the guard retry, the
+not-landed marker, and the displaced-stamp verdict alike.
+Residuals unchanged: a bounded leak when descriptor identity is
+genuinely unprovable, a foreign dup2 onto a reserved slot out
+of scope, operator storage replacement acceptable, and sentinel
+collision negligible by randomization.
 
 **NOT RUN — host evidence pending.** The following require an
 owner-approved dedicated GPU host (T02) and are T24 qualification work,
