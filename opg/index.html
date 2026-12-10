@@ -1321,8 +1321,53 @@ function adjudicate(ep){
      live.confirmSeq=res.confirmSeq;bound=res.bound;
      spentSeq=Math.max(s.seq,res.spentSeq);
     }
+    // The same earlier-generation span guard the
+    // candidate end search and the final sweep
+    // apply: a ticked 503 issued in an earlier
+    // generation than the live room's, reporting
+    // a tick above the room's independently
+    // established span, does not end the live
+    // room while an unconfirmed earlier room
+    // awaits it as its corrected final. Without
+    // this, a continuation snapshot of the live
+    // room replays the report through this
+    // branch and ends the room the end search
+    // had already excluded it from ending,
+    // turning the continuation into a separate
+    // candidate. With no competitor, a poll
+    // requested after the room's first snapshot
+    // is its held poll by elimination and ends
+    // it here as elsewhere. A ticked report
+    // issued in a later generation than the
+    // live room's is a later room's report and
+    // likewise never ends this room.
+    let spanExcluded=false, competitor=false;
+    if(!bound&&s.tick!==null&&s.is503
+     &&s.gen!==undefined&&live.gen!==undefined
+     &&s.gen<live.gen){
+     const ownFinal=eventualCandidateFinal(
+      live.startSeq,live.startTick,
+      new Set([...used,s.seq]),
+      new Set(stops.filter(t=>!used.has(t.seq)
+       &&t.seq!==s.seq&&t.seq<=live.startSeq)
+       .map(t=>t.seq))).ref;
+     if(s.tick>Math.max(ownFinal,
+      live.startR0??liveStartR)){
+      competitor=correctionCompetitor(s,
+       [...earlierUnconfirmed,
+        ...(live.confirmSeq===Infinity
+         ?[{boundary:live.predBoundary,
+          tick:liveStartR}]:[])]);
+      spanExcluded=!(s.seq>live.startSeq
+       &&!competitor);
+     }
+    }
+    const laterGen=s.tick!==null
+     &&s.gen!==undefined&&live.gen!==undefined
+     &&s.gen>live.gen;
     if(bound){}
-    else if(qualifies(s,live.startTick,liveStartR,live.startSeq)
+    else if(!spanExcluded&&!laterGen
+     &&qualifies(s,live.startTick,liveStartR,live.startSeq)
      &&!(s.loss&&s.roomStart!==live.startSeq))
      // The tickless reference spans same-room snapshots issued
      // before either tickless report that ends this room — the
@@ -1352,6 +1397,29 @@ function adjudicate(ep){
      // predecessor was confirmed. When the predecessor is
      // already loss-confirmed, the earliest receipt issued
      // before this room still confirms it monotonically.
+     // An excluded report with a competitor is
+     // that earlier room's corrected final: it
+     // confirms the latest eligible unconfirmed
+     // earlier room — or the live room's
+     // predecessor, when the predecessor itself
+     // is the competitor — joins its stop set,
+     // and is spent, exactly as advanceBefore
+     // attributes an earlier room's correction
+     // with no live room. The live room then
+     // continues on its continuation snapshot.
+     if(spanExcluded&&competitor){
+      used.add(s.seq);
+      const earlierIdx=earlierUnconfirmed
+       .map((r,i)=>[r,i]).filter(([r])=>r.boundary<s.seq
+        &&s.tick>=r.tick).pop();
+      if(earlierIdx){
+       earlierIdx[0].set.add(stopToken(s));
+       if(earlierIdx[0].key===live.predKey)
+        live.predStopSet.add(stopToken(s));
+       earlierUnconfirmed.splice(earlierIdx[1],1);
+      }else if(live.confirmSeq===Infinity)
+       live.predStopSet.add(stopToken(s));
+     }
      if(s.tick===null){
       if(s.is503&&s.seq>live.predBoundary
        &&live.confirmSeq===Infinity){
@@ -1779,37 +1847,65 @@ function adjudicate(ep){
    live.confirmSeq=res.confirmSeq;
    sweepBound=res.bound;
   }
+  // Same earlier-generation span guard as the
+  // candidate end search: an earlier room's
+  // corrected final above the live room's
+  // independently established final tick does
+  // not end the live room in the sweep either —
+  // unless no unconfirmed earlier room (the
+  // live room's predecessor or one tracked in
+  // earlierUnconfirmed) awaits the report as
+  // its correction, in which case a poll
+  // requested after the live room's first
+  // snapshot is its held poll by elimination
+  // and ends it here too. A ticked report
+  // issued in a later generation than the
+  // live room's is a later room's report, as
+  // in the end search, and never ends it.
+  let sweepSpanExcluded=false, sweepCompetitor=false;
+  if(live&&s.tick!==null&&s.is503
+   &&s.gen!==undefined&&live.gen!==undefined
+   &&s.gen<live.gen
+   &&s.tick>Math.max(eventualCandidateFinal(live.startSeq,
+    live.startTick,new Set([...used,s.seq]),
+    new Set(stops.filter(t=>!used.has(t.seq)
+     &&t.seq!==s.seq&&t.seq<=live.startSeq)
+     .map(t=>t.seq))).ref,live.startR0??liveStartR)){
+   sweepCompetitor=correctionCompetitor(s,
+    [...earlierUnconfirmed,
+     ...(live.confirmSeq===Infinity
+      ?[{boundary:live.predBoundary,tick:liveStartR}]:[])]);
+   sweepSpanExcluded=!(s.seq>live.startSeq
+    &&!sweepCompetitor);
+  }
+  const sweepLaterGen=live&&s.tick!==null
+   &&s.gen!==undefined&&live.gen!==undefined
+   &&s.gen>live.gen;
   if(sweepBound){}
   else if(live&&qualifies(s,live.startTick,live.startR,live.startSeq)
    &&!(s.loss&&s.roomStart!==live.startSeq)
-   // Same earlier-generation span guard as the
-   // candidate end search: an earlier room's
-   // corrected final above the live room's
-   // independently established final tick does
-   // not end the live room in the sweep either —
-   // unless no unconfirmed earlier room (the
-   // live room's predecessor or one tracked in
-   // earlierUnconfirmed) awaits the report as
-   // its correction, in which case a poll
-   // requested after the live room's first
-   // snapshot is its held poll by elimination
-   // and ends it here too.
-   &&!(s.tick!==null&&s.is503&&s.gen!==undefined
-    &&live.gen!==undefined&&s.gen<live.gen
-    &&s.tick>Math.max(eventualCandidateFinal(live.startSeq,
-     live.startTick,new Set([...used,s.seq]),
-     new Set(stops.filter(t=>!used.has(t.seq)
-      &&t.seq!==s.seq&&t.seq<=live.startSeq)
-      .map(t=>t.seq))).ref,live.startR0??liveStartR)
-    &&!(s.seq>live.startSeq
-     &&!correctionCompetitor(s,[...earlierUnconfirmed,
-      ...(live.confirmSeq===Infinity
-       ?[{boundary:live.predBoundary,tick:liveStartR}]:[])]))))
+   &&!sweepSpanExcluded&&!sweepLaterGen)
    endRoom(s,s.tick??live.latestTick,live.startSeq,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,lossLatestSeq);
   else if(live){
    // Same predecessor scoping as in advanceBefore: only a receipt
    // issued for the live room's predecessor confirms its stop,
-   // spent through the earliest-delivered eligible receipt.
+   // spent through the earliest-delivered eligible receipt. An
+   // excluded report with a competitor confirms that earlier
+   // room as its corrected final, as in advanceBefore, so a
+   // later tickless receipt in this sweep cannot spend on a
+   // room this report already confirmed.
+   if(sweepSpanExcluded&&sweepCompetitor){
+    const earlierIdx=earlierUnconfirmed
+     .map((r,i)=>[r,i]).filter(([r])=>r.boundary<s.seq
+      &&s.tick>=r.tick).pop();
+    if(earlierIdx){
+     earlierIdx[0].set.add(stopToken(s));
+     if(earlierIdx[0].key===live.predKey)
+      live.predStopSet.add(stopToken(s));
+     earlierUnconfirmed.splice(earlierIdx[1],1);
+    }else if(live.confirmSeq===Infinity)
+     live.predStopSet.add(stopToken(s));
+   }
    if(s.tick===null){
     if(s.is503&&s.seq>live.predBoundary
      &&live.confirmSeq===Infinity){

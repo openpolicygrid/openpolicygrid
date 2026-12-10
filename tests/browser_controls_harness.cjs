@@ -5856,6 +5856,185 @@ async function assertLatchRaces(script) {
     assert.equal(out.roomStart, 24); // E is the ended room
   }
 
+  // Sol r36 defect: a continuation snapshot
+  // bypasses the competitor exclusion. Same
+  // synthetic chain as the r35 elimination
+  // variant, but the held poll returns tick 12
+  // and E has a continuation snapshot at tick
+  // 3 (request 28). C ends unconfirmed at tick
+  // 9, so C is an eligible correction
+  // competitor for the tick-12 report: its
+  // boundary precedes poll 26, tick 12 reaches
+  // C's final tick, and tick 12 exceeds the
+  // next candidate's tick 3. The end search
+  // excludes the report from ending E, but
+  // pre-fix advanceBefore's live-room branch
+  // replayed it when the continuation was
+  // processed, ended E at tick 12, and turned
+  // snapshot 28 into a separate candidate.
+  // Post-fix the report confirms C as its
+  // corrected final and snapshot 28 continues
+  // E. The delivery variant delivers the
+  // continuation body (receipt 27) before the
+  // poll's receipt (29): exclusion follows
+  // request order, so E continues either way.
+  for (const delivered of [false, true]) {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3${delivered ? ', receiptSeq: 27' : ''}}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, is503: true, gen: 1, receiptSeq: 22},
+          {seq: 26, tick: 12, is503: true, gen: 2, receiptSeq: ${delivered ? 29 : 26}}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        latestSeq: o.live ? o.live.latestSeq : null,
+        latestTick: o.live ? o.live.latestTick : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.liveStart, 24, `delivered=${delivered}`); // E continues
+    assert.equal(out.latestSeq, 28, `delivered=${delivered}`);
+    assert.equal(out.latestTick, 3, `delivered=${delivered}`);
+    assert.equal(out.confirmSeq, 22, `delivered=${delivered}`); // D's own receipt
+    assert.equal(out.R, 6, `delivered=${delivered}`); // chain end still D
+    assert.equal(out.roomStart, 20, `delivered=${delivered}`);
+  }
+
+  // Sol r36 predecessor-competitor variant: D
+  // ends by plain termination, so the live
+  // room's predecessor itself is the unconfirmed
+  // competitor awaiting the tick-12 report as
+  // its corrected final. The report confirms D
+  // at its receipt (26) and E continues on its
+  // continuation snapshot. Pre-fix
+  // advanceBefore ended E at tick 12.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, gen: 1},
+          {seq: 26, tick: 12, is503: true, gen: 2, receiptSeq: 26}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        latestSeq: o.live ? o.live.latestSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.liveStart, 24); // E continues
+    assert.equal(out.latestSeq, 28);
+    assert.equal(out.confirmSeq, 26); // correction confirms D
+    assert.equal(out.R, 6);
+    assert.equal(out.roomStart, 20);
+  }
+
+  // Sol r36 regression-candidate variant: the
+  // candidate after E regresses (tick 1)
+  // instead of continuing it. advanceBefore
+  // still replays poll 26 against the live
+  // room first; the exclusion keeps E from
+  // ending at tick 12, so E regresses at its
+  // latest tick 2 and the tick-1 candidate
+  // starts the next room unconfirmed. Pre-fix
+  // E ended at 12 and confirmed the next room
+  // at receipt 26.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 30, tick: 1, gen: 3}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, is503: true, gen: 1, receiptSeq: 22},
+          {seq: 26, tick: 12, is503: true, gen: 2, receiptSeq: 26}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.liveStart, 30); // next room starts
+    assert.equal(out.R, 2); // E regressed at its latest tick
+    assert.equal(out.roomStart, 24);
+    assert.equal(out.confirmSeq, Infinity); // E unconfirmed
+  }
+
+  // Sol r36 elimination control: with no
+  // competitor (tick 8 below C's final tick),
+  // the held poll still ends E through
+  // advanceBefore when the continuation is
+  // processed, and snapshot 28 starts the next
+  // room. The exclusion must not suppress a
+  // genuine held poll on the continuation
+  // path.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, is503: true, gen: 1, receiptSeq: 22},
+          {seq: 26, tick: 8, is503: true, gen: 2, receiptSeq: 26}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.R, 8); // E ended at the held poll's tick
+    assert.equal(out.roomStart, 24);
+    assert.equal(out.liveStart, 28); // snapshot 28 is the next room
+  }
+
+  // Sol r36 later-generation variant: a ticked
+  // report issued in a later generation than
+  // the live room's is a later room's report
+  // (end-search rule) and must not end the
+  // live room through advanceBefore or the
+  // sweep either. Pre-fix both paths ended E
+  // at tick 12.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, is503: true, gen: 1, receiptSeq: 22},
+          {seq: 26, tick: 12, is503: true, gen: 4, receiptSeq: 26}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        latestSeq: o.live ? o.live.latestSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.liveStart, 24); // E continues
+    assert.equal(out.latestSeq, 28);
+    assert.equal(out.R, 6);
+    assert.equal(out.roomStart, 20);
+  }
+
   // Sol r30 defect 2: a late first snapshot must not
   // invalidate an in-flight poll for the same recovered
   // room. Snapshots at ticks 3 and 5 are issued in that
