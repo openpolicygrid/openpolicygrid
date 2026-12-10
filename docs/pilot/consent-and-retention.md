@@ -563,7 +563,20 @@ A snapshot of a sequence subclass retains
 the members it pulled, so a one-shot
 source the snapshot spent still scans,
 collects, and discovers from the retained
-members instead of reading as empty. Tail
+members instead of reading as empty.
+Retained evidence is monotonic per
+iterator: a second wrapper over an
+iterator an earlier snapshot spent reuses
+the retained members rather than
+overwriting them with an empty drain, a
+retained prefix the snapshot marked
+incomplete makes discovery inconclusive
+so the location stays exposed at its
+restored counterpart, and member passes
+count only passes actually consumed —
+the identity probe's iterator is the
+first pass's iterator, never a discarded
+extra iteration. Tail
 and excursion matching consume atomic
 escape units, so a long backslash run
 matches in linear time.
