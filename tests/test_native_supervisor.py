@@ -15819,10 +15819,10 @@ class NativeSupervisorTest(unittest.TestCase):
 
     def test_r49_3_closing_cancels_pending_claim(
             self):
-        # r49-1 (red-team): harvests return
-        # unresolved past their outer bound
-        # (the owner-terminal read faults for
-        # exactly the harvest cycles) while a
+        # r49-1 (red-team): the first entry's
+        # harvests return unresolved past their
+        # outer bound (its owner-terminal read
+        # faults on the main thread) while its
         # bootstrap is paused before its claim,
         # so the closing stage reaches the
         # unresolved entry with the claim still
@@ -15830,7 +15830,31 @@ class NativeSupervisorTest(unittest.TestCase):
         # claim before closing the duplicate,
         # never close it under the pending
         # claim for the late fsync to hit a
-        # reused descriptor number.
+        # reused descriptor number. The staging
+        # is deterministic (r51-3): the fault
+        # is scoped to the first worker, so the
+        # retry attempt settles and proves
+        # durability on its own completion
+        # instead of racing the publish; only
+        # the first worker's lock pauses, so
+        # the pending claim is the first
+        # entry's regardless of thread
+        # scheduling; the bootstrap pauses
+        # before the claim lock, so closing
+        # takes the lock, cancels, and closes;
+        # the pause releases on the observed
+        # close of the first duplicate, not on
+        # a wall-clock timer; and the pending
+        # claim is tracked by its duplicate
+        # descriptor, not by thread identity,
+        # which a later worker thread can
+        # reuse. The earlier staging raced an
+        # exact fault budget and a 20 s timer
+        # against worker scheduling, and its
+        # durability assertion depended on
+        # retry workers completing before a
+        # publish the faulted harvests no
+        # longer gated.
         body = (
             "from opg.native_supervisor import "
             "_FsyncWorker\n"
@@ -15841,6 +15865,15 @@ class NativeSupervisorTest(unittest.TestCase):
             "        order.append(ev)\n"
             "real_fsync = os.fsync\n"
             "real_close = os.close\n"
+            "real_dup = os.dup\n"
+            "entry1_fd = [None]\n"
+            "def dup_log(fd):\n"
+            "    r = real_dup(fd)\n"
+            "    if entry1_fd[0] is None:\n"
+            "        entry1_fd[0] = r\n"
+            "    log(('dup', "
+            "threading.get_ident(), r))\n"
+            "    return r\n"
             "def fsync_log(fd):\n"
             "    log(('fsync-enter', "
             "threading.get_ident(), fd))\n"
@@ -15853,41 +15886,48 @@ class NativeSupervisorTest(unittest.TestCase):
             "    log(('fsync-ok', "
             "threading.get_ident(), fd))\n"
             "    return r\n"
+            "release_b1 = threading.Event()\n"
+            "b1_paused = threading.Event()\n"
             "def close_log(fd):\n"
             "    log(('close', "
             "threading.get_ident(), fd))\n"
-            "    return real_close(fd)\n"
-            "release_b1 = threading.Event()\n"
-            "b1_paused = threading.Event()\n"
-            "b1_ident = {}\n"
+            "    r = real_close(fd)\n"
+            "    if threading.get_ident() == "
+            "threading.main_thread().ident "
+            "and fd == entry1_fd[0]:\n"
+            "        release_b1.set()\n"
+            "    return r\n"
             "class PausingLock:\n"
-            "    def __init__(self):\n"
+            "    def __init__(self, wid):\n"
             "        self._real = threading.Lock()\n"
+            "        self._wid = wid\n"
             "    def __enter__(self):\n"
             "        ident = threading.get_ident()\n"
-            "        self._real.__enter__()\n"
-            "        if ident != "
+            "        if self._wid == 0 and ident != "
             "threading.main_thread().ident "
             "and not b1_paused.is_set():\n"
-            "            b1_ident['id'] = ident\n"
             "            b1_paused.set()\n"
             "            log(('b1-paused', ident))\n"
             "            release_b1.wait(30)\n"
             "            log(('b1-released', ident))\n"
+            "        self._real.__enter__()\n"
             "        return self\n"
             "    def __exit__(self, *args):\n"
             "        return self._real.__exit__(*args)\n"
+            "workers = []\n"
+            "faulted_reads = [0]\n"
+            "import inspect as _inspect\n"
             "class AttrReadFaultWorker("
             "_FsyncWorker):\n"
-            "    fault_count = [1200]\n"
             "    def __getattribute__(self, name):\n"
             "        if name == '_owner_terminal' "
             "and threading.get_ident() == "
             "threading.main_thread().ident "
-            "and AttrReadFaultWorker"
-            ".fault_count[0] > 0:\n"
-            "            AttrReadFaultWorker"
-            ".fault_count[0] -= 1\n"
+            "and workers and self is workers[0] "
+            "and _inspect.currentframe()"
+            ".f_back.f_code.co_name == "
+            "'_worker_terminal':\n"
+            "            faulted_reads[0] += 1\n"
             "            raise KeyboardInterrupt("
             "'owner_terminal read KI "
             "(injected)')\n"
@@ -15898,11 +15938,11 @@ class NativeSupervisorTest(unittest.TestCase):
             "outcome):\n"
             "    orig_init(self, target, done, "
             "outcome)\n"
-            "    self._claim_lock = PausingLock()\n"
+            "    self._claim_lock = "
+            "PausingLock(len(workers))\n"
             "    self.__class__ = "
             "AttrReadFaultWorker\n"
-            "threading.Timer(20, "
-            "release_b1.set).start()\n"
+            "    workers.append(self)\n"
             "with mock.patch.object("
             "_FsyncWorker, '__init__', "
             "patched_init):\n"
@@ -15910,26 +15950,25 @@ class NativeSupervisorTest(unittest.TestCase):
             "os, 'fsync', fsync_log):\n"
             "        with mock.patch.object("
             "os, 'close', close_log):\n"
-            "            run()\n"
-            "            release_b1.set()\n"
-            "            for _ in range(100):\n"
-            "                with order_lock:\n"
-            "                    done_b1 = any("
-            "ev[0] in ('fsync-ok', "
-            "'fsync-ebadf') and ev[1] == "
-            "b1_ident.get('id') for ev in order)\n"
-            "                if done_b1:\n"
-            "                    break\n"
-            "                "
+            "            with mock.patch.object("
+            "os, 'dup', dup_log):\n"
+            "                run()\n"
+            "                for _ in range(100):\n"
+            "                    if workers and "
+            "workers[0]._terminal_outcome:\n"
+            "                        break\n"
+            "                    "
             "threading.Event().wait(0.1)\n"
             "result['order'] = [list(ev) "
             "for ev in order]\n"
-            "result['b1_ident'] = "
-            "b1_ident.get('id')\n"
+            "result['entry1_fd'] = entry1_fd[0]\n"
             "result['main_ident'] = "
             "threading.main_thread().ident\n"
-            "result['faults_left'] = "
-            "AttrReadFaultWorker.fault_count[0]\n")
+            "result['faulted_reads'] = "
+            "faulted_reads[0]\n"
+            "result['b1_terminal'] = bool("
+            "workers and "
+            "workers[0]._terminal_outcome)\n")
         result = self._run_fsync_probe_subprocess(
             body, timeout=45)
         order = result["order"]
@@ -15937,27 +15976,38 @@ class NativeSupervisorTest(unittest.TestCase):
             any(ev[0] == "b1-paused" for ev in order),
             "pending-claim interleaving never "
             "staged: %r" % (order,))
-        self.assertEqual(result["faults_left"], 0)
+        self.assertGreaterEqual(
+            result["faulted_reads"], 200,
+            "first harvest never returned "
+            "unresolved past its outer bound: %r"
+            % (order,))
+        self.assertTrue(result["b1_terminal"])
         self.assertFalse(
             any(ev[0] == "fsync-ebadf" for ev in order),
             "closing closed a duplicate under "
             "its pending claim: %r" % (order,))
-        b1_fsync = next(
+        self.assertFalse(
+            any(ev[0] == "fsync-enter"
+                and ev[2] == result["entry1_fd"]
+                for ev in order),
+            "cancelled pending claim still ran "
+            "its fsync: %r" % (order,))
+        b1_released = next(
             (i for i, ev in enumerate(order)
-             if ev[0] == "fsync-ok"
-             and ev[1] == result["b1_ident"]), None)
-        self.assertIsNotNone(b1_fsync)
-        dup_fd = order[b1_fsync][2]
-        main_close = next(
+             if ev[0] == "b1-released"), None)
+        self.assertIsNotNone(b1_released)
+        entry1_close = next(
             (i for i, ev in enumerate(order)
              if ev[0] == "close"
              and ev[1] == result["main_ident"]
-             and ev[2] == dup_fd), None)
+             and ev[2] == result["entry1_fd"]),
+            None)
         self.assertTrue(
-            main_close is None or b1_fsync < main_close,
-            "closing closed the duplicate "
-            "before the pending claim's fsync "
-            "ran: %r" % (order,))
+            entry1_close is not None
+            and entry1_close < b1_released,
+            "closing never closed the duplicate "
+            "before the pending claim resolved: "
+            "%r" % (order,))
         self.assertTrue(result["durable"])
         self.assertTrue(result["proven"])
 
@@ -16053,6 +16103,132 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertTrue(result["unknown"])
         self.assertTrue(result["denial_unknown"])
         self.assertFalse(result["proven"])
+
+    def test_r51_1_dead_bootstrap_settles_bounded(self):
+        # r51-1 (red-team): a bootstrap that dies
+        # without a terminal outcome — here a
+        # persistent fault in the claim loop's
+        # handler reads kills the thread before
+        # any claim, cancellation, or flag lands
+        # — never claims and never cancels, so a
+        # harvest bound counting claimed cycles
+        # only resets every cycle and strands
+        # the harvest (and the supervisor mutex
+        # behind it) forever. The total harvest
+        # wait is bounded on every cycle: past
+        # the bound the attempt settles
+        # fail-closed with ambiguity noted, the
+        # bounded attempt sequence retries, and
+        # the sync fails closed instead of
+        # hanging.
+        body = (
+            "from opg.native_supervisor import "
+            "_FsyncWorker\n"
+            "main_ident = "
+            "threading.main_thread().ident\n"
+            "class ClaimedReadFaultWorker("
+            "_FsyncWorker):\n"
+            "    def __getattribute__(self, name):\n"
+            "        if name == '_claimed' and "
+            "threading.get_ident() != main_ident:\n"
+            "            raise KeyboardInterrupt("
+            "'claimed read KI (injected)')\n"
+            "        return "
+            "super().__getattribute__(name)\n"
+            "orig_init = _FsyncWorker.__init__\n"
+            "def patched_init(self, target, done, "
+            "outcome):\n"
+            "    orig_init(self, target, done, "
+            "outcome)\n"
+            "    self.__class__ = "
+            "ClaimedReadFaultWorker\n"
+            "with mock.patch.object("
+            "_FsyncWorker, '__init__', "
+            "patched_init):\n"
+            "    run()\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=120)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertFalse(result["durable"])
+        self.assertTrue(result["unknown"])
+        self.assertTrue(result["denial_unknown"])
+        self.assertFalse(result["proven"])
+
+    def test_r51_2_late_completion_stamp_by_coverage(
+            self):
+        # r51-2 (red-team): an abandoned owner's
+        # late completion appends after the
+        # retry's, and selecting the proof stamp
+        # by append order re-dates it to the
+        # older attempt's sequence and event —
+        # retaining ambiguity the retry's
+        # completion settles (the retry started
+        # after the older ambiguity arose and
+        # bound its coverage past it). The stamp
+        # is the widest-coverage completion:
+        # sequence, then event. Here the first
+        # fsync hangs past the harvest bound
+        # (its settle noting faults on the
+        # sequence sample, leaving unbounded
+        # ambiguity), the retry completes, and
+        # the abandoned owner completes last;
+        # the retry's stamp settles the
+        # ambiguity instead of the late stamp
+        # retaining it.
+        body = (
+            "class FaultDict(dict):\n"
+            "    fault_armed = [False]\n"
+            "    def get(self, k, default=None):\n"
+            "        if k == 'mutation_seq' and "
+            "FaultDict.fault_armed[0]:\n"
+            "            FaultDict.fault_armed[0] "
+            "= False\n"
+            "            raise KeyboardInterrupt("
+            "'mutation_seq sample KI "
+            "(injected)')\n"
+            "        return super().get(k, default)\n"
+            "box = FaultDict(box)\n"
+            "real_fsync = os.fsync\n"
+            "real_close = os.close\n"
+            "release1 = threading.Event()\n"
+            "fsync_calls = [0]\n"
+            "fd1 = [None]\n"
+            "fd1_closed = threading.Event()\n"
+            "call_lock = threading.Lock()\n"
+            "def fsync_mock(fd):\n"
+            "    with call_lock:\n"
+            "        fsync_calls[0] += 1\n"
+            "        n = fsync_calls[0]\n"
+            "    if n == 1:\n"
+            "        fd1[0] = fd\n"
+            "        FaultDict.fault_armed[0] = True\n"
+            "        release1.wait(60)\n"
+            "    return real_fsync(fd)\n"
+            "def close_mock(fd):\n"
+            "    r = real_close(fd)\n"
+            "    if fd == fd1[0]:\n"
+            "        fd1_closed.set()\n"
+            "    elif fd1[0] is not None and not "
+            "release1.is_set():\n"
+            "        release1.set()\n"
+            "        fd1_closed.wait(10)\n"
+            "    return r\n"
+            "with mock.patch.object("
+            "os, 'fsync', fsync_mock):\n"
+            "    with mock.patch.object("
+            "os, 'close', close_mock):\n"
+            "        run()\n"
+            "result['fsync_calls'] = fsync_calls[0]\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=60)
+        self.assertEqual(result["fsync_calls"], 2)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+        self.assertFalse(result["unknown"])
+        self.assertFalse(result["denial_unknown"])
+        self.assertTrue(result["proven"])
 
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):

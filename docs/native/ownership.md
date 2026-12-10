@@ -524,12 +524,27 @@ Transitions to quarantine:
   thread will set, and the bounded attempt
   sequence retries — a late completion from the
   abandoned owner stamps only its own attempt's
-  bound sequence, which the retry's re-sync
-  supersedes. The bound counts claimed cycles
-  only: it governs the syscall wait, while an
-  unclaimed bootstrap's claim or cancellation
+  bound sequence, and publication selects the
+  widest-coverage completion (sequence, then
+  event), so the retry's stamp supersedes the
+  late one however the appends order. The
+  claimed bound counts claimed cycles only and
+  governs the syscall wait, while an unclaimed
+  bootstrap's claim or cancellation normally
   settles the harvest through the flags once its
-  bounded claim section runs.
+  bounded claim section runs; a total bound
+  counts every cycle beside it, because a
+  bootstrap that dies without a terminal outcome
+  — a persistent fault in the claim loop's
+  handler reads or in the failed-claim
+  cancellation store — never claims and never
+  cancels, and counting claimed cycles only
+  would strand the harvest on it forever. Past
+  the total bound the forced settle's close
+  cancels a still-pending claim under the claim
+  lock before closing, so a live bootstrap
+  arriving later observes the cancellation and
+  never runs the target.
   Every duplicate
   close — at a non-terminal settle or in the
   closing stage — first cancels the claim under

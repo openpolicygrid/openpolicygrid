@@ -2339,9 +2339,28 @@ class NativeSupervisor:
             nonlocal completion_seq, completion_grant_seq
             nonlocal completion_event
             if completion_holder:
+                # The stamp is the widest-coverage
+                # completion, not the latest appended
+                # (r51-2): an abandoned owner's late
+                # completion appends after the retry's,
+                # and selecting by append order would
+                # re-date the proof to the older
+                # attempt's sequence and event —
+                # retaining ambiguity the retry's
+                # completion already settles (its
+                # attempt started after the older
+                # ambiguity arose and bound its
+                # coverage past it). Coverage order
+                # is sequence, then event: both are
+                # bound at attempt start and grow
+                # with attempt order, so the maximum
+                # is the completing attempt whose
+                # fsync covers the most.
                 completion_seq, completion_grant_seq, \
-                    completion_event = \
-                    completion_holder[-1][:3]
+                    completion_event = max(
+                        completion_holder,
+                        key=lambda stamp: (
+                            stamp[0], stamp[2]))[:3]
                 # The completed sync settles only the
                 # ambiguity it covers: an interrupted
                 # attempt that may have persisted a
@@ -3030,6 +3049,7 @@ class NativeSupervisor:
             resolve_failures = 0
             witness_cycles = 0
             wait_cycles = 0
+            total_cycles = 0
             outer_failures = 0
             while True:
                 try:
@@ -3126,38 +3146,68 @@ class NativeSupervisor:
                             # its stamp covers only
                             # its own attempt's bound
                             # sequence and the retry
-                            # re-syncs. The bound counts
-                            # only cycles with the
-                            # claim landed: it bounds
-                            # the syscall wait, not
-                            # the claim wait — an
-                            # unclaimed bootstrap's
-                            # claim section is bounded
-                            # once scheduled and its
-                            # claim or cancellation
-                            # settles the harvest
-                            # through the flags, so
-                            # waiting for it is
-                            # correct, while a claimed
-                            # owner is in the target
-                            # whose return the bound
-                            # governs. The bound is a
-                            # hang backstop, not a
-                            # slow-storage deadline:
-                            # 400 claimed cycles
-                            # (~20 s of timed waits)
-                            # is far past a legitimate
-                            # directory fsync, so a
-                            # slow-but-live syscall is
-                            # awaited and only a
-                            # syscall that never
-                            # returns settles here.
+                            # re-syncs. The claimed
+                            # bound counts only cycles
+                            # with the claim landed: it
+                            # bounds the syscall wait,
+                            # while a claimed owner is
+                            # in the target whose
+                            # return the bound governs.
+                            # The total bound counts
+                            # every cycle (r51-1): an
+                            # unclaimed bootstrap
+                            # normally settles the
+                            # harvest through the flags
+                            # once its bounded claim
+                            # section runs, but a
+                            # bootstrap that dies
+                            # without a terminal
+                            # outcome — a persistent
+                            # fault in the claim
+                            # loop's handler reads or
+                            # in the failed-claim
+                            # cancellation store kills
+                            # the thread before any
+                            # flag lands — never
+                            # claims and never cancels,
+                            # so counting claimed
+                            # cycles only would strand
+                            # the harvest (and the
+                            # supervisor mutex behind
+                            # it) forever. Past the
+                            # total bound the harvest
+                            # settles fail-closed the
+                            # same way; the forced
+                            # settle's close cancels a
+                            # still-pending claim
+                            # under the claim lock
+                            # before closing, so a
+                            # live-but-unscheduled
+                            # bootstrap arriving later
+                            # observes the
+                            # cancellation and never
+                            # runs the target. The
+                            # bounds are hang
+                            # backstops, not
+                            # slow-storage deadlines:
+                            # 400 cycles (~20 s of
+                            # timed waits) is far past
+                            # a legitimate directory
+                            # fsync and past the claim
+                            # section's bounded run
+                            # once scheduled, so a
+                            # slow-but-live syscall or
+                            # claim is awaited and only
+                            # a wait that never
+                            # resolves settles here.
+                            total_cycles += 1
                             if worker._claimed:
                                 wait_cycles += 1
                             else:
                                 wait_cycles = 0
                             if witness_cycles >= 200 \
-                                    or wait_cycles >= 400:
+                                    or wait_cycles >= 400 \
+                                    or total_cycles >= 400:
                                 settle = True
                                 forced = True
                     if settle:
@@ -3703,10 +3753,22 @@ class NativeSupervisor:
                                 # propagation-only and
                                 # the confirming retries
                                 # still run (r44-6).
+                                # Widest-coverage
+                                # stamp, as in
+                                # _publish_minimal
+                                # (r51-2): a late
+                                # completion from an
+                                # abandoned attempt
+                                # may append after
+                                # this attempt's.
                                 completion_seq, \
                                     completion_grant_seq, \
                                     completion_event = \
-                                    completion_holder[-1][:3]
+                                    max(
+                                        completion_holder,
+                                        key=lambda stamp: (
+                                            stamp[0],
+                                            stamp[2]))[:3]
                                 completed_this_call = True
                                 seqs = dict(
                                     box.get(
