@@ -22772,9 +22772,20 @@ class NativeSupervisorTest(unittest.TestCase):
         # so a pre-landing fault replayed as
         # landed over the live deepest handle
         # while the parent reported landed.
-        # The stamp now stays on the
-        # description through the close at
-        # every depth, so replay reclaims it.
+        # r65-2 (Sol R49-2): the depth cap
+        # still pre-restores (no alias
+        # survives to restore through after
+        # a landed close), but a faulted
+        # attempt at the resting tuple is
+        # genuinely ambiguous — this
+        # descriptor unlanded, or a rival
+        # reopened after the close landed —
+        # so replay now fails closed: the
+        # deepest handle leaks bounded
+        # behind its receipt and the parent
+        # reports unlanded, instead of
+        # fresh-closing a possible rival or
+        # counting the tuple landed.
         parent = os.path.dirname(self.state_path)
         saved_state = NativeSupervisor._kcmp_state
         NativeSupervisor._kcmp_state = False
@@ -22814,9 +22825,8 @@ class NativeSupervisorTest(unittest.TestCase):
             landed, _noted = NativeSupervisor \
                 ._close_descriptor_verified(
                     fd, _receipt=receipt)
-            self.assertTrue(landed)
-            with self.assertRaises(OSError):
-                os.fstat(deep_fd)
+            self.assertFalse(landed)
+            os.fstat(deep_fd)
         finally:
             NativeSupervisor._kcmp_state = saved_state
             for candidate in range(3, 20):
@@ -25593,6 +25603,1085 @@ class NativeSupervisorTest(unittest.TestCase):
             ._pin_stack_snapshot()
         self.assertFalse(
             any(entry is pin for entry in stack))
+
+
+    def _r65_line_hook(self, on_line):
+        import linecache
+        import sys
+        mon = sys.monitoring
+
+        def callback(code, lineno):
+            text = linecache.getline(
+                code.co_filename, lineno).strip()
+            on_line(code.co_name, text)
+
+        mon.use_tool_id(5, "r65-probe")
+        mon.register_callback(
+            5, mon.events.LINE, callback)
+        mon.set_events(5, mon.events.LINE)
+
+        def _free():
+            try:
+                mon.set_events(5, 0)
+                mon.free_tool_id(5)
+            except ValueError:
+                pass
+
+        self.addCleanup(_free)
+        return _free
+
+    def test_r65_1a_invocation_fault_consumes_lease(
+            self):
+        # r65-1 (Sol R49-1): a faulted
+        # invocation creation left the token
+        # None, the guard's identity branch
+        # matched None is None, and the lease
+        # stayed unconsumed. The token now
+        # arrives bound to a unique default
+        # and the unclaimed branch runs
+        # first, so the guard stamps,
+        # consumes, and releases.
+        supervisor = self.supervisor()
+        lease = supervisor.acquire_lease(
+            horizon_ticks=4)
+        state = {"fired": False}
+
+        def on_line(co_name, text):
+            if co_name == "_execute" \
+                    and text == \
+                    "invocation = object()" \
+                    and not state["fired"]:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "invocation boundary "
+                    "preempted (injected)")
+
+        free = self._r65_line_hook(on_line)
+        try:
+            with self.assertRaises(
+                    KeyboardInterrupt):
+                lease.run(
+                    self.world.make_runner(),
+                    timeout_seconds=30)
+        finally:
+            free()
+        try:
+            self.assertTrue(state["fired"])
+            self.assertTrue(lease._consumed)
+            self.assertFalse(supervisor._lock.held)
+            self.assertEqual(self.world.runner_calls, 0)
+        finally:
+            lease.close()
+
+    def test_r65_1b_run_parse_fault_releases_flock(
+            self):
+        # r65-1 (Sol R49-1): an interrupt at
+        # a Lease.run parser local escaped
+        # before _execute armed its guard,
+        # stranding the flock behind an
+        # unclaimed lease. The parse and
+        # dispatch now run inside a guard
+        # that reaps an unclaimed lease.
+        supervisor = self.supervisor()
+        lease = supervisor.acquire_lease(
+            horizon_ticks=4)
+        state = {"fired": False}
+
+        def on_line(co_name, text):
+            if co_name == "run" \
+                    and text == "run_episode = None" \
+                    and not state["fired"]:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "run parse preempted "
+                    "(injected)")
+
+        free = self._r65_line_hook(on_line)
+        try:
+            with self.assertRaises(
+                    KeyboardInterrupt):
+                lease.run(
+                    self.world.make_runner(),
+                    timeout_seconds=30)
+        finally:
+            free()
+        try:
+            self.assertTrue(state["fired"])
+            self.assertTrue(lease._consumed)
+            self.assertFalse(supervisor._lock.held)
+            self.assertEqual(self.world.runner_calls, 0)
+        finally:
+            lease.close()
+
+    def test_r65_2_depth_cap_never_retries_rival(
+            self):
+        # r65-2 (Sol R49-2): the no-restore
+        # close pre-restored the resting
+        # offset and retried against it, so
+        # a landed close whose outcome
+        # faulted retried into a rival that
+        # reopened the same directory. A
+        # faulted attempt at the resting
+        # tuple is now ambiguous: never
+        # retried, and replay fails closed
+        # instead of counting it landed.
+        parent = os.path.dirname(self.state_path)
+        saved_state = NativeSupervisor._kcmp_state
+        NativeSupervisor._kcmp_state = False
+        self.addCleanup(
+            setattr, NativeSupervisor,
+            "_kcmp_state", saved_state)
+        fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY)
+        receipt = {}
+        state = {"fired": False}
+
+        def on_line(co_name, text):
+            if co_name == "_close_stamped_fallback" \
+                    and text == "landed = True" \
+                    and not state["fired"]:
+                state["fired"] = True
+                rival = os.open(
+                    parent,
+                    os.O_RDONLY | os.O_DIRECTORY)
+                if rival != fd:
+                    os.dup2(rival, fd)
+                    os.close(rival)
+                raise KeyboardInterrupt(
+                    "landed boundary preempted "
+                    "(injected)")
+
+        free = self._r65_line_hook(on_line)
+        try:
+            landed, _noted = NativeSupervisor \
+                ._close_descriptor_verified(
+                    fd, _guard_depth=3,
+                    _receipt=receipt)
+        finally:
+            free()
+        try:
+            self.assertTrue(state["fired"])
+            self.assertFalse(landed)
+            os.fstat(fd)
+            landed, _noted = NativeSupervisor \
+                ._close_descriptor_verified(
+                    fd, _guard_depth=3,
+                    _receipt=receipt)
+            self.assertFalse(landed)
+            os.fstat(fd)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def test_r65_3_landed_retry_consumes_marker(
+            self):
+        # r65-3 (Sol R49-3): the not-landed
+        # marker recorded inside the close
+        # loop survived a retry that
+        # landed; with the landed stores
+        # exhausted, replay read the stale
+        # marker and fresh-closed a rival.
+        # The marker now records only at
+        # loop exit, after a verdict proves
+        # the final attempt did not land.
+        parent = os.path.dirname(self.state_path)
+        saved_state = NativeSupervisor._kcmp_state
+        NativeSupervisor._kcmp_state = False
+        self.addCleanup(
+            setattr, NativeSupervisor,
+            "_kcmp_state", saved_state)
+
+        class LandedFaultReceipt(dict):
+            def __init__(self):
+                super().__init__()
+                self.landed_faults = 0
+
+            def __setitem__(self, key, value):
+                if key == "landed" and value \
+                        and self.landed_faults < 16:
+                    self.landed_faults += 1
+                    raise KeyboardInterrupt(
+                        "landed store preempted "
+                        "(injected)")
+                super().__setitem__(key, value)
+
+        fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY)
+        receipt = LandedFaultReceipt()
+        state = {"fired": False}
+
+        def on_line(co_name, text):
+            if co_name == "_close_stamped_fallback" \
+                    and text == "os.close(fd)" \
+                    and not state["fired"]:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "close boundary preempted "
+                    "(injected)")
+
+        free = self._r65_line_hook(on_line)
+        try:
+            landed, _noted = NativeSupervisor \
+                ._close_descriptor_verified(
+                    fd, _receipt=receipt)
+        finally:
+            free()
+        try:
+            self.assertTrue(state["fired"])
+            self.assertTrue(landed)
+            self.assertFalse(receipt.get("landed"))
+            rival = os.open(
+                parent, os.O_RDONLY | os.O_DIRECTORY)
+            if rival != fd:
+                os.dup2(rival, fd)
+                os.close(rival)
+            landed, _noted = NativeSupervisor \
+                ._close_descriptor_verified(
+                    fd, _receipt=receipt)
+            self.assertTrue(landed)
+            os.fstat(fd)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def test_r65_4_foreign_stamp_never_authorizes(
+            self):
+        # r65-4 (Sol R49-4): replay's
+        # displaced-stamp branch treated
+        # any registry record matching the
+        # number's stamped tuple as proof
+        # the number was this close's, so
+        # a later operation's stamp
+        # authorized closing its live
+        # descriptor. The displaced proof
+        # now needs continuity: an unarmed
+        # receipt, a not-landed marker, or
+        # a kcmp match against the
+        # recorded restore handle.
+        parent = os.path.dirname(self.state_path)
+        saved_state = NativeSupervisor._kcmp_state
+        NativeSupervisor._kcmp_state = False
+        self.addCleanup(
+            setattr, NativeSupervisor,
+            "_kcmp_state", saved_state)
+        fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY)
+        a_receipt = {}
+        state = {"stage": 0}
+
+        def on_line(co_name, text):
+            if state["stage"] == 0 \
+                    and co_name == \
+                    "_close_stamped_fallback" \
+                    and text == \
+                    "if landed and receipt " \
+                    "is not None:":
+                state["stage"] = 1
+                raise KeyboardInterrupt(
+                    "landed boundary preempted "
+                    "(injected)")
+            if state["stage"] == 1 \
+                    and state.get("b_started") \
+                    and co_name == \
+                    "_close_descriptor_verified" \
+                    and "_close_stamped_fallback(" \
+                    in text:
+                state["stage"] = 2
+                raise KeyboardInterrupt(
+                    "fallback dispatch "
+                    "preempted (injected)")
+
+        free = self._r65_line_hook(on_line)
+        b_receipt = {}
+        try:
+            try:
+                NativeSupervisor \
+                    ._close_descriptor_verified(
+                        fd, _receipt=a_receipt)
+            except KeyboardInterrupt:
+                pass
+            self.assertEqual(state["stage"], 1)
+            reopened = os.open(
+                parent,
+                os.O_RDONLY | os.O_DIRECTORY)
+            self.assertEqual(reopened, fd)
+            state["b_started"] = True
+            try:
+                NativeSupervisor \
+                    ._close_descriptor_verified(
+                        fd, _receipt=b_receipt)
+            except KeyboardInterrupt:
+                pass
+            self.assertEqual(state["stage"], 2)
+        finally:
+            free()
+        try:
+            self.assertEqual(
+                os.lseek(fd, 0, os.SEEK_CUR),
+                b_receipt["sentinel"])
+            landed, _noted = NativeSupervisor \
+                ._close_descriptor_verified(
+                    fd, _receipt=a_receipt)
+            self.assertTrue(landed)
+            os.fstat(fd)
+            self.assertEqual(
+                os.lseek(fd, 0, os.SEEK_CUR),
+                b_receipt["sentinel"])
+            landed, _noted = NativeSupervisor \
+                ._close_descriptor_verified(
+                    fd, _receipt=b_receipt)
+            self.assertTrue(landed)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def test_r65_5_preclose_interrupt_keeps_pin(
+            self):
+        # r65-5 (Sol R49-5): one interrupt
+        # before the close loop let the
+        # finally restore the resting
+        # offset, and replay counted the
+        # armed resting tuple landed over
+        # the live descriptor, deleting a
+        # live pin's tombstone. The stamp
+        # now stays on the description
+        # until an outcome is proven, so
+        # replay's stamped verdict closes
+        # the still-owned descriptor.
+        parent = os.path.dirname(self.state_path)
+        saved_state = NativeSupervisor._kcmp_state
+        NativeSupervisor._kcmp_state = False
+        self.addCleanup(
+            setattr, NativeSupervisor,
+            "_kcmp_state", saved_state)
+        fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY)
+        receipt = {}
+        state = {"fired": False}
+
+        def on_line(co_name, text):
+            if co_name == "_close_stamped_fallback" \
+                    and text == "failures = 0" \
+                    and not state["fired"]:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "pre-close boundary "
+                    "preempted (injected)")
+
+        free = self._r65_line_hook(on_line)
+        try:
+            try:
+                NativeSupervisor \
+                    ._close_descriptor_verified(
+                        fd, _receipt=receipt)
+            except KeyboardInterrupt:
+                pass
+        finally:
+            free()
+        try:
+            self.assertTrue(state["fired"])
+            os.fstat(fd)
+            landed, _noted = NativeSupervisor \
+                ._close_descriptor_verified(
+                    fd, _receipt=receipt)
+            self.assertTrue(landed)
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def test_r65_6_failed_restore_keeps_record(
+            self):
+        # r65-6 (Sol R49-6): a stamp whose
+        # proof probe faulted dropped its
+        # registry record and cleared its
+        # proof when the restoration seek
+        # also faulted, erasing the only
+        # record of a live sentinel. The
+        # record and candidate proof now
+        # survive a failed restoration,
+        # marked unproven, and a later
+        # capture still restores from it.
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY)
+        identity = NativeSupervisor \
+            ._fd_description_identity(fd)
+        real_lseek = os.lseek
+        state = {"stamped": False}
+
+        def faulty_lseek(target, offset, whence):
+            if whence == os.SEEK_SET \
+                    and offset != identity[3]:
+                state["stamped"] = True
+            if state["stamped"] \
+                    and whence == os.SEEK_SET \
+                    and offset == identity[3]:
+                raise OSError("restore seek "
+                              "faulted (injected)")
+            return real_lseek(target, offset, whence)
+
+        receipt = {}
+        try:
+            with mock.patch(
+                    "os.lseek", faulty_lseek), \
+                    mock.patch.object(
+                        NativeSupervisor,
+                        "_fd_description_identity",
+                        new=lambda target: None):
+                result = NativeSupervisor \
+                    ._stamp_description(
+                        fd, identity, receipt, None)
+            stamped = result[0]
+            sentinel = result[1]
+            self.assertIsNotNone(stamped)
+            self.assertIn(
+                sentinel,
+                NativeSupervisor
+                ._stranded_stamp_records)
+            self.assertIsNotNone(
+                receipt.get("stamped_identity"))
+            if len(result) > 4:
+                self.assertFalse(result[4])
+            sampled = NativeSupervisor \
+                ._fd_description_identity(fd)
+            fresh = NativeSupervisor \
+                ._restore_stranded_stamp(fd, sampled)
+            self.assertIsNotNone(fresh)
+            self.assertEqual(fresh[3], identity[3])
+            self.assertEqual(
+                os.lseek(fd, 0, os.SEEK_CUR),
+                identity[3])
+        finally:
+            NativeSupervisor._drop_stranded_stamp(
+                receipt.get("sentinel"),
+                receipt.get("stamped_identity"))
+            os.close(fd)
+
+    def test_r65_7_dead_records_bounded(self):
+        # r65-7 (Sol R49-7): stamp records
+        # for destroyed descriptions
+        # accumulated without bound over
+        # repeated closes. Records whose
+        # description provably closed
+        # with no alias surviving are
+        # marked dead, and registration
+        # evicts the oldest dead records
+        # past a capacity; live records
+        # are never evicted.
+        saved = dict(
+            NativeSupervisor._stranded_stamp_records)
+        records = NativeSupervisor \
+            ._stranded_stamp_records
+        live = 9000000000001
+        identity = (1, 2, 3, live)
+        try:
+            NativeSupervisor._register_stranded_stamp(
+                live, identity, 0)
+            mark_dead = getattr(
+                NativeSupervisor,
+                "_mark_stranded_stamp_dead", None)
+            for index in range(300):
+                sentinel = 9100000000000 + index
+                NativeSupervisor \
+                    ._register_stranded_stamp(
+                        sentinel,
+                        (1, 2, 3, sentinel), 0)
+                if mark_dead is not None:
+                    mark_dead(
+                        sentinel, (1, 2, 3, sentinel))
+            self.assertLessEqual(len(records), 256)
+            self.assertIn(live, records)
+        finally:
+            records.clear()
+            records.update(saved)
+
+    def test_r65_8_guard_closed_on_branch_fault(
+            self):
+        # r65-8 (Sol R49-8): an interrupt
+        # at the guard branch's first
+        # statement leaked the acquired
+        # guard descriptor. The guard now
+        # closes through its receipt in a
+        # finally armed before the branch
+        # runs.
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY)
+        self.assertTrue(
+            NativeSupervisor._kcmp_probe(fd))
+        dummy = os.open("/dev/null", os.O_RDONLY)
+        receipt = {}
+        state = {"fired": False}
+
+        def on_line(co_name, text):
+            if co_name == \
+                    "_close_descriptor_verified" \
+                    and "_clear_guard_box(" \
+                    in text \
+                    and not state["fired"]:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "guard branch preempted "
+                    "(injected)")
+
+        def snapshot():
+            return {
+                int(name)
+                for name in os.listdir("/proc/self/fd")}
+
+        before = snapshot()
+        free = self._r65_line_hook(on_line)
+        try:
+            try:
+                NativeSupervisor \
+                    ._close_descriptor_verified(
+                        fd, _receipt=receipt)
+            except KeyboardInterrupt:
+                pass
+        finally:
+            free()
+        after = snapshot()
+        leaked = after - before - {fd}
+        try:
+            self.assertTrue(state["fired"])
+            self.assertEqual(leaked, set())
+            os.fstat(fd)
+            landed, _noted = NativeSupervisor \
+                ._close_descriptor_verified(
+                    fd, _receipt=receipt)
+            self.assertTrue(landed)
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        finally:
+            for extra in leaked:
+                try:
+                    os.close(extra)
+                except OSError:
+                    pass
+            os.close(dummy)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def test_r65_9_slot_close_replays_receipt(
+            self):
+        # r65-9 (Sol R49-9): a guard slot
+        # assigned but unboxed when its
+        # entry construction faulted was
+        # closed by two layered finallys,
+        # each minting a fresh receipt, so
+        # the second fresh-closed a rival
+        # that reused the number. The
+        # slot receipt is preallocated
+        # before the open and every close
+        # of the slot replays it.
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY)
+        self.assertTrue(
+            NativeSupervisor._kcmp_probe(fd))
+        real_open = os.open
+        real_close = os.close
+        real_dup2 = os.dup2
+        state = {"slot": None, "fired": False,
+                 "reopened": False}
+
+        def faulty_open(path, flags, *args, **kwargs):
+            result = real_open(path, flags, *args,
+                               **kwargs)
+            if path == "/dev/null" \
+                    and state["slot"] is None:
+                state["slot"] = result
+            return result
+
+        def faulty_close(target):
+            real_close(target)
+            if target == state["slot"] \
+                    and not state["reopened"]:
+                state["reopened"] = True
+                rival = real_open(
+                    parent,
+                    os.O_RDONLY | os.O_DIRECTORY)
+                if rival != target:
+                    real_dup2(rival, target)
+                    real_close(rival)
+
+        def faulty_dup2(source, target, **kwargs):
+            raise OSError("dup2 faulted (injected)")
+
+        def on_line(co_name, text):
+            if co_name == \
+                    "_acquire_close_guard_once" \
+                    and text.startswith("entry = {") \
+                    and not state["fired"]:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "entry construction "
+                    "preempted (injected)")
+
+        free = self._r65_line_hook(on_line)
+        try:
+            with mock.patch("os.open", faulty_open), \
+                    mock.patch(
+                        "os.close", faulty_close), \
+                    mock.patch(
+                        "os.dup2", faulty_dup2):
+                guard = NativeSupervisor \
+                    ._acquire_close_guard(fd, 0, {})
+        finally:
+            free()
+        try:
+            self.assertTrue(state["fired"])
+            self.assertTrue(state["reopened"])
+            self.assertIsNone(guard)
+            os.fstat(state["slot"])
+        finally:
+            for target in (state["slot"], fd):
+                try:
+                    os.close(target)
+                except (OSError, TypeError):
+                    pass
+
+    def test_r65_10a_spent_guard_not_adopted(
+            self):
+        # r65-10 (Sol R49-10): guard
+        # recovery adopted a boxed slot
+        # whose receipt recorded an armed
+        # close with no landing proof — a
+        # spent slot whose number a rival
+        # may own. Adoption now verifies
+        # receipt state: a spent slot is
+        # never adopted as a live guard.
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY)
+        slot = os.dup(fd)
+        box = {"guard": {
+            "fd": slot,
+            "receipt": {
+                "started": True,
+                "close_armed": True,
+                "landed": False,
+            },
+        }}
+        try:
+            recovered = NativeSupervisor \
+                ._recover_boxed_guard(fd, 0, box)
+            self.assertIsNone(recovered)
+            os.fstat(slot)
+        finally:
+            os.close(slot)
+            os.close(fd)
+
+    def test_r65_11a_reclaim_strict_read(self):
+        # r65-11 (Sol R49-11): restore
+        # reclaim read its receipt with
+        # bounded gets that returned None
+        # on exhaustion, so a faulted read
+        # reported the handle reclaimed
+        # while it stayed open. The
+        # reclaim now reads strict and
+        # reports unlanded on exhaustion.
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY)
+
+        class FaultyReceipt(dict):
+            def get(self, key, default=None):
+                if key == "restore":
+                    raise KeyboardInterrupt(
+                        "restore read preempted "
+                        "(injected)")
+                return super().get(key, default)
+
+        receipt = FaultyReceipt()
+        receipt["restore"] = (fd, {})
+        try:
+            reclaimed = NativeSupervisor \
+                ._reclaim_restore_handle(receipt, 0)
+            self.assertFalse(reclaimed)
+            os.fstat(fd)
+        finally:
+            os.close(fd)
+
+    def test_r65_11b_placeholder_close_gates(
+            self):
+        # r65-11 (Sol R49-11): replay
+        # closed a recorded placeholder
+        # and reserved a replacement
+        # without checking the
+        # placeholder close landed, so a
+        # live child handle was discarded
+        # behind a landed parent. The
+        # replacement now reserves only
+        # after the placeholder close
+        # lands; otherwise the parent
+        # reports unlanded and the entry
+        # survives for reclaim.
+        parent = os.path.dirname(self.state_path)
+        saved_state = NativeSupervisor._kcmp_state
+        NativeSupervisor._kcmp_state = False
+        self.addCleanup(
+            setattr, NativeSupervisor,
+            "_kcmp_state", saved_state)
+        fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY)
+        identity = NativeSupervisor \
+            ._fd_description_identity(fd)
+        receipt = {}
+        result = NativeSupervisor._stamp_description(
+            fd, identity, receipt, None)
+        stamped = result[0]
+        sentinel = result[1]
+        slot = os.open("/dev/null", os.O_RDONLY)
+        receipt["restore"] = (slot, {})
+        real_close = os.close
+
+        def faulty_close(target):
+            if target == slot:
+                raise KeyboardInterrupt(
+                    "placeholder close "
+                    "preempted (injected)")
+            return real_close(target)
+
+        try:
+            with mock.patch(
+                    "os.close", faulty_close):
+                landed, _noted = NativeSupervisor \
+                    ._close_stamped_fallback(
+                        fd, stamped, identity[3],
+                        sentinel, receipt, 0, None)
+            self.assertFalse(landed)
+            self.assertEqual(
+                receipt["restore"][0], slot)
+            os.fstat(slot)
+        finally:
+            try:
+                os.close(slot)
+            except OSError:
+                pass
+            landed, _noted = NativeSupervisor \
+                ._close_descriptor_verified(
+                    fd, _receipt=receipt)
+            self.assertTrue(landed)
+
+    def test_r65_13_runtimeerror_release_drains(
+            self):
+        # r65-13 (Sol R49-13): a
+        # RuntimeError from the RLock
+        # release counted as released and
+        # cleared the hold record while
+        # the lock stayed held. The
+        # release now proves nonownership
+        # after a RuntimeError and keeps
+        # draining until the lock is
+        # actually free.
+        from opg.native_supervisor import _FsyncWorker
+        worker = _FsyncWorker(
+            lambda: None, threading.Event(), {})
+        real_lock = worker._claim_lock
+
+        class FaultyLock:
+            def __init__(self, inner):
+                self._inner = inner
+                self.release_faults = 0
+
+            def _is_owned(self):
+                return self._inner._is_owned()
+
+            def acquire(self, *args, **kwargs):
+                return self._inner.acquire(
+                    *args, **kwargs)
+
+            def release(self):
+                if self.release_faults == 0:
+                    self.release_faults += 1
+                    raise RuntimeError(
+                        "release preempted "
+                        "(injected)")
+                return self._inner.release()
+
+        worker._claim_lock = FaultyLock(real_lock)
+        self.assertTrue(
+            worker._acquire_claim_lock_bounded())
+        worker._release_claim_lock_bounded()
+        self.assertEqual(worker._claim_lock_hold, [])
+        probe = {}
+
+        def contender():
+            probe["acquired"] = real_lock.acquire(
+                timeout=0.5)
+            if probe["acquired"]:
+                real_lock.release()
+
+        thread = threading.Thread(target=contender)
+        thread.start()
+        thread.join(5)
+        self.assertTrue(probe.get("acquired"))
+
+    def test_r65_14_recovered_faults_noted(self):
+        # r65-14 (Sol R49-14): ownership
+        # and hold-record faults that a
+        # retry recovered vanished from
+        # the fsync evidence. The retries
+        # now note the fault, so a clean
+        # classification still records
+        # the recovered interrupt.
+        from opg.native_supervisor import _FsyncWorker
+        worker = _FsyncWorker(
+            lambda: None, threading.Event(), {})
+        state = {"fired": False}
+
+        def on_line(co_name, text):
+            if co_name == "_record_claim_lock_hold" \
+                    and "_claim_lock_hold.append" \
+                    in text \
+                    and not state["fired"]:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "hold record preempted "
+                    "(injected)")
+
+        free = self._r65_line_hook(on_line)
+        try:
+            self.assertTrue(
+                worker._acquire_claim_lock_bounded())
+        finally:
+            free()
+        try:
+            self.assertTrue(state["fired"])
+            self.assertIsNotNone(
+                worker._claim_lock_fault)
+        finally:
+            worker._release_claim_lock_bounded()
+
+        worker2 = _FsyncWorker(
+            lambda: None, threading.Event(), {})
+        state2 = {"fired": False}
+
+        def on_line2(co_name, text):
+            if co_name == "_claim_lock_held" \
+                    and text == \
+                    "owned = bool(is_owned())" \
+                    and not state2["fired"]:
+                state2["fired"] = True
+                raise KeyboardInterrupt(
+                    "ownership read preempted "
+                    "(injected)")
+
+        free = self._r65_line_hook(on_line2)
+        try:
+            self.assertTrue(
+                worker2._acquire_claim_lock_bounded())
+        finally:
+            free()
+        try:
+            self.assertTrue(state2["fired"])
+            self.assertIsNotNone(
+                worker2._claim_lock_fault)
+        finally:
+            worker2._release_claim_lock_bounded()
+
+    def test_r65_10b_spent_worker_slot_not_duped(
+            self):
+        # r65-10 (Sol R49-10): the worker
+        # reserve loop read the slot's
+        # landed flag with bounded gets;
+        # exhausted reads left the slot
+        # integer intact and the loop
+        # dup2-ed over a number a rival
+        # owned. The reserve now reads
+        # receipt state strict: a spent
+        # or unreadable slot is never
+        # dup2-ed over.
+        import fcntl
+        import sys
+        parent = os.path.dirname(self.state_path)
+        real_dup2 = os.dup2
+        state = {
+            "dup2_faulted": False,
+            "staged": False,
+            "slot": None,
+            "ki_left": 8,
+        }
+
+        def faulty_dup2(source, target, **kwargs):
+            if not state["dup2_faulted"]:
+                state["dup2_faulted"] = True
+                raise KeyboardInterrupt(
+                    "dup2 preempted (injected)")
+            return real_dup2(source, target, **kwargs)
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name != \
+                    "_acquire_dup_locked":
+                return None
+            if event == "line":
+                import linecache
+                text = linecache.getline(
+                    frame.f_code.co_filename,
+                    frame.f_lineno).strip()
+                entry = frame.f_locals.get("entry")
+                if entry is not None \
+                        and not state["staged"] \
+                        and entry.get("dup_slot") \
+                        is not None \
+                        and entry.get(
+                            "dup_slot_receipt") \
+                        is not None \
+                        and "dup_slot_receipt" in text:
+                    slot = entry["dup_slot"]
+                    receipt = entry["dup_slot_receipt"]
+                    NativeSupervisor \
+                        ._close_descriptor_verified(
+                            slot, _receipt=receipt)
+                    rival = os.open(
+                        parent,
+                        os.O_RDONLY
+                        | os.O_DIRECTORY
+                        | os.O_NONBLOCK)
+                    if rival != slot:
+                        real_dup2(rival, slot)
+                        os.close(rival)
+                    state["slot"] = slot
+                    state["staged"] = True
+            return tracer
+
+        def state_tracer(frame, event, arg):
+            if frame.f_code.co_name == \
+                    "_acquire_dup_locked":
+                return tracer(frame, event, arg)
+            return state_tracer
+
+        def on_line(co_name, text):
+            if co_name in (
+                    "_acquire_dup_locked",
+                    "_receipt_state",
+                    "_adopt_dup",
+                    "_adopt_dup_guarded",
+                    "_close_unadopted_slot") \
+                    and state["staged"] \
+                    and state["ki_left"] > 0 \
+                    and ("receipt.get(" in text
+                         or ".get(\"landed\")"
+                         in text):
+                state["ki_left"] -= 1
+                raise KeyboardInterrupt(
+                    "landed read preempted "
+                    "(injected)")
+
+        free = self._r65_line_hook(on_line)
+
+        try:
+            with mock.patch("os.dup2", faulty_dup2):
+                sys.settrace(state_tracer)
+                try:
+                    NativeSupervisor._fsync_dir(parent)
+                except BaseException:
+                    pass
+                finally:
+                    sys.settrace(None)
+                    free()
+            self.assertTrue(state["staged"])
+            slot = state["slot"]
+            flags = fcntl.fcntl(slot, fcntl.F_GETFL)
+            self.assertTrue(flags & os.O_NONBLOCK)
+        finally:
+            sys.settrace(None)
+            if state["slot"] is not None:
+                try:
+                    os.close(state["slot"])
+                except OSError:
+                    pass
+
+    def test_r65_12_harvest_handoff_releases(
+            self):
+        # r65-12 (Sol R49-12): the harvest
+        # re-check acquired the claim
+        # lock and armed its release
+        # finally only inside the
+        # acquired branch, so an
+        # interrupt at the first test
+        # after a landed acquire stranded
+        # the RLock. The release finally
+        # now arms before the acquisition
+        # runs.
+        import sys
+        parent = os.path.dirname(self.state_path)
+        state = {
+            "worker": None,
+            "fields_set": False,
+            "fired": False,
+            "probe": None,
+        }
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name != \
+                    "_worker_terminal":
+                return None
+            if event == "line":
+                worker = frame.f_locals.get("worker")
+                if worker is not None \
+                        and not state["fields_set"]:
+                    state["fields_set"] = True
+                    state["worker"] = worker
+                    worker._terminal_outcome = True
+                    worker._cancelled = True
+                    worker._owner_terminal = False
+                    worker._claimed = False
+                pass
+            if event == "return" \
+                    and state["fired"] \
+                    and state["probe"] is None:
+                worker = state["worker"]
+                probe = {}
+
+                def contender():
+                    probe["acquired"] = worker \
+                        ._claim_lock.acquire(
+                            timeout=0.5)
+                    if probe["acquired"]:
+                        worker._claim_lock.release()
+
+                thread = threading.Thread(
+                    target=contender)
+                thread.start()
+                thread.join(5)
+                state["probe"] = probe.get("acquired")
+            return tracer
+
+        def on_line(co_name, text):
+            if co_name == "_worker_terminal" \
+                    and text == "if acquired:" \
+                    and not state["fired"]:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "acquired test preempted "
+                    "(injected)")
+
+        free = self._r65_line_hook(on_line)
+        sys.settrace(tracer)
+        try:
+            try:
+                NativeSupervisor._fsync_dir(parent)
+            except BaseException:
+                pass
+        finally:
+            sys.settrace(None)
+            free()
+        self.assertTrue(state["fired"])
+        self.assertTrue(state["probe"])
 
 
 if __name__ == "__main__":

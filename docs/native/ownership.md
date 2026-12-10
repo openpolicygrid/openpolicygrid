@@ -2037,6 +2037,61 @@ with its own local claim token, never the owner's. A pin
 tombstone is terminal only on a landed close receipt, so an
 armed-but-unlanded pin close keeps its record for replay.
 
+Fix round 65 (Sol R49) makes every close proof attempt-scoped
+and success-consuming. A lease run's parse, dispatch, and
+invocation creation all sit inside guards that reap an unclaimed
+lease — stamp, consume, and release under the mutex — so no
+pre-claim escape strands the flock, and a faulted invocation
+creation can no longer match an unclaimed lease's empty stamp.
+The fallback keeps its stamp on the description through every
+close attempt and retries only against the stamped identity; the
+not-landed marker records only at loop exit after a verdict
+proves the final attempt did not land, and arming a new attempt
+consumes any prior marker, so a proof minted by one attempt
+cannot authorize a later attempt's fresh close. At the depth cap,
+where no alias survives to restore the offset through, the
+resting offset is restored before a single armed attempt under a
+recorded pre-restore intent; a faulted attempt there is ambiguous
+and never retried, and replay of a pre-restored receipt fails
+closed instead of counting the resting tuple landed or
+fresh-closing it. Restoration runs only once a close outcome is
+proven — landed, or a verdict proved it did not land — and the
+restore handle stays published, unclosed, while the outcome is
+unproven, so replay's stamped verdict still proves ownership
+instead of reading a restored tuple as landed over a live
+descriptor. A displaced stamp authorizes reclaim only with
+continuity proof (an unarmed receipt, a not-landed marker, or a
+kcmp match against the recorded restore handle), never on
+registry presence alone, so a later operation's sentinel cannot
+authorize closing its descriptor. Stamp records survive a failed
+restoration: an unproven stamp keeps its candidate proof and
+registry record until a probe proves the stamp landed, the
+restoration landed, or the description is gone; records whose
+description provably closed with no alias surviving are marked
+dead and evicted oldest-first past a capacity, while live
+records are never evicted. Guard closes run through receipts in
+a finally armed before the guard branch, slot receipts are
+preallocated before their opens so layered finallys replay one
+receipt instead of minting fresh closes, and adoption everywhere
+— guard recovery, worker dup adoption and reserve, unadopted
+slot cleanup — verifies receipt state strict: a spent slot
+(recorded arm, no landing proof) is never adopted or dup2-ed
+over, and an unreadable state fails closed. Restore replay
+reads strict, replaces a recorded placeholder only after its
+close lands, and keeps a live child handle's entry when its
+identity is unprovable, reporting the parent unlanded for
+reclaim. The harvest claim-lock re-check arms its release
+finally before acquiring, a RuntimeError release proves
+nonownership before the hold record clears and keeps draining
+until the lock is actually free, and recovered ownership and
+hold-record faults note into the fsync evidence like
+acquisition faults. Residuals unchanged: a bounded leak when
+descriptor identity is genuinely unprovable (including a
+pre-restored depth-cap close whose outcome faulted), a
+foreign dup2 onto a reserved slot out of scope, operator
+storage replacement acceptable, and sentinel collision
+negligible by randomization.
+
 **NOT RUN — host evidence pending.** The following require an
 owner-approved dedicated GPU host (T02) and are T24 qualification work,
 not established by this card:
