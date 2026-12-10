@@ -5871,7 +5871,10 @@ class ConsentFixture:
                         if namespace is None:
                             cached = True
                             break
-                        if "__del__" in namespace:
+                        found, _value = \
+                            _namespace_get(
+                                namespace, "__del__")
+                        if found:
                             cached = True
                             break
             except BaseException:
@@ -5899,10 +5902,10 @@ class ConsentFixture:
             # and tracks individually.
             if _type_has_del(item):
                 return True
-            return type(item) not in (
+            return not _type_in(item, (
                 dict, list, tuple, set, frozenset,
                 str, bytes, bytearray, int, float,
-                complex, bool, type(None))
+                complex, bool, type(None)))
 
         def _deferred_cb(_ref):
             _deferred_died[0] = True
@@ -6080,7 +6083,7 @@ class ConsentFixture:
             except BaseException:
                 return None
 
-        _safe_iterator_types = frozenset(
+        _safe_iterator_types = tuple(
             entry for entry in (
                 _sample_type(iter([])),
                 _sample_type(iter(())),
@@ -6141,6 +6144,59 @@ class ConsentFixture:
             return name if type(name) is str \
                 else ""
 
+        _type_module_descriptor = (
+            _type_namespace.get("__module__"))
+
+        def _class_module(klass):
+            try:
+                module = _type_module_descriptor \
+                    .__get__(klass, type(klass))
+            except BaseException:
+                return ""
+            return module if type(module) is str \
+                else ""
+
+        def _type_in(item, types_tuple):
+            # Round 60 (red-team hardening):
+            # exact-type membership by
+            # identity — tuple/frozenset
+            # membership hashes the class
+            # and compares classes with
+            # __eq__, so a hostile
+            # metaclass ran user code
+            # inside held-state
+            # enumeration while it
+            # claimed C-only reads.
+            klass = type(item)
+            for entry in types_tuple:
+                if klass is entry:
+                    return True
+            return False
+
+        def _namespace_get(namespace, name):
+            # Round 60 (red-team hardening):
+            # class-namespace reads by
+            # storage iteration — a
+            # mapping lookup probes the
+            # bucket and runs a colliding
+            # hostile key's __eq__ (a
+            # metaclass __prepare__ can
+            # plant one), so namespace
+            # reads during enumeration
+            # ran user code. Returns
+            # (found, value); only exact
+            # str keys match, compared
+            # as exact strs.
+            try:
+                items = list(namespace.items())
+            except BaseException:
+                return False, None
+            for key, value in items:
+                if type(key) is str \
+                        and key == name:
+                    return True, value
+            return False, None
+
         def _real_dict(item):
             # Round 58 (red-team
             # hardening): the instance
@@ -6165,9 +6221,9 @@ class ConsentFixture:
                 namespace = _class_namespace(base)
                 if namespace is None:
                     return None, True
-                if "__dict__" in namespace:
-                    descriptor = namespace[
-                        "__dict__"]
+                found, descriptor = _namespace_get(
+                    namespace, "__dict__")
+                if found:
                     if type(descriptor) is not \
                             types.GetSetDescriptorType:
                         return None, True
@@ -6221,9 +6277,10 @@ class ConsentFixture:
                     _slot_names_cache[
                         id(klass)] = (klass, None)
                     return None
-                slots = namespace.get(
-                    "__slots__")
-                if slots is None:
+                _found_slots, slots = \
+                    _namespace_get(
+                        namespace, "__slots__")
+                if not _found_slots:
                     continue
                 if type(slots) is str:
                     slots = (slots,)
@@ -6246,8 +6303,11 @@ class ConsentFixture:
                                 "_" + _class_name(
                                     base)
                                 .lstrip("_") + name)
-                        descriptor = namespace.get(
-                            mangled)
+                        _found_desc, descriptor = \
+                            _namespace_get(
+                                namespace, mangled)
+                        if not _found_desc:
+                            descriptor = None
                         if type(descriptor) is not \
                                 types.MemberDescriptorType:
                             _slot_names_cache[
@@ -6294,14 +6354,16 @@ class ConsentFixture:
             # enumerated within the cap.
             cap = 21001
             exact = type(item)
-            if exact not in (
+            if not _type_in(item, (
                     tuple, list, dict, set,
-                    frozenset):
+                    frozenset)):
                 try:
-                    if not issubclass(
-                            exact,
-                            (tuple, list, dict,
-                             set, frozenset)):
+                    if not any(
+                            _is_subclass_identity(
+                                exact, target)
+                            for target in (
+                                tuple, list, dict,
+                                set, frozenset)):
                         return []
                 except BaseException:
                     return None
@@ -6317,13 +6379,22 @@ class ConsentFixture:
                     count = list.__len__(item)
                     if count > cap:
                         return None
-                    return [
+                    members = [
                         list.__getitem__(item, i)
                         for i in range(count)]
-                if _type_is(item, dict):
-                    keys = list(dict.keys(item))
-                    if len(keys) > cap:
+                    # Round 60 (red-team
+                    # hardening): a list grown
+                    # mid-read (a thread, or a
+                    # finalizer before
+                    # collection was
+                    # suspended) silently
+                    # hid its tail; a length
+                    # change fails the
+                    # enumeration instead.
+                    if list.__len__(item) != count:
                         return None
+                    return members
+                if _type_is(item, dict):
                     # Round 59 (red-team
                     # hardening): storage
                     # iteration only — a key
@@ -6332,8 +6403,25 @@ class ConsentFixture:
                     # key's __eq__ during
                     # enumeration (see
                     # _enumerate_state_fresh).
-                    return keys + list(
-                        dict.values(item))
+                    # Round 60 (red-team
+                    # hardening): one items
+                    # pass, never keys-then-
+                    # values — a mutation
+                    # between the two reads
+                    # silently mispaired
+                    # keys with values and
+                    # hid held state; a
+                    # mutation during the
+                    # single pass raises and
+                    # fails the enumeration.
+                    items = list(dict.items(item))
+                    if len(items) > cap:
+                        return None
+                    return [
+                        key for key, _held
+                        in items] + [
+                        held for _key, held
+                        in items]
                 if _type_is(
                         item, (set, frozenset)):
                     members = []
@@ -6400,6 +6488,29 @@ class ConsentFixture:
             return values
 
         def _enumerate_state_fresh(item):
+            # Round 60 (red-team hardening):
+            # collection is suspended for
+            # the whole enumeration — an
+            # allocation-triggered
+            # collection mid-read ran
+            # hostile finalizers that
+            # mutated the dict being
+            # read, silently mispairing
+            # keys with values or
+            # failing the read. With
+            # collection suspended and
+            # C-only reads, enumeration
+            # runs no user code.
+            was_enabled = _gc.isenabled()
+            _gc.disable()
+            try:
+                return _enumerate_state_fresh_gc(
+                    item)
+            finally:
+                if was_enabled:
+                    _gc.enable()
+
+        def _enumerate_state_fresh_gc(item):
             # Held values of item, or
             # None when its state cannot
             # be enumerated within the
@@ -6407,7 +6518,7 @@ class ConsentFixture:
             # inspection itself planted
             # are excluded so planting
             # never reads as a change.
-            if type(item) in _safe_iterator_types:
+            if _type_in(item, _safe_iterator_types):
                 return []
             values = []
             _register_container(values)
@@ -6426,10 +6537,6 @@ class ConsentFixture:
                 return None
             if owner_dict is not None:
                 try:
-                    keys = list(
-                        dict.keys(owner_dict))
-                    if len(keys) > 21001:
-                        return None
                     # Round 59 (red-team
                     # hardening): dict
                     # values read by storage
@@ -6441,21 +6548,26 @@ class ConsentFixture:
                     # inside re-verification,
                     # so enumeration ran user
                     # code while claiming
-                    # C-only reads. Keys and
-                    # values iterate in the
-                    # same storage order and
-                    # no user code runs
-                    # between the two reads,
-                    # so pairing by position
-                    # is exact.
-                    dict_values = list(
-                        dict.values(owner_dict))
+                    # C-only reads.
+                    # Round 60 (red-team
+                    # hardening): one items
+                    # pass — keys-then-values
+                    # pairing by position
+                    # silently mispaired
+                    # when a finalizer or
+                    # thread mutated the
+                    # dict between the two
+                    # reads, hiding held
+                    # values from capture.
+                    dict_items = list(
+                        dict.items(owner_dict))
+                    if len(dict_items) > 21001:
+                        return None
                     _register_container(
-                        dict_values)
+                        dict_items)
                     pairs = [
                         (key, held)
-                        for key, held in zip(
-                            keys, dict_values)
+                        for key, held in dict_items
                         if id(key)
                         not in _sentinel_key_ids]
                     values.append(owner_dict)
@@ -6601,10 +6713,10 @@ class ConsentFixture:
 
         def _snapshot_into(store, item, pins,
                            track):
-            if type(item) in (
+            if _type_in(item, (
                     str, bytes, bytearray, int,
                     float, complex, bool,
-                    type(None)):
+                    type(None))):
                 return
             if _snapshot_depth[0] > 64:
                 return
@@ -6849,13 +6961,52 @@ class ConsentFixture:
                 return text
             return str.__str__(text)
 
+        def _is_subclass_identity(klass, target):
+            # Round 60 (red-team hardening):
+            # subclass dispatch by MRO
+            # identity — issubclass
+            # against an ABC (os.PathLike)
+            # hashes the subclass for
+            # the ABC cache, running a
+            # hostile metaclass __hash__
+            # inside enumeration. The
+            # PathLike subclasshook
+            # (a __fspath__ anywhere in
+            # the MRO) is reproduced by
+            # storage lookup.
+            mro = _class_mro(klass)
+            if mro is None:
+                return False
+            for base in mro:
+                if base is target:
+                    return True
+            if target is os.PathLike:
+                for base in mro:
+                    namespace = _class_namespace(
+                        base)
+                    if namespace is None:
+                        return False
+                    found, _value = \
+                        _namespace_get(
+                            namespace, "__fspath__")
+                    if found:
+                        return True
+            return False
+
         def _type_is(value, cls):
             # Round 41: isinstance trusts a lying
             # __class__ property; dispatch on the
             # real type so a class-lying object
             # cannot skip the rendering check.
             try:
-                return issubclass(type(value), cls)
+                klass = type(value)
+                if type(cls) is tuple:
+                    return any(
+                        _is_subclass_identity(
+                            klass, target)
+                        for target in cls)
+                return _is_subclass_identity(
+                    klass, cls)
             except BaseException:
                 return False
 
@@ -7036,7 +7187,7 @@ class ConsentFixture:
                 if _type_is(value, os.PathLike):
                     return ("path", _snapshot_fspath(value))
                 if _type_is(value, (tuple, list)):
-                    if type(value) in (tuple, list):
+                    if _type_in(value, (tuple, list)):
                         if len(value) <= 100000:
                             return ("seq", len(value), tuple(
                                 id(member) for member in value))
@@ -7328,9 +7479,9 @@ class ConsentFixture:
                 if type(member) is float:
                     return ("v", "float",
                             member.hex())
-                if type(member) in (
+                if _type_in(member, (
                         str, bytes, int, bool,
-                        type(None)):
+                        type(None))):
                     return ("v",
                             type(member).__name__,
                             member)
@@ -7415,10 +7566,11 @@ class ConsentFixture:
             cap = 20999
             is_iterator = _type_attr(item, "__next__") \
                 is not None
-            exact = type(item) in (
-                tuple, list, set, frozenset) or (
-                type(item).__name__ == "deque"
-                and type(item).__module__ == "collections")
+            exact = _type_in(item, (
+                tuple, list, set, frozenset)) or (
+                _class_name(type(item)) == "deque"
+                and _class_module(type(item))
+                == "collections")
             passes = 1 if (is_iterator or exact) else 3
             # Round 45 (Sol r43B defect B3b):
             # pulls are charged against the
@@ -9542,9 +9694,9 @@ class ConsentFixture:
                         # members do not — the textual
                         # probe runs beside traversal for
                         # every non-exact type.
-                        if type(item) not in (
+                        if not _type_in(item, (
                                 dict, tuple, list, set,
-                                frozenset):
+                                frozenset)):
                             try:
                                 rendered_item = str(item)
                             except BaseException:
@@ -9581,11 +9733,11 @@ class ConsentFixture:
                                 item, "__iter__") is not None:
                             if _seen_before(item, generated):
                                 return False
-                            exact = type(item) in (
-                                tuple, list, set, frozenset) \
-                                or (type(item).__name__
+                            exact = _type_in(item, (
+                                tuple, list, set, frozenset)) \
+                                or (_class_name(type(item))
                                     == "deque"
-                                    and type(item).__module__
+                                    and _class_module(type(item))
                                     == "collections")
                             member_generated = generated \
                                 or not exact
@@ -10000,10 +10152,10 @@ class ConsentFixture:
                         id(item)][4]:
                     return first, [first]
                 return None, [first]
-            if type(item) in (
-                    tuple, list, set, frozenset) or (
-                    type(item).__name__ == "deque"
-                    and type(item).__module__
+            if _type_in(item, (
+                    tuple, list, set, frozenset)) or (
+                    _class_name(type(item)) == "deque"
+                    and _class_module(type(item))
                     == "collections"):
                 return None, [first]
             try:
@@ -10153,9 +10305,9 @@ class ConsentFixture:
                         # too — an iterable whose
                         # rendering names the tree counts
                         # even when its members do not.
-                        if type(item) not in (
+                        if not _type_in(item, (
                                 dict, tuple, list, set,
-                                frozenset):
+                                frozenset)):
                             try:
                                 rendered_item = str(item)
                             except BaseException:
@@ -11390,10 +11542,10 @@ class ConsentFixture:
                         and _type_attr(
                             item, "__next__") is None:
                     return None
-                exact_container = type(item) in (
-                    tuple, list, set, frozenset) or (
-                    type(item).__name__ == "deque"
-                    and type(item).__module__
+                exact_container = _type_in(item, (
+                    tuple, list, set, frozenset)) or (
+                    _class_name(type(item)) == "deque"
+                    and _class_module(type(item))
                     == "collections")
                 if exact_container \
                         and id(item) in \
@@ -11468,8 +11620,8 @@ class ConsentFixture:
                     if not _type_is(
                             args_value, (tuple, list)):
                         continue
-                    exact_args = type(args_value) in (
-                        tuple, list)
+                    exact_args = _type_in(args_value, (
+                        tuple, list))
                     arg_passes = (
                         1 if exact_args else 3)
                     for _arg_pass in range(arg_passes):
@@ -30655,6 +30807,278 @@ class ConsentDryRunTest(unittest.TestCase):
             eq_calls[0], 0,
             "enumeration compared dict "
             "keys by lookup")
+
+    def test_enumeration_no_metaclass_code(
+            self):
+        # Round 60 (red-team hardening):
+        # held-state enumeration hashed
+        # and compared classes through
+        # tuple/frozenset membership
+        # and ABC issubclass caches, so
+        # a hostile metaclass __hash__
+        # or __eq__ ran user code
+        # inside re-verification and
+        # churned an inspected
+        # container past its own
+        # comparison. Exact-type
+        # membership is by identity and
+        # subclass dispatch walks the
+        # MRO by identity, so no
+        # metaclass code runs and a
+        # clean error passes untouched.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+        calls = [0]
+        armed = [False]
+
+        class Meta(type):
+            def __hash__(cls):
+                if armed[0]:
+                    calls[0] += 1
+                    shared.append("/q55/child")
+                return super().__hash__()
+
+            def __eq__(cls, other):
+                if armed[0]:
+                    calls[0] += 1
+                    shared.append("/q55/child")
+                return super().__eq__(other)
+
+        class Evil(metaclass=Meta):
+            __slots__ = ("x",)
+
+        class Gen(list):
+            def __iter__(self):
+                evil = Evil()
+                evil.x = 1
+                armed[0] = True
+                yield evil
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "enumeration ran metaclass "
+            "code and manufactured a "
+            "correction")
+        self.assertEqual(
+            shared, [],
+            "metaclass code churned the "
+            "inspected container")
+        self.assertEqual(
+            calls[0], 0,
+            "enumeration hashed or "
+            "compared a hostile class")
+
+    def test_enumeration_no_namespace_key_eq(
+            self):
+        # Round 60 (red-team hardening):
+        # class-namespace reads by
+        # mapping lookup ran a
+        # colliding hostile key's
+        # __eq__ during enumeration —
+        # a metaclass __prepare__ can
+        # plant such a key in a class
+        # namespace. Namespace reads
+        # iterate storage and match
+        # exact str keys, so no key
+        # comparison runs.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+        eq_calls = [0]
+        armed = [False]
+
+        class HostileKey:
+            def __hash__(self):
+                return hash("__del__")
+
+            def __eq__(self, other):
+                if armed[0]:
+                    eq_calls[0] += 1
+                    shared.append("/q55/child")
+                return False
+
+        class Meta(type):
+            @classmethod
+            def __prepare__(mcls, name, bases):
+                namespace = {}
+                namespace[HostileKey()] = "planted"
+                return namespace
+
+        class Evil(metaclass=Meta):
+            __slots__ = ("x",)
+
+        class Gen(list):
+            def __iter__(self):
+                evil = Evil()
+                evil.x = 1
+                armed[0] = True
+                yield evil
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "namespace lookup ran a "
+            "hostile key's __eq__ and "
+            "manufactured a correction")
+        self.assertEqual(
+            shared, [],
+            "key __eq__ churned the "
+            "inspected container")
+        self.assertEqual(
+            eq_calls[0], 0,
+            "enumeration compared "
+            "namespace keys by lookup")
+
+    def test_enumeration_no_finalizer_mid_read(
+            self):
+        # Round 60 (red-team hardening):
+        # enumeration read dict keys
+        # and values in two passes
+        # with collection live, so an
+        # allocation-triggered
+        # collection ran hostile
+        # finalizers mid-read that
+        # mutated the dict being read
+        # and silently mispaired keys
+        # with values. Collection is
+        # suspended for the whole
+        # enumeration and dict state
+        # reads in one items pass, so
+        # no finalizer runs inside a
+        # read; the one-shot churn
+        # lands at release, is
+        # re-inspected, and the clean
+        # error passes.
+        import gc as _gc
+
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+        fired = [0]
+        during_read = [False]
+        created = [False]
+
+        class Owner:
+            __slots__ = ("x",)
+
+        owner = Owner()
+        held = {}
+        for index in range(20000):
+            held[f"k{index}"] = index
+        owner.x = held
+
+        def make_cycle(remaining):
+            class Cyc:
+                def __del__(self):
+                    fired[0] += 1
+                    frame = sys._getframe(1)
+                    while frame is not None:
+                        if frame.f_code.co_name in (
+                                "_enumerate_state_fresh",
+                                "_enumerate_state_fresh_gc",
+                                "_container_state"):
+                            during_read[0] = True
+                        frame = frame.f_back
+                    held[f"fin{fired[0]}"] = fired[0]
+                    if remaining > 0:
+                        make_cycle(remaining - 1)
+
+            cyc = Cyc()
+            cyc.self = cyc
+            return cyc
+
+        class Gen(list):
+            def __iter__(self):
+                if not created[0]:
+                    created[0] = True
+                    _gc.set_threshold(1, 1, 1)
+                    make_cycle(60)
+                yield owner
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        thresholds = _gc.get_threshold()
+        try:
+            corrected = ConsentFixture._restored_discard_error(
+                error, trash, backup)
+        finally:
+            _gc.set_threshold(*thresholds)
+            _gc.collect()
+        self.assertGreater(
+            fired[0], 0,
+            "finalizer chain never ran")
+        self.assertFalse(
+            during_read[0],
+            "a finalizer ran inside "
+            "held-state enumeration")
+        self.assertIs(
+            corrected, error,
+            "finalizer churn manufactured "
+            "a correction for a clean "
+            "error")
+        self.assertEqual(shared, [])
 
     def test_location_scan_pins_containers(
             self):
