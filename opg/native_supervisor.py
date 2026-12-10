@@ -24699,30 +24699,62 @@ def _absolutize_configured_path(raw_path):
     parent, _, final = raw_path.rpartition("/")
     if not parent:
         parent = "/" if raw_path.startswith("/") else "."
-    # Resolve one kernel-traversed component at a time. In particular,
-    # ``file/..`` must fail at ``file`` rather than letting realpath/stat
-    # collapse the pair to its parent. Resolving after each step follows
-    # symlinked intermediates before a subsequent ``..`` is interpreted.
+    # Resolve with kernel directory lookups. realpath(strict=True) still
+    # accepts a regular-file component removed later by .. inside a link
+    # target; descriptor-relative opens preserve ENOTDIR at every step.
     absolute_parent = (parent if parent.startswith(os.sep) else
                        os.path.join(os.getcwd(), parent))
-    current = os.sep
+    pending = absolute_parent.split(os.sep)
+    resolved = []
+    links = 0
+    root_fd = None
+    current_fd = None
     try:
-        for component in absolute_parent.split(os.sep):
+        root_fd = os.open(os.sep, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        current_fd = root_fd
+        while pending:
+            component = pending.pop(0)
             if not component or component == ".":
                 continue
-            if not _stat.S_ISDIR(os.stat(current).st_mode):
-                raise OSError(errno.ENOTDIR, "not a directory", current)
             if component == "..":
-                current = os.path.dirname(current.rstrip(os.sep)) or os.sep
-            else:
-                current = os.path.realpath(
-                    os.path.join(current, component), strict=True)
-        if not _stat.S_ISDIR(os.stat(current).st_mode):
-            raise OSError(errno.ENOTDIR, "not a directory", current)
+                next_fd = os.open("..", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=current_fd)
+                if current_fd != root_fd:
+                    os.close(current_fd)
+                current_fd = next_fd
+                if resolved:
+                    resolved.pop()
+                continue
+            try:
+                info = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
+            except OSError:
+                raise
+            if _stat.S_ISLNK(info.st_mode):
+                links += 1
+                if links > 40:
+                    raise OSError(errno.ELOOP, "too many symbolic links", component)
+                target = os.readlink(component, dir_fd=current_fd)
+                target_parts = target.split(os.sep)
+                if target.startswith(os.sep):
+                    if current_fd != root_fd:
+                        os.close(current_fd)
+                    current_fd = root_fd
+                    resolved = []
+                pending = target_parts + pending
+                continue
+            next_fd = os.open(component, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=current_fd)
+            if current_fd != root_fd:
+                os.close(current_fd)
+            current_fd = next_fd
+            resolved.append(component)
     except OSError as exc:
         raise ValueError(
             f"configured path parent is not resolvable: {parent}") from exc
-    return os.path.join(current, final)
+    finally:
+        if current_fd is not None and current_fd != root_fd:
+            os.close(current_fd)
+        if root_fd is not None:
+            os.close(root_fd)
+    return os.path.join(os.sep, *resolved, final)
 
 
 def _execute_worker_request(request, *, providers=None, _fork_guard=False):
@@ -24913,199 +24945,140 @@ def _launch_worker(request, *, timeout_seconds=None):
 
 
 def _collect_worker_reply(proc, payload, timeout_seconds):
-    """Collect the worker reply with the size cap enforced live.
-
-    Stdout is stored only up to the reply bound; the moment the
-    worker produces more, it is killed and the outcome is unknown.
-    Stderr is drained and discarded past a small bound so a
-    flooding worker can neither exhaust parent memory nor block
-    on a full pipe. The reply bytes are returned only after the
-    worker's exit is confirmed. Interruption of collection kills
-    the worker and reports an interrupted (unknown) outcome —
-    never an escaped exception and never a safe-to-repeat result.
-    """
+    """Collect reply and request bytes in one deadline-bounded selector loop."""
     import selectors
 
-    stdout_cap = _WORKER_RESULT_MAX_BYTES
-    stderr_cap = _WORKER_RESULT_MAX_BYTES
-    out_chunks = []
-    out_total = 0
-    err_total = 0
-    deadline = None
-    writer_fd = None
-
-    def write_payload():
-        try:
-            view = memoryview(payload)
-            while view:
-                written = os.write(writer_fd, view)
-                view = view[written:]
-        except (OSError, ValueError):
-            pass
-        finally:
-            try:
-                os.close(writer_fd)
-            except (OSError, ValueError):
-                pass
-            try:
-                proc.stdin.close()
-            except (OSError, ValueError):
-                pass
-            try:
-                # This is safe only after the writer's final write call;
-                # the writer owns the stream through that point.
-                proc.stdin.close()
-            except (OSError, ValueError):
-                pass
-
-    # All post-launch setup — writer thread start, selector
-    # creation, pipe registration — runs inside the failure
-    # path: any exception after a successful Popen kills and
-    # reaps the worker and reports an interrupted (unknown)
-    # outcome. The request writer may already be live and may
-    # have delivered the request, so setup failure is never a
-    # safe-to-repeat result.
-    writer = None
-    selector = None
+    cap = _WORKER_RESULT_MAX_BYTES
+    chunks, out_total, err_total = [], 0, 0
     status = "exited"
+    selector = None
+    pidfd = None
+    deadline = None
+    view = memoryview(payload)
+    stdin_fd = proc.stdin.fileno()
     try:
-        deadline = None if timeout_seconds is None \
-            else monotonic() + timeout_seconds
-        writer_fd = os.dup(proc.stdin.fileno())
-        writer = threading.Thread(target=write_payload, daemon=True)
-        writer.start()
+        deadline = None if timeout_seconds is None else monotonic() + timeout_seconds
         selector = selectors.DefaultSelector()
-        for stream, kind in ((proc.stdout, "stdout"),
-                             (proc.stderr, "stderr")):
+        os.set_blocking(stdin_fd, False)
+        selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
+        for stream, kind in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream.fileno(), selectors.EVENT_READ, kind)
-        open_streams = 2
-        while open_streams:
-            wait = None
-            if deadline is not None:
-                wait = deadline - monotonic()
-                if wait <= 0:
-                    status = "timeout"
+        if os.name == "posix" and hasattr(os, "pidfd_open") and hasattr(proc, "pid"):
+            try:
+                pidfd = os.pidfd_open(proc.pid, 0)
+                selector.register(pidfd, selectors.EVENT_READ, "exit")
+            except OSError:
+                if pidfd is not None:
+                    os.close(pidfd)
+                pidfd = None
+        output_fds = {proc.stdout.fileno(), proc.stderr.fileno()}
+        exited = False
+        post_exit_drains = 0
+        while output_fds or not exited:
+            if exited:
+                if post_exit_drains >= 10:
                     break
-            events = selector.select(wait)
+                post_exit_drains += 1
+                remaining = 0.01
+            else:
+                remaining = None if deadline is None else deadline - monotonic()
+            if remaining is not None and remaining <= 0:
+                status = "timeout"
+                break
+            events = selector.select(remaining)
             if not events:
+                if exited:
+                    break
                 status = "timeout"
                 break
             for key, _mask in events:
-                try:
-                    chunk = os.read(key.fd, 65536)
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    selector.unregister(key.fd)
-                    open_streams -= 1
-                    continue
-                if key.data == "stdout":
-                    out_total += len(chunk)
-                    if out_total > stdout_cap:
-                        status = "overflow"
-                        open_streams = 0
-                        break
-                    out_chunks.append(chunk)
+                kind = key.data
+                if kind == "exit":
+                    # pidfd readiness is kernel evidence of exit; waiting/reaping
+                    # afterwards cannot turn a timely exit into a timeout.
+                    selector.unregister(pidfd)
+                    child, wait_status = os.waitpid(proc.pid, 0)
+                    if child:
+                        proc._handle_exitstatus(wait_status)
+                    exited = True
+                    # Exit readiness was observed within the selector's
+                    # deadline wait. Subsequent reads only collect buffered
+                    # output and cannot revoke that success.
+                elif kind == "stdin":
+                    if not view:
+                        selector.unregister(stdin_fd)
+                        proc.stdin.close()
+                        continue
+                    try:
+                        n = os.write(stdin_fd, view[:65536])
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno in (errno.EPIPE, errno.EBADF):
+                            selector.unregister(stdin_fd)
+                            proc.stdin.close()
+                            continue
+                        raise
+                    if n <= 0:
+                        selector.unregister(stdin_fd)
+                        proc.stdin.close()
+                    else:
+                        view = view[n:]
                 else:
-                    err_total += len(chunk)
-                    # Drain and discard: bounded memory regardless
-                    # of how much the worker writes to stderr.
-                    if err_total > stderr_cap:
-                        err_total = stderr_cap
+                    try:
+                        data = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not data:
+                        selector.unregister(key.fd)
+                        output_fds.discard(key.fd)
+                    elif kind == "stdout":
+                        out_total += len(data)
+                        if out_total > cap:
+                            status = "overflow"
+                            break
+                        chunks.append(data)
+                    else:
+                        err_total = min(cap, err_total + len(data))
             if status != "exited":
                 break
+            if pidfd is None and not exited and not output_fds:
+                # Compatibility path for platforms without pidfd and small
+                # process doubles. Bracket wait with clock samples; if the
+                # interval straddles the deadline, classify conservatively.
+                before = monotonic() if deadline is not None else None
+                remaining = None if deadline is None else max(0, deadline - before)
+                try:
+                    proc.wait(timeout=remaining)
+                    exited = True
+                    after = monotonic() if deadline is not None else None
+                    if (deadline is not None and
+                            (before >= deadline or after >= deadline)):
+                        status = "timeout"
+                        break
+                except subprocess.TimeoutExpired:
+                    status = "timeout"
+                    break
     except BaseException:
         status = "interrupted"
     finally:
+        if status != "exited":
+            try:
+                if os.name == "posix" and isinstance(proc, subprocess.Popen):
+                    os.killpg(proc.pid, 9)
+                else:
+                    proc.kill()
+            except BaseException:
+                pass
         if selector is not None:
             try:
                 selector.close()
             except BaseException:
-                if status == "exited":
-                    status = "interrupted"
-    if status != "exited":
-        try:
-            proc.kill()
-        except BaseException:
-            pass
-    # The deadline applies until exit is confirmed: EOF on both
-    # pipes does not end it. Wait only for the remaining budget;
-    # on expiry kill the worker and report timeout. A worker
-    # that hangs after closing its pipes cannot block the caller.
-    exit_observed = None
-
-    def wait_for_exit(until=None):
-        # Capture the clock in the same waitpid iteration that reaps the
-        # child. A return from Popen.wait() followed by arbitrary
-        # descheduling must not move an already-confirmed exit past budget.
-        if not (os.name == "posix" and hasattr(proc, "pid") and
-                hasattr(proc, "_handle_exitstatus")):
-            result = proc.wait(timeout=(None if until is None else
-                                        max(0, until - monotonic())))
-            return monotonic()
-        while True:
-            try:
-                child, wait_status = os.waitpid(proc.pid, os.WNOHANG)
-            except InterruptedError:
-                continue
-            observed = monotonic()
-            if child:
-                proc._handle_exitstatus(wait_status)
-                return observed
-            if until is not None and observed >= until:
-                raise subprocess.TimeoutExpired(proc.args,
-                                                timeout=timeout_seconds)
-            time.sleep(0.005 if until is None else
-                       min(0.005, max(0, until - observed)))
-
-    try:
-        if status == "exited" and deadline is not None:
-            try:
-                exit_observed = wait_for_exit(deadline)
-                if exit_observed >= deadline:
-                    status = "timeout"
-            except subprocess.TimeoutExpired:
-                status = "timeout"
-                proc.kill()
-                wait_for_exit()
-        else:
-            exit_observed = wait_for_exit()
-            if status == "exited":
                 pass
-    except BaseException:
-        if status == "exited":
-            status = "interrupted"
-        try:
-            proc.kill()
-        except BaseException:
-            pass
-        try:
-            wait_for_exit()
-        except BaseException:
-            pass
-    # Check immediately after wait confirms exit. Later cleanup work must
-    # not turn an on-time exit into a timeout or hide a late one.
-    if deadline is not None and status == "exited":
-        try:
-            if exit_observed is None or exit_observed >= deadline:
-                status = "timeout"
-        except BaseException:
-            status = "interrupted"
-    try:
-        # After worker reaping, any blocked pipe write has no reader and
-        # must finish with EPIPE before its descriptor may be closed.
-        if writer is not None:
-            writer.join()
-    except BaseException:
-        if status == "exited":
-            status = "interrupted"
-    finally:
-        # Thread.join raises if start failed; all three Popen pipes still
-        # belong to this collector and must be closed on every path.
-        if writer_fd is not None and (writer is None or writer.ident is None):
+        if pidfd is not None:
             try:
-                os.close(writer_fd)
+                os.close(pidfd)
             except OSError:
                 pass
         for stream in (proc.stdin, proc.stdout, proc.stderr):
@@ -25113,7 +25086,13 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
                 stream.close()
             except BaseException:
                 pass
-    return {"status": status, "stdout": b"".join(out_chunks)}
+    if proc.returncode is None:
+        try:
+            proc.kill()
+            proc.wait(timeout=0.2)
+        except BaseException:
+            pass
+    return {"status": status, "stdout": b"".join(chunks)}
 
 
 def _emit_worker_result(result):

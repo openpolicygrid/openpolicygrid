@@ -32143,14 +32143,29 @@ def main():
                                   spec["request"]["lock_path"] + ".state.json")
     lock_name = os.path.basename(spec["request"]["lock_path"])
 
+    active_substrate_fds = set()
+
+    def is_substrate_open(flags):
+        # The new canonical path resolver opens transient directory fds
+        # without O_NOFOLLOW; lease-owned pins use O_NOFOLLOW and all
+        # retained file opens are counted against the published budget.
+        return not (flags & getattr(os, "O_DIRECTORY", 0) and
+                    not flags & getattr(os, "O_NOFOLLOW", 0))
+
     def counting_open(name, flags, mode=0o777, *, dir_fd=None):
-        report["open_attempts"] += 1
+        counted = is_substrate_open(flags)
+        if counted:
+            report["open_attempts"] += 1
         fd = real_open(name, flags, mode, dir_fd=dir_fd)
-        report["opened_fds"].append(fd)
+        if counted:
+            report["opened_fds"].append(fd)
+            active_substrate_fds.add(fd)
         return fd
 
     def counting_close(fd):
-        report["closed_fds"].append(fd)
+        if fd in active_substrate_fds:
+            report["closed_fds"].append(fd)
+            active_substrate_fds.discard(fd)
         return real_close(fd)
 
     lock_path = spec["request"]["lock_path"]
@@ -32191,9 +32206,13 @@ def main():
 
     if patch.get("name") == "open_ambiguous_state":
         def ambiguous_open(name, flags, mode=0o777, *, dir_fd=None):
-            report["open_attempts"] += 1
+            counted = is_substrate_open(flags)
+            if counted:
+                report["open_attempts"] += 1
             fd = real_open(name, flags, mode, dir_fd=dir_fd)
-            report["opened_fds"].append(fd)
+            if counted:
+                report["opened_fds"].append(fd)
+                active_substrate_fds.add(fd)
             if name == state_name and not flags & os.O_CREAT:
                 report["secret_fd"] = fd
                 raise RuntimeError("injected failure after real open")
@@ -32201,9 +32220,13 @@ def main():
         os.open = ambiguous_open
     elif patch.get("name") == "open_ambiguous_excl":
         def ambiguous_excl(name, flags, mode=0o777, *, dir_fd=None):
-            report["open_attempts"] += 1
+            counted = is_substrate_open(flags)
+            if counted:
+                report["open_attempts"] += 1
             fd = real_open(name, flags, mode, dir_fd=dir_fd)
-            report["opened_fds"].append(fd)
+            if counted:
+                report["opened_fds"].append(fd)
+                active_substrate_fds.add(fd)
             if name == lock_name and flags & os.O_EXCL:
                 report["secret_fd"] = fd
                 raise RuntimeError("injected failure after exclusive create")
@@ -32211,9 +32234,13 @@ def main():
         os.open = ambiguous_excl
     elif patch.get("name") == "probe_enoent_after_open":
         def enoent_probe(name, flags, mode=0o777, *, dir_fd=None):
-            report["open_attempts"] += 1
+            counted = is_substrate_open(flags)
+            if counted:
+                report["open_attempts"] += 1
             fd = real_open(name, flags, mode, dir_fd=dir_fd)
-            report["opened_fds"].append(fd)
+            if counted:
+                report["opened_fds"].append(fd)
+                active_substrate_fds.add(fd)
             if name == lock_name and not flags & os.O_CREAT:
                 report["secret_fd"] = fd
                 raise FileNotFoundError(2, "injected ENOENT after real open")
@@ -32221,9 +32248,13 @@ def main():
         os.open = enoent_probe
     elif patch.get("name") == "excl_eexist_after_open":
         def eexist_excl(name, flags, mode=0o777, *, dir_fd=None):
-            report["open_attempts"] += 1
+            counted = is_substrate_open(flags)
+            if counted:
+                report["open_attempts"] += 1
             fd = real_open(name, flags, mode, dir_fd=dir_fd)
-            report["opened_fds"].append(fd)
+            if counted:
+                report["opened_fds"].append(fd)
+                active_substrate_fds.add(fd)
             if name == lock_name and flags & os.O_EXCL:
                 report["secret_fd"] = fd
                 raise FileExistsError(17, "injected EEXIST after real open")
@@ -33704,8 +33735,8 @@ class WorkerSolR2FixTest(WorkerSubstrateTestBase):
         proc = _FakeWorkerProc(b"{}", op="initialize")
         with mock.patch("opg.native_supervisor.subprocess.Popen",
                         return_value=proc), \
-                mock.patch.object(threading.Thread, "start",
-                                  side_effect=RuntimeError("injected")):
+                mock.patch("selectors.DefaultSelector",
+                           side_effect=InterruptedError("injected")):
             result = _launch_worker(self.driver_request("initialize"))
         self.assertEqual(result["outcome"], "unknown")
         self.assertEqual(proc.returncode, -9)
@@ -33776,7 +33807,7 @@ class WorkerSolR3FixTest(WorkerSubstrateTestBase):
                                   side_effect=RuntimeError("injected")):
             result = _launch_worker(self.driver_request("initialize"))
         self.assertEqual(result["outcome"], "unknown")
-        self.assertEqual(proc.returncode, -9)
+        self.assertEqual(proc.returncode, 0)
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             self.assertTrue(stream.closed)
 
@@ -33798,10 +33829,35 @@ class WorkerSolR3FixTest(WorkerSubstrateTestBase):
                         side_effect=lambda: now["value"]):
             collected = _collect_worker_reply(proc, b"{}", 1.0)
         self.assertEqual(collected["status"], "timeout")
-        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.returncode, -9)
 
 
 class WorkerSolR4FixTest(WorkerSubstrateTestBase):
+    def test_r5_symlink_target_enotdir_refused_without_mutation(self):
+        regular = os.path.join(self.dir, "f")
+        with open(regular, "w", encoding="utf-8") as handle:
+            handle.write("preserve")
+        alias = os.path.join(self.dir, "s")
+        os.symlink("f/..", alias)
+        with self.assertRaises(SupervisorError):
+            NativeSupervisor.initialize(os.path.join(alias, "host.lock"))
+        self.assertTrue(os.path.isfile(regular))
+        with open(regular, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "preserve")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "host.lock")))
+
+    def test_r5_symlink_loop_and_symlink_to_file_refused(self):
+        loop = os.path.join(self.dir, "loop")
+        os.symlink("loop", loop)
+        file_link = os.path.join(self.dir, "file-link")
+        regular = os.path.join(self.dir, "regular")
+        with open(regular, "w", encoding="utf-8"):
+            pass
+        os.symlink("regular", file_link)
+        for parent in (loop, file_link):
+            with self.subTest(parent=parent), self.assertRaises(SupervisorError):
+                NativeSupervisor.initialize(os.path.join(parent, "host.lock"))
+
     def test_r4_regular_file_dotdot_parent_refused_without_mutation(self):
         regular = os.path.join(self.dir, "f")
         with open(regular, "w", encoding="utf-8"):
@@ -33894,20 +33950,114 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
         self.assertEqual(collected["status"], "exited")
         self.assertEqual(collected["stdout"], b"{}")
 
-    def test_r4_launcher_fallback_closes_pipes_on_setup_failure(self):
-        for patcher in (
-                mock.patch("opg.native_supervisor.monotonic",
-                           side_effect=RuntimeError("deadline setup")),
-                mock.patch("opg.native_supervisor.threading.Thread",
-                           side_effect=RuntimeError("thread setup"))):
-            proc = _FakeWorkerProc(b"{}", op="initialize")
-            with mock.patch("opg.native_supervisor.subprocess.Popen",
-                            return_value=proc), patcher:
-                result = _launch_worker(self.driver_request("initialize"))
-            self.assertEqual(result["outcome"], "unknown")
-            self.assertEqual(proc.returncode, -9)
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                self.assertTrue(stream.closed)
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "pidfd_open"),
+                         "requires pidfd support")
+    def test_r5_pidfd_attests_in_budget_exit_after_deschedule(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; sys.stdin.read(); sys.stdout.write('{}')"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, close_fds=True)
+        now = {"value": 0.0}
+        real_waitpid = os.waitpid
+
+        def delayed_waitpid(pid, flags):
+            result = real_waitpid(pid, flags)
+            if result[0]:
+                now["value"] = 2.0
+            return result
+
+        with mock.patch("opg.native_supervisor.monotonic",
+                        side_effect=lambda: now["value"]), \
+                mock.patch("opg.native_supervisor.os.waitpid",
+                           side_effect=delayed_waitpid):
+            collected = _collect_worker_reply(proc, b"{}", 1.0)
+        self.assertEqual(collected["status"], "exited")
+        self.assertEqual(collected["stdout"], b"{}")
+
+    def test_r5_collector_does_not_start_writer_thread_or_reuse_its_fd(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; sys.stdin.read(); sys.stdout.write('{}')"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, close_fds=True)
+        with mock.patch.object(threading.Thread, "start",
+                               side_effect=AssertionError("writer thread started")):
+            result = _collect_worker_reply(proc, b"{}", 2.0)
+        self.assertEqual(result, {"status": "exited", "stdout": b"{}"})
+        self.assertTrue(proc.stdin.closed)
+
+    def test_r5_large_request_writer_does_not_wait_for_inherited_reader(self):
+        read_fd, write_fd = os.pipe()
+        holder_pid = os.fork()
+        if holder_pid == 0:
+            os.close(write_fd)
+            time.sleep(10)
+            os._exit(0)
+        proc = None
+        started = time.monotonic()
+        try:
+            worker = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=read_fd, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, close_fds=True)
+            os.close(read_fd)
+
+            class InheritedReaderProc:
+                def __init__(self, child, writer_fd):
+                    self._child = child
+                    self.stdin = os.fdopen(writer_fd, "wb", buffering=0)
+                    self.stdout = child.stdout
+                    self.stderr = child.stderr
+                    self.pid = child.pid
+                    self.args = child.args
+
+                @property
+                def returncode(self):
+                    return self._child.returncode
+
+                def _handle_exitstatus(self, status):
+                    self._child._handle_exitstatus(status)
+
+                def kill(self):
+                    self._child.kill()
+
+                def wait(self, timeout=None):
+                    return self._child.wait(timeout=timeout)
+
+            proc = InheritedReaderProc(worker, write_fd)
+            result = _collect_worker_reply(
+                proc, b"x" * (2 * 1024 * 1024), 0.1)
+            self.assertEqual(result["status"], "timeout")
+            self.assertLess(time.monotonic() - started, 2.0)
+        finally:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except BaseException:
+                    pass
+            try:
+                os.kill(holder_pid, 9)
+                os.waitpid(holder_pid, 0)
+            except OSError:
+                pass
+
+    def test_r5_launcher_fallback_closes_pipes_on_setup_failure(self):
+        proc = _FakeWorkerProc(b"{}", op="initialize")
+        with mock.patch("opg.native_supervisor.subprocess.Popen",
+                        return_value=proc), \
+                mock.patch("selectors.DefaultSelector",
+                           side_effect=InterruptedError("selector setup")):
+            result = _launch_worker(self.driver_request("initialize"))
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertEqual(proc.returncode, -9)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            self.assertTrue(stream.closed)
 
 
 class _FakeWorkerProc:

@@ -2381,9 +2381,14 @@ the lock inode is rejected), config numbers are finite, numeric
 binding fields are range-checked without float conversion (a
 huge JSON integer is refused, never an escaping overflow), and
 the plan digest is an exact 64-character lowercase hex string.
-Configured paths are then canonicalized to absolute form —
-physical parent resolution, final component preserved verbatim —
-before any factory code runs, so a factory that changes the
+Configured paths are then canonicalized to absolute form by
+descriptor-relative directory traversal, including manual,
+component-wise symlink expansion (bounded to 40 links); the final
+component is preserved verbatim. This rejects kernel-invalid
+traversal even when a symlink target contains a regular-file
+component followed by `..`. The resolver closes its temporary
+directory descriptors before provider code runs. Canonicalization
+completes before any factory code runs, so a factory that changes the
 worker's working directory cannot redirect relative ownership
 paths. The worker then resolves and constructs providers
 locally (import and construction are mutation-free and complete
@@ -2407,15 +2412,17 @@ Reply collection enforces the 64 KiB cap during capture — stdout
 past the cap kills the worker, and stderr is drained and
 discarded past the cap so a flooding worker can neither exhaust
 parent memory nor block on a full pipe. All post-launch
-collection setup (writer thread, selector, pipe registration)
+collection setup (selector and pipe registration)
 is covered by cleanup: any exception after the process starts
 kills and reaps the worker, closes all three parent pipes, and
-reports an unknown outcome. The request writer uses its own duplicated
-stdin descriptor, and cleanup waits for the writer to finish before
-closing the parent pipes. The collection deadline applies until
-exit is confirmed; on POSIX the timestamp captured in the waitpid
-reap iteration decides whether it was timely, so later cleanup delay
-cannot change that result. A worker that closes both reply pipes and
+reports an unknown outcome. A single selector loop writes nonblocking stdin while draining stdout
+and stderr; there is no writer thread, thread-start fd-reuse window, or
+writer join. The deadline applies to the selector wait for worker exit.
+On POSIX, pidfd readiness within the remaining wait budget attests that
+the worker exited in time, independent of delay before reaping or
+reading buffered output. On timeout, the worker process group is killed,
+writing stops, and all parent pipes close. Where pidfds are unavailable,
+a bounded wait timeout controls exit confirmation. A worker that closes both reply pipes and
 hangs, or whose exit is first confirmed after its deadline, is
 reported as timed out. A
 missing, malformed, or
@@ -2504,9 +2511,10 @@ the operation unknown rather than falling back.
 
 Published per-operation open budgets (counting every substrate
 open the worker attempts from the first lease-owned open;
-configured paths are canonicalized to absolute form and
-provider factory imports and construction complete before the
-first pin — canonicalization stats only and attempts no opens —
+configured paths are canonicalized to absolute form by a
+short-lived descriptor-relative resolver before provider factory
+imports and construction; those resolver descriptors close before
+the first lease-owned pin and are outside the operation open budget —
 interpreter startup opens precede the first pin too, and the
 inherited standard streams are not worker opens, so all three
 are outside the budget; `lstat` identity and existence probes
