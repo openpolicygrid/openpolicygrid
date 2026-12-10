@@ -14787,6 +14787,295 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(result["fds_before"],
                          result["fds_after"])
 
+    def test_r47_1_bootstrap_persistent_fault_terminates(
+            self):
+        # r47-1 (red-team): fix46's retry-until-
+        # landed bootstrap loops spin forever when
+        # the underlying operation fails
+        # persistently instead of interrupting
+        # once. A claim lock, launched marker, done
+        # event, or outcome store that always
+        # raises OSError (or always interrupts)
+        # must still leave a terminal outcome the
+        # harvest can settle on: the target never
+        # runs on a failed claim, a recorded
+        # OSError outcome stands, and done (or the
+        # owner's terminal flag) settles the wait.
+        import time
+
+        from opg.native_supervisor import _FsyncWorker
+
+        class AlwaysOSErrorLock:
+            def __init__(self):
+                self._real = threading.Lock()
+
+            def __enter__(self):
+                raise OSError(
+                    5, "EIO lock entry (injected)")
+
+            def __exit__(self, *args):
+                return False
+
+        class AlwaysOSErrorEvent(threading.Event):
+            def set(self):
+                raise OSError(
+                    5, "EIO event set (injected)")
+
+        class AlwaysKIEvent(threading.Event):
+            def set(self):
+                raise KeyboardInterrupt(
+                    "done set KI always (injected)")
+
+        class AlwaysOSErrorDict(dict):
+            def setdefault(self, key, value=None):
+                raise OSError(
+                    5, "EIO setdefault (injected)")
+
+        def wait_terminal(worker, timeout=5):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if worker._owner_terminal \
+                        or worker._terminal_outcome:
+                    return True
+                time.sleep(0.01)
+            return False
+
+        # Claim lock entry persistently fails:
+        # the claim fails closed, the target never
+        # runs, and done carries the outcome.
+        ran = []
+        done = threading.Event()
+        outcome = {}
+        worker = _FsyncWorker(
+            target=lambda: ran.append(1), done=done,
+            outcome=outcome)
+        worker._claim_lock = AlwaysOSErrorLock()
+        self.assertEqual(worker.start(), "launched")
+        self.assertTrue(
+            done.wait(5),
+            "persistent claim-lock fault hung the "
+            "bootstrap")
+        self.assertEqual(ran, [])
+        self.assertIsInstance(
+            outcome.get("error"), OSError)
+
+        # Launched marker persistently fails after
+        # the claim lands: the owner records the
+        # failure and signals; the target does not
+        # run on a claim whose marker never landed.
+        ran = []
+        done = threading.Event()
+        outcome = {}
+        worker = _FsyncWorker(
+            target=lambda: ran.append(1), done=done,
+            outcome=outcome)
+        worker._launched_marker = AlwaysOSErrorEvent()
+        self.assertEqual(worker.start(), "launched")
+        self.assertTrue(
+            done.wait(5),
+            "persistent marker fault hung the "
+            "bootstrap")
+        self.assertEqual(ran, [])
+        self.assertIsInstance(
+            outcome.get("error"), OSError)
+
+        # Done set persistently fails: the target
+        # ran and the owner's terminal flag settles
+        # the harvest in done's place.
+        for event_type in (AlwaysOSErrorEvent,
+                           AlwaysKIEvent):
+            ran = []
+            worker = _FsyncWorker(
+                target=lambda: ran.append(1),
+                done=event_type(), outcome={})
+            self.assertEqual(worker.start(), "launched")
+            self.assertTrue(
+                wait_terminal(worker),
+                "persistent done-set fault hung the "
+                "bootstrap")
+            self.assertTrue(worker._owner_terminal)
+            self.assertEqual(ran, [1])
+
+        # Outcome store persistently fails on
+        # setdefault: the target error is still
+        # recorded (direct assignment or the
+        # plain-attribute fallback) and done sets.
+        done = threading.Event()
+        outcome = AlwaysOSErrorDict()
+
+        def boom():
+            raise RuntimeError("target boom")
+
+        worker = _FsyncWorker(
+            target=boom, done=done, outcome=outcome)
+        self.assertEqual(worker.start(), "launched")
+        self.assertTrue(
+            done.wait(5),
+            "persistent outcome-store fault hung "
+            "the bootstrap")
+        recorded = outcome.get("error") \
+            or worker._outcome_error
+        self.assertIsInstance(recorded, RuntimeError)
+
+    def test_r47_5_bootstrap_baseexception_outcomes(
+            self):
+        # r47-5 (red-team): a worker target raising
+        # SystemExit, GeneratorExit, or a custom
+        # BaseException still leaves a terminal
+        # outcome: the error is recorded and done
+        # is set, so the harvest settles.
+        from opg.native_supervisor import _FsyncWorker
+
+        class Weird(BaseException):
+            pass
+
+        for exc_type in (SystemExit, GeneratorExit,
+                         Weird):
+            done = threading.Event()
+            outcome = {}
+
+            def boom(exc_type=exc_type):
+                raise exc_type("injected")
+
+            worker = _FsyncWorker(
+                target=boom, done=done,
+                outcome=outcome)
+            self.assertEqual(worker.start(), "launched")
+            self.assertTrue(
+                done.wait(5),
+                "%s target lost the terminal outcome"
+                % exc_type.__name__)
+            self.assertIsInstance(
+                outcome.get("error"), exc_type)
+
+    def test_r47_2_dup_persistent_interrupt_fails_closed(
+            self):
+        # r47-2 (red-team): a dup interrupted on
+        # every call, or an adoption scan whose
+        # fstat interrupts on every call, must
+        # fail the attempt closed instead of
+        # spinning the dup/adoption loops. The
+        # sync terminates with the interrupt
+        # propagated, no proof, and ambiguity
+        # recorded; descriptors leak only within
+        # the bounded dup count when the scan
+        # itself can never identify them.
+        body = (
+            "def dup(fd):\n"
+            "    raise KeyboardInterrupt("
+            "'dup KI always (injected)')\n"
+            "fds_before = len(os.listdir('/proc/self/fd'))\n"
+            "with mock.patch.object(os, 'dup', dup):\n"
+            "    run()\n"
+            "result['fds_before'] = fds_before\n"
+            "result['fds_after'] = len("
+            "os.listdir('/proc/self/fd'))\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertFalse(result["durable"])
+        self.assertFalse(result["proven"])
+        self.assertTrue(result["unknown"])
+        self.assertEqual(result["fds_before"],
+                         result["fds_after"])
+
+        body = (
+            "real_dup = os.dup\n"
+            "real_fstat = os.fstat\n"
+            "state = {'dup_done': False}\n"
+            "def dup(fd):\n"
+            "    real_dup(fd)\n"
+            "    state['dup_done'] = True\n"
+            "    raise KeyboardInterrupt("
+            "'dup return (injected)')\n"
+            "def fstat(fd):\n"
+            "    if state['dup_done']:\n"
+            "        raise KeyboardInterrupt("
+            "'fstat KI always (injected)')\n"
+            "    return real_fstat(fd)\n"
+            "fds_before = len(os.listdir('/proc/self/fd'))\n"
+            "with mock.patch.object(os, 'dup', dup):\n"
+            "    with mock.patch.object("
+            "os, 'fstat', fstat):\n"
+            "        run()\n"
+            "result['fds_before'] = fds_before\n"
+            "result['fds_after'] = len("
+            "os.listdir('/proc/self/fd'))\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertFalse(result["durable"])
+        self.assertFalse(result["proven"])
+        self.assertTrue(result["unknown"])
+        self.assertLessEqual(
+            result["fds_after"] - result["fds_before"],
+            4,
+            "persistent adoption fault leaked past "
+            "the dup bound")
+
+    def test_r47_3_recorder_persistent_failure_terminates(
+            self):
+        # r47-3 (red-team): a completion recorder
+        # that raises on every call must not spin
+        # publication forever, and giving up its
+        # obligation must not manufacture ambiguity
+        # after the known outcome (r44-6 class):
+        # the box proof stands, denial is proven
+        # through the box scan, and no unknown flag
+        # is set.
+        for raised, raiser in (
+                ("KeyboardInterrupt",
+                 "raise KeyboardInterrupt("
+                 "'recorder KI always (injected)')"),
+                ("SupervisorError",
+                 "raise OSError(5, "
+                 "'EIO recorder (injected)')")):
+            body = (
+                "def rec(cls, sink_, box_):\n"
+                "    " + raiser + "\n"
+                "fds_before = len("
+                "os.listdir('/proc/self/fd'))\n"
+                "with mock.patch.object("
+                "NativeSupervisor, "
+                "'_record_denial_fsync_completion', "
+                "classmethod(rec)):\n"
+                "    run()\n"
+                "result['fds_before'] = fds_before\n"
+                "result['fds_after'] = len("
+                "os.listdir('/proc/self/fd'))\n")
+            result = self._run_fsync_probe_subprocess(
+                body)
+            self.assertEqual(result["raised"], raised)
+            self.assertTrue(result["durable"])
+            self.assertTrue(result["proven"])
+            self.assertFalse(result["unknown"])
+            self.assertFalse(result["denial_unknown"])
+            self.assertEqual(result["fds_before"],
+                             result["fds_after"])
+
+    def test_r47_4_close_persistent_interrupt_terminates(
+            self):
+        # r47-4 (red-team): a close interrupted on
+        # every call must not spin the worker's
+        # finally or the closing stage: the sync
+        # terminates with the interrupt propagated
+        # and the completed fsync's proof standing.
+        # (The injected close never closes, so the
+        # descriptor count reflects the mock, not
+        # a leak the code chose.)
+        body = (
+            "def close(fd):\n"
+            "    raise KeyboardInterrupt("
+            "'close KI always (injected)')\n"
+            "with mock.patch.object(os, 'close', close):\n"
+            "    run()\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+        self.assertFalse(result["unknown"])
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside

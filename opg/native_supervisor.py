@@ -1172,10 +1172,105 @@ class _FsyncWorker:
         self._claimed = False
         self._cancelled = False
         self._launched_marker = threading.Event()
+        # Plain-attribute terminal fallbacks (r47-1):
+        # the outcome store and the done set retry
+        # past finite interrupts, but a persistent
+        # fault in either must still leave a terminal
+        # outcome the harvest can settle on, never a
+        # spin. ``_outcome_error`` carries the target
+        # error when the outcome dict itself cannot
+        # store it; ``_owner_terminal`` marks the
+        # claiming bootstrap finished (target run or
+        # claim-failed after landing); and
+        # ``_terminal_outcome`` marks a responsible
+        # bootstrap reached a terminal outcome (the
+        # owner, a cancelled claim, or a claim that
+        # failed closed). A duplicate that lost the
+        # claim sets neither: the owner signals.
+        self._outcome_error = None
+        self._owner_terminal = False
+        self._terminal_outcome = False
 
     @property
     def state(self):
         return self._state
+
+    def _store_outcome(self, exc):
+        # Record the target error in the shared
+        # outcome, retrying past finite interrupts.
+        # A persistent fault in the store itself
+        # (OSError, or interrupts past the bound)
+        # falls back to the plain-attribute record
+        # the harvest also consults, so the outcome
+        # is never lost and the store never spins
+        # (r47-1).
+        failures = 0
+        while True:
+            try:
+                self._outcome.setdefault("error", exc)
+                return
+            except OSError:
+                try:
+                    if "error" not in self._outcome:
+                        self._outcome["error"] = exc
+                    return
+                except BaseException:
+                    break
+            except BaseException:
+                failures += 1
+                if failures >= 8:
+                    break
+        if self._outcome_error is None:
+            self._outcome_error = exc
+
+    def _signal_done(self):
+        # Set done, retrying past finite interrupts.
+        # A persistent fault in the set itself ends
+        # the signaling attempt: the terminal flags
+        # set by the caller settle the harvest
+        # instead (r47-1).
+        failures = 0
+        while True:
+            try:
+                self._done.set()
+                return
+            except OSError:
+                return
+            except BaseException:
+                failures += 1
+                if failures >= 8:
+                    return
+
+    def _fail_claim(self, exc):
+        # Fail a claim that cannot land closed: the
+        # attempt records an OSError outcome and
+        # signals, so the harvest settles it as a
+        # failed attempt and the bounded retry
+        # sequence runs instead of waiting on a
+        # bootstrap that can never claim (r47-1).
+        # Cancellation is taken under the claim lock
+        # when the lock is reachable; a claim that
+        # landed meanwhile makes this bootstrap a
+        # duplicate, which exits silently because
+        # the owner signals. Only when the lock
+        # entry itself persistently fails does the
+        # cancellation fall back to plain stores,
+        # which the harvest re-checks under the
+        # lock before settling (see _harvest_entry).
+        try:
+            with self._claim_lock:
+                if self._claimed:
+                    return
+                self._cancelled = True
+        except BaseException:
+            if self._claimed:
+                return
+            self._cancelled = True
+            if self._claimed:
+                return
+        self._store_outcome(exc)
+        self._signal_done()
+        self._terminal_outcome = True
 
     def _bootstrap(self):
         # The claim decision retries until it lands:
@@ -1193,8 +1288,17 @@ class _FsyncWorker:
         # the owner records and signals, a cancelled
         # claim signals, and a duplicate that lost
         # the claim exits silently because the
-        # owner signals.
+        # owner signals. Retries are bounded
+        # (r47-1): a persistent fault — an OSError
+        # that never clears, or interrupts past the
+        # bound — fails the claim closed with a
+        # recorded OSError outcome instead of
+        # spinning the wrapper (and the harvest)
+        # forever.
         owner = False
+        claim_error = None
+        oserror_failures = 0
+        interrupt_failures = 0
         while True:
             try:
                 with self._claim_lock:
@@ -1205,28 +1309,64 @@ class _FsyncWorker:
                     if owner:
                         self._launched_marker.set()
                 break
+            except OSError as exc:
+                if owner:
+                    # The claim landed; only the
+                    # marker failed. This bootstrap
+                    # is responsible for the terminal
+                    # outcome and the target does
+                    # not run on a claim whose
+                    # marker never landed.
+                    claim_error = exc
+                    break
+                if self._claimed or self._cancelled:
+                    break
+                oserror_failures += 1
+                if oserror_failures >= 3:
+                    claim_error = exc
+                    break
             except BaseException:
-                continue
+                if owner:
+                    interrupt_failures += 1
+                    if interrupt_failures >= 8:
+                        claim_error = OSError(
+                            errno.EIO,
+                            "bootstrap marker repeatedly "
+                            "interrupted; failing closed")
+                        break
+                    continue
+                if self._claimed or self._cancelled:
+                    break
+                interrupt_failures += 1
+                if interrupt_failures >= 8:
+                    claim_error = OSError(
+                        errno.EIO,
+                        "bootstrap claim repeatedly "
+                        "interrupted; failing closed")
+                    break
+        if claim_error is not None:
+            if owner:
+                self._store_outcome(claim_error)
+                self._signal_done()
+                self._owner_terminal = True
+                self._terminal_outcome = True
+            else:
+                self._fail_claim(claim_error)
+            return
         try:
             if owner:
                 self._target()
         except BaseException as exc:
             if owner:
-                while True:
-                    try:
-                        self._outcome.setdefault(
-                            "error", exc)
-                        break
-                    except BaseException:
-                        continue
+                self._store_outcome(exc)
         finally:
-            if owner or self._cancelled:
-                while True:
-                    try:
-                        self._done.set()
-                        break
-                    except BaseException:
-                        continue
+            if owner:
+                self._signal_done()
+                self._owner_terminal = True
+                self._terminal_outcome = True
+            elif self._cancelled:
+                self._signal_done()
+                self._terminal_outcome = True
 
     def _refuse(self, entry_state):
         # Resolve a native-launch RuntimeError. A
@@ -2024,8 +2164,11 @@ class NativeSupervisor:
         # interrupts are propagation-only.
         phase = "attempts"
         recorder_recorded = False
+        recorder_failures = 0
         recorder_token = object()
         publish_done = False
+        settling_failures = 0
+        closing_failures = 0
         outstanding = []
         current_entry = None
         current_entry_attempt = -1
@@ -2313,6 +2456,11 @@ class NativeSupervisor:
             return result
 
         def _close_fd_quietly(fd):
+            # Bounded (r47-4): a persistently
+            # interrupted close leaks the descriptor
+            # and returns with the interrupt noted,
+            # instead of spinning its caller.
+            failures = 0
             while True:
                 try:
                     os.close(fd)
@@ -2321,6 +2469,9 @@ class NativeSupervisor:
                     return
                 except BaseException as exc:
                     _note_propagation_interrupt(exc)
+                    failures += 1
+                    if failures >= 8:
+                        return
 
         def _adopt_dup(entry):
             # Re-derive ownership of a duplicate whose
@@ -2369,18 +2520,34 @@ class NativeSupervisor:
             # survivor closed as an extra on an
             # earlier pass no longer appears), so
             # re-running it re-derives the same
-            # ownership (r46-2).
+            # ownership (r46-2). Retries are bounded
+            # (r47-2): a persistent scan fault
+            # returns no adoption to the dup loop,
+            # whose own bound then fails the attempt
+            # closed; an OSError escaping the scan
+            # is terminal for adoption at once.
+            failures = 0
             while True:
                 try:
                     return _adopt_dup(entry)
+                except OSError:
+                    return None
                 except BaseException as exc:
                     entry["interrupted"] = True
+                    failures += 1
+                    note_failures = 0
                     while True:
                         try:
                             _note_attempt_interrupt(exc)
                             break
+                        except OSError:
+                            break
                         except BaseException:
-                            continue
+                            note_failures += 1
+                            if note_failures >= 8:
+                                break
+                    if failures >= 8:
+                        return None
 
         def _acquire_dup(entry):
             # Acquire the worker's duplicate with no
@@ -2403,7 +2570,47 @@ class NativeSupervisor:
             # adopted instead of leaked beside a
             # second duplicate (r46-2).
             if entry["fd_snapshot"] is None:
-                entry["fd_snapshot"] = _open_fd_set()
+                # Snapshot acquisition retries past
+                # finite interrupts but is bounded
+                # (r47-2): a persistent scan fault
+                # here must fail the attempt closed,
+                # not spin the stage loop re-entering
+                # this helper.
+                snapshot_failures = 0
+                while entry["fd_snapshot"] is None:
+                    try:
+                        entry["fd_snapshot"] = \
+                            _open_fd_set()
+                    except OSError:
+                        entry["fd_snapshot"] = set()
+                    except BaseException as exc:
+                        _note_attempt_interrupt(exc)
+                        entry["interrupted"] = True
+                        snapshot_failures += 1
+                        if snapshot_failures >= 8:
+                            entry["outcome"]["error"] = \
+                                OSError(
+                                    errno.EIO,
+                                    "descriptor snapshot "
+                                    "repeatedly "
+                                    "interrupted; "
+                                    "failing closed")
+                            return
+            # Interrupted dup attempts are bounded
+            # (r47-2): a dup interrupted past the
+            # bound with no adoption fails the
+            # attempt closed as an OSError outcome
+            # instead of spinning — no worker
+            # starts, the syscall never runs, and
+            # the bounded attempt sequence retries
+            # with a fresh entry. Duplicates a
+            # persistently faulted adoption scan
+            # cannot identify leak (bounded by this
+            # count per attempt): closing
+            # unidentified candidates could close a
+            # rival's descriptor, so the leak is
+            # the fail-closed choice.
+            failures = 0
             while entry["fd"] is None \
                     and "error" not in entry["outcome"]:
                 if entry["dup_attempted"]:
@@ -2423,6 +2630,16 @@ class NativeSupervisor:
                     adopted = _adopt_dup_guarded(entry)
                     if adopted is not None:
                         entry["fd"] = adopted
+                if entry["fd"] is None:
+                    failures += 1
+                    if failures >= 4:
+                        entry["outcome"]["error"] = \
+                            OSError(
+                                errno.EIO,
+                                "dup repeatedly "
+                                "interrupted; failing "
+                                "closed")
+                        return
 
         def _close_entry_fd(entry):
             # Close the entry's duplicate exactly
@@ -2430,6 +2647,15 @@ class NativeSupervisor:
             # close returns (or reports the descriptor
             # already gone), and an interrupted close
             # retries instead of being marked done.
+            # Retries are bounded (r47-4): a close
+            # interrupted past the bound marks the
+            # entry closed and leaks the descriptor
+            # rather than spinning the harvest
+            # forever — the leaked number is never
+            # reused while open, so no later close
+            # can hit a wrong descriptor, and the
+            # noted interrupt still propagates.
+            failures = 0
             while entry["fd"] is not None \
                     and not entry["fd_closed"]:
                 try:
@@ -2438,6 +2664,9 @@ class NativeSupervisor:
                     entry["fd_closed"] = True
                 except BaseException as exc:
                     _note_propagation_interrupt(exc)
+                    failures += 1
+                    if failures >= 8:
+                        entry["fd_closed"] = True
                 else:
                     entry["fd_closed"] = True
 
@@ -2458,6 +2687,13 @@ class NativeSupervisor:
                 _publish_minimal()
                 return
             error = entry["outcome"].get("error")
+            if error is None and entry["worker"] \
+                    is not None:
+                # The bootstrap's plain-attribute
+                # fallback carries the target error
+                # when the outcome store itself
+                # persistently failed (r47-1).
+                error = entry["worker"]._outcome_error
             if error is not None \
                     and not isinstance(error, OSError):
                 # A worker interrupt is an attempt
@@ -2472,7 +2708,24 @@ class NativeSupervisor:
             else:
                 if error is not None:
                     _note_propagation_interrupt(error)
-                _publish_minimal()
+                # Publication retries past finite
+                # interrupts but is bounded (r47-3):
+                # a persistent publication fault
+                # still classifies the entry — the
+                # inline and settling publications
+                # re-stamp the evidence, and an
+                # unstamped proof fails closed
+                # instead of spinning the harvest.
+                failures = 0
+                while True:
+                    try:
+                        _publish_minimal()
+                        break
+                    except BaseException as exc:
+                        _note_propagation_interrupt(exc)
+                        failures += 1
+                        if failures >= 8:
+                            break
                 phase = "settled"
             entry["classified"] = True
 
@@ -2494,36 +2747,89 @@ class NativeSupervisor:
             # until the outcome is classified, the
             # duplicate closed, and only then the
             # entry resolved.
+            def _worker_terminal(worker):
+                # A responsible bootstrap reached a
+                # terminal outcome (r47-1): the owner
+                # finished, or a cancelled/failed
+                # claim settled with no claim landed.
+                # The no-claim case is re-checked
+                # under the claim lock so a bootstrap
+                # claiming concurrently is observed
+                # and the harvest keeps waiting for
+                # its owner instead of settling
+                # under it.
+                if worker._owner_terminal:
+                    return True
+                if not worker._terminal_outcome:
+                    return False
+                try:
+                    with worker._claim_lock:
+                        return not worker._claimed
+                except OSError:
+                    return not worker._claimed \
+                        and worker._cancelled
+
+            resolve_failures = 0
             while True:
                 try:
                     if entry["resolved"]:
                         return
-                    if entry["done"].is_set():
-                        _classify_entry_outcome(entry)
-                        _close_entry_fd(entry)
-                        entry["resolved"] = True
-                        return
                     worker = entry["worker"]
-                    if worker is None:
-                        _classify_entry_outcome(entry)
-                        _close_entry_fd(entry)
-                        entry["resolved"] = True
-                        return
-                    try:
-                        worker.start()
-                    except RuntimeError:
-                        pass
-                    if worker.state == "refused":
-                        entry["outcome"].setdefault(
-                            "error",
-                            OSError(
-                                errno.EAGAIN,
-                                "cannot start fsync "
-                                "worker thread"))
-                        _classify_entry_outcome(entry)
-                        _close_entry_fd(entry)
-                        entry["resolved"] = True
-                        return
+                    settle = entry["done"].is_set() \
+                        or worker is None \
+                        or _worker_terminal(worker)
+                    if not settle:
+                        try:
+                            worker.start()
+                        except RuntimeError:
+                            pass
+                        if worker.state == "refused":
+                            try:
+                                entry["outcome"].setdefault(
+                                    "error",
+                                    OSError(
+                                        errno.EAGAIN,
+                                        "cannot start fsync "
+                                        "worker thread"))
+                            except BaseException:
+                                if worker._outcome_error \
+                                        is None:
+                                    worker._outcome_error = \
+                                        OSError(
+                                            errno.EAGAIN,
+                                            "cannot start "
+                                            "fsync worker "
+                                            "thread")
+                            settle = True
+                    if settle:
+                        try:
+                            _classify_entry_outcome(entry)
+                            _close_entry_fd(entry)
+                            entry["resolved"] = True
+                            return
+                        except BaseException as exc:
+                            # Resolve steps retry past
+                            # finite interrupts but are
+                            # bounded (r47-3): a
+                            # persistent resolve fault
+                            # returns unresolved to the
+                            # stage machine, whose
+                            # bounded attempts and
+                            # settling fail the sync
+                            # closed instead of spinning
+                            # the harvest.
+                            if settled \
+                                    or phase == "settled":
+                                _note_propagation_interrupt(
+                                    exc)
+                            else:
+                                _note_attempt_interrupt(
+                                    exc)
+                                entry["interrupted"] = True
+                            resolve_failures += 1
+                            if resolve_failures >= 8:
+                                return
+                            continue
                     entry["done"].wait(0.05)
                 except BaseException as exc:
                     if settled or phase == "settled":
@@ -2555,14 +2861,14 @@ class NativeSupervisor:
             # loop. The pending token is re-armed
             # before every call so a nested sync's
             # token cannot strand this obligation.
-            nonlocal recorder_recorded
+            nonlocal recorder_recorded, recorder_failures
             if recorder_recorded \
                     or not completion_holder \
                     or sink is None:
                 return
-            sink["denial_fsync_recorder_token_pending"] \
-                = recorder_token
             try:
+                sink["denial_fsync_recorder_token_pending"] \
+                    = recorder_token
                 cls._record_denial_fsync_completion(
                     sink, box)
             except BaseException:
@@ -2574,6 +2880,21 @@ class NativeSupervisor:
                     landed = False
                 if landed:
                     recorder_recorded = True
+                    raise
+                # Bounded (r47-3): a recorder that
+                # persistently fails gives up its
+                # obligation instead of spinning
+                # publication forever. The box proof
+                # stamped by _publish_minimal already
+                # proves denial through the box scan
+                # when the recorder is preempted, so
+                # giving up manufactures no ambiguity
+                # after the known outcome; the noted
+                # interrupt still propagates.
+                recorder_failures += 1
+                if recorder_failures >= 8:
+                    recorder_recorded = True
+                    return
                 raise
             recorder_recorded = True
 
@@ -2599,7 +2920,14 @@ class NativeSupervisor:
             # recursive frame is ever added, however
             # often the header is interrupted
             # (r44-7). Interrupts inside publication
-            # are propagation-only.
+            # are propagation-only. Retries are
+            # bounded (r47-3): a persistently
+            # faulted publication returns with the
+            # interrupt noted — the minimal evidence
+            # stamped at noting time stands, and the
+            # caller fails closed on the propagated
+            # interrupt instead of spinning here.
+            failures = 0
             while True:
                 try:
                     if publish_done:
@@ -2607,6 +2935,9 @@ class NativeSupervisor:
                     _publish_step()
                 except BaseException as exc:
                     _note_propagation_interrupt(exc)
+                    failures += 1
+                    if failures >= 8:
+                        return
 
         def _setup_leaked_fds():
             # Descriptors opened since the setup
@@ -2642,6 +2973,7 @@ class NativeSupervisor:
                 # here is closed here.
                 dir_fd_closed = True
                 return
+            failures = 0
             while not dir_fd_closed:
                 try:
                     os.close(dir_fd)
@@ -2649,6 +2981,12 @@ class NativeSupervisor:
                     dir_fd_closed = True
                 except BaseException as exc:
                     _note_propagation_interrupt(exc)
+                    failures += 1
+                    if failures >= 8:
+                        # Bounded (r47-4): leak the
+                        # directory descriptor rather
+                        # than spin closing forever.
+                        dir_fd_closed = True
                 else:
                     dir_fd_closed = True
 
@@ -2787,6 +3125,21 @@ class NativeSupervisor:
                                             _entry["outcome"][
                                                 "error"] = exc
                                         finally:
+                                            # Bounded close
+                                            # (r47-4): a
+                                            # persistently
+                                            # interrupted
+                                            # close leaks
+                                            # the duplicate
+                                            # and still
+                                            # signals, so
+                                            # the harvest
+                                            # settles
+                                            # instead of
+                                            # waiting on a
+                                            # worker spinning
+                                            # in its finally.
+                                            failures = 0
                                             while True:
                                                 try:
                                                     os.close(
@@ -2795,10 +3148,27 @@ class NativeSupervisor:
                                                 except OSError:
                                                     break
                                                 except BaseException:
-                                                    continue
+                                                    failures += 1
+                                                    if failures \
+                                                            >= 8:
+                                                        break
                                             _entry[
                                                 "fd_closed"] = True
-                                            _entry["done"].set()
+                                            try:
+                                                _entry[
+                                                    "done"].set()
+                                            except BaseException:
+                                                # The
+                                                # bootstrap
+                                                # finally
+                                                # signals
+                                                # the same
+                                                # event and
+                                                # its terminal
+                                                # flags settle
+                                                # the harvest
+                                                # (r47-1).
+                                                pass
 
                                     worker = _FsyncWorker(
                                         target=_run_fsync,
@@ -2958,8 +3328,51 @@ class NativeSupervisor:
                                 attempt_index += 1
                                 if attempt_index >= 3:
                                     stage = "settling"
+                            elif attempt_phase == "run" \
+                                    and (current_entry
+                                         is None
+                                         or current_entry_attempt
+                                         != attempt_index):
+                                # Entry creation itself
+                                # was preempted (r47-3):
+                                # no entry exists for
+                                # this attempt to
+                                # re-drive, so the
+                                # attempt fails and the
+                                # bounded sequence
+                                # classifies it instead
+                                # of re-entering creation
+                                # forever. An existing
+                                # unresolved entry still
+                                # re-drives (dup
+                                # re-derivation, r46-2).
+                                attempt_phase = "bind"
+                                attempt_index += 1
+                                if attempt_index >= 3:
+                                    stage = "settling"
+                        elif stage == "settling":
+                            _note_propagation_interrupt(exc)
+                            settling_failures += 1
+                            if settling_failures >= 8:
+                                # Bounded (r47-3): a
+                                # persistently faulted
+                                # publication closes
+                                # with the interrupt
+                                # noted; the minimal
+                                # evidence stamped at
+                                # noting time stands.
+                                stage = "closing"
                         else:
                             _note_propagation_interrupt(exc)
+                            closing_failures += 1
+                            if closing_failures >= 8:
+                                # Bounded (r47-4): a
+                                # persistently faulted
+                                # close finishes with
+                                # descriptors leaked
+                                # and the interrupt
+                                # noted, never spinning.
+                                stage = "done"
                 if interrupt is not None:
                     raise interrupt
                 if pending_oserror is not None:
@@ -2970,7 +3383,12 @@ class NativeSupervisor:
                 # noting boundary): settle and close
                 # iteratively before the descriptor
                 # goes away. After a normal loop exit
-                # this is a no-op.
+                # this is a no-op. Bounded (r47-3):
+                # the guard and close steps are
+                # themselves bounded, and a persistent
+                # fault escaping both still ends the
+                # net with the interrupt noted.
+                net_failures = 0
                 while True:
                     try:
                         _publish_guard()
@@ -2978,6 +3396,9 @@ class NativeSupervisor:
                         break
                     except BaseException as exc:
                         _note_propagation_interrupt(exc)
+                        net_failures += 1
+                        if net_failures >= 8:
+                            break
         except OSError as exc:
             raise SupervisorError(
                 f"directory fsync failed for {parent}: {exc}") from exc

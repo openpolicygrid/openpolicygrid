@@ -414,7 +414,19 @@ Transitions to quarantine:
   decision instead of exiting with no claim taken —
   and the outcome store and completion set retry the
   same way, so no bootstrap exit can strand the
-  harvest on a signal no thread will set. No started-wait, limbo entry,
+  harvest on a signal no thread will set. Those
+  retries are bounded: a persistent fault in the
+  claim lock, the marker, the outcome store, or the
+  completion set — an OSError that never clears, or
+  interrupts past the bound — fails the claim closed
+  with a recorded OSError outcome instead of
+  spinning the wrapper forever, the outcome store
+  falls back to a plain-attribute record the harvest
+  also consults, and a completion set that cannot
+  land is replaced by the owner's terminal flag,
+  which the harvest settles on (re-checking a
+  failed claim under the claim lock, so a bootstrap
+  claiming concurrently is never settled under). No started-wait, limbo entry,
   ident, or thread-state query is ever consulted to
   infer whether a thread exists. Launch state is a
   single field: an interrupt before launch is
@@ -443,7 +455,16 @@ Transitions to quarantine:
   after any escaped interrupt re-derives ownership
   from the snapshot before dup'ing again rather
   than stranding the first duplicate beside a
-  second. The caller harvests the
+  second. The snapshot, adoption, and dup retries
+  are likewise bounded: a scan or dup interrupted
+  past its bound fails the attempt closed as a
+  plain OSError outcome, and duplicates a
+  persistently faulted scan cannot identify leak
+  within that bound rather than being closed
+  unidentified — closing a candidate whose
+  directory identity cannot be proven could close
+  a rival's descriptor, so the bounded leak is the
+  fail-closed choice. The caller harvests the
   worker through its completion event, absorbing
   interrupts while it waits: the outcome is
   classified and the minimal evidence published
@@ -459,7 +480,19 @@ Transitions to quarantine:
   cleanup helper is defined before the first
   fallible setup step, so a setup failure closes
   the descriptor and propagates its own interrupt
-  unmasked.
+  unmasked. Every retry in the machine is bounded:
+  a recorder that raises on every call gives up
+  its obligation (the box proof stamped by the
+  minimal publication already proves denial through
+  the box scan, so no ambiguity is manufactured
+  after the known outcome), a persistently faulted
+  settling or closing stage finishes with the
+  interrupt noted, and a close interrupted past
+  its bound leaks its descriptor — never reused
+  while open, so no later close can hit a wrong
+  descriptor — instead of spinning the sync
+  forever. Persistent faults therefore terminate
+  fail-closed everywhere finite interrupts retry.
   Interrupts classify by phase: while an attempt's
   outcome is unknown or ambiguous they classify
   ambiguity, and the phase settles in the harvest
