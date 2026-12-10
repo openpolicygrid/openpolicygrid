@@ -2408,12 +2408,16 @@ past the cap kills the worker, and stderr is drained and
 discarded past the cap so a flooding worker can neither exhaust
 parent memory nor block on a full pipe. All post-launch
 collection setup (writer thread, selector, pipe registration)
-runs inside the failure path: any exception after the process
-starts kills and reaps the worker, closes all three parent pipes,
-and reports an unknown outcome. The collection deadline applies
-until exit is confirmed and is rechecked after wait returns — a
-worker that closes both reply pipes and hangs, or exits after its
-deadline while the parent is waiting, is reported as timed out. A
+is covered by cleanup: any exception after the process starts
+kills and reaps the worker, closes all three parent pipes, and
+reports an unknown outcome. The request writer uses its own duplicated
+stdin descriptor, and cleanup waits for the writer to finish before
+closing the parent pipes. The collection deadline applies until
+exit is confirmed; on POSIX the timestamp captured in the waitpid
+reap iteration decides whether it was timely, so later cleanup delay
+cannot change that result. A worker that closes both reply pipes and
+hangs, or whose exit is first confirmed after its deadline, is
+reported as timed out. A
 missing, malformed, or
 interrupted reply — nonzero exit, timeout kill, oversized or
 invalid output, an interrupted collection, a reply too deeply
@@ -2455,10 +2459,12 @@ section 5 can kill it.
 
 The worker pins the lock and state directories (one pin when the
 configured directories resolve to the same directory identity —
-strict resolution requires every configured parent path to be
-lookup-valid before mutation and follows symlinks and `..` through
-the filesystem,
-never lexical path collapsing, so `D/alias/../state` pins the
+strict resolution checks each traversed parent component before
+processing the next, requires every configured parent path to be
+lookup-valid before mutation, and follows symlinks and `..` through
+the filesystem. A regular file or missing component followed by
+another component (including `..`) fails as kernel lookup would;
+the path is never lexically collapsed, so `D/alias/../state` pins the
 directory the pathname actually names), verifies each pinned
 identity against its pathname, and opens the stable regular lock
 inode descriptor-relative with `CLOEXEC` and `O_NOFOLLOW`, takes

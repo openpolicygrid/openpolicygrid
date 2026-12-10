@@ -233,6 +233,7 @@ import stat as _stat
 import subprocess
 import sys
 import threading
+import time
 from time import monotonic
 import uuid
 import weakref
@@ -24698,9 +24699,30 @@ def _absolutize_configured_path(raw_path):
     parent, _, final = raw_path.rpartition("/")
     if not parent:
         parent = "/" if raw_path.startswith("/") else "."
-    # Strict resolution prevents non-strict realpath from collapsing an
-    # unresolvable component followed by '..' into a different directory.
-    return os.path.join(os.path.realpath(parent, strict=True), final)
+    # Resolve one kernel-traversed component at a time. In particular,
+    # ``file/..`` must fail at ``file`` rather than letting realpath/stat
+    # collapse the pair to its parent. Resolving after each step follows
+    # symlinked intermediates before a subsequent ``..`` is interpreted.
+    absolute_parent = (parent if parent.startswith(os.sep) else
+                       os.path.join(os.getcwd(), parent))
+    current = os.sep
+    try:
+        for component in absolute_parent.split(os.sep):
+            if not component or component == ".":
+                continue
+            if not _stat.S_ISDIR(os.stat(current).st_mode):
+                raise OSError(errno.ENOTDIR, "not a directory", current)
+            if component == "..":
+                current = os.path.dirname(current.rstrip(os.sep)) or os.sep
+            else:
+                current = os.path.realpath(
+                    os.path.join(current, component), strict=True)
+        if not _stat.S_ISDIR(os.stat(current).st_mode):
+            raise OSError(errno.ENOTDIR, "not a directory", current)
+    except OSError as exc:
+        raise ValueError(
+            f"configured path parent is not resolvable: {parent}") from exc
+    return os.path.join(current, final)
 
 
 def _execute_worker_request(request, *, providers=None, _fork_guard=False):
@@ -24851,6 +24873,11 @@ def _launch_worker(request, *, timeout_seconds=None):
             proc.wait()
         except BaseException:
             pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except BaseException:
+                pass
         return _worker_result(
             req.op, "unknown",
             detail="worker reply collection failed; inspect "
@@ -24904,19 +24931,29 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
     out_chunks = []
     out_total = 0
     err_total = 0
-    deadline = None if timeout_seconds is None \
-        else monotonic() + timeout_seconds
+    deadline = None
+    writer_fd = None
 
     def write_payload():
         try:
             view = memoryview(payload)
             while view:
-                written = os.write(proc.stdin.fileno(), view)
+                written = os.write(writer_fd, view)
                 view = view[written:]
         except (OSError, ValueError):
             pass
         finally:
             try:
+                os.close(writer_fd)
+            except (OSError, ValueError):
+                pass
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+            try:
+                # This is safe only after the writer's final write call;
+                # the writer owns the stream through that point.
                 proc.stdin.close()
             except (OSError, ValueError):
                 pass
@@ -24928,10 +24965,14 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
     # outcome. The request writer may already be live and may
     # have delivered the request, so setup failure is never a
     # safe-to-repeat result.
-    writer = threading.Thread(target=write_payload, daemon=True)
+    writer = None
     selector = None
     status = "exited"
     try:
+        deadline = None if timeout_seconds is None \
+            else monotonic() + timeout_seconds
+        writer_fd = os.dup(proc.stdin.fileno())
+        writer = threading.Thread(target=write_payload, daemon=True)
         writer.start()
         selector = selectors.DefaultSelector()
         for stream, kind in ((proc.stdout, "stdout"),
@@ -24992,22 +25033,46 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
     # pipes does not end it. Wait only for the remaining budget;
     # on expiry kill the worker and report timeout. A worker
     # that hangs after closing its pipes cannot block the caller.
+    exit_observed = None
+
+    def wait_for_exit(until=None):
+        # Capture the clock in the same waitpid iteration that reaps the
+        # child. A return from Popen.wait() followed by arbitrary
+        # descheduling must not move an already-confirmed exit past budget.
+        if not (os.name == "posix" and hasattr(proc, "pid") and
+                hasattr(proc, "_handle_exitstatus")):
+            result = proc.wait(timeout=(None if until is None else
+                                        max(0, until - monotonic())))
+            return monotonic()
+        while True:
+            try:
+                child, wait_status = os.waitpid(proc.pid, os.WNOHANG)
+            except InterruptedError:
+                continue
+            observed = monotonic()
+            if child:
+                proc._handle_exitstatus(wait_status)
+                return observed
+            if until is not None and observed >= until:
+                raise subprocess.TimeoutExpired(proc.args,
+                                                timeout=timeout_seconds)
+            time.sleep(0.005 if until is None else
+                       min(0.005, max(0, until - observed)))
+
     try:
         if status == "exited" and deadline is not None:
-            remaining = deadline - monotonic()
-            if remaining <= 0:
+            try:
+                exit_observed = wait_for_exit(deadline)
+                if exit_observed >= deadline:
+                    status = "timeout"
+            except subprocess.TimeoutExpired:
                 status = "timeout"
                 proc.kill()
-                proc.wait()
-            else:
-                try:
-                    proc.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    status = "timeout"
-                    proc.kill()
-                    proc.wait()
+                wait_for_exit()
         else:
-            proc.wait()
+            exit_observed = wait_for_exit()
+            if status == "exited":
+                pass
     except BaseException:
         if status == "exited":
             status = "interrupted"
@@ -25016,25 +25081,33 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
         except BaseException:
             pass
         try:
-            proc.wait()
+            wait_for_exit()
         except BaseException:
             pass
     # Check immediately after wait confirms exit. Later cleanup work must
     # not turn an on-time exit into a timeout or hide a late one.
     if deadline is not None and status == "exited":
         try:
-            if monotonic() >= deadline:
+            if exit_observed is None or exit_observed >= deadline:
                 status = "timeout"
         except BaseException:
             status = "interrupted"
     try:
-        writer.join(timeout=5)
+        # After worker reaping, any blocked pipe write has no reader and
+        # must finish with EPIPE before its descriptor may be closed.
+        if writer is not None:
+            writer.join()
     except BaseException:
         if status == "exited":
             status = "interrupted"
     finally:
         # Thread.join raises if start failed; all three Popen pipes still
         # belong to this collector and must be closed on every path.
+        if writer_fd is not None and (writer is None or writer.ident is None):
+            try:
+                os.close(writer_fd)
+            except OSError:
+                pass
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             try:
                 stream.close()

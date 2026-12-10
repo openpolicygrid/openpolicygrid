@@ -33801,6 +33801,115 @@ class WorkerSolR3FixTest(WorkerSubstrateTestBase):
         self.assertEqual(proc.returncode, 0)
 
 
+class WorkerSolR4FixTest(WorkerSubstrateTestBase):
+    def test_r4_regular_file_dotdot_parent_refused_without_mutation(self):
+        regular = os.path.join(self.dir, "f")
+        with open(regular, "w", encoding="utf-8"):
+            pass
+        configured = os.path.join(regular, "..", "host.lock")
+        with self.assertRaises(SupervisorError):
+            NativeSupervisor.initialize(configured)
+        self.assertFalse(os.path.exists(self.lock_path))
+        self.assertFalse(os.path.exists(self.state_path))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "host.lock")))
+
+    def test_r4_symlinked_parent_keeps_enotdir_traversal(self):
+        regular = os.path.join(self.dir, "f")
+        with open(regular, "w", encoding="utf-8"):
+            pass
+        alias = os.path.join(self.dir, "alias")
+        os.symlink(self.dir, alias)
+        configured = os.path.join(alias, "f", "..", "host.lock")
+        with self.assertRaises(SupervisorError):
+            NativeSupervisor.initialize(configured)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "host.lock")))
+        self.assertFalse(os.path.exists(self.state_path))
+
+    def test_r4_writer_finishes_before_stdin_is_closed(self):
+        # R4 B-new1: the writer is paused after fileno() and before the
+        # write syscall while the collector times out, kills and reaps
+        # the worker. The collector must not close stdin while the
+        # writer may still write through that descriptor number; the
+        # pre-fix collector gave up joining after 5s and closed it.
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, close_fds=True)
+        entered = threading.Event()
+        release = threading.Event()
+        real_write = os.write
+
+        def paused_write(fd, data):
+            if threading.current_thread() is not threading.main_thread():
+                entered.set()
+                release.wait(15)
+            return real_write(fd, data)
+
+        result = {}
+        def collect():
+            result.update(_collect_worker_reply(proc, b"request", 0.05))
+
+        with mock.patch("opg.native_supervisor.os.write", side_effect=paused_write):
+            collector = threading.Thread(target=collect)
+            collector.start()
+            self.assertTrue(entered.wait(2))
+            # Past the pre-fix 5s join expiry: stdin must still be open
+            # because the writer has not finished.
+            time.sleep(5.6)
+            self.assertTrue(collector.is_alive())
+            self.assertFalse(proc.stdin.closed)
+            release.set()
+            collector.join(5)
+        self.assertFalse(collector.is_alive())
+        self.assertEqual(result["status"], "timeout")
+        self.assertTrue(proc.stdin.closed)
+
+    def test_r4_in_budget_wait_is_not_flipped_by_later_clock(self):
+        # R4 B-new2: the worker exits in budget, but the collector is
+        # descheduled between Popen.wait() returning and its next clock
+        # read. The deadline decision must use the exit-observation
+        # time captured at reap, not a later clock read. The clock
+        # jumps past the deadline only once wait() has returned; code
+        # that re-reads the clock after wait() flips to timeout.
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; sys.stdin.read(); sys.stdout.write('{}')"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, close_fds=True)
+        wait_returned = threading.Event()
+        real_wait = proc.wait
+
+        def wait(timeout=None):
+            result = real_wait(timeout=timeout)
+            wait_returned.set()
+            return result
+
+        proc.wait = wait
+
+        def clock():
+            return 2.0 if wait_returned.is_set() else 0.0
+
+        with mock.patch("opg.native_supervisor.monotonic", side_effect=clock):
+            collected = _collect_worker_reply(proc, b"{}", 1.0)
+        self.assertEqual(collected["status"], "exited")
+        self.assertEqual(collected["stdout"], b"{}")
+
+    def test_r4_launcher_fallback_closes_pipes_on_setup_failure(self):
+        for patcher in (
+                mock.patch("opg.native_supervisor.monotonic",
+                           side_effect=RuntimeError("deadline setup")),
+                mock.patch("opg.native_supervisor.threading.Thread",
+                           side_effect=RuntimeError("thread setup"))):
+            proc = _FakeWorkerProc(b"{}", op="initialize")
+            with mock.patch("opg.native_supervisor.subprocess.Popen",
+                            return_value=proc), patcher:
+                result = _launch_worker(self.driver_request("initialize"))
+            self.assertEqual(result["outcome"], "unknown")
+            self.assertEqual(proc.returncode, -9)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                self.assertTrue(stream.closed)
+
+
 class _FakeWorkerProc:
     """Minimal Popen stand-in serving a canned reply on real pipes."""
 
