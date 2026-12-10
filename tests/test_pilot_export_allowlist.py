@@ -8313,7 +8313,40 @@ class ConsentFixture:
             # are not charged again when
             # processed.
             stack = [(0, value, False, False)]
-            seen = set()
+            # Round 54 (red-team hardening):
+            # traversal identities stay
+            # pinned — a generated member
+            # freed after its inspection
+            # would lend its id to a later
+            # allocation, and the fresh
+            # member inheriting the dead
+            # member's identity was skipped
+            # as already seen, so a
+            # quarantine reference past a
+            # stream chunk boundary passed
+            # unseen. Seen identities pin
+            # their objects and dedupe is
+            # identity-checked; generated
+            # pins charge one aggregate
+            # cap and exhausting it is
+            # inconclusive (naming), never
+            # a clean pass on reused ids.
+            seen = {}
+            _pins = [0]
+            _pin_cap = 210000
+
+            def _charge_pin():
+                _pins[0] += 1
+                if _pins[0] > _pin_cap:
+                    raise _BudgetOut
+
+            def _seen_before(item, generated):
+                if seen.get(id(item)) is item:
+                    return True
+                seen[id(item)] = item
+                if generated:
+                    _charge_pin()
+                return False
 
             def push_stream(source, member_generated,
                             passes, pair_mode=False,
@@ -8333,10 +8366,16 @@ class ConsentFixture:
                             source.items() if pair_mode
                             else source)
                     except BaseException:
-                        return
-                stack.append((1, [iterator, passes, set(),
+                        # Round 54: iterator
+                        # acquisition that
+                        # raises is
+                        # inconclusive, never
+                        # an empty stream.
+                        return False
+                stack.append((1, [iterator, passes, {},
                                   pair_mode, source, rest],
                               member_generated, False))
+                return True
 
             def process(item, generated, precharged=False):
                 if generated and not precharged:
@@ -8351,9 +8390,8 @@ class ConsentFixture:
                             return True
                         return False
                     if _type_is(item, BaseException):
-                        if id(item) in seen:
+                        if _seen_before(item, generated):
                             return False
-                        seen.add(id(item))
                         renderings, _hostile = _repeated(
                             lambda: str(item))
                         for rendering in renderings:
@@ -8422,9 +8460,8 @@ class ConsentFixture:
                                     rendered_item):
                             return True
                     if _type_is(item, dict):
-                        if id(item) in seen:
+                        if _seen_before(item, generated):
                             return False
-                        seen.add(id(item))
                         member_generated = generated or (
                             type(item) is not dict)
                         # Round 43: exact containers
@@ -8436,20 +8473,20 @@ class ConsentFixture:
                         # member list that could
                         # truncate before a late
                         # quarantine reference.
-                        push_stream(
-                            item, member_generated,
-                            1 if type(item) is dict
-                            and not member_generated
-                            else 3,
-                            pair_mode=True)
+                        if not push_stream(
+                                item, member_generated,
+                                1 if type(item) is dict
+                                and not member_generated
+                                else 3,
+                                pair_mode=True):
+                            return True
                         return False
                     if _type_is(
                             item, (tuple, list, set,
                                    frozenset)) or _type_attr(
                             item, "__iter__") is not None:
-                        if id(item) in seen:
+                        if _seen_before(item, generated):
                             return False
-                        seen.add(id(item))
                         exact = type(item) in (
                             tuple, list, set, frozenset) \
                             or (type(item).__name__
@@ -8459,8 +8496,10 @@ class ConsentFixture:
                         member_generated = generated \
                             or not exact
                         if exact and not member_generated:
-                            push_stream(
-                                item, member_generated, 1)
+                            if not push_stream(
+                                    item,
+                                    member_generated, 1):
+                                return True
                             return False
                         is_iterator = _type_attr(
                             item, "__next__") is not None
@@ -8495,9 +8534,10 @@ class ConsentFixture:
                             if not complete:
                                 return True
                             return False
-                        push_stream(
-                            item, member_generated, 3,
-                            queued=queue)
+                        if not push_stream(
+                                item, member_generated,
+                                3, queued=queue):
+                            return True
                         return False
                     try:
                         if text_names_trash(str(item)):
@@ -8519,6 +8559,16 @@ class ConsentFixture:
             # naming, never as absence — once
             # the queued members are inspected.
             budget_out = False
+            # Round 54: a stream whose
+            # iterator raises mid-pull is
+            # inconclusive — partial
+            # consumption is never a
+            # clean pass — so the raise
+            # latches naming the same way
+            # budget exhaustion does,
+            # while members already
+            # pulled are still inspected.
+            incomplete = False
             while stack:
                 kind, payload, generated, precharged = (
                     stack.pop())
@@ -8546,24 +8596,39 @@ class ConsentFixture:
                         exhausted = True
                         state[1] = 0
                     except BaseException:
+                        incomplete = True
                         exhausted = True
                     chunk = []
                     for member in pulled:
                         if state[3]:
                             try:
-                                key = (id(member[0]),
-                                       id(member[1]))
+                                pair = (member[0],
+                                        member[1])
+                                key = (id(pair[0]),
+                                       id(pair[1]))
                             except BaseException:
+                                incomplete = True
                                 continue
-                            if key in state[2]:
+                            stored = state[2].get(key)
+                            if stored is not None \
+                                    and stored[0] \
+                                    is pair[0] \
+                                    and stored[1] \
+                                    is pair[1]:
                                 continue
-                            state[2].add(key)
-                            chunk.append(member[1])
-                            chunk.append(member[0])
+                            state[2][key] = pair
+                            if generated:
+                                _charge_pin()
+                            chunk.append(pair[1])
+                            chunk.append(pair[0])
                         else:
-                            if id(member) in state[2]:
+                            if state[2].get(
+                                    id(member)) \
+                                    is member:
                                 continue
-                            state[2].add(id(member))
+                            state[2][id(member)] = member
+                            if generated:
+                                _charge_pin()
                             chunk.append(member)
                     if exhausted:
                         if state[1] > 0:
@@ -8579,6 +8644,7 @@ class ConsentFixture:
                                         if state[3]
                                         else state[4])
                                 except BaseException:
+                                    incomplete = True
                                     state[1] = 0
                         if state[1] > 0:
                             stack.append(
@@ -8592,7 +8658,7 @@ class ConsentFixture:
                 except _BudgetOut:
                     budget_out = True
                     continue
-            return budget_out
+            return budget_out or incomplete
 
         def _location_leaf_rewrite(value):
             # Round 40: snapshot the leaf's
@@ -9460,7 +9526,21 @@ class ConsentFixture:
             return links, hostile, generated
 
         def chain_names_trash(candidate):
-            seen = {id(candidate)}
+            # Round 54: walked links stay
+            # pinned — a minted link freed
+            # after its inspection lent
+            # its id to the next mint,
+            # which the bare-id seen set
+            # then skipped as already
+            # walked, cutting the chain
+            # before a quarantine-naming
+            # link. Dedupe is
+            # identity-checked under the
+            # same aggregate pin cap;
+            # exhausting it is
+            # inconclusive, never absence.
+            seen = {id(candidate): candidate}
+            pins = 0
             links, hostile, generated = (
                 chain_links(candidate))
             if hostile:
@@ -9483,9 +9563,12 @@ class ConsentFixture:
                     if budget <= 0:
                         return True
                     budget -= 1
-                if id(link) in seen:
+                if seen.get(id(link)) is link:
                     continue
-                seen.add(id(link))
+                seen[id(link)] = link
+                pins += 1
+                if pins > 210000:
+                    return True
                 if not _type_is(link, BaseException):
                     if value_names_trash(link):
                         return True
@@ -10652,7 +10735,16 @@ class ConsentFixture:
             chain_link = None
             chain_filename = None
             chain_filename2 = None
-            seen_links = {id(error)}
+            # Round 54: walked links stay
+            # pinned under the aggregate
+            # pin cap (see
+            # chain_names_trash) — a
+            # minted link reusing a
+            # walked link's id is walked
+            # on its own identity, never
+            # skipped as already seen.
+            seen_links = {id(error): error}
+            link_pins = 0
             outer_links, outer_hostile, outer_generated = (
                 chain_links(error))
             if outer_hostile:
@@ -10681,9 +10773,14 @@ class ConsentFixture:
                             chain_link = error
                         break
                     link_budget -= 1
-                if id(link) in seen_links:
+                if seen_links.get(id(link)) is link:
                     continue
-                seen_links.add(id(link))
+                seen_links[id(link)] = link
+                link_pins += 1
+                if link_pins > 210000:
+                    if chain_link is None:
+                        chain_link = error
+                    break
                 if not _type_is(link, BaseException):
                     if value_names_trash(link) \
                             and chain_link is None:
@@ -27143,6 +27240,200 @@ class ConsentDryRunTest(unittest.TestCase):
             "conclusive discovery exposed "
             "an unshared location")
 
+    def test_stream_dedupe_pins_generated_members(
+            self):
+        # Round 54 (red-team hardening):
+        # the trigger traversal deduped
+        # streamed members by bare id
+        # and marked containers seen by
+        # bare id, so a generated
+        # member freed after its
+        # inspection lent its id to a
+        # later allocation — a fresh
+        # member past a stream chunk
+        # boundary inherited the dead
+        # member's identity, was
+        # skipped as already seen, and
+        # a quarantine reference in it
+        # passed unseen. Traversal
+        # identities stay pinned under
+        # one aggregate cap, dedupe is
+        # identity-checked, and
+        # exhausting the cap is
+        # inconclusive.
+        trash = Path("/q54")
+        backup = Path("/r54")
+
+        class Gen(list):
+            def __iter__(self):
+                for index in range(3500):
+                    if index == 2500:
+                        yield ["/q54/child"]
+                    else:
+                        yield [None, None, None]
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = Gen()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "quarantine reference past a "
+            "stream chunk boundary passed "
+            "unseen on a reused id")
+        self.assertIn("/r54", str(corrected))
+        self.assertNotIn("/q54", str(corrected))
+
+    def test_chain_walk_pins_minted_links(
+            self):
+        # Round 54 (red-team hardening):
+        # the chain walks marked links
+        # seen by bare id, so a minted
+        # link freed after its
+        # inspection lent its id to the
+        # next mint — the fresh link
+        # was skipped as already
+        # walked and the chain was cut
+        # before a quarantine-naming
+        # link. Walked links stay
+        # pinned under the aggregate
+        # pin cap and dedupe is
+        # identity-checked.
+        trash = Path("/q54")
+        backup = Path("/r54")
+        state = {"reads": 0, "mint": 0,
+                 "cached": None}
+
+        def mint_next():
+            state["mint"] += 1
+            state["cached"] = (
+                MintErr(state["mint"])
+                if state["mint"] <= 60 else None)
+            return state["cached"]
+
+        class MintErr(OSError):
+            def __init__(self, number):
+                super().__init__("minted")
+                self._number = number
+
+            def __str__(self):
+                if self._number == 4:
+                    return "failed /q54/child"
+                return "clean link"
+
+            def __repr__(self):
+                return f"MintErr({self._number})"
+
+            @property
+            def __cause__(self):
+                state["reads"] += 1
+                if state["reads"] % 4 == 1:
+                    return mint_next()
+                return state["cached"]
+
+            @__cause__.setter
+            def __cause__(self, value):
+                pass
+
+        class RootErr(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "RootErr('failed cleanly')"
+
+            @property
+            def __cause__(self):
+                state["reads"] += 1
+                if state["reads"] % 4 == 1:
+                    return mint_next()
+                return state["cached"]
+
+            @__cause__.setter
+            def __cause__(self, value):
+                pass
+
+        error = RootErr("failed cleanly")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "minted quarantine-naming "
+            "link was skipped on a "
+            "reused id")
+        self.assertIn("/r54/child", str(corrected))
+        self.assertNotIn("/q54", str(corrected))
+
+    def test_raising_stream_is_inconclusive(
+            self):
+        # Round 54 (red-team hardening):
+        # a streamed source whose
+        # iterator raised mid-pull was
+        # treated as exhausted, so
+        # partial consumption produced
+        # a clean pass. A raising
+        # stream — acquiring its
+        # iterator or traversing it —
+        # is inconclusive and counts
+        # as naming, while members
+        # already pulled are still
+        # inspected.
+        trash = Path("/q54")
+        backup = Path("/r54")
+
+        class RaisingGen(list):
+            def __iter__(self):
+                yield [None, None]
+                yield [None, None]
+                raise RuntimeError("boom")
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = RaisingGen()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "raising stream produced a "
+            "clean pass on partial "
+            "consumption")
+        self.assertIn("/r54", str(corrected))
+
     def test_tail_backslash_run_matches_promptly(
             self):
         # Round 49 (Sol r44B-loop defect 4):
@@ -27748,6 +28039,10 @@ class DocumentTieInTest(unittest.TestCase):
                        "one aggregate\nbudget",
                        "Identities\ndiscovery records stay pinned",
                        "stands only for the very object\nit probed",
+                       "Traversal identities stay\npinned the same way",
+                       "one aggregate pin cap\nwith identity-checked dedupe",
+                       "exhausting the\npin cap is inconclusive",
+                       "partial consumption counts as naming",
                        "atomic\nescape units",
                        "any character a\nliteral must escape",
                        "exhausts its\npull budget is inconclusive",

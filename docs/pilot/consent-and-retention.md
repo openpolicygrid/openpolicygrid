@@ -613,7 +613,23 @@ discovery, so a generated member freed
 after its probe cannot lend its id to
 a later allocation, and a cached probe
 result stands only for the very object
-it probed. Tail
+it probed. Traversal identities stay
+pinned the same way — streamed members,
+inspected containers and exceptions,
+and walked chain links pin their
+objects under one aggregate pin cap
+with identity-checked dedupe, so a
+member or link freed after its
+inspection cannot lend its id to a
+fresh allocation the traversal would
+skip as already seen; exhausting the
+pin cap is inconclusive. A streamed
+source whose iterator raises —
+acquiring it or traversing it — is
+inconclusive too, never exhausted:
+partial consumption counts as naming
+while members already pulled are
+still inspected. Tail
 and excursion matching consume atomic
 escape units, so a long backslash run
 matches in linear time.
