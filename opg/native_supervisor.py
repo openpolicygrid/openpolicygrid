@@ -2838,6 +2838,8 @@ class NativeSupervisor:
                                 "dup_registry_match"):
                             cls._stranded_dup_sentinels \
                                 .pop(dir_fd, None)
+                            cls._clear_stranded_fallback(
+                                dir_fd)
                             entry[
                                 "dup_registry_match"
                             ] = False
@@ -2846,15 +2848,43 @@ class NativeSupervisor:
                         pass
                     except BaseException as exc:
                         _note_bounded(exc)
+                # The exhaust CUR read retries
+                # bounded and notes its interrupts
+                # (r59-3): a single faulted read
+                # used to swallow its interrupt
+                # unnoted and, when the stamp's own
+                # registration was the preempted
+                # step, lose the stranded sentinel
+                # entirely. The candidate recorded
+                # before the stamp lseek is the
+                # fallback when the read cannot
+                # land; EBADF means the description
+                # is gone and nothing registers.
                 stranded = entry.get("dup_sentinel")
-                try:
-                    current = os.lseek(
-                        dir_fd, 0, os.SEEK_CUR)
-                except BaseException:
-                    current = None
+                if stranded is None:
+                    stranded = entry.get(
+                        "dup_sentinel_candidate")
+                current = None
+                fd_gone = False
+                for _ in range(8):
+                    try:
+                        current = os.lseek(
+                            dir_fd, 0, os.SEEK_CUR)
+                        break
+                    except OSError as exc:
+                        if exc.errno == errno.EBADF:
+                            fd_gone = True
+                            break
+                    except BaseException as exc:
+                        _note_bounded(exc)
                 if current is not None:
                     stranded = current
-                if stranded is not None \
+                if fd_gone:
+                    cls._stranded_dup_sentinels.pop(
+                        dir_fd, None)
+                    cls._clear_stranded_fallback(dir_fd)
+                    entry["dup_registry_match"] = False
+                elif stranded is not None \
                         and stranded != saved:
                     identity = \
                         cls._fd_description_identity(
@@ -2862,19 +2892,44 @@ class NativeSupervisor:
                     noted_exc = cls._take_close_noted()
                     if noted_exc is not None:
                         _note_bounded(noted_exc)
-                    cls._stranded_dup_sentinels[
-                        dir_fd] = {
+                    record = {
                         "sentinel": stranded,
                         "saved": saved,
                         "identity": identity[:3]
                         if identity is not None
                         else None,
                     }
+                    # Registration retries bounded
+                    # (r59-3): an insert fault used
+                    # to escape the restore and
+                    # lose the record, so the next
+                    # stamp saved the sentinel as
+                    # its target. A persistent
+                    # insert fault falls back to
+                    # the plain-attribute slot.
+                    registered = False
+                    for _ in range(8):
+                        try:
+                            cls._stranded_dup_sentinels[
+                                dir_fd] = record
+                            registered = True
+                            break
+                        except BaseException as exc:
+                            _note_bounded(exc)
+                    if not registered:
+                        for _ in range(8):
+                            try:
+                                cls._stranded_dup_sentinel_fallback = \
+                                    (dir_fd, record)
+                                break
+                            except BaseException as exc:
+                                _note_bounded(exc)
                 elif current is not None \
                         and entry.get(
                             "dup_registry_match"):
                     cls._stranded_dup_sentinels.pop(
                         dir_fd, None)
+                    cls._clear_stranded_fallback(dir_fd)
                     entry["dup_registry_match"] = False
 
             with cls._fd_reclaim_lock:
@@ -2886,8 +2941,8 @@ class NativeSupervisor:
                         entry["dup_registry_match"] = \
                             False
                         stranded = \
-                            cls._stranded_dup_sentinels \
-                            .get(dir_fd)
+                            cls._stranded_registry_get(
+                                dir_fd)
                         if stranded is not None:
                             identity = \
                                 cls._fd_description_identity(
@@ -2911,6 +2966,8 @@ class NativeSupervisor:
                                 # stale.
                                 cls._stranded_dup_sentinels \
                                     .pop(dir_fd, None)
+                                cls._clear_stranded_fallback(
+                                    dir_fd)
                             elif current_offset \
                                     == stranded[
                                         "sentinel"]:
@@ -2944,11 +3001,23 @@ class NativeSupervisor:
                                 # this descriptor.
                                 cls._stranded_dup_sentinels \
                                     .pop(dir_fd, None)
+                                cls._clear_stranded_fallback(
+                                    dir_fd)
                         entry["dup_saved_offset"] = \
                             saved_offset
                         sentinel = int.from_bytes(
                             os.urandom(6), "little") \
                             % ((1 << 43) - 1) + 1
+                        # Record the candidate before
+                        # the stamp lands (r59-3): an
+                        # interrupt between the lseek
+                        # and the registration below
+                        # otherwise loses the sentinel
+                        # value, and a faulted exhaust
+                        # read then strands it
+                        # unregistered.
+                        entry["dup_sentinel_candidate"] = \
+                            sentinel
                         os.lseek(dir_fd, sentinel,
                                  os.SEEK_SET)
                         entry["dup_sentinel"] = sentinel
@@ -4554,6 +4623,90 @@ class NativeSupervisor:
     # already hold it).
     _stranded_dup_sentinels = {}
 
+    # Plain-attribute fallback for the registry
+    # (r59-3): when a registry insert faults
+    # persistently (a MemoryError the bounded
+    # insert retries cannot clear), the stranded
+    # record lands here as (fd, record) instead,
+    # so the next stamp still restores the
+    # original offset. One slot suffices: the
+    # stamp path consumes it before any later
+    # registration needs it, and the dict stays
+    # the primary store. Guarded by
+    # _fd_reclaim_lock like the dict.
+    _stranded_dup_sentinel_fallback = None
+
+    @classmethod
+    def _stranded_registry_get(cls, fd):
+        # The registry record for fd (dict first,
+        # then the fallback slot), or None.
+        # Bounded-retry and never raising
+        # (r59-1): callers include the verified
+        # close's entry, where an escape would
+        # abort the close before it starts.
+        for _ in range(8):
+            try:
+                record = \
+                    cls._stranded_dup_sentinels.get(fd)
+                if record is not None:
+                    return record
+                fallback = \
+                    cls._stranded_dup_sentinel_fallback
+                if fallback is not None \
+                        and fallback[0] == fd:
+                    return fallback[1]
+                return None
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        return None
+
+    @classmethod
+    def _clear_stranded_fallback(cls, fd):
+        # Drop the fallback slot when it names
+        # fd. Bounded and never raising; called
+        # from stamp/restore windows that already
+        # hold _fd_reclaim_lock.
+        for _ in range(8):
+            try:
+                fallback = \
+                    cls._stranded_dup_sentinel_fallback
+                if fallback is not None \
+                        and fallback[0] == fd:
+                    cls._stranded_dup_sentinel_fallback = \
+                        None
+                return
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+
+    @classmethod
+    def _stranded_registry_drop(cls, fd, record):
+        # Remove exactly the record object a
+        # landed close snapshotted (r59-4),
+        # under the reclaim lock the stamp and
+        # registration windows hold, so a fresh
+        # record a concurrent stamp registered
+        # for a reused number survives. Bounded
+        # and never raising: a cleanup fault
+        # leaves the stale record for the stamp
+        # path's own stale checks.
+        for _ in range(8):
+            try:
+                with cls._fd_reclaim_lock:
+                    if cls._stranded_dup_sentinels.get(
+                            fd) is record:
+                        cls._stranded_dup_sentinels.pop(
+                            fd, None)
+                    fallback = \
+                        cls._stranded_dup_sentinel_fallback
+                    if fallback is not None \
+                            and fallback[0] == fd \
+                            and fallback[1] is record:
+                        cls._stranded_dup_sentinel_fallback = \
+                            None
+                return
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+
     # kcmp(2) probe cache for close verification
     # (r57-1): None = unprobed, False = unavailable,
     # else (libc, syscall number). A (device, inode,
@@ -4583,18 +4736,58 @@ class NativeSupervisor:
 
     @classmethod
     def _note_close_interrupt(cls, exc):
+        # Bounded-retry and never raising (r59-1):
+        # an interrupt delivered inside the noting
+        # store itself used to escape the helper
+        # that was recording an earlier interrupt,
+        # aborting the close mid-verification and
+        # leaking its guard. The store retries
+        # past finite interrupts like every other
+        # cleanup here; first wins, OSErrors
+        # excluded. Past the bound the note may be
+        # lost under a persistent fault, but the
+        # noting path never replaces the outcome
+        # it was recording.
         if isinstance(exc, OSError):
             return
-        if getattr(cls._close_noted_local,
-                   "noted", None) is None:
-            cls._close_noted_local.noted = exc
+        for _ in range(8):
+            try:
+                if getattr(cls._close_noted_local,
+                           "noted", None) is None:
+                    cls._close_noted_local.noted = exc
+                return
+            except BaseException:
+                continue
 
     @classmethod
     def _take_close_noted(cls):
-        noted = getattr(
-            cls._close_noted_local, "noted", None)
-        cls._close_noted_local.noted = None
+        # Bounded-retry and never raising (r59-1):
+        # an interrupt at the clear inside the
+        # take used to escape _finish after the
+        # close had landed, and the caller's retry
+        # then reset the note away unrecorded.
+        noted = None
+        for _ in range(8):
+            try:
+                noted = getattr(
+                    cls._close_noted_local,
+                    "noted", None)
+                cls._close_noted_local.noted = None
+                return noted
+            except BaseException:
+                continue
         return noted
+
+    @classmethod
+    def _peek_close_noted(cls):
+        for _ in range(8):
+            try:
+                return getattr(
+                    cls._close_noted_local,
+                    "noted", None)
+            except BaseException:
+                continue
+        return None
 
     @classmethod
     def _kcmp_probe(cls):
@@ -4613,7 +4806,17 @@ class NativeSupervisor:
                 return False
             libc = ctypes.CDLL(
                 "libc.so.6", use_errno=True)
-        except OSError:
+        except OSError as exc:
+            if exc.errno in (errno.EMFILE,
+                             errno.ENFILE,
+                             errno.EAGAIN,
+                             errno.EINTR):
+                # Transient load failure (r59-2):
+                # dlopen opens files, so descriptor
+                # exhaustion says nothing about kcmp
+                # availability; reprobe instead of
+                # caching unavailable forever.
+                return None
             cls._kcmp_state = False
             return False
         except BaseException as exc:
@@ -4665,6 +4868,21 @@ class NativeSupervisor:
         if rc is None:
             return None
         if rc != 0:
+            if rc < 0 and ctypes.get_errno() in (
+                    errno.EINTR, errno.EAGAIN):
+                # Transient syscall answer (r59-2):
+                # an interrupted or would-block kcmp
+                # proves nothing about availability,
+                # so it reprobes like the transient
+                # pipe failures above instead of
+                # demoting every later close to
+                # tuple verification forever. A
+                # definitive answer (ENOSYS, EINVAL,
+                # EPERM under a seccomp/ptrace
+                # policy, or an impossible positive
+                # comparison of a descriptor with
+                # itself) still caches unavailable.
+                return None
             cls._kcmp_state = False
             return False
         cls._kcmp_state = (libc, sysno)
@@ -4678,13 +4896,33 @@ class NativeSupervisor:
         names a different description (its close
         landed; a reused number belongs to its new
         owner). None: unverifiable — callers must not
-        close on an unverifiable verdict.
+        close on an unverifiable verdict. The
+        wrapper retries escapes bounded (r59-1):
+        an interrupt delivered at any line of the
+        verdict — the syscall call itself, a
+        return — notes and re-derives the verdict
+        instead of escaping the close and leaking
+        its guard.
         """
+        for _ in range(8):
+            try:
+                return cls._fd_same_description_once(
+                    fd, guard)
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        return None
+
+    @classmethod
+    def _fd_same_description_once(cls, fd, guard):
         state = cls._kcmp_probe()
         if not state:
             return None
         libc, sysno = state
-        import ctypes
+        try:
+            import ctypes
+        except BaseException as exc:
+            cls._note_close_interrupt(exc)
+            return None
 
         try:
             os.fstat(fd)
@@ -4699,13 +4937,27 @@ class NativeSupervisor:
         except BaseException as exc:
             cls._note_close_interrupt(exc)
             return None
-        ctypes.set_errno(0)
-        rc = libc.syscall(
-            sysno, os.getpid(), os.getpid(), 0, fd, guard)
+        try:
+            ctypes.set_errno(0)
+            rc = libc.syscall(
+                sysno, os.getpid(), os.getpid(),
+                0, fd, guard)
+        except BaseException as exc:
+            # The syscall call itself faulted
+            # (r59-1): it proves nothing either
+            # way, so the verdict is unverifiable
+            # and the interrupt is noted instead
+            # of escaping the close.
+            cls._note_close_interrupt(exc)
+            return None
         if rc == 0:
             return True
         if rc > 0:
             return False
+        # EBADF proves the close landed; every
+        # other errno (EINTR, EAGAIN, EPERM,
+        # EINVAL) is unverifiable and the caller
+        # leaks rather than closing blind.
         return False \
             if ctypes.get_errno() == errno.EBADF \
             else None
@@ -4718,7 +4970,21 @@ class NativeSupervisor:
         # persistent scan fault must degrade the
         # close to tuple verification, not block
         # it and leak the descriptor it was
-        # closing (r57-7).
+        # closing (r57-7). The wrapper retries
+        # escapes bounded (r59-1): an interrupt
+        # at an unguarded scan line (iteration,
+        # the set add, a return) notes and
+        # rescans instead of escaping guard
+        # acquisition.
+        for _ in range(8):
+            try:
+                return cls._open_fd_set_snapshot_once()
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        return None
+
+    @classmethod
+    def _open_fd_set_snapshot_once(cls):
         try:
             names = os.listdir("/proc/self/fd")
         except BaseException as exc:
@@ -4760,7 +5026,22 @@ class NativeSupervisor:
         path instead of a single-shot close a
         preempted attempt would leak.
         """
-        if not cls._kcmp_probe():
+        # A transient probe answer (None) retries
+        # bounded before degrading this close to
+        # tuple verification (r59-2): a probe
+        # interrupt or a momentary descriptor
+        # exhaustion would otherwise demote the
+        # close even though an immediate reprobe
+        # proves the guard. A definitive False
+        # still falls back at once.
+        probe_state = None
+        for _ in range(3):
+            probe_state = cls._kcmp_probe()
+            if probe_state:
+                break
+            if probe_state is False:
+                return None
+        if not probe_state:
             return None
         with cls._fd_reclaim_lock:
             snapshot = cls._open_fd_set_snapshot()
@@ -4792,6 +5073,16 @@ class NativeSupervisor:
                             if xnoted is not None:
                                 cls._note_close_interrupt(
                                     xnoted)
+                        # Bounded return (r59-1): an
+                        # interrupt at the return
+                        # would lose the proven
+                        # guard's number and leak it.
+                        for _ in range(8):
+                            try:
+                                return matches[0]
+                            except BaseException as exc:
+                                cls._note_close_interrupt(
+                                    exc)
                         return matches[0]
             return None
 
@@ -4802,7 +5093,20 @@ class NativeSupervisor:
         # be captured. Fallback verification only:
         # two independent opens of one directory
         # can share this tuple, so it never outranks
-        # a kcmp guard verdict (r57-1).
+        # a kcmp guard verdict (r57-1). The wrapper
+        # retries escapes bounded (r59-1) so an
+        # interrupt at a capture return notes and
+        # re-derives instead of escaping the close.
+        for _ in range(8):
+            try:
+                return cls._fd_description_identity_once(
+                    fd)
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        return None
+
+    @classmethod
+    def _fd_description_identity_once(cls, fd):
         try:
             stat = os.fstat(fd)
             flags = fcntl.fcntl(fd, fcntl.F_GETFL)
@@ -4822,7 +5126,18 @@ class NativeSupervisor:
         # way, and callers must not close on it
         # (r57-2: a faulted verification previously
         # answered True and the blind retry closed
-        # a rival).
+        # a rival). The wrapper retries escapes
+        # bounded (r59-1) like the capture.
+        for _ in range(8):
+            try:
+                return cls._fd_description_matches_once(
+                    fd, identity)
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        return None
+
+    @classmethod
+    def _fd_description_matches_once(cls, fd, identity):
         try:
             stat = os.fstat(fd)
             if (stat.st_dev, stat.st_ino) \
@@ -4872,19 +5187,36 @@ class NativeSupervisor:
         """
         noted = None
         if _guard_depth == 0:
-            cls._close_noted_local.noted = None
+            # Bounded clear (r59-1): a direct
+            # assignment could raise at the entry
+            # line and escape before any close
+            # attempt, and the retry's reset would
+            # then wipe the pending note away.
+            cls._take_close_noted()
+        # The stranded-sentinel registry entry
+        # this number carries at entry (r59-4):
+        # a landed close removes exactly that
+        # entry object, so entries for dead
+        # descriptions do not accumulate until a
+        # later stamp happens to reuse the
+        # number, and a fresh entry a concurrent
+        # stamp registered for a reused number
+        # is never removed by this close.
+        registry_entry = cls._stranded_registry_get(fd)
 
         def _finish(landed, noted_value):
             # Merge interrupts the verification
             # helpers noted (r58-1): the earliest
             # noted interrupt wins, and only the
             # outermost close takes the note.
+            if landed and registry_entry is not None:
+                cls._stranded_registry_drop(
+                    fd, registry_entry)
             if _guard_depth == 0:
                 taken = cls._take_close_noted()
                 return landed, taken or noted_value
-            return landed, getattr(
-                cls._close_noted_local,
-                "noted", None) or noted_value
+            return landed, cls._peek_close_noted() \
+                or noted_value
 
         if _guard_depth >= 2:
             try:

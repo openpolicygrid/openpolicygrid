@@ -18154,6 +18154,668 @@ class NativeSupervisorTest(unittest.TestCase):
             result["raised"], "KeyboardInterrupt")
         self.assertTrue(result["durable"])
 
+    def test_r59_1_note_store_interrupt_contained(
+            self):
+        # r59-1 (red-team round 15): an interrupt
+        # delivered inside the noting store itself
+        # escaped the helper recording an earlier
+        # interrupt, aborting the close and
+        # leaking the descriptor. The noting
+        # machinery now retries bounded and never
+        # raises.
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent,
+            os.O_RDONLY | os.O_NONBLOCK
+            | os.O_DIRECTORY | os.O_CLOEXEC)
+        real_fstat = os.fstat
+        state = {"fired": False}
+
+        def fstat_mock(target):
+            if not state["fired"] and target == fd:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "capture fstat preempted "
+                    "(injected)")
+            return real_fstat(target)
+
+        class FaultyLocal:
+            def __init__(self):
+                self._noted = None
+                self.faults = 0
+
+            @property
+            def noted(self):
+                return self._noted
+
+            @noted.setter
+            def noted(self, value):
+                if value is not None \
+                        and self.faults < 1:
+                    self.faults += 1
+                    raise KeyboardInterrupt(
+                        "note store preempted "
+                        "(injected)")
+                self._noted = value
+
+        faulty = FaultyLocal()
+        real_local = NativeSupervisor._close_noted_local
+        saved_state = NativeSupervisor._kcmp_state
+        NativeSupervisor._close_noted_local = faulty
+        NativeSupervisor._kcmp_state = False
+        try:
+            with mock.patch.object(
+                    os, "fstat", fstat_mock):
+                landed, noted = NativeSupervisor \
+                    ._close_descriptor_verified(fd)
+        finally:
+            NativeSupervisor._kcmp_state = saved_state
+            NativeSupervisor._close_noted_local = \
+                real_local
+        self.assertTrue(state["fired"])
+        self.assertEqual(faulty.faults, 1)
+        self.assertTrue(landed)
+        self.assertIsInstance(
+            noted, KeyboardInterrupt)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def test_r59_2_take_clear_interrupt_contained(
+            self):
+        # r59-1 (red-team round 15): an interrupt
+        # at the clear inside the take escaped
+        # the guard path's final finish after the
+        # close had landed. The take now retries
+        # bounded and never raises.
+        if not NativeSupervisor._kcmp_probe():
+            self.skipTest("kcmp unavailable")
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent,
+            os.O_RDONLY | os.O_NONBLOCK
+            | os.O_DIRECTORY | os.O_CLOEXEC)
+        real_dup = os.dup
+        state = {"fired": False}
+
+        def dup_mock(target):
+            own = real_dup(target)
+            if not state["fired"] and target == fd:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "guard dup return preempted "
+                    "(injected)")
+            return own
+
+        class FaultyLocal:
+            def __init__(self):
+                self._noted = None
+                self.faults = 0
+
+            @property
+            def noted(self):
+                return self._noted
+
+            @noted.setter
+            def noted(self, value):
+                if value is None \
+                        and self._noted is not None \
+                        and self.faults < 1:
+                    self.faults += 1
+                    raise KeyboardInterrupt(
+                        "take clear preempted "
+                        "(injected)")
+                self._noted = value
+
+        faulty = FaultyLocal()
+        real_local = NativeSupervisor._close_noted_local
+        NativeSupervisor._close_noted_local = faulty
+        fds_before = len(os.listdir("/proc/self/fd"))
+        try:
+            with mock.patch.object(os, "dup", dup_mock):
+                landed, noted = NativeSupervisor \
+                    ._close_descriptor_verified(fd)
+        finally:
+            NativeSupervisor._close_noted_local = \
+                real_local
+        self.assertTrue(state["fired"])
+        self.assertEqual(faulty.faults, 1)
+        self.assertTrue(landed)
+        self.assertIsInstance(
+            noted, KeyboardInterrupt)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+        self.assertEqual(
+            len(os.listdir("/proc/self/fd")),
+            fds_before - 1)
+
+    def test_r59_3_probe_transient_errno_reprobes(
+            self):
+        # r59-2 (red-team round 15): the probe
+        # cached a transient syscall answer
+        # (EINTR) and a transient libc load
+        # failure (EMFILE) as permanent
+        # unavailability, demoting every later
+        # close to tuple verification forever.
+        # Transient errnos now reprobe; a
+        # definitive EPERM still caches False.
+        import ctypes
+        import errno
+        import platform
+
+        if platform.machine() not in (
+                "x86_64", "aarch64"):
+            self.skipTest("no kcmp syscall number")
+        saved_state = NativeSupervisor._kcmp_state
+        try:
+            class FakeLibc:
+                def __init__(self, err):
+                    self.err = err
+                    self.calls = 0
+
+                def syscall(self, *args):
+                    self.calls += 1
+                    if self.calls == 1 and self.err:
+                        ctypes.set_errno(self.err)
+                        return -1
+                    return 0
+
+            fake = FakeLibc(errno.EINTR)
+            NativeSupervisor._kcmp_state = None
+            with mock.patch.object(
+                    ctypes, "CDLL",
+                    lambda *a, **k: fake):
+                self.assertIsNone(
+                    NativeSupervisor._kcmp_probe())
+                self.assertIsNone(
+                    NativeSupervisor._kcmp_state)
+                self.assertTrue(
+                    NativeSupervisor._kcmp_probe())
+
+            fake = FakeLibc(errno.EPERM)
+            NativeSupervisor._kcmp_state = None
+            with mock.patch.object(
+                    ctypes, "CDLL",
+                    lambda *a, **k: fake):
+                self.assertFalse(
+                    NativeSupervisor._kcmp_probe())
+            self.assertIs(
+                NativeSupervisor._kcmp_state, False)
+
+            def cdll_emfile(*args, **kwargs):
+                raise OSError(
+                    errno.EMFILE, "EMFILE (injected)")
+
+            NativeSupervisor._kcmp_state = None
+            with mock.patch.object(
+                    ctypes, "CDLL", cdll_emfile):
+                self.assertIsNone(
+                    NativeSupervisor._kcmp_probe())
+            self.assertIsNone(
+                NativeSupervisor._kcmp_state)
+        finally:
+            NativeSupervisor._kcmp_state = saved_state
+
+    def test_r59_4_kcmp_syscall_interrupt_contained(
+            self):
+        # r59-1 (red-team round 15): the kcmp
+        # syscall call itself was unguarded, so
+        # an interrupt there escaped the verdict,
+        # aborted the close, and leaked the
+        # guard. The verdict now notes it,
+        # answers unverifiable, and the close's
+        # bounded verdict retry recovers.
+        if not NativeSupervisor._kcmp_probe():
+            self.skipTest("kcmp unavailable")
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent,
+            os.O_RDONLY | os.O_NONBLOCK
+            | os.O_DIRECTORY | os.O_CLOEXEC)
+        libc, _sysno = NativeSupervisor._kcmp_state
+        real_syscall = libc.syscall
+        real_close = os.close
+        state = {"close_fired": False,
+                 "syscall_fired": False}
+
+        def close_mock(target):
+            if target == fd \
+                    and not state["close_fired"]:
+                state["close_fired"] = True
+                raise KeyboardInterrupt(
+                    "close preempted (injected)")
+            return real_close(target)
+
+        def syscall_mock(*args):
+            if not state["syscall_fired"]:
+                state["syscall_fired"] = True
+                raise KeyboardInterrupt(
+                    "kcmp syscall preempted "
+                    "(injected)")
+            return real_syscall(*args)
+
+        fds_before = len(os.listdir("/proc/self/fd"))
+        with mock.patch.object(
+                os, "close", close_mock), \
+                mock.patch.object(
+                    libc, "syscall", syscall_mock):
+            landed, noted = NativeSupervisor \
+                ._close_descriptor_verified(fd)
+        self.assertTrue(state["syscall_fired"])
+        self.assertTrue(landed)
+        self.assertIsInstance(
+            noted, KeyboardInterrupt)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+        self.assertEqual(
+            len(os.listdir("/proc/self/fd")),
+            fds_before - 1)
+
+    def test_r59_5_verdict_errno_fail_closed(self):
+        # r59-2 (red-team round 15): a verdict
+        # syscall answering EINTR or EPERM is
+        # unverifiable, never proof either way:
+        # the close leaks fail-closed with its
+        # guard closed instead of retrying blind
+        # or falling back to the tuple.
+        if not NativeSupervisor._kcmp_probe():
+            self.skipTest("kcmp unavailable")
+        import ctypes
+        import errno
+
+        parent = os.path.dirname(self.state_path)
+        libc, _sysno = NativeSupervisor._kcmp_state
+        real_close = os.close
+        for err in (errno.EINTR, errno.EPERM):
+            fd = os.open(
+                parent,
+                os.O_RDONLY | os.O_NONBLOCK
+                | os.O_DIRECTORY | os.O_CLOEXEC)
+            state = {"close_fired": False}
+
+            def close_mock(target, fd=fd,
+                           state=state):
+                if target == fd \
+                        and not state["close_fired"]:
+                    state["close_fired"] = True
+                    raise KeyboardInterrupt(
+                        "close preempted (injected)")
+                return real_close(target)
+
+            def syscall_mock(*args, err=err):
+                ctypes.set_errno(err)
+                return -1
+
+            fds_before = len(
+                os.listdir("/proc/self/fd"))
+            with mock.patch.object(
+                    os, "close", close_mock), \
+                    mock.patch.object(
+                        libc, "syscall",
+                        syscall_mock):
+                landed, noted = NativeSupervisor \
+                    ._close_descriptor_verified(fd)
+            self.assertFalse(landed)
+            self.assertIsInstance(
+                noted, KeyboardInterrupt)
+            os.fstat(fd)  # leaked open, fail-closed
+            self.assertEqual(
+                len(os.listdir("/proc/self/fd")),
+                fds_before)
+            real_close(fd)
+
+    def test_r59_6_probe_transient_retry_proves_guard(
+            self):
+        # r59-2 (red-team round 15): a transient
+        # probe failure degraded the very close
+        # that hit it to tuple verification even
+        # though an immediate reprobe proves the
+        # guard. Guard acquisition now retries a
+        # transient probe bounded.
+        if not NativeSupervisor._kcmp_probe():
+            self.skipTest("kcmp unavailable")
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent,
+            os.O_RDONLY | os.O_NONBLOCK
+            | os.O_DIRECTORY | os.O_CLOEXEC)
+        real_pipe = os.pipe
+        real_dup = os.dup
+        state = {"fired": False}
+        dup_targets = []
+
+        def pipe_mock():
+            if not state["fired"]:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "probe pipe preempted "
+                    "(injected)")
+            return real_pipe()
+
+        def dup_mock(target):
+            dup_targets.append(target)
+            return real_dup(target)
+
+        saved_state = NativeSupervisor._kcmp_state
+        NativeSupervisor._kcmp_state = None
+        try:
+            with mock.patch.object(
+                    os, "pipe", pipe_mock), \
+                    mock.patch.object(
+                        os, "dup", dup_mock):
+                landed, noted = NativeSupervisor \
+                    ._close_descriptor_verified(fd)
+        finally:
+            NativeSupervisor._kcmp_state = saved_state
+        self.assertTrue(state["fired"])
+        self.assertIn(fd, dup_targets)
+        self.assertTrue(landed)
+        self.assertIsInstance(
+            noted, KeyboardInterrupt)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def test_r59_7_registry_cleaned_on_landed_close(
+            self):
+        # r59-4 (red-team round 15): registry
+        # entries for closed descriptors were
+        # retained until a later stamp happened
+        # to reuse the number, accumulating
+        # stale records for dead descriptions. A
+        # landed verified close now removes
+        # exactly the entry it snapshotted.
+        parent = os.path.dirname(self.state_path)
+        saved_registry = \
+            NativeSupervisor._stranded_dup_sentinels
+        saved_fallback = \
+            NativeSupervisor._stranded_dup_sentinel_fallback
+        NativeSupervisor._stranded_dup_sentinels = {}
+        NativeSupervisor._stranded_dup_sentinel_fallback = \
+            None
+        try:
+            fd = os.open(
+                parent,
+                os.O_RDONLY | os.O_NONBLOCK
+                | os.O_DIRECTORY | os.O_CLOEXEC)
+            NativeSupervisor._stranded_dup_sentinels[
+                fd] = {"sentinel": 424242,
+                       "saved": 0,
+                       "identity": None}
+            landed, _noted = NativeSupervisor \
+                ._close_descriptor_verified(fd)
+            self.assertTrue(landed)
+            self.assertNotIn(
+                fd,
+                NativeSupervisor
+                ._stranded_dup_sentinels)
+            # A leaked (unlanded) close keeps its
+            # entry: the description may still be
+            # the stranded one.
+            fd = os.open(
+                parent,
+                os.O_RDONLY | os.O_NONBLOCK
+                | os.O_DIRECTORY | os.O_CLOEXEC)
+            NativeSupervisor._stranded_dup_sentinels[
+                fd] = {"sentinel": 424243,
+                       "saved": 0,
+                       "identity": None}
+            real_close = os.close
+
+            def close_mock(target):
+                if target == fd:
+                    raise KeyboardInterrupt(
+                        "close preempted (injected)")
+                return real_close(target)
+
+            saved_state = NativeSupervisor._kcmp_state
+            NativeSupervisor._kcmp_state = False
+            try:
+                with mock.patch.object(
+                        os, "close", close_mock):
+                    landed, _noted = NativeSupervisor \
+                        ._close_descriptor_verified(fd)
+            finally:
+                NativeSupervisor._kcmp_state = \
+                    saved_state
+            self.assertFalse(landed)
+            self.assertIn(
+                fd,
+                NativeSupervisor
+                ._stranded_dup_sentinels)
+            real_close(fd)
+        finally:
+            NativeSupervisor._stranded_dup_sentinels = \
+                saved_registry
+            NativeSupervisor._stranded_dup_sentinel_fallback = \
+                saved_fallback
+
+    def test_r59_8_stranded_rival_kcmp_close(self):
+        # r59-4 cross-mechanism (red-team round
+        # 15): a stranded sentinel on the closed
+        # description, a same-tuple rival reusing
+        # the number (same directory, same flags,
+        # offset moved to the sentinel), and a
+        # kcmp-guarded close: the verdict tells
+        # the rival apart, the rival stays open,
+        # and the stranded entry is cleaned.
+        if not NativeSupervisor._kcmp_probe():
+            self.skipTest("kcmp unavailable")
+        parent = os.path.dirname(self.state_path)
+        saved_registry = \
+            NativeSupervisor._stranded_dup_sentinels
+        NativeSupervisor._stranded_dup_sentinels = {}
+        try:
+            fd = os.open(
+                parent,
+                os.O_RDONLY | os.O_NONBLOCK
+                | os.O_DIRECTORY | os.O_CLOEXEC)
+            os.lseek(fd, 424242, os.SEEK_SET)
+            NativeSupervisor._stranded_dup_sentinels[
+                fd] = {"sentinel": 424242,
+                       "saved": 0,
+                       "identity": None}
+            real_close = os.close
+            rival = {}
+
+            def close_mock(target):
+                if target == fd and "fd" not in rival:
+                    real_close(target)
+                    rival["fd"] = os.open(
+                        parent,
+                        os.O_RDONLY | os.O_NONBLOCK
+                        | os.O_DIRECTORY
+                        | os.O_CLOEXEC)
+                    os.lseek(
+                        rival["fd"], 424242,
+                        os.SEEK_SET)
+                    raise KeyboardInterrupt(
+                        "close return preempted "
+                        "(injected)")
+                return real_close(target)
+
+            with mock.patch.object(
+                    os, "close", close_mock):
+                landed, noted = NativeSupervisor \
+                    ._close_descriptor_verified(fd)
+            self.assertTrue(landed)
+            self.assertIsInstance(
+                noted, KeyboardInterrupt)
+            self.assertEqual(rival["fd"], fd)
+            os.fstat(rival["fd"])  # rival untouched
+            self.assertNotIn(
+                fd,
+                NativeSupervisor
+                ._stranded_dup_sentinels)
+            real_close(rival["fd"])
+        finally:
+            NativeSupervisor._stranded_dup_sentinels = \
+                saved_registry
+
+    def test_r59_9_stamp_faulted_cur_fault_heals(
+            self):
+        # r59-3 (red-team round 15): a stamp that
+        # landed before its registration was
+        # preempted lost the sentinel value, and
+        # a faulted single-shot CUR read at
+        # restore exhaustion swallowed its
+        # interrupt and registered nothing, so
+        # the next stamp saved the sentinel as
+        # its target. The candidate is now
+        # recorded before the stamp lseek and
+        # the exhaust read retries bounded.
+        body = (
+            "real_lseek = os.lseek\n"
+            "state = {'stamp_done': False, "
+            "'restore_faults': 0, 'cur_calls': 0}\n"
+            "pin = NativeSupervisor._pin_dir(parent)\n"
+            "pin_fd = pin['fd']\n"
+            "def lseek_mock(fd, offset, whence):\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_CUR:\n"
+            "        state['cur_calls'] += 1\n"
+            "        if state['cur_calls'] in (2, 3):\n"
+            "            raise KeyboardInterrupt("
+            "'exhaust CUR preempted "
+            "(injected)')\n"
+            "        return real_lseek(fd, offset, "
+            "whence)\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_SET "
+            "and offset > 0 "
+            "and not state['stamp_done']:\n"
+            "        state['stamp_done'] = True\n"
+            "        real_lseek(fd, offset, whence)\n"
+            "        raise KeyboardInterrupt("
+            "'stamp return preempted "
+            "(injected)')\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_SET "
+            "and offset == 0 "
+            "and state['stamp_done'] "
+            "and state['restore_faults'] < 16:\n"
+            "        state['restore_faults'] += 1\n"
+            "        raise KeyboardInterrupt("
+            "'restore preempted (injected)')\n"
+            "    return real_lseek(fd, offset, "
+            "whence)\n"
+            "with mock.patch.object(os, 'lseek', "
+            "lseek_mock):\n"
+            "    run()\n"
+            "result['restore_faults'] = "
+            "state['restore_faults']\n"
+            "result['pin_offset'] = real_lseek("
+            "pin_fd, 0, os.SEEK_CUR)\n"
+            "NativeSupervisor._unpin_dir(pin)\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertEqual(result["restore_faults"], 16)
+        self.assertEqual(result["pin_offset"], 0)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+
+    def test_r59_10_registry_insert_fault_heals(
+            self):
+        # r59-3 (red-team round 15): a registry
+        # insert fault escaped the restore and
+        # lost the stranded record, so the next
+        # stamp saved the sentinel as its target
+        # — finite insert faults included.
+        # Registration now retries bounded and a
+        # persistent insert fault falls back to
+        # the plain-attribute slot.
+        for persistent in (False, True):
+            body = (
+                "real_lseek = os.lseek\n"
+                "state = {'stamp_done': False, "
+                "'restore_faults': 0}\n"
+                "pin = NativeSupervisor._pin_dir(parent)\n"
+                "pin_fd = pin['fd']\n"
+                "class FaultyRegistry(dict):\n"
+                "    faults = 0\n"
+                "    def __setitem__(self, k, v):\n"
+                + ("        raise MemoryError("
+                   "'registry insert (injected)')\n"
+                   if persistent else
+                   "        if FaultyRegistry.faults < 2:\n"
+                   "            FaultyRegistry.faults += 1\n"
+                   "            raise MemoryError("
+                   "'registry insert (injected)')\n"
+                   "        return super().__setitem__(k, v)\n")
+                + "NativeSupervisor._stranded_dup_sentinels = FaultyRegistry()\n"
+                "def lseek_mock(fd, offset, whence):\n"
+                "    if fd == pin_fd "
+                "and whence == os.SEEK_SET "
+                "and offset > 0 "
+                "and not state['stamp_done']:\n"
+                "        state['stamp_done'] = True\n"
+                "        return real_lseek(fd, offset, "
+                "whence)\n"
+                "    if fd == pin_fd "
+                "and whence == os.SEEK_SET "
+                "and offset == 0 "
+                "and state['stamp_done'] "
+                "and state['restore_faults'] < 20:\n"
+                "        state['restore_faults'] += 1\n"
+                "        raise KeyboardInterrupt("
+                "'restore preempted (injected)')\n"
+                "    return real_lseek(fd, offset, "
+                "whence)\n"
+                "with mock.patch.object(os, 'lseek', "
+                "lseek_mock):\n"
+                "    run()\n"
+                "result['restore_faults'] = "
+                "state['restore_faults']\n"
+                "result['pin_offset'] = real_lseek("
+                "pin_fd, 0, os.SEEK_CUR)\n"
+                "NativeSupervisor._unpin_dir(pin)\n")
+            result = self._run_fsync_probe_subprocess(
+                body)
+            self.assertEqual(
+                result["restore_faults"], 20,
+                "persistent=%r" % persistent)
+            self.assertEqual(
+                result["pin_offset"], 0,
+                "persistent=%r" % persistent)
+            self.assertEqual(
+                result["raised"], "KeyboardInterrupt")
+            self.assertTrue(result["durable"])
+
+    def test_r59_11_snapshot_iteration_fault_contained(
+            self):
+        # r59-1 (red-team round 15): an interrupt
+        # during the guard scan's iteration (not
+        # at its guarded listdir/fstat calls)
+        # escaped guard acquisition. The scan
+        # now retries escapes bounded, notes
+        # them, and returns the snapshot.
+        real_listdir = os.listdir
+        state = {"fired": False}
+
+        class FaultyNames:
+            def __iter__(self):
+                if not state["fired"]:
+                    state["fired"] = True
+                    raise KeyboardInterrupt(
+                        "scan iteration preempted "
+                        "(injected)")
+                return iter(
+                    real_listdir("/proc/self/fd"))
+
+        def listdir_mock(path):
+            if path == "/proc/self/fd":
+                return FaultyNames()
+            return real_listdir(path)
+
+        NativeSupervisor._take_close_noted()
+        with mock.patch.object(
+                os, "listdir", listdir_mock):
+            snapshot = NativeSupervisor \
+                ._open_fd_set_snapshot()
+        self.assertTrue(state["fired"])
+        self.assertIsInstance(snapshot, set)
+        self.assertIsInstance(
+            NativeSupervisor._take_close_noted(),
+            KeyboardInterrupt)
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside

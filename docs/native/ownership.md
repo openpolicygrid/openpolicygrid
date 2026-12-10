@@ -545,13 +545,27 @@ Transitions to quarantine:
   propagates instead of letting a cancelled
   call report clean evidence — and proven extra
   guards close through the same verified path
-  instead of a single-shot close. The kcmp
+  instead of a single-shot close. The noting
+  machinery itself retries bounded and never
+  raises (r59-1): an interrupt delivered inside
+  the note store, the take, the scan iteration,
+  a capture return, or the kcmp syscall call
+  notes and re-derives instead of escaping the
+  close and leaking its guard, and a verdict
+  syscall answering EINTR, EAGAIN, or EPERM is
+  unverifiable — the close leaks fail-closed
+  with its guard closed rather than retrying
+  blind. The kcmp
   probe caches unavailability only on a
-  definitive answer (r58-2): a transient pipe
-  EMFILE or a probe interrupt leaves it
+  definitive answer (r58-2, extended r59-2): a
+  transient pipe EMFILE, a probe interrupt, a
+  transient syscall errno (EINTR/EAGAIN), or a
+  transient libc load failure leaves it
   unprobed for the next close instead of
   demoting every later close to tuple
-  verification forever. The guard closes
+  verification forever, and guard acquisition
+  retries a transient probe answer bounded
+  before degrading its own close to the tuple. The guard closes
   through the same verified path one level deep
   and the deepest guard single-attempt, so no
   level retries a close it cannot verify; the
@@ -573,7 +587,23 @@ Transitions to quarantine:
   sentinel displaced instead of saving the
   sentinel itself as its restore target and
   making the pollution permanent, and a
-  cancelled call never reports clean evidence. Pin release closes are
+  cancelled call never reports clean evidence.
+  The registration itself is hardened the same
+  way (r59-3): the stamp records its candidate
+  sentinel before the stamp lseek lands, the
+  exhaustion read retries bounded and notes
+  its interrupts, and the registry insert
+  retries bounded with a plain-attribute
+  fallback slot for a persistent insert fault,
+  so no single faulted registration step loses
+  the record. A landed verified close removes
+  exactly the registry entry it snapshotted at
+  entry (r59-4), so entries for dead
+  descriptions do not accumulate until a later
+  stamp reuses the number, while a leaked close
+  keeps its entry and a fresh entry registered
+  for a reused number is never removed by an
+  older close. Pin release closes are
   verified on the same terms (r57-5): an unpin
   close preempted before landing retries instead
   of leaking the pin descriptor with its entry
