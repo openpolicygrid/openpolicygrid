@@ -4508,9 +4508,16 @@ class NativeSupervisor:
 
     @classmethod
     def _open_fd_set_snapshot(cls):
+        # A faulted scan returns None (no guard),
+        # never propagates: guard acquisition is
+        # an optimization of the close, and a
+        # persistent scan fault must degrade the
+        # close to tuple verification, not block
+        # it and leak the descriptor it was
+        # closing (r57-7).
         try:
             names = os.listdir("/proc/self/fd")
-        except OSError:
+        except BaseException:
             return None
         result = set()
         for name in names:
@@ -4522,6 +4529,8 @@ class NativeSupervisor:
                 os.fstat(fd)
             except OSError:
                 continue
+            except BaseException:
+                return None
             result.add(fd)
         return result
 

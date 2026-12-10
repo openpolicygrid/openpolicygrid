@@ -17773,6 +17773,35 @@ class NativeSupervisorTest(unittest.TestCase):
             NativeSupervisor._pinned_dir_local.stack = \
                 real_stack
 
+    def test_r57_11_guard_scan_fault_degrades_close(
+            self):
+        # r57-7 (red-team round 13): guard
+        # acquisition scans the descriptor set;
+        # a persistent scan fault must degrade
+        # the close to its fallback instead of
+        # propagating out of the close and
+        # leaking the descriptor being closed.
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent,
+            os.O_RDONLY | os.O_NONBLOCK
+            | os.O_DIRECTORY | os.O_CLOEXEC)
+        real_fstat = os.fstat
+
+        def fstat_mock(target):
+            raise KeyboardInterrupt(
+                "guard scan fstat fault (injected)")
+
+        with mock.patch.object(
+                os, "fstat", fstat_mock):
+            landed, noted = NativeSupervisor \
+                ._close_descriptor_verified(fd)
+        self.assertTrue(landed)
+        self.assertIsInstance(
+            noted, KeyboardInterrupt)
+        with self.assertRaises(OSError):
+            real_fstat(fd)
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside
