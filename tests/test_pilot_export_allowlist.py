@@ -5715,6 +5715,35 @@ class ConsentFixture:
         restored report and carries rewritten
         notes from every link.
 
+        Round 44 (Sol r42A defects 1-3, 5, 10
+        and r42B defects 2-3, 5): space runs
+        and multi-chunk space-bearing
+        segments normalize as part of the
+        whole spelling, so a traversal hidden
+        behind two spaces still propagates,
+        and a segment match whose greedy
+        split does not denote the tree
+        retries shorter valid prefixes, so
+        a child repeating a prefix segment
+        rewrites. Quoted spellings stay
+        valid literals under the quote
+        their encoding chooses, inside
+        longer text included. Slot state
+        is discovered from the member
+        descriptors class creation
+        installed, so an iterator-declared
+        slot is audited. Dict-items and
+        member collection charge every
+        pull, so repeating sources exhaust
+        the bound and count as naming.
+        Shared-location discovery streams
+        args over the same span the
+        trigger streams, and note passes
+        merge by value-with-multiplicity —
+        the largest multiplicity any
+        single read reported — so stable
+        reads round-trip exactly.
+
         Round 43 (Sol r41A defects 1-3, 5-10
         and r41B defects 2-5, 7): path matches
         start at a true left boundary and
@@ -5971,14 +6000,34 @@ class ConsentFixture:
                 if _type_is(value, os.PathLike):
                     return ("path", _snapshot_fspath(value))
                 if _type_is(value, (tuple, list)):
-                    if len(value) <= 100000:
+                    if type(value) in (tuple, list):
+                        if len(value) <= 100000:
+                            return ("seq", len(value), tuple(
+                                id(member) for member in value))
                         return ("seq", len(value), tuple(
-                            id(member) for member in value))
-                    return ("seq", len(value), tuple(
-                        id(member)
-                        for member in value[:64]), tuple(
-                        id(member)
-                        for member in value[-64:]))
+                            id(member)
+                            for member in value[:64]), tuple(
+                            id(member)
+                            for member in value[-64:]))
+                    # Round 45 (Sol r43B defect
+                    # B3b): a sequence subclass
+                    # controls iteration, so the
+                    # snapshot reads it within a
+                    # pull bound — an endless
+                    # source snapshots as overflow
+                    # instead of spinning here,
+                    # and completeness is judged
+                    # by the bounded collection
+                    # downstream.
+                    ids = []
+                    pulls = 0
+                    for member in value:
+                        pulls += 1
+                        if pulls > 21001:
+                            return ("seq", "overflow",
+                                    id(value))
+                        ids.append(id(member))
+                    return ("seq", len(ids), tuple(ids))
                 if value is None or _type_is(
                         value, (bool, int)):
                     return ("scalar", type(value).__name__,
@@ -6109,16 +6158,99 @@ class ConsentFixture:
             # Returns (members, complete).
             members = []
             seen = set()
-            # Round 44 (Sol r42B defect 3): in
-            # preserve mode, later passes dedupe
-            # plain values by value as well as
-            # identity — a source yielding a
-            # freshly allocated equal string on
-            # every pass is one stable member,
-            # not one member per pass. Genuine
-            # duplicates within the first pass
-            # are kept.
-            seen_values = set()
+            # Round 45 (Sol r43B defect B3a):
+            # preserve mode merges passes by
+            # value-with-multiplicity — plain
+            # values key by value, everything
+            # else by identity, and the merged
+            # sequence carries the largest
+            # multiplicity any single pass
+            # reported. A source yielding one
+            # freshly allocated equal string
+            # per pass is one stable member,
+            # not one per pass, and a pass
+            # reporting two copies raises the
+            # merged multiplicity to two.
+            def member_key(member):
+                if type(member) is float:
+                    return ("v", "float",
+                            member.hex())
+                if type(member) in (
+                        str, bytes, int, bool,
+                        type(None)):
+                    return ("v",
+                            type(member).__name__,
+                            member)
+                return ("i", id(member))
+
+            def merge_sequences(sequences):
+                # Round 45 (Sol r43B defect
+                # B3a): the merged sequence
+                # carries each key's largest
+                # within-pass multiplicity.
+                # A pass whose counts dominate
+                # every other pass supplies
+                # the order; otherwise extra
+                # copies insert after the
+                # key's last merged occurrence
+                # (new keys append in pass
+                # order), preserving
+                # first-seen order.
+                if not sequences:
+                    return []
+                counts = []
+                for sequence in sequences:
+                    tally = {}
+                    for member in sequence:
+                        key = member_key(member)
+                        tally[key] = tally.get(key, 0) + 1
+                    counts.append(tally)
+                for index, sequence in enumerate(
+                        sequences):
+                    if all(
+                            counts[index].get(key, 0)
+                            >= counts[other].get(key, 0)
+                            for other in range(
+                                len(sequences))
+                            for key in counts[other]):
+                        return list(sequence)
+                merged = list(sequences[0])
+                merged_counts = dict(counts[0])
+                for index in range(1, len(sequences)):
+                    last = {}
+                    for position, member in enumerate(
+                            merged):
+                        last[member_key(member)] = position
+                    placed = {}
+                    tail = []
+                    running = {}
+                    for member in sequences[index]:
+                        key = member_key(member)
+                        running[key] = (
+                            running.get(key, 0) + 1)
+                        if running[key] <= \
+                                merged_counts.get(key, 0):
+                            continue
+                        if key in last:
+                            placed.setdefault(
+                                last[key], []).append(
+                                    member)
+                        else:
+                            tail.append(member)
+                    for position in sorted(
+                            placed, reverse=True):
+                        merged[position + 1:
+                               position + 1] = placed[
+                                   position]
+                    merged.extend(tail)
+                    for key, count in counts[
+                            index].items():
+                        if count > merged_counts.get(
+                                key, 0):
+                            merged_counts[key] = count
+                return merged
+
+            pass_sequences = []
             complete = True
             # Round 43 (Sol r41A defect 7): the
             # snapshot bound sits above the
@@ -6135,55 +6267,60 @@ class ConsentFixture:
                 type(item).__name__ == "deque"
                 and type(item).__module__ == "collections")
             passes = 1 if (is_iterator or exact) else 3
+            # Round 45 (Sol r43B defect B3b):
+            # pulls are charged against the
+            # bound too — a pass endlessly
+            # repeating already-seen members
+            # (fresh equal values included)
+            # exhausts its pull budget and
+            # reports incomplete instead of
+            # spinning. An uncapped exact
+            # container is finite by
+            # construction and streams to
+            # its end.
+            pull_cap = None
+            if charge is None \
+                    and not (uncapped and exact):
+                pull_cap = cap + 1
             for pass_index in range(passes):
                 try:
                     iterator = iter(item)
                 except BaseException:
                     complete = False
                     break
+                pass_members = []
+                pulls = 0
+                exhausted = False
                 try:
                     for member in iterator:
                         if charge is not None \
                                 and not charge():
-                            return members, False
-                        value_key = None
-                        if type(member) in (
-                                str, bytes, int, float,
-                                bool, type(None)):
-                            value_key = (
-                                type(member), member)
-                        if preserve and pass_index == 0:
-                            members.append(member)
-                            seen.add(id(member))
-                            if value_key is not None:
-                                seen_values.add(value_key)
-                        elif id(member) not in seen \
-                                and not (
-                                    preserve
-                                    and value_key is not None
-                                    and value_key
-                                    in seen_values):
-                            seen.add(id(member))
-                            if value_key is not None:
-                                seen_values.add(value_key)
-                            members.append(member)
-                        # Round 44 (Sol r42B defect
-                        # 2): an exact container
-                        # streams without the
-                        # distinct-member cap when
-                        # the caller asks — shared
-                        # -location discovery must
-                        # reach a member past the
-                        # snapshot bound. The
-                        # container is finite, so
-                        # the stream terminates.
-                        if charge is None \
-                                and not (uncapped
-                                         and exact) \
-                                and len(members) > cap:
-                            return members, False
+                            exhausted = True
+                            break
+                        pulls += 1
+                        pass_members.append(member)
+                        if pull_cap is not None \
+                                and pulls >= pull_cap:
+                            exhausted = True
+                            break
                 except BaseException:
                     complete = False
+                if preserve:
+                    pass_sequences.append(pass_members)
+                    members = merge_sequences(
+                        pass_sequences)
+                else:
+                    for member in pass_members:
+                        if id(member) not in seen:
+                            seen.add(id(member))
+                            members.append(member)
+                if exhausted:
+                    return members, False
+                if charge is None \
+                        and not (uncapped and exact) \
+                        and len(members) > cap:
+                    return members, False
+                if not complete:
                     break
             return members, complete
 
@@ -6383,10 +6520,32 @@ class ConsentFixture:
         # rewrite. A chunk starting with a
         # slash is a separate path, not a
         # continuation.
+        # Round 45 (Sol r43A defect 1): a
+        # chunk is slash-bearing when it
+        # contains an escape spelling of a
+        # slash, not only a raw one — the
+        # lookahead's slash-free chunks stop
+        # before every slash spelling the
+        # decoder recognizes, so an escaped
+        # traversal joins the tail and the
+        # whole spelling normalizes. A chunk
+        # starting with an escaped slash
+        # joins like the explicit \/ form;
+        # a raw slash still starts a
+        # separate path.
+        _slash_esc_pat = (
+            r"(?:\\/|\\[xX]" + _hex_pat("2f")
+            + r"|\\[uU]" + _hex_pat("002f")
+            + r"|\\[uU]" + _hex_pat("0000002f") + r")")
+        _chunk = (
+            r"(?:\\\\|(?!" + _slash_pat
+            + r")[^\s'\"`)\]}>/])+")
         _tail = (
             r"(?P<tail>" + _slash_pat
-            + r"(?:[^\s'\"`)\]}>]| +(?=(?>(?:[^\s'\"`)\]}>/]+ +)*[^\s'\"`)\]}>/][^\s'\"`)\]}>]*"
-            + _slash_pat + r")))*)")
+            + r"(?:[^\s'\"`)\]}>]| +(?=(?>(?:"
+            + _chunk + r" +)*(?:"
+            + _slash_esc_pat + r"|" + _chunk
+            + _slash_pat + r"))))*)")
 
         def _tail_relative(old_segments, tail):
             # Normalize a matched child tail
@@ -6400,7 +6559,22 @@ class ConsentFixture:
             # so an escaped dotdot segment pops
             # like a raw one.
             variants = _decode_variants(tail)
+            # Round 45 (Sol r43A defect 1): a
+            # decoded reading is authoritative
+            # for the structural verdict — when
+            # an escape spelling decodes to a
+            # path, the raw spelling (which
+            # reads the escapes as literal
+            # segment text) must not rescue a
+            # tail whose decoded form escapes
+            # the tree.
+            decoded_wellformed = any(
+                variant != tail
+                and variant.startswith("/")
+                for variant in variants)
             for core in variants:
+                if core == tail and decoded_wellformed:
+                    continue
                 if not core.startswith("/"):
                     continue
                 suffix = ""
@@ -6667,6 +6841,46 @@ class ConsentFixture:
                 variants = _decode_variants(token)
             if token not in variants:
                 variants.append(token)
+
+            def _stack_of(core):
+                stack = []
+                had_prefix = False
+                for segment in core.split("/"):
+                    if segment in ("", "."):
+                        continue
+                    if segment == "..":
+                        if stack and stack[-1] != "..":
+                            stack.pop()
+                        elif not absolute:
+                            stack.append(segment)
+                    else:
+                        stack.append(segment)
+                    if stack[:len(old_segments)] \
+                            == old_segments:
+                        had_prefix = True
+                escaped = had_prefix and (
+                    stack[:len(old_segments)]
+                    != old_segments)
+                return stack, escaped
+
+            # Round 45 (Sol r43A defect 1):
+            # a decoded reading that enters
+            # the tree and escapes it vetoes
+            # every raw reading, in both
+            # decode modes — the raw spelling
+            # must not rescue a token whose
+            # decoded form escapes. A decoded
+            # reading that never denotes the
+            # tree (a backslash-bearing
+            # segment name) leaves the raw
+            # reading in charge.
+            for variant in _decode_variants(token):
+                if variant == token:
+                    continue
+                if variant.startswith("/") != absolute:
+                    continue
+                if _stack_of(variant)[1]:
+                    return None
             for core in variants:
                 if core.startswith("/") != absolute:
                     continue
@@ -6678,17 +6892,7 @@ class ConsentFixture:
                         suffix = last[len(stripped):]
                         core = core[:len(core) - len(last)] \
                             + stripped
-                stack = []
-                for segment in core.split("/"):
-                    if segment in ("", "."):
-                        continue
-                    if segment == "..":
-                        if stack and stack[-1] != "..":
-                            stack.pop()
-                        elif not absolute:
-                            stack.append(segment)
-                        continue
-                    stack.append(segment)
+                stack = _stack_of(core)[0]
                 if stack[:len(old_segments)] \
                         != old_segments:
                     continue
@@ -6742,13 +6946,15 @@ class ConsentFixture:
 
         def _token_pass(text, old_segments, new,
                         decode=False):
-            pieces = []
+            edits = []
             last_end = 0
-            changed = False
             for match in _token_pat.finditer(text):
                 start = match.start()
                 if start > 0 and _left_char.match(
                         text[start - 1]):
+                    continue
+                if _overlaps_protected(
+                        start, match.end()):
                     continue
                 restored = _token_restored(
                     match.group(0), old_segments, new,
@@ -6758,18 +6964,17 @@ class ConsentFixture:
                 if _space_continuation(
                         text, match.end()):
                     continue
-                head = text[last_end:start]
-                if head.endswith(_phrase):
-                    head = head[:len(head) - len(_phrase)]
-                    restored = "tree restored at " + restored
-                pieces.append(head)
-                pieces.append(restored)
+                edit_start = start
+                if start - len(_phrase) >= last_end \
+                        and text[start - len(_phrase):
+                                 start] == _phrase:
+                    edit_start = start - len(_phrase)
+                    restored = (
+                        "tree restored at " + restored)
+                edits.append(
+                    (edit_start, match.end(), restored))
                 last_end = match.end()
-                changed = True
-            if not changed:
-                return text, False
-            pieces.append(text[last_end:])
-            return "".join(pieces), True
+            return _apply_edits(text, edits)
 
         # Round 42 (Sol r39 defect 2): relative
         # spellings and quoted spellings get
@@ -6787,13 +6992,15 @@ class ConsentFixture:
             r"(['\"`])((?:\\.|(?!\1)[^\\])*)\1")
 
         def _rel_token_pass(text, old_segments, new):
-            pieces = []
+            edits = []
             last_end = 0
-            changed = False
             for match in _rel_token_pat.finditer(text):
                 start = match.start()
                 if start > 0 and _left_char.match(
                         text[start - 1]):
+                    continue
+                if _overlaps_protected(
+                        start, match.end()):
                     continue
                 token = match.group(0)
                 if "/" not in token and "\\" not in token:
@@ -6806,21 +7013,21 @@ class ConsentFixture:
                 if _space_continuation(
                         text, match.end()):
                     continue
-                head = text[last_end:start]
-                if head.endswith(_phrase):
-                    head = head[:len(head) - len(_phrase)]
-                    restored = "tree restored at " + restored
-                pieces.append(head)
-                pieces.append(restored)
+                edit_start = start
+                if start - len(_phrase) >= last_end \
+                        and text[start - len(_phrase):
+                                 start] == _phrase:
+                    edit_start = start - len(_phrase)
+                    restored = (
+                        "tree restored at " + restored)
+                edits.append(
+                    (edit_start, match.end(), restored))
                 last_end = match.end()
-                changed = True
-            if not changed:
-                return text, False
-            pieces.append(text[last_end:])
-            return "".join(pieces), True
+            return _apply_edits(text, edits)
 
         def _encode_like(content, counterpart,
-                         bytes_style=False):
+                         bytes_style=False,
+                         quote="'"):
             # Re-encode a rewritten path in the
             # escape style its quoted spelling
             # used, so the replacement stays a
@@ -6844,13 +7051,73 @@ class ConsentFixture:
                 encoded = repr(os.fsencode(counterpart))
                 return encoded[2:-1], encoded[1]
             if "\\" not in content:
-                return counterpart
+                # Round 44 (Sol r42A defect 3,
+                # str arm): a restored root
+                # containing the spelling's own
+                # quote breaks a plain str
+                # spelling the same way — the
+                # fresh repr's quote and
+                # escapes keep it valid.
+                if quote in ("'", '"') \
+                        and quote in counterpart:
+                    encoded = repr(counterpart)
+                    return encoded[1:-1], encoded[0]
+                return counterpart, quote
             encoded = _interior(json.dumps(counterpart))
             if "\\/" in content:
                 encoded = encoded.replace("/", "\\/")
-            return encoded
+            if quote == "'" and "'" in encoded:
+                # JSON escapes double quotes
+                # but not single ones; the
+                # double-quote wrapper keeps
+                # the spelling valid.
+                return encoded, '"'
+            return encoded, quote
 
-        def _quoted_restored(content, bytes_style=False):
+        def _encode_quoted_literal(text, quote,
+                                   bytes_style):
+            # Round 45 (Sol r43A defect 3
+            # follow-up): text rewritten at
+            # the denoted level is re-encoded
+            # as quoted content — backslashes
+            # and the quote are escaped so the
+            # content denotes exactly the
+            # rewritten text, and a bytes
+            # spelling encodes non-ASCII,
+            # control, and surrogateescape
+            # characters as byte escapes.
+            if quote not in ("'", '"', "`"):
+                return text
+            simple = {
+                "\a": "\\a", "\b": "\\b",
+                "\f": "\\f", "\n": "\\n",
+                "\r": "\\r", "\t": "\\t",
+                "\v": "\\v"}
+            out = []
+            for char in text:
+                code = ord(char)
+                if bytes_style and \
+                        0xDC80 <= code <= 0xDCFF:
+                    out.append(
+                        f"\\x{code - 0xDC00:02x}")
+                elif char == "\\":
+                    out.append("\\\\")
+                elif char == quote:
+                    out.append("\\" + char)
+                elif char in simple:
+                    out.append(simple[char])
+                elif code < 32 or code == 127:
+                    out.append(f"\\x{code:02x}")
+                elif bytes_style and code > 126:
+                    for byte in char.encode(
+                            "utf-8", "surrogatepass"):
+                        out.append(f"\\x{byte:02x}")
+                else:
+                    out.append(char)
+            return "".join(out)
+
+        def _quoted_restored(content, bytes_style=False,
+                             quote="'"):
             # The whole quoted content as one
             # path spelling, phrase included.
             phrase = ""
@@ -6864,15 +7131,79 @@ class ConsentFixture:
             if restored is None:
                 return None
             encoded = _encode_like(
-                core, restored, bytes_style)
-            if isinstance(encoded, tuple):
-                return phrase + encoded[0], encoded[1]
-            return phrase + encoded
+                core, restored, bytes_style, quote)
+            return phrase + encoded[0], encoded[1]
+
+        # Round 45 (Sol r43A defect 1): a
+        # quoted span the quoted pass
+        # adjudicated at the level it denotes
+        # is protected — later passes, which
+        # read the raw text, must not
+        # re-judge it at the wrong level (a
+        # repr rendering's doubled
+        # backslashes denote the message
+        # spelling, not a literal segment).
+        _protected_spans = []
+
+        def _overlaps_protected(start, end):
+            for span_start, span_end in \
+                    _protected_spans:
+                if start < span_end \
+                        and span_start < end:
+                    return True
+            return False
+
+        def _apply_edits(text, edits):
+            # edits: sorted, non-overlapping
+            # (start, end, replacement) in
+            # text coordinates. Protected
+            # spans never overlap an edit;
+            # they shift by the deltas of
+            # edits before them.
+            if not edits:
+                return text, False
+            pieces = []
+            last_end = 0
+            deltas = []
+            for start, end, replacement in edits:
+                pieces.append(text[last_end:start])
+                pieces.append(replacement)
+                last_end = end
+                deltas.append(
+                    (end, len(replacement)
+                     - (end - start)))
+            pieces.append(text[last_end:])
+            shifted = []
+            for span_start, span_end in \
+                    _protected_spans:
+                shift = sum(
+                    delta for edit_end, delta
+                    in deltas if edit_end <= span_start)
+                shifted.append(
+                    (span_start + shift,
+                     span_end + shift))
+            _protected_spans[:] = shifted
+            return "".join(pieces), True
+
+        def _protected_sub(pat, replace, text):
+            edits = []
+            for match in pat.finditer(text):
+                if _overlaps_protected(
+                        match.start(), match.end()):
+                    continue
+                replacement = replace(match)
+                if replacement != match.group(0):
+                    edits.append(
+                        (match.start(), match.end(),
+                         replacement))
+            return _apply_edits(text, edits)
 
         def _quoted_pass(text, depth):
             pieces = []
             last_end = 0
             changed = False
+            protected = []
+            shift = 0
             for match in _quoted_pat.finditer(text):
                 content = match.group(2)
                 if "/" not in content \
@@ -6888,13 +7219,34 @@ class ConsentFixture:
                              or text[match.start() - 2]
                              == "_")))
                 restored = _quoted_restored(
-                    content, bytes_style)
+                    content, bytes_style,
+                    match.group(1))
                 if restored is None and depth == 0:
+                    # Round 45 (Sol r43A defect
+                    # 1): quoted content is a
+                    # literal layer — decode it
+                    # to the text it denotes,
+                    # rewrite that text, and
+                    # re-encode, so a repr
+                    # rendering's doubled
+                    # backslashes are judged at
+                    # the message level they
+                    # encode instead of rewriting
+                    # at the wrong level.
+                    decoded = _decode_escapes(
+                        content,
+                        "bytes" if bytes_style
+                        else "char")
                     inner, inner_changed = (
-                        _rewrite_exact(content, depth=1))
+                        _rewrite_exact(decoded, depth=1))
                     if inner_changed:
-                        restored = inner
+                        restored = _encode_quoted_literal(
+                            inner, match.group(1),
+                            bytes_style)
                 if restored is None:
+                    protected.append(
+                        (match.start() + shift,
+                         match.end() + shift))
                     continue
                 quote = match.group(1)
                 if isinstance(restored, tuple):
@@ -6903,12 +7255,15 @@ class ConsentFixture:
                 pieces.append(quote)
                 pieces.append(restored)
                 pieces.append(quote)
+                shift += (
+                    len(quote) * 2 + len(restored)
+                    - (match.end() - match.start()))
                 last_end = match.end()
                 changed = True
             if not changed:
-                return text, False
+                return text, False, protected
             pieces.append(text[last_end:])
-            return "".join(pieces), True
+            return "".join(pieces), True, protected
 
         def _rewrite_exact(rewritten, depth=0):
             # A spelling of the quarantine tree
@@ -6917,10 +7272,15 @@ class ConsentFixture:
                     and "\\" not in rewritten:
                 return rewritten, False
             changed = False
+            outer_protected = _protected_spans[:]
             if depth == 0:
-                rewritten, quoted_changed = (
-                    _quoted_pass(rewritten, depth))
+                rewritten, quoted_changed, \
+                    protected = _quoted_pass(
+                        rewritten, depth)
+                _protected_spans[:] = protected
                 changed = changed or quoted_changed
+            else:
+                _protected_spans[:] = []
             if trash_absolute:
                 rewritten, token_changed = _token_pass(
                     rewritten, trash_segments, backup_text,
@@ -6932,22 +7292,22 @@ class ConsentFixture:
                         backup_text))
             changed = changed or token_changed
             if seg_phrase_pat is not None:
-                updated = seg_phrase_pat.sub(
-                    _seg_replacement(
-                        True, trash_segments,
-                        trash_absolute, backup_text),
-                    rewritten)
-                if updated != rewritten:
-                    changed = True
-                    rewritten = updated
-                updated = seg_path_pat.sub(
-                    _seg_replacement(
-                        False, trash_segments,
-                        trash_absolute, backup_text),
-                    rewritten)
-                if updated != rewritten:
-                    changed = True
-                    rewritten = updated
+                rewritten, sub_changed = (
+                    _protected_sub(
+                        seg_phrase_pat,
+                        _seg_replacement(
+                            True, trash_segments,
+                            trash_absolute, backup_text),
+                        rewritten))
+                changed = changed or sub_changed
+                rewritten, sub_changed = (
+                    _protected_sub(
+                        seg_path_pat,
+                        _seg_replacement(
+                            False, trash_segments,
+                            trash_absolute, backup_text),
+                        rewritten))
+                changed = changed or sub_changed
             for old, new, old_segments, phrase_pat, \
                     path_pat in compiled:
                 rewritten, token_changed = _token_pass(
@@ -6955,18 +7315,21 @@ class ConsentFixture:
                 changed = changed or token_changed
                 if old not in rewritten:
                     continue
-                updated = phrase_pat.sub(
-                    _replacement(new, old_segments, True),
-                    rewritten)
-                if updated != rewritten:
-                    changed = True
-                    rewritten = updated
-                updated = path_pat.sub(
-                    _replacement(new, old_segments, False),
-                    rewritten)
-                if updated != rewritten:
-                    changed = True
-                    rewritten = updated
+                rewritten, sub_changed = (
+                    _protected_sub(
+                        phrase_pat,
+                        _replacement(
+                            new, old_segments, True),
+                        rewritten))
+                changed = changed or sub_changed
+                rewritten, sub_changed = (
+                    _protected_sub(
+                        path_pat,
+                        _replacement(
+                            new, old_segments, False),
+                        rewritten))
+                changed = changed or sub_changed
+            _protected_spans[:] = outer_protected
             return rewritten, changed
 
         def rewrite_text(text):
@@ -8458,23 +8821,50 @@ class ConsentFixture:
                 args_values, _h = _repeated(
                     lambda: getattr(error, "args", ()))
                 arg_ids = set()
+                # Round 44 (Sol r42B defect 2):
+                # shared-location discovery
+                # streams args over the same
+                # span the trigger streams —
+                # exact args to their end (they
+                # are finite), generated args
+                # across repeated passes within
+                # the trigger's generated
+                # budget — so a shared location
+                # at any streamed position is
+                # discovered instead of falling
+                # past a snapshot bound.
+                pull_budget = 5000000
                 for args_value in args_values:
-                    if _type_is(args_value, (tuple, list)):
-                        # Round 44 (Sol r42B defect
-                        # 2): exact args stream past
-                        # the snapshot bound so a
-                        # shared location at any
-                        # position is discovered.
-                        arg_members, _c = (
-                            _collect_members(
-                                args_value,
-                                uncapped=True))
-                        for member in arg_members:
-                            arg_ids.add(id(member))
-                            shared = _shared_iterator(
-                                member)
-                            if shared is not None:
-                                arg_ids.add(id(shared))
+                    if not _type_is(
+                            args_value, (tuple, list)):
+                        continue
+                    exact_args = type(args_value) in (
+                        tuple, list)
+                    arg_passes = (
+                        1 if exact_args else 3)
+                    for _arg_pass in range(arg_passes):
+                        try:
+                            arg_iterator = iter(
+                                args_value)
+                        except BaseException:
+                            break
+                        try:
+                            for member in arg_iterator:
+                                if not exact_args:
+                                    pull_budget -= 1
+                                    if pull_budget < 0:
+                                        break
+                                arg_ids.add(id(member))
+                                shared = (
+                                    _shared_iterator(
+                                        member))
+                                if shared is not None:
+                                    arg_ids.add(
+                                        id(shared))
+                        except BaseException:
+                            break
+                        if pull_budget < 0:
+                            break
                 for attr in ("stranded_locations",
                              "placeholder_location"):
                     if attr not in intended_locations:
@@ -8891,6 +9281,7 @@ class ConsentFixture:
                         # (with name mangling) and
                         # audit every slot value.
                         audited_slots = set()
+                        audited_names = set()
                         for klass in type(
                                 corrected).__mro__:
                             # Round 44 (Sol r42A defect
@@ -8917,13 +9308,28 @@ class ConsentFixture:
                                 if member.__objclass__ \
                                         is not klass:
                                     continue
-                                attr = member.__name__
-                                if attr in audited_slots:
+                                # Round 45 (Sol r43A
+                                # defect 5): read the
+                                # slot through its own
+                                # descriptor, never by
+                                # name — a subclass
+                                # attribute of the same
+                                # name wins the name
+                                # lookup and would mask
+                                # the value the base
+                                # descriptor returns.
+                                # Descriptors dedupe by
+                                # identity, so a
+                                # same-named slot from
+                                # another class is
+                                # audited too.
+                                if id(member) in audited_slots:
                                     continue
-                                audited_slots.add(attr)
+                                audited_slots.add(id(member))
+                                attr = member.__name__
                                 try:
-                                    slot_value = getattr(
-                                        corrected, attr)
+                                    slot_value = member.__get__(
+                                        corrected)
                                 except AttributeError:
                                     continue
                                 except BaseException:
@@ -8965,9 +9371,21 @@ class ConsentFixture:
                                         + klass.__name__.lstrip(
                                             "_")
                                         + name)
-                                if attr in audited_slots:
+                                descriptor = klass_vars.get(
+                                    attr)
+                                if type(descriptor) is \
+                                        types.MemberDescriptorType \
+                                        and descriptor.__objclass__ \
+                                        is klass:
+                                    # Audited through
+                                    # the descriptor
+                                    # above.
                                     continue
-                                audited_slots.add(attr)
+                                if (klass, attr) in \
+                                        audited_names:
+                                    continue
+                                audited_names.add(
+                                    (klass, attr))
                                 try:
                                     slot_value = getattr(
                                         corrected, attr)
@@ -24288,6 +24706,291 @@ class ConsentDryRunTest(unittest.TestCase):
             "stable note reads gained "
             "duplicates")
 
+    def test_note_passes_merge_by_largest_multiplicity(
+            self):
+        # Round 44 (Sol r42B defect 3): pass
+        # merging is by largest multiplicity
+        # any single read reported — a
+        # source whose later passes report
+        # two fresh copies carries two
+        # notes, not the first pass's one
+        # and not one per pass.
+        trash = self.root / ".opg-discard-b344b-token"
+        backup = self.root / "b344b-backup"
+
+        class GrowingNotes(list):
+            # Each collect_notes call
+            # consumes four snapshot
+            # iterations plus three member
+            # passes; the build-time
+            # collect is the second, so its
+            # member passes are iterations
+            # 12-14 — the first yields one
+            # copy, later passes two.
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def __len__(self):
+                return 1 if self.calls < 12 else 2
+
+            def __iter__(self):
+                self.calls += 1
+                if self.calls <= 12:
+                    return iter(["retry"])
+                return iter(["retry", "retry"])
+
+        error = OSError(f"failed at {trash}")
+        error.__notes__ = GrowingNotes()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            list(corrected.__notes__),
+            ["retry", "retry"],
+            "note passes did not merge by "
+            "largest multiplicity")
+
+    def test_late_shared_location_in_generated_args(
+            self):
+        # Round 44 (Sol r42B defect 2):
+        # shared-location discovery streams
+        # generated args over the same span
+        # as the trigger, so a shared
+        # location past the snapshot bound
+        # in a non-exact args container
+        # stays exposed in corrected args.
+        trash = self.root / ".opg-discard-b244b-token"
+        backup = self.root / "b244b-backup"
+
+        class LocIter:
+            def __init__(self):
+                self.done = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self.done:
+                    raise StopIteration
+                self.done = True
+                return str(trash / "child")
+
+        class ArgsList(list):
+            pass
+
+        class ArgsErr(OSError):
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        shared = LocIter()
+        error = ArgsErr(f"failed at {trash}")
+        error.placeholder_location = shared
+        error.args = ArgsList(
+            [f"pad{i}" for i in range(21001)]
+            + [shared])
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertTrue(
+            any(str(backup / "child") in repr(arg)
+                for arg in corrected.args),
+            "late shared location in generated "
+            "args lost from corrected args")
+
+    def test_quoted_spellings_with_quoted_restored_root(
+            self):
+        # Round 44 (Sol r42A defect 3): a
+        # restored root holding a quote
+        # must keep every quoted spelling
+        # valid — plain str spellings take
+        # the fresh repr's quote, and a
+        # bytes spelling rewritten inside
+        # longer text escapes the quote
+        # and encodes non-ASCII bytes.
+        trash = self.root / ".opg-discard-a344b-token"
+        backup = self.root / "back'up"
+        error = OSError(
+            f"failed at '{trash}/file' end")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            f'"{backup}/file"', str(corrected),
+            "str spelling not requoted around "
+            "the restored root")
+        error = OSError(
+            f"failed at b'see {trash}"
+            "/caf\\xc3\\xa9 end'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        match = re.search(
+            r"b'(?:\\.|[^'\\])*'", str(corrected))
+        self.assertIsNotNone(
+            match, "no bytes spelling reported")
+        import ast
+        value = ast.literal_eval(match.group(0))
+        self.assertEqual(
+            value,
+            f"see {backup}/café end".encode(),
+            "bytes spelling inside text is "
+            "not a valid literal for the "
+            "restored child")
+
+    def test_multichunk_space_segment_inside_rewrites(
+            self):
+        # Round 44 (Sol r42A defect 1): a
+        # space-bearing segment spanning
+        # several chunks — or a space run —
+        # that denotes a child inside the
+        # tree still rewrites to its
+        # restored counterpart.
+        trash = self.root / ".opg-discard-a144b-token"
+        backup = self.root / "a144b-backup"
+        for spelling, restored in (
+                (f"{trash}/sub dir name/file",
+                 f"{backup}/sub dir name/file"),
+                (f"{trash}/sub  dir/file",
+                 f"{backup}/sub  dir/file")):
+            error = OSError(spelling)
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIn(
+                restored, str(corrected),
+                "space-bearing child inside "
+                "the tree was not rewritten")
+
+    def test_escaped_traversal_after_space_propagates(
+            self):
+        # Round 45 (Sol r43A defect 1): a
+        # chunk bearing an escaped slash
+        # counted as slash-free, so the
+        # tail stopped at the space and a
+        # spelling decoding outside the
+        # tree was rewritten as its first
+        # segment. Escape-bearing chunks
+        # join the tail and the decoded
+        # reading governs; a decoded
+        # escape vetoes the raw reading.
+        trash = Path("/q45")
+        backup = Path("/b45")
+        for spelling in (
+                r"failed at /q45/sub dir\x2f..\x2f..\x2foutside retry",
+                r"failed at /q45/sub dir\/..\/..\/outside retry",
+                "failed at /q45/sub dir\\u002f..\\u002f..\\u002foutside retry",
+                "failed at /q45/sub dir\\U0000002f..\\U0000002f..\\U0000002foutside retry",
+                r"failed at /q45/sub\x2f..\x2f..\x2foutside"):
+            error = OSError(spelling)
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIs(
+                corrected, error,
+                "escaped traversal was "
+                "rewritten")
+        error = OSError(
+            r"failed at /q45/sub dir\x2fchild retry")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            "/b45/sub dir/child", str(corrected),
+            "escaped child inside the tree "
+            "was not rewritten")
+        error = OSError(r"failed at /q45/sub\\x2fchild")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "doubled-backslash segment "
+            "escaped correction")
+
+    def test_subclass_attribute_masking_base_slot(
+            self):
+        # Round 45 (Sol r43A defect 2): a
+        # subclass class attribute with a
+        # base slot's name masked the slot
+        # under getattr, so the audit read
+        # the clean attribute while the
+        # base slot still held the
+        # quarantine path. The audit reads
+        # each slot through its descriptor.
+        trash = Path("/q45-slot")
+        backup = Path("/b45-slot")
+
+        class SlotBase(OSError):
+            __slots__ = iter(("hidden",))
+
+            def __new__(cls, *args):
+                obj = super().__new__(cls, *args)
+                vars(SlotBase)["hidden"].__set__(
+                    obj, str(trash))
+                return obj
+
+        class SlotSub(SlotBase):
+            hidden = "clean"
+
+        error = SlotSub(f"failed at {trash}")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            type(corrected), OSError,
+            "masked base slot survived the "
+            "audit")
+        self.assertNotIn(str(trash), str(corrected))
+
+    def test_endless_fresh_equal_notes_bounded(self):
+        # Round 45 (Sol r43B defect 2): a
+        # notes source endlessly yielding
+        # freshly allocated equal strings
+        # kept the retained count at one,
+        # so the distinct-member cap never
+        # fired and collection hung. The
+        # cap counts pulls, and the
+        # snapshot key bounds its own
+        # iteration of a sequence
+        # subclass.
+        import threading
+        trash = self.root / ".opg-discard-b345-token"
+        backup = self.root / "b345-backup"
+
+        class EndlessNotes(list):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def __iter__(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return iter(["retry"])
+
+                def gen():
+                    while True:
+                        yield "".join(["ret", "ry"])
+                return gen()
+
+        error = OSError(f"failed at {trash}")
+        error.__notes__ = EndlessNotes()
+        outcome = {}
+        worker = threading.Thread(
+            target=lambda: outcome.setdefault(
+                "corrected",
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup)),
+            daemon=True)
+        worker.start()
+        worker.join(timeout=60)
+        self.assertFalse(
+            worker.is_alive(),
+            "endless fresh notes hung "
+            "collection")
+        self.assertIs(
+            type(outcome["corrected"]), OSError,
+            "endless notes did not fall "
+            "back to a plain error")
+
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
         # substituted for the verified file after
@@ -24649,8 +25352,17 @@ class DocumentTieInTest(unittest.TestCase):
                        "RENAME_NOREPLACE",
                        "tree remains at",
                        "retries shorter valid prefixes",
+                       "escaped slash joins the whole",
+                       "decoded reading\ngoverns the structural verdict",
+                       "vetoes every raw reading",
+                       "judged at the\nlevel it denotes",
+                       "not re-judged at the raw level",
                        "valid literal under the quote",
                        "stable reads round-trip",
+                       "passes\nmerge by multiplicity",
+                       "bounded by pulls, not by distinct members",
+                       "read through each descriptor",
+                       "cannot\nmask a base slot",
                        "at any\nargument position",
                        "pull bound",
                        "slot descriptors class creation",

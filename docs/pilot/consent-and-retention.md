@@ -499,25 +499,51 @@ space-bearing segments normalize as part of the
 whole spelling, and a prefix split that does not
 denote the tree retries shorter valid prefixes,
 so a child repeating a prefix segment still
-reports at its restored counterpart.
+reports at its restored counterpart. A segment
+chunk bearing an escaped slash joins the whole
+spelling the same way, the decoded reading
+governs the structural verdict, and a decoded
+reading that enters the tree and escapes it
+vetoes every raw reading, so an escaped
+traversal after a space propagates as the
+original failure instead of rewriting as its
+first segment. Quoted content is judged at the
+level it denotes — decoded, rewritten, and
+re-encoded — and a quoted span so adjudicated
+is not re-judged at the raw level, so a
+representation's doubled backslashes denote
+the message spelling they encode.
 Surrogate-pair escapes combine
 into the astral character they denote, and a
 bytes spelling decodes as bytes so a restored
 child keeps its real name; the rewritten bytes
 spelling stays a valid literal under the quote
-its encoding chooses. The representation is an exposure
+its encoding chooses, and a quoted spelling
+rewritten inside longer text escapes the
+restored root's quote the same way. The representation is an exposure
 like the rendering, formatting is an exposure
 too, and malformed notes never trigger
 a correction on their own; notes keep their
 exact sequence, order and multiplicity included,
 stable reads round-trip without gaining copies,
-and every rendering of a note is checked. A
+repeated reads merge by the largest
+multiplicity any single read reported — passes
+merge by multiplicity, so a later pass
+reporting two copies carries two notes — and
+every rendering of a note is checked. A notes
+source endlessly yielding fresh equal values
+is bounded by pulls, not by distinct members,
+and the snapshot of a sequence subclass is
+bounded the same way, so collection always
+returns. A
 shared location leaf keeps a
 single snapshot at every reference across the
 trigger, the scan, and the rewrite, a location
 shared with the error's arguments stays exposed
 in both at its restored counterpart at any
-argument position, a cyclic
+argument position — discovery streams the
+arguments over the same span the trigger
+streams — a cyclic
 location keeps its sibling
 paths, an endless location iterator or dict-items
 source is read only within a pull bound —
@@ -563,7 +589,9 @@ the restore instead. A corrected candidate whose
 type overrides an audited exposure, or whose
 instance state — slot state included, discovered
 from the slot descriptors class creation
-installed — names the
+installed and read through each descriptor,
+never by name, so a subclass attribute cannot
+mask a base slot — names the
 quarantine tree under a novel attribute, is
 rejected for a plain error and its traceback is
 cleared, so no planted attribute or frame
