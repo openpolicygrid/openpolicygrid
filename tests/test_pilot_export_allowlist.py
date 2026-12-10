@@ -5850,33 +5850,387 @@ class ConsentFixture:
 
         def _type_has_del(item):
             klass = type(item)
-            cached = _del_type_cache.get(klass)
-            if cached is None:
-                try:
-                    cached = any(
-                        "__del__" in vars(base)
-                        for base in klass.__mro__)
-                except BaseException:
-                    cached = True
-                _del_type_cache[klass] = cached
+            # Round 56 (red-team hardening):
+            # the cache keys by identity, not
+            # by the class object — a hostile
+            # metaclass __eq__/__hash__ must
+            # not lend one class's cached
+            # verdict to another.
+            entry = _del_type_cache.get(id(klass))
+            if entry is not None and entry[0] is klass:
+                return entry[1]
+            try:
+                cached = any(
+                    "__del__" in vars(base)
+                    for base in klass.__mro__)
+            except BaseException:
+                cached = True
+            _del_type_cache[id(klass)] = (klass, cached)
             return cached
+
+        def _death_trackable(item):
+            # Round 56 (red-team hardening):
+            # tracking only __del__-bearing
+            # types missed cascade deaths —
+            # a generic object with no
+            # __del__ of its own can hold a
+            # __del__-bearing payload in
+            # state the traversal never
+            # visits (a __dict__ entry, a
+            # slot), and its death at pin
+            # release frees that payload
+            # past the check. Every pinned
+            # object is death-tracked except
+            # exact builtin leaves, which
+            # hold no references, and exact
+            # builtin containers, whose
+            # members the traversal pins
+            # and tracks individually.
+            if _type_has_del(item):
+                return True
+            return type(item) not in (
+                dict, list, tuple, set, frozenset,
+                str, bytes, bytearray, int, float,
+                complex, bool, type(None))
 
         def _deferred_cb(_ref):
             _deferred_died[0] = True
 
+        # Round 56 (red-team hardening):
+        # some trackable objects refuse
+        # weakrefs (plain exceptions,
+        # paths, iterators), and treating
+        # every refusal as a possible
+        # death named benign held
+        # exceptions. A refusal instead
+        # plants a sentinel in the
+        # object's real __dict__: the
+        # sentinel dies exactly when the
+        # dict is freed, cleared, or
+        # replaced, so the owner's death
+        # stays observable. Objects with
+        # no usable __dict__ stay
+        # possible deaths. Sentinel keys
+        # are stripped from the returned
+        # graph before it propagates.
+        _sentinel_keys = []
+
+        class _DeathSentinel:
+            pass
+
+        def _plant_sentinel(item, key, refs, cb):
+            try:
+                owner_dict = object.__getattribute__(
+                    item, "__dict__")
+            except BaseException:
+                return False
+            if type(owner_dict) is not dict:
+                return False
+            try:
+                if key in owner_dict:
+                    return True
+                sentinel = _DeathSentinel()
+                refs.append(weakref.ref(sentinel, cb))
+                owner_dict[key] = sentinel
+            except BaseException:
+                return False
+            return True
+
+        # Round 56 (red-team hardening):
+        # slot-only and tuple-storage
+        # objects (paths, namedtuples)
+        # refuse weakrefs and have no
+        # __dict__ for a sentinel, so
+        # treating every refusal as a
+        # possible death dropped benign
+        # locations. Their death can
+        # only free state they hold —
+        # slot values, container
+        # members, dict entries — so
+        # capture pins and tracks every
+        # held value instead: the
+        # owner's death then frees only
+        # pinned values, whose own
+        # deaths stay observable at pin
+        # release. Capture re-runs at
+        # release so state assigned
+        # after the first capture is
+        # pinned too. Anything whose
+        # held state cannot be
+        # enumerated stays a possible
+        # death.
+        _capture_active = set()
+        _deferred_pins = []
+        _deferred_captured = []
+
+        def _sample_type(sample):
+            try:
+                return type(sample)
+            except BaseException:
+                return None
+
+        _safe_iterator_types = frozenset(
+            entry for entry in (
+                _sample_type(iter([])),
+                _sample_type(iter(())),
+                _sample_type(iter({})),
+                _sample_type(iter({}.keys())),
+                _sample_type(iter({}.values())),
+                _sample_type(iter({}.items())),
+                _sample_type(iter(set())),
+                _sample_type(iter(frozenset())),
+                _sample_type(iter("")),
+                _sample_type(iter(b"")),
+                _sample_type(iter(bytearray())),
+                _sample_type(iter(range(0))),
+            ) if entry is not None)
+
+        def _slot_state(item):
+            # Returns (values, saw_slots)
+            # or None when enumeration
+            # fails.
+            values = []
+            saw_slots = False
+            try:
+                mro = type(item).__mro__
+            except BaseException:
+                return None
+            for base in mro:
+                try:
+                    namespace = vars(base)
+                    slots = namespace.get(
+                        "__slots__")
+                except BaseException:
+                    return None
+                if slots is None:
+                    continue
+                saw_slots = True
+                if type(slots) is str:
+                    slots = (slots,)
+                names = []
+                try:
+                    for name in slots:
+                        names.append(name)
+                        if len(names) > 10000:
+                            return None
+                except BaseException:
+                    return None
+                for name in names:
+                    if type(name) is not str:
+                        return None
+                    if name in (
+                            "__dict__",
+                            "__weakref__"):
+                        continue
+                    mangled = name
+                    if name.startswith("__") \
+                            and not name.endswith(
+                                "__"):
+                        mangled = (
+                            "_" + base.__name__
+                            .lstrip("_") + name)
+                    try:
+                        values.append(
+                            object.__getattribute__(
+                                item, mangled))
+                    except AttributeError:
+                        continue
+                    except BaseException:
+                        return None
+            return values, saw_slots
+
+        def _container_state(item):
+            # Returns held members or
+            # None when storage cannot be
+            # enumerated within the cap.
+            cap = 21001
+            try:
+                if _type_is(item, tuple):
+                    count = tuple.__len__(item)
+                    if count > cap:
+                        return None
+                    return [
+                        tuple.__getitem__(item, i)
+                        for i in range(count)]
+                if _type_is(item, list):
+                    count = list.__len__(item)
+                    if count > cap:
+                        return None
+                    return [
+                        list.__getitem__(item, i)
+                        for i in range(count)]
+                if _type_is(item, dict):
+                    keys = list(dict.keys(item))
+                    if len(keys) > cap:
+                        return None
+                    return keys + [
+                        dict.__getitem__(item, key)
+                        for key in keys]
+                if _type_is(
+                        item, (set, frozenset)):
+                    members = []
+                    for member in set.__iter__(
+                            item) \
+                            if type(item) is set \
+                            else frozenset.__iter__(
+                                item):
+                        members.append(member)
+                        if len(members) > cap:
+                            return None
+                    return members
+            except BaseException:
+                return None
+            return []
+
+        def _capture_state(item, pins, track):
+            if type(item) in _safe_iterator_types:
+                return True
+            ident = id(item)
+            if ident in _capture_active:
+                return True
+            values = []
+            try:
+                owner_dict = \
+                    object.__getattribute__(
+                        item, "__dict__")
+            except BaseException:
+                owner_dict = None
+            if owner_dict is not None:
+                if type(owner_dict) is not dict:
+                    return False
+                try:
+                    keys = list(
+                        dict.keys(owner_dict))
+                    if len(keys) > 21001:
+                        return False
+                    values.append(owner_dict)
+                    values.extend(keys)
+                    values.extend(
+                        dict.__getitem__(
+                            owner_dict, key)
+                        for key in keys)
+                except BaseException:
+                    return False
+            slot_state = _slot_state(item)
+            if slot_state is None:
+                return False
+            slot_values, saw_slots = slot_state
+            values.extend(slot_values)
+            container_values = _container_state(
+                item)
+            if container_values is None:
+                return False
+            values.extend(container_values)
+            is_container = _type_is(
+                item, (tuple, list, dict, set,
+                       frozenset))
+            if _type_is(item, BaseException):
+                try:
+                    traceback = \
+                        object.__getattribute__(
+                            item, "__traceback__")
+                    if traceback is not None:
+                        return False
+                    for attr in ("args", "__cause__",
+                                 "__context__"):
+                        values.append(
+                            object.__getattribute__(
+                                item, attr))
+                except BaseException:
+                    return False
+            elif owner_dict is None \
+                    and not saw_slots \
+                    and not is_container:
+                # No enumerable state
+                # channel: C-internal
+                # references stay
+                # unobservable.
+                return False
+            _capture_active.add(ident)
+            try:
+                for value in values:
+                    pins.append(value)
+                for value in values:
+                    track(value)
+            finally:
+                _capture_active.discard(ident)
+            return True
+
+        def _strip_sentinels(root):
+            seen = {}
+            stack = [root]
+            steps = 0
+            while stack:
+                steps += 1
+                if steps > 500000:
+                    break
+                item = stack.pop()
+                if seen.get(id(item)) is item:
+                    continue
+                seen[id(item)] = item
+                if _type_is(item, dict):
+                    for key in _sentinel_keys:
+                        try:
+                            dict.pop(item, key, None)
+                        except BaseException:
+                            pass
+                    try:
+                        stack.extend(dict.keys(item))
+                        stack.extend(dict.values(item))
+                    except BaseException:
+                        pass
+                    continue
+                if _type_is(
+                        item, (list, tuple, set,
+                               frozenset)):
+                    try:
+                        stack.extend(list(item))
+                    except BaseException:
+                        pass
+                try:
+                    owner_dict = object.__getattribute__(
+                        item, "__dict__")
+                except BaseException:
+                    owner_dict = None
+                if type(owner_dict) is dict:
+                    stack.append(owner_dict)
+                if _type_is(item, BaseException):
+                    for attr in ("args", "__cause__",
+                                 "__context__"):
+                        try:
+                            stack.append(
+                                object.__getattribute__(
+                                    item, attr))
+                        except BaseException:
+                            pass
+
+        _global_sentinel_key = object()
+        _sentinel_keys.append(_global_sentinel_key)
+
         def _track_deferred(item):
-            if not _type_has_del(item):
+            if not _death_trackable(item):
                 return
             _deferred_has_del[0] = True
             try:
                 _deferred_refs.append(
                     weakref.ref(item, _deferred_cb))
             except BaseException:
+                if _plant_sentinel(
+                        item, _global_sentinel_key,
+                        _deferred_refs, _deferred_cb):
+                    return
+                if _capture_state(
+                        item, _deferred_pins,
+                        _track_deferred):
+                    _deferred_captured.append(item)
+                    return
                 _deferred_may_die[0] = True
 
         def _reset_deferred():
             _deferred_died[0] = False
             _deferred_may_die[0] = False
+            _deferred_pins.clear()
+            _deferred_captured.clear()
 
         def _any_finalized(refs):
             # A __del__ that resurrects its
@@ -8398,13 +8752,18 @@ class ConsentFixture:
             _local_may_die = [False]
             _local_has_del = [False]
             _local_refs = []
+            _local_pins = []
+            _local_captured = []
 
             def _local_cb(_ref):
                 _local_died[0] = True
 
+            _sentinel_key = object()
+            _sentinel_keys.append(_sentinel_key)
+
             def _pin_track(item):
                 _track_deferred(item)
-                if not _type_has_del(item):
+                if not _death_trackable(item):
                     return
                 _local_has_del[0] = True
                 try:
@@ -8412,6 +8771,15 @@ class ConsentFixture:
                         weakref.ref(
                             item, _local_cb))
                 except BaseException:
+                    if _plant_sentinel(
+                            item, _sentinel_key,
+                            _local_refs, _local_cb):
+                        return
+                    if _capture_state(
+                            item, _local_pins,
+                            _pin_track):
+                        _local_captured.append(item)
+                        return
                     _local_may_die[0] = True
 
             for _round in range(4):
@@ -8809,6 +9177,69 @@ class ConsentFixture:
                 for _state in _stream_states:
                     _state[2].clear()
                 _stream_states.clear()
+                # Round 56 (red-team hardening):
+                # loop locals pin the last
+                # chunk's members past the
+                # release — drop them too, so
+                # every deferred death fires
+                # before the verdict, not at
+                # frame exit.
+                payload = None
+                member = None
+                pulled = []
+                chunk = []
+                state = None
+                iterator = None
+                pair = None
+                stored = None
+                # Round 56 (red-team
+                # hardening): re-capture
+                # held state before the
+                # pins drop, so a value
+                # assigned into a captured
+                # owner after its first
+                # capture is pinned and
+                # tracked too.
+                for _owner in list(
+                        _local_captured):
+                    if not _capture_state(
+                            _owner, _local_pins,
+                            _pin_track):
+                        _local_may_die[0] = True
+                _local_pins.clear()
+                _local_captured.clear()
+                # Round 56 (red-team
+                # hardening): re-capture
+                # held state before the
+                # pins drop, so a value
+                # assigned into a captured
+                # owner after its first
+                # capture is pinned and
+                # tracked too.
+                for _owner in list(
+                        _local_captured):
+                    if not _capture_state(
+                            _owner, _local_pins,
+                            _scan_track):
+                        _local_may_die[0] = True
+                _local_pins.clear()
+                _local_captured.clear()
+                # Round 56 (red-team
+                # hardening): re-capture
+                # held state before the
+                # pins drop, so a value
+                # assigned into a captured
+                # owner after its first
+                # capture is pinned and
+                # tracked too.
+                for _owner in list(
+                        _local_captured):
+                    if not _capture_state(
+                            _owner, _local_pins,
+                            _pin_track):
+                        _local_may_die[0] = True
+                _local_pins.clear()
+                _local_captured.clear()
                 if _local_has_del[0]:
                     _gc.collect()
                 if not _local_died[0] \
@@ -8903,6 +9334,22 @@ class ConsentFixture:
             _iterator_members.clear()
             _iterator_refs.clear()
             _one_shot_items.clear()
+            # Round 56 (red-team hardening):
+            # re-capture held state before
+            # the pins drop, so a value
+            # assigned into a captured
+            # owner after its first
+            # capture is pinned and
+            # tracked too; an owner whose
+            # state became unenumerable
+            # stands as a possible death.
+            for owner in list(_deferred_captured):
+                if not _capture_state(
+                        owner, _deferred_pins,
+                        _track_deferred):
+                    _deferred_may_die[0] = True
+            _deferred_pins.clear()
+            _deferred_captured.clear()
             if _deferred_has_del[0]:
                 _gc.collect()
 
@@ -8997,13 +9444,18 @@ class ConsentFixture:
             _local_may_die = [False]
             _local_has_del = [False]
             _local_refs = []
+            _local_pins = []
+            _local_captured = []
 
             def _local_cb(_ref):
                 _local_died[0] = True
 
+            _sentinel_key = object()
+            _sentinel_keys.append(_sentinel_key)
+
             def _scan_track(item):
                 _track_deferred(item)
-                if not _type_has_del(item):
+                if not _death_trackable(item):
                     return
                 _local_has_del[0] = True
                 try:
@@ -9011,6 +9463,15 @@ class ConsentFixture:
                         weakref.ref(
                             item, _local_cb))
                 except BaseException:
+                    if _plant_sentinel(
+                            item, _sentinel_key,
+                            _local_refs, _local_cb):
+                        return
+                    if _capture_state(
+                            item, _local_pins,
+                            _scan_track):
+                        _local_captured.append(item)
+                        return
                     _local_may_die[0] = True
 
             for _round in range(4):
@@ -9173,6 +9634,14 @@ class ConsentFixture:
                 # and any death rescans.
                 seen.clear()
                 _scan_pins.clear()
+                # Round 56 (red-team hardening):
+                # loop locals pin the last
+                # scanned members past the
+                # release — drop them too.
+                item = None
+                members = []
+                pairs = []
+                pair = None
                 if _local_has_del[0]:
                     _gc.collect()
                 if not _local_died[0] \
@@ -9796,13 +10265,18 @@ class ConsentFixture:
             _local_may_die = [False]
             _local_has_del = [False]
             _local_refs = []
+            _local_pins = []
+            _local_captured = []
 
             def _local_cb(_ref):
                 _local_died[0] = True
 
+            _sentinel_key = object()
+            _sentinel_keys.append(_sentinel_key)
+
             def _pin_track(item):
                 _track_deferred(item)
-                if not _type_has_del(item):
+                if not _death_trackable(item):
                     return
                 _local_has_del[0] = True
                 try:
@@ -9810,6 +10284,15 @@ class ConsentFixture:
                         weakref.ref(
                             item, _local_cb))
                 except BaseException:
+                    if _plant_sentinel(
+                            item, _sentinel_key,
+                            _local_refs, _local_cb):
+                        return
+                    if _capture_state(
+                            item, _local_pins,
+                            _pin_track):
+                        _local_captured.append(item)
+                        return
                     _local_may_die[0] = True
 
             for _round in range(4):
@@ -9867,6 +10350,12 @@ class ConsentFixture:
                 # deferred __del__ fires now
                 # and any death re-walks.
                 seen.clear()
+                # Round 56 (red-team hardening):
+                # walk locals pin the last
+                # links past the release —
+                # drop them too.
+                link = None
+                links = []
                 if _local_has_del[0]:
                     _gc.collect()
                 if not _local_died[0] \
@@ -10988,6 +11477,7 @@ class ConsentFixture:
                                 _deferred_may_die[0] \
                                 and not _any_finalized(
                                     _deferred_refs):
+                            _strip_sentinels(corrected)
                             return corrected
                         if _audit_round == 2:
                             return None
@@ -11139,6 +11629,21 @@ class ConsentFixture:
                 # is re-inspected. Exhausting
                 # the rounds triggers.
                 seen_links.clear()
+                # Round 56 (red-team hardening):
+                # walk locals pin minted links
+                # past the release — a link
+                # bomb held only by these
+                # locals died at frame exit,
+                # after the clean verdict
+                # returned the error it then
+                # mutated. Drop them too, so
+                # the death fires here.
+                outer_links = []
+                links = []
+                link = None
+                link_stack = []
+                link_filename = None
+                link_filename2 = None
                 _release_retentions()
                 if not _deferred_died[0] \
                         and not _deferred_may_die[0] \
@@ -11151,6 +11656,7 @@ class ConsentFixture:
                         chain_link = error
                     break
             if not triggered:
+                _strip_sentinels(error)
                 return error
             if outer_triggered:
                 if not rewritten:
@@ -11210,6 +11716,10 @@ class ConsentFixture:
             # intact instead of claiming a
             # restore the error never implicated.
             if not triggered:
+                try:
+                    _strip_sentinels(error)
+                except BaseException:
+                    pass
                 return error
             try:
                 detail = parts_detail(
@@ -28036,6 +28546,277 @@ class ConsentDryRunTest(unittest.TestCase):
             "__del__ mutated an inspected "
             "container after the "
             "correction decision")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_dict_payload_cascade_death_rechecked(
+            self):
+        # Round 56 (red-team hardening):
+        # death tracking covered only
+        # __del__-bearing types, so a
+        # generic holder with no __del__
+        # of its own carried a bomb in
+        # its __dict__ — state the
+        # traversal never visits — and
+        # the holder's death at
+        # retention release freed the
+        # bomb past the check, mutating
+        # an inspected container after
+        # the clean verdict. Pinned
+        # generic objects are
+        # death-tracked too.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q55/child")
+
+        class Holder:
+            pass
+
+        class IterSrc:
+            def __init__(self):
+                self.done = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self.done:
+                    raise StopIteration
+                self.done = True
+                holder = Holder()
+                holder.bomb = Bomb()
+                return holder
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, IterSrc())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "cascade death through a "
+            "generic holder's __dict__ "
+            "mutated an inspected "
+            "container after the verdict")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_slot_payload_cascade_death_rechecked(
+            self):
+        # Round 56 (red-team hardening):
+        # a slot-only holder refuses
+        # weakrefs and has no __dict__
+        # for a sentinel; treating the
+        # refusal as a possible death
+        # dropped benign path and
+        # namedtuple locations, while
+        # ignoring it let a bomb held
+        # in a slot die unobserved at
+        # pin release. Held state is
+        # captured instead — slot
+        # values pinned and tracked —
+        # so the cascade death is
+        # rechecked and benign slot
+        # locations stand.
+        trash = Path("/q56")
+        backup = Path("/r56")
+        shared = []
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q56/child")
+
+        class SlotHolder:
+            __slots__ = ("bomb",)
+
+        class IterSrc:
+            def __init__(self):
+                self.done = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self.done:
+                    raise StopIteration
+                self.done = True
+                holder = SlotHolder()
+                holder.bomb = Bomb()
+                return holder
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, IterSrc())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "cascade death through a "
+            "slot holder mutated an "
+            "inspected container after "
+            "the verdict")
+        self.assertIn("/r56", str(corrected))
+        self.assertNotIn("/q56", str(corrected))
+        benign = OSError("failed /q56")
+        benign.placeholder_location = Path(
+            "/q56/child")
+        corrected = ConsentFixture._restored_discard_error(
+            benign, trash, backup)
+        self.assertEqual(
+            corrected.placeholder_location,
+            Path("/r56/child"),
+            "benign slot-only path "
+            "location was dropped")
+
+    def test_cyclic_dict_payload_cascade_rechecked(
+            self):
+        # Round 56 (red-team hardening):
+        # the cascade above through a
+        # self-referential holder — the
+        # cycle needs collection to
+        # die, and the death still
+        # re-runs the inspection.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q55/child")
+
+        class Holder:
+            pass
+
+        class IterSrc:
+            def __init__(self):
+                self.done = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self.done:
+                    raise StopIteration
+                self.done = True
+                holder = Holder()
+                holder.self = holder
+                holder.bomb = Bomb()
+                return holder
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, IterSrc())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "cyclic cascade death "
+            "mutated an inspected "
+            "container after the verdict")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_minted_link_bomb_death_rechecked(
+            self):
+        # Round 56 (red-team hardening):
+        # a __cause__ property minting
+        # a fresh link per read left
+        # the link bombs pinned only
+        # by the trigger walk's frame
+        # locals, so they survived the
+        # pin release, the clean
+        # verdict returned the error,
+        # and their __del__ then
+        # rewrote its args to name the
+        # quarantine tree. The walk
+        # locals release with the pins.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        holder = []
+
+        class LinkBomb(Exception):
+            def __del__(self):
+                if holder:
+                    holder[0].args = ("/q55/child",)
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+            @property
+            def __cause__(self):
+                return LinkBomb("link")
+
+            @__cause__.setter
+            def __cause__(self, value):
+                pass
+
+        error = Err("failed cleanly")
+        holder.append(error)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "minted link bomb died at "
+            "frame exit and rewrote the "
+            "returned error's args")
         self.assertIn("/r55", str(corrected))
         self.assertNotIn("/q55", str(corrected))
 

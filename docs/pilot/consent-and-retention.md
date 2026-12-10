@@ -635,7 +635,24 @@ or a finalized object whose __del__
 resurrected it — re-runs the
 inspection that released it, and
 exhausting those rounds is
-inconclusive. A streamed
+inconclusive. Death tracking covers
+pinned generic objects as well as
+__del__-bearing ones, so a cascade
+death through state the traversal
+never visits re-runs the inspection
+too, and references the inspection
+frames themselves hold release with
+the pins, never at frame exit. An
+object that refuses a weakref has
+its held state captured instead —
+slot values, container members,
+and dict entries pinned and
+tracked, re-captured at release —
+so its death frees only pinned
+values and benign slot-only
+locations stand; state that cannot
+be enumerated stays a possible
+death. A streamed
 source whose iterator raises —
 acquiring it or traversing it — is
 inconclusive too, never exhausted:
