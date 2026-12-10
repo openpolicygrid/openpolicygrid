@@ -12116,6 +12116,91 @@ class NativeSupervisorTest(unittest.TestCase):
             sink_local.box = None
             side_local.side = previous_side
 
+    def _run_fsync_probe_subprocess(self, body, timeout=25):
+        # Run one _fsync_dir probe in a subprocess so a
+        # hang defect demonstrates itself as a timeout
+        # instead of hanging the suite. The body runs
+        # with box/sink/parent/identity/key/result and
+        # a run() helper in scope; it installs its
+        # injections and calls run(). The probe prints
+        # one PROBE-RESULT JSON line.
+        import subprocess
+        import sys
+        import tempfile
+        script = (
+            "import json, os, sys, tempfile, threading\n"
+            "import _thread\n"
+            "from unittest import mock\n"
+            "sys.path.insert(0, os.getcwd())\n"
+            "from opg.native_supervisor import "
+            "NativeSupervisor\n"
+            "parent = tempfile.mkdtemp()\n"
+            "st = os.stat(parent)\n"
+            "identity = (st.st_dev, st.st_ino)\n"
+            "key = ('write', "
+            "'state.json.quarantine.json', 'attempt')\n"
+            "box = {'landed': True, 'durable': False,\n"
+            "       'mutation_seq': 1,\n"
+            "       'mutation_seqs': {key: 1},\n"
+            "       'mutation_dirs': {key: identity},\n"
+            "       'mutations': {key: 'landed'}}\n"
+            "sink = {'record_dir_identity': identity,\n"
+            "        'generation': 1,\n"
+            "        'denial_unknown_dirs': set()}\n"
+            "result = {}\n"
+            "def run():\n"
+            "    NativeSupervisor._durability_box_local"
+            ".box = box\n"
+            "    NativeSupervisor._ambiguity_sink_local"
+            ".box = sink\n"
+            "    NativeSupervisor._mutation_side_local"
+            ".side = 'denial'\n"
+            "    try:\n"
+            "        NativeSupervisor._fsync_dir(parent)\n"
+            "        result['raised'] = None\n"
+            "    except BaseException as exc:\n"
+            "        result['raised'] = type(exc).__name__\n"
+            "    finally:\n"
+            "        NativeSupervisor._durability_box_local"
+            ".box = None\n"
+            "        NativeSupervisor._ambiguity_sink_local"
+            ".box = None\n"
+            "        NativeSupervisor._mutation_side_local"
+            ".side = None\n"
+            + body
+            + "result['durable'] = bool(box.get('durable'))\n"
+            "result['unknown'] = bool(box.get('unknown'))\n"
+            "result['denial_durable'] = bool("
+            "sink.get('denial_durable'))\n"
+            "result['denial_unknown'] = bool("
+            "sink.get('denial_unknown'))\n"
+            "result['proven'] = bool(NativeSupervisor"
+            "._denial_fsync_proven(sink))\n"
+            "print('PROBE-RESULT ' + json.dumps(result))\n")
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".py", delete=False) as handle:
+            handle.write(script)
+            script_path = handle.name
+        try:
+            proc = subprocess.run(
+                [sys.executable, script_path],
+                capture_output=True, text=True,
+                timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.fail(
+                "fsync probe hung past %ss (hang defect)"
+                % timeout)
+        finally:
+            os.unlink(script_path)
+        for line in proc.stdout.splitlines():
+            if line.startswith("PROBE-RESULT "):
+                return json.loads(line[len("PROBE-RESULT "):])
+        self.fail(
+            "fsync probe produced no result: rc=%s "
+            "stdout=%r stderr=%r"
+            % (proc.returncode, proc.stdout[-2000:],
+               proc.stderr[-2000:]))
+
     def test_returned_fsync_completion_proof_survives(
             self):
         # Sol r40-1: one sequenced denial landing;
@@ -12861,9 +12946,13 @@ class NativeSupervisorTest(unittest.TestCase):
                 text = linecache.getline(
                     frame.f_code.co_filename,
                     frame.f_lineno).strip()
-                if text == "for _ in range(3):":
+                if text == "while stage != \"done\":" \
+                        and frame.f_locals.get(
+                            "attempt_index") == 1 \
+                        and frame.f_locals.get(
+                            "stage") == "attempts":
                     state["headers"] += 1
-                    if state["headers"] == 2:
+                    if state["headers"] == 1:
                         state["fired"] = True
                         raise KeyboardInterrupt(
                             "interrupt at loop header "
@@ -13608,19 +13697,20 @@ class NativeSupervisorTest(unittest.TestCase):
             raise OSError(
                 errno.EIO, "retry fsync EIO (injected)")
 
-        real_start = threading.Thread.start
+        import _thread
+        real_launch = _thread.start_new_thread
         starts = {"count": 0}
 
-        def start(thread):
-            target = getattr(thread, "_target", None)
-            real_start(thread)
-            if target is not None and getattr(
-                    target, "__name__", "") == "_run_fsync":
+        def launch(func, args):
+            ident = real_launch(func, args)
+            if type(getattr(func, "__self__", None)) \
+                    .__name__ == "_FsyncWorker":
                 starts["count"] += 1
                 if starts["count"] == 1:
                     raise KeyboardInterrupt(
                         "interrupt at start return "
                         "(injected)")
+            return ident
 
         def release_worker():
             if paused.wait(10):
@@ -13630,7 +13720,9 @@ class NativeSupervisorTest(unittest.TestCase):
         with contextlib.contextmanager(
                 self._fsync_box_sink)(box, sink, fsync), \
                 mock.patch.object(
-                    threading.Thread, "start", start):
+                    _thread, "start_new_thread", launch), \
+                mock.patch.object(
+                    threading, "_start_new_thread", launch):
             timer.start()
             try:
                 with self.assertRaises(KeyboardInterrupt):
@@ -13667,10 +13759,8 @@ class NativeSupervisorTest(unittest.TestCase):
         real_fsync = os.fsync
         real_start = threading.Thread.start
 
-        def fsync_worker_target(thread):
-            target = getattr(thread, "_target", None)
-            return target is not None and getattr(
-                target, "__name__", "") == "_run_fsync"
+        import _thread
+        real_launch = _thread.start_new_thread
 
         # Every worker start fails; an interrupt
         # waits at the real fsync's C return.
@@ -13691,11 +13781,9 @@ class NativeSupervisorTest(unittest.TestCase):
             raise OSError(
                 errno.EIO, "retry fsync EIO (injected)")
 
-        def start_fail(thread):
-            if fsync_worker_target(thread):
-                raise RuntimeError(
-                    "can't start new thread")
-            return real_start(thread)
+        def start_fail(func, args):
+            raise RuntimeError(
+                "can't start new thread")
 
         profile_state = {"fired": False}
 
@@ -13710,7 +13798,11 @@ class NativeSupervisorTest(unittest.TestCase):
         with contextlib.contextmanager(
                 self._fsync_box_sink)(box, sink, fsync), \
                 mock.patch.object(
-                    threading.Thread, "start", start_fail):
+                    _thread, "start_new_thread",
+                    start_fail), \
+                mock.patch.object(
+                    threading, "_start_new_thread",
+                    start_fail):
             sys.setprofile(profile)
             try:
                 with self.assertRaises(SupervisorError):
@@ -13739,18 +13831,20 @@ class NativeSupervisorTest(unittest.TestCase):
             calls["count"] += 1
             return real_fsync(fd)
 
-        def start_fail_once(thread):
-            if fsync_worker_target(thread):
-                starts["count"] += 1
-                if starts["count"] == 1:
-                    raise RuntimeError(
-                        "can't start new thread")
-            return real_start(thread)
+        def start_fail_once(func, args):
+            starts["count"] += 1
+            if starts["count"] == 1:
+                raise RuntimeError(
+                    "can't start new thread")
+            return real_launch(func, args)
 
         with contextlib.contextmanager(
                 self._fsync_box_sink)(box, sink, fsync_ok), \
                 mock.patch.object(
-                    threading.Thread, "start",
+                    _thread, "start_new_thread",
+                    start_fail_once), \
+                mock.patch.object(
+                    threading, "_start_new_thread",
                     start_fail_once):
             # The first attempt's failure still
             # propagates, exactly like an EIO the
@@ -14068,12 +14162,12 @@ class NativeSupervisorTest(unittest.TestCase):
     def test_pending_bootstrap_worker_harvested(
             self):
         # Sol r43-2: the first worker is paused in
-        # its bootstrap before _set_ident, the
-        # caller is interrupted in Thread.start()'s
-        # started-wait after native creation, and
-        # the worker stays pending past any grace
-        # deadline. Neither the entry event nor
-        # ident can prove the pending bootstrap
+        # its bootstrap before claiming the target,
+        # the caller is interrupted at the launch
+        # return after native creation, and the
+        # worker stays pending past any grace
+        # deadline. Neither the launched marker nor
+        # an ident can prove the pending bootstrap
         # will never run: the caller must wait for
         # the worker itself, keep its descriptor
         # valid, and harvest its proof.
@@ -14106,44 +14200,37 @@ class NativeSupervisorTest(unittest.TestCase):
                 raise
             return real_fsync(fd)
 
-        real_start = threading.Thread.start
-        real_ident = threading.Thread._set_ident
-        real_wait = threading.Event.wait
+        import _thread
+        real_launch = _thread.start_new_thread
         release = threading.Event()
-        first = []
+        launches = {"count": 0}
 
-        def start(thread):
-            target = getattr(thread, "_target", None)
-            if target is not None and getattr(
-                    target, "__name__", "") == "_run_fsync":
-                if first:
-                    raise RuntimeError(
-                        "creation refused on retry "
-                        "(injected)")
-                first.append(thread)
-            return real_start(thread)
+        def launch(func, args):
+            if type(getattr(func, "__self__", None)) \
+                    .__name__ != "_FsyncWorker":
+                return real_launch(func, args)
+            launches["count"] += 1
+            if launches["count"] == 1:
+                def delayed_bootstrap():
+                    release.wait(10)
+                    func(*args)
 
-        def ident(thread):
-            if first and thread is first[0]:
-                real_wait(release, 10)
-            return real_ident(thread)
-
-        def wait(event, timeout=None):
-            if first and event is first[0]._started:
+                ident = real_launch(
+                    delayed_bootstrap, ())
                 raise KeyboardInterrupt(
                     "interrupt after native launch "
                     "(injected)")
-            return real_wait(event, timeout)
+            raise RuntimeError(
+                "creation refused on retry (injected)")
 
         timer = threading.Timer(2.5, release.set)
         with contextlib.contextmanager(
                 self._fsync_box_sink)(box, sink, fsync), \
                 mock.patch.object(
-                    threading.Thread, "start", start), \
+                    _thread, "start_new_thread", launch), \
                 mock.patch.object(
-                    threading.Thread, "_set_ident", ident), \
-                mock.patch.object(
-                    threading.Event, "wait", wait):
+                    threading, "_start_new_thread",
+                    launch):
             timer.start()
             try:
                 with self.assertRaises(KeyboardInterrupt):
@@ -14471,6 +14558,749 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertFalse(box["durable"])
         self.assertFalse(box["unknown"])
         self.assertFalse(sink.get("denial_unknown"))
+
+    def test_r44_1_launch_interrupt_redrives_worker(
+            self):
+        # Sol r44-1: an interrupt at the native
+        # launch call, before any thread is created,
+        # must not strand the harvest waiting for a
+        # completion no thread can set: launch is
+        # re-driven and the worker's proof lands.
+        body = (
+            "real_launch = _thread.start_new_thread\n"
+            "state = {'fired': False}\n"
+            "def launch(func, args):\n"
+            "    if not state['fired']:\n"
+            "        state['fired'] = True\n"
+            "        raise KeyboardInterrupt("
+            "'interrupt at launch (injected)')\n"
+            "    return real_launch(func, args)\n"
+            "with mock.patch.object("
+            "_thread, 'start_new_thread', launch), \\\n"
+            "        mock.patch.object("
+            "threading, '_start_new_thread', launch):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertEqual(result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+
+    def test_r44_2_bootstrap_failure_resolves_attempt(
+            self):
+        # Sol r44-2: the worker bootstrap fails
+        # before the target runs (its first event
+        # set raises). The attempt must resolve as
+        # a failure with descriptor cleanup, never
+        # strand the caller waiting for a started
+        # or done signal no thread can set; a
+        # confirming attempt then lands the proof.
+        body = (
+            "real_set = threading.Event.set\n"
+            "main_ident = _thread.get_ident()\n"
+            "state = {'fired': False}\n"
+            "def set_event(event):\n"
+            "    if not state['fired'] and "
+            "_thread.get_ident() != main_ident:\n"
+            "        state['fired'] = True\n"
+            "        raise RuntimeError("
+            "'bootstrap failure (injected)')\n"
+            "    return real_set(event)\n"
+            "with mock.patch.object("
+            "threading.Event, 'set', set_event):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+
+    def test_r44_3_refusal_handler_interrupt_resolves(
+            self):
+        # Sol r44-3: native launch is refused and
+        # an interrupt lands on the refusal
+        # recording itself. The confirmed refusal
+        # must still resolve the attempt as EAGAIN
+        # (SupervisorError), release the duplicate,
+        # and never strand the harvest.
+        body = (
+            "import linecache\n"
+            "def launch(func, args):\n"
+            "    raise RuntimeError("
+            "'cant start new thread')\n"
+            "state = {'fired': False}\n"
+            "def tracer(frame, event, arg):\n"
+            "    if event == 'line' and "
+            "not state['fired']:\n"
+            "        text = linecache.getline("
+            "frame.f_code.co_filename, "
+            "frame.f_lineno).strip()\n"
+            "        if text in ("
+            "'self.launch_refused = True',\n"
+            "                    "
+            "'self._state = \"refused\"'):\n"
+            "            state['fired'] = True\n"
+            "            raise KeyboardInterrupt("
+            "'interrupt recording refusal "
+            "(injected)')\n"
+            "    return tracer\n"
+            "fds_before = len(os.listdir('/proc/self/fd'))\n"
+            "with mock.patch.object("
+            "_thread, 'start_new_thread', launch), \\\n"
+            "        mock.patch.object("
+            "threading, '_start_new_thread', launch):\n"
+            "    sys.settrace(tracer)\n"
+            "    try:\n"
+            "        run()\n"
+            "    finally:\n"
+            "        sys.settrace(None)\n"
+            "result['fired'] = state['fired']\n"
+            "result['fds_before'] = fds_before\n"
+            "result['fds_after'] = len("
+            "os.listdir('/proc/self/fd'))\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        # The confirmed refusal resolves and the
+        # injected interrupt propagates (first
+        # recorded error wins); the duplicate is
+        # released either way.
+        self.assertIn(result["raised"],
+                      ("KeyboardInterrupt",
+                       "SupervisorError"))
+        self.assertFalse(result["durable"])
+        self.assertEqual(result["fds_before"],
+                         result["fds_after"])
+
+    def test_r44_4_finite_harvest_interrupts_keep_proof(
+            self):
+        # Sol r44-4: the first worker blocks inside
+        # fsync while finite interrupts strike
+        # every harvest/publication entry in turn.
+        # The sync must settle iteratively and
+        # publish the worker's success, never exit
+        # with the worker abandoned.
+        import contextlib
+        import errno
+        import linecache
+        import sys
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        real_fsync = os.fsync
+        calls = {"count": 0}
+        release = threading.Event()
+
+        def fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                release.wait(10)
+                return real_fsync(fd)
+            raise OSError(
+                errno.EIO, "retry fsync EIO (injected)")
+
+        targets = (
+            "_harvest_entry(entry)",
+            "_harvest_entry(entry, settled=settled)",
+            "_harvest_outstanding()",
+            "_harvest_outstanding(settled=True)",
+            "_publish_guard()",
+            "_publish_step()",
+            "_closing_step()",
+        )
+        state = {"fired": []}
+
+        def on_line(code, lineno):
+            if code.co_name in (
+                    "_fsync_dir", "_harvest_outstanding",
+                    "_publish_guard") \
+                    and len(state["fired"]) < 5:
+                text = linecache.getline(
+                    code.co_filename, lineno).strip()
+                if text in targets:
+                    state["fired"].append(text)
+                    raise KeyboardInterrupt(
+                        "interrupt at %s (injected)" % text)
+
+        mon = sys.monitoring
+        mon.use_tool_id(3, "r44-harvest-probe")
+        mon.register_callback(3, mon.events.LINE, on_line)
+        timer = threading.Timer(0.5, release.set)
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync):
+            mon.set_events(3, mon.events.LINE)
+            timer.start()
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(parent)
+            finally:
+                mon.set_events(3, 0)
+                mon.free_tool_id(3)
+                timer.cancel()
+                release.set()
+        self.assertEqual(len(state["fired"]), 5)
+        self.assertTrue(box["durable"])
+        self.assertEqual(
+            box["durable_mutation_seqs"][identity], 1)
+        self.assertTrue(
+            NativeSupervisor._denial_fsync_proven(sink))
+
+    def test_r44_5_worker_ambiguity_classified_before_resolve(
+            self):
+        # Sol r44-5: the worker runs the real fsync
+        # then raises KeyboardInterrupt; a second
+        # interrupt strikes the handler's noting
+        # call. The worker's ambiguity must already
+        # be classified before the entry resolves,
+        # so the box and sink retain it.
+        import contextlib
+        import errno
+        import linecache
+        import sys
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        real_fsync = os.fsync
+        calls = {"count": 0}
+
+        def fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                real_fsync(fd)
+                raise KeyboardInterrupt(
+                    "worker interrupt after syscall "
+                    "(injected)")
+            raise OSError(
+                errno.EIO, "retry fsync EIO (injected)")
+
+        state = {"fired": False}
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name in (
+                    "_fsync_dir",
+                    "_classify_entry_outcome") \
+                    and event == "line" \
+                    and calls["count"] >= 1 \
+                    and not state["fired"]:
+                text = linecache.getline(
+                    frame.f_code.co_filename,
+                    frame.f_lineno).strip()
+                if text in (
+                        "_note_attempt_interrupt(exc)",
+                        "_note_attempt_interrupt(error)"):
+                    state["fired"] = True
+                    raise KeyboardInterrupt(
+                        "interrupt at handler noting "
+                        "(injected)")
+            return tracer
+
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync):
+            sys.settrace(tracer)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(parent)
+            finally:
+                sys.settrace(None)
+        self.assertTrue(state["fired"])
+        self.assertTrue(box["unknown"])
+        self.assertTrue(sink.get("denial_unknown"))
+        self.assertIn(identity,
+                      sink.get("denial_unknown_dirs", set()))
+
+    def test_r44_6_inline_recorder_interrupt_no_marker(
+            self):
+        # Sol r44-6: the first worker completes and
+        # its proof is harvested; the inline
+        # recorder is interrupted at its return and
+        # the handler's sequence sample is
+        # interrupted too, then both retries fail
+        # EIO. The phase settled at harvest, so the
+        # recorder interrupt is propagation-only:
+        # proof stands, no unbounded marker.
+        import contextlib
+        import errno
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        real_fsync = os.fsync
+        real_recorder = NativeSupervisor \
+            ._record_denial_fsync_completion
+
+        class SeqInterruptingBox(dict):
+            armed = False
+
+            def get(self, key_arg, default=None):
+                if self.armed and key_arg == \
+                        "mutation_seq":
+                    self.armed = False
+                    raise KeyboardInterrupt(
+                        "interrupt sampling sequence "
+                        "(injected)")
+                return super().get(key_arg, default)
+
+        box = SeqInterruptingBox(
+            {"landed": True, "durable": False,
+             "mutation_seq": 1,
+             "mutation_seqs": {key: 1},
+             "mutation_dirs": {key: identity},
+             "mutations": {key: "landed"}})
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        calls = {"count": 0, "recorder": 0}
+
+        def fsync(fd):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return real_fsync(fd)
+            raise OSError(
+                errno.EIO, "retry fsync EIO (injected)")
+
+        def recorder(cls, sink_arg, box_arg):
+            calls["recorder"] += 1
+            real_recorder(sink_arg, box_arg)
+            if calls["recorder"] == 1:
+                box.armed = True
+                raise KeyboardInterrupt(
+                    "interrupt at inline recorder "
+                    "return (injected)")
+
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync), \
+                mock.patch.object(
+                    NativeSupervisor,
+                    "_record_denial_fsync_completion",
+                    classmethod(recorder)):
+            with self.assertRaises(KeyboardInterrupt):
+                NativeSupervisor._fsync_dir(parent)
+        # The interrupted sequence sample consumes
+        # the second attempt at its binding; the
+        # third attempt's EIO cannot settle a
+        # marker that was never stamped.
+        self.assertEqual(calls["count"], 2)
+        self.assertTrue(box["durable"])
+        self.assertFalse(box["unknown"])
+        self.assertFalse(sink.get("denial_unknown"))
+        self.assertNotIn(
+            identity,
+            box.get("ambiguous_unbounded_events") or {})
+        self.assertTrue(
+            NativeSupervisor._denial_fsync_proven(sink))
+
+    def test_r44_7_publication_retry_never_recurses(
+            self):
+        # Sol r44-7: interrupts strike the
+        # publication loop header on every entry,
+        # far past the recursion limit's worth of
+        # recursive frames. Publication retries
+        # iteratively and recovers; no
+        # RecursionError escapes.
+        body = (
+            "import linecache\n"
+            "state = {'fired': 0}\n"
+            "def on_line(code, lineno):\n"
+            "    if state['fired'] < 100000:\n"
+            "        text = linecache.getline("
+            "code.co_filename, lineno).strip()\n"
+            "        if text == 'while not publish_done:' "
+            "or text == '_publish_step()' "
+            "or (code.co_name == "
+            "'_publish_guard' and text == 'while True:'):\n"
+            "            state['fired'] += 1\n"
+            "            raise KeyboardInterrupt("
+            "'interrupt at publication header "
+            "(injected)')\n"
+            "mon = sys.monitoring\n"
+            "mon.use_tool_id(3, 'r44-publish-probe')\n"
+            "mon.register_callback("
+            "3, mon.events.LINE, on_line)\n"
+            "mon.set_events(3, mon.events.LINE)\n"
+            "try:\n"
+            "    run()\n"
+            "finally:\n"
+            "    mon.set_events(3, 0)\n"
+            "    mon.free_tool_id(3)\n"
+            "result['fired'] = state['fired']\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=60)
+        self.assertGreater(result["fired"], 0)
+        self.assertEqual(result["raised"],
+                         "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+
+    def test_r44_8_recorder_retry_terminates_and_lands(
+            self):
+        # Sol r44-8: recorder completion must be
+        # explicit evidence, never covered-list
+        # identity against a fallback. Three
+        # shapes: a no-op (grant) recorder whose
+        # return is interrupted forever, a landed
+        # update whose covered reads are
+        # interrupted, and a pre-update interrupt
+        # beside stale coverage.
+        import contextlib
+        import errno
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        real_fsync = os.fsync
+        real_recorder = NativeSupervisor \
+            ._record_denial_fsync_completion
+
+        def fsync_ok(fd):
+            return real_fsync(fd)
+
+        # Landed update, covered reads interrupted,
+        # recorder return interrupted every time:
+        # bounded subprocess so the old hang fails
+        # as a timeout.
+        body = (
+            "class CoveredSink(dict):\n"
+            "    def get(self, k, d=None):\n"
+            "        if k == 'denial_fsync_covered':\n"
+            "            raise KeyboardInterrupt("
+            "'covered read (injected)')\n"
+            "        return super().get(k, d)\n"
+            "sink = CoveredSink(sink)\n"
+            "real_rec = NativeSupervisor"
+            "._record_denial_fsync_completion\n"
+            "def recorder(cls, s, b):\n"
+            "    real_rec(s, b)\n"
+            "    raise KeyboardInterrupt("
+            "'recorder return (injected)')\n"
+            "with mock.patch.object("
+            "NativeSupervisor, "
+            "'_record_denial_fsync_completion', "
+            "classmethod(recorder)):\n"
+            "    run()\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+
+        # No-op grant recorder, return interrupted
+        # every time: terminates as recorded.
+        body = (
+            "sink['grant_fsync_box'] = box\n"
+            "real_rec = NativeSupervisor"
+            "._record_denial_fsync_completion\n"
+            "def recorder(cls, s, b):\n"
+            "    real_rec(s, b)\n"
+            "    raise KeyboardInterrupt("
+            "'recorder return (injected)')\n"
+            "with mock.patch.object("
+            "NativeSupervisor, "
+            "'_record_denial_fsync_completion', "
+            "classmethod(recorder)):\n"
+            "    run()\n"
+            "result['grant_noop'] = True\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["durable"])
+        self.assertEqual(result["raised"],
+                         "KeyboardInterrupt")
+
+        # False positive: stale coverage stands, the
+        # snapshot read interrupts once, and the
+        # recorder interrupts before its update.
+        # Recovery must retry the update, never
+        # declare the stale coverage complete.
+        class SnapshotSink(dict):
+            armed = True
+
+            def get(self, key_arg, default=None):
+                if self.armed and key_arg == \
+                        "denial_fsync_covered":
+                    self.armed = False
+                    raise KeyboardInterrupt(
+                        "interrupt sampling covered "
+                        "(injected)")
+                return super().get(key_arg, default)
+
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = SnapshotSink(
+            {"record_dir_identity": identity,
+             "generation": 1,
+             "denial_unknown_dirs": set(),
+             "denial_fsync_covered": ["stale"],
+             "denial_durable": False})
+        sink["denial_fsync_box"] = box
+        calls = {"recorder": 0}
+
+        def recorder_pre(cls, sink_arg, box_arg):
+            calls["recorder"] += 1
+            if calls["recorder"] == 1:
+                raise KeyboardInterrupt(
+                    "interrupt before recorder update "
+                    "(injected)")
+            return real_recorder(sink_arg, box_arg)
+
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync_ok), \
+                mock.patch.object(
+                    NativeSupervisor,
+                    "_record_denial_fsync_completion",
+                    classmethod(recorder_pre)):
+            with self.assertRaises(KeyboardInterrupt):
+                NativeSupervisor._fsync_dir(parent)
+        sink.armed = False
+        self.assertEqual(calls["recorder"], 2)
+        self.assertTrue(box["durable"])
+        self.assertTrue(sink.get("denial_durable"))
+        self.assertIn(
+            "write:state.json.quarantine.json",
+            sink.get("denial_fsync_covered", []))
+        self.assertTrue(
+            NativeSupervisor._denial_fsync_proven(sink))
+
+    def test_r44_9_dup_and_close_interrupts_leak_no_fd(
+            self):
+        # Sol r44-9: an interrupt on os.dup's
+        # C-return, before the duplicate is
+        # registered, and an interrupt at the
+        # refusal path's os.close, before the
+        # descriptor is marked closed, must each
+        # leave no leaked descriptor.
+        import contextlib
+        import sys
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        real_fsync = os.fsync
+        real_dup = os.dup
+        real_close = os.close
+
+        def fd_count():
+            return len(os.listdir("/proc/self/fd"))
+
+        def fsync_ok(fd):
+            return real_fsync(fd)
+
+        # Dup C-return interrupt: the duplicate is
+        # created but its registration is
+        # preempted; ownership is re-derived.
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        state = {"fired": False}
+
+        def profile(frame, event, arg):
+            if event == "c_return" and arg is real_dup \
+                    and not state["fired"]:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "interrupt at dup C return "
+                    "(injected)")
+
+        before = fd_count()
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync_ok):
+            sys.setprofile(profile)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(parent)
+            finally:
+                sys.setprofile(None)
+        self.assertTrue(state["fired"])
+        self.assertTrue(box["durable"])
+        self.assertEqual(fd_count(), before)
+
+        # Refusal close interrupt: launch refused,
+        # the duplicate's close is preempted; the
+        # close retries instead of being marked
+        # done.
+        import _thread
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        state = {"fired": False}
+
+        def launch_refused(func, args):
+            raise RuntimeError("can't start new thread")
+
+        def profile_close(frame, event, arg):
+            if event == "c_call" and arg is real_close \
+                    and not state["fired"]:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "interrupt at close (injected)")
+
+        before = fd_count()
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync_ok), \
+                mock.patch.object(
+                    _thread, "start_new_thread",
+                    launch_refused), \
+                mock.patch.object(
+                    threading, "_start_new_thread",
+                    launch_refused):
+            sys.setprofile(profile_close)
+            try:
+                with self.assertRaises(SupervisorError):
+                    NativeSupervisor._fsync_dir(parent)
+            finally:
+                sys.setprofile(None)
+        self.assertTrue(state["fired"])
+        self.assertFalse(box["durable"])
+        self.assertEqual(fd_count(), before)
+
+    def test_r44_10_setup_interrupt_propagates_cleanly(
+            self):
+        # Sol r44-10: an interrupt on the directory
+        # identity call during setup must close the
+        # descriptor and propagate the original
+        # interrupt, never mask it with an unbound
+        # cleanup helper.
+        import contextlib
+        import linecache
+        import sys
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+
+        def fsync_ok(fd):
+            return os.fsync(fd)
+
+        state = {"fired": False}
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name == "_fsync_dir" \
+                    and event == "line" \
+                    and not state["fired"]:
+                text = linecache.getline(
+                    frame.f_code.co_filename,
+                    frame.f_lineno).strip()
+                if text == "dir_identity = " \
+                        "cls._dir_identity(dir_fd, parent)":
+                    state["fired"] = True
+                    raise KeyboardInterrupt(
+                        "interrupt at identity "
+                        "(injected)")
+            return tracer
+
+        before = len(os.listdir("/proc/self/fd"))
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync_ok):
+            sys.settrace(tracer)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(parent)
+            finally:
+                sys.settrace(None)
+        self.assertTrue(state["fired"])
+        self.assertEqual(len(os.listdir("/proc/self/fd")),
+                         before)
+
+    def test_safety_net_harvest_classifies_worker_ambiguity(
+            self):
+        # Fix45 guard: an interrupt at the stage
+        # loop's own header while a worker is still
+        # outstanding escapes to the safety-net
+        # settle; that settle's harvest must still
+        # classify the worker's interrupt outcome
+        # as ambiguity, never propagation-only.
+        import contextlib
+        import linecache
+        import sys
+        parent = os.path.dirname(self.state_path)
+        identity = self._identity_of(parent)
+        key = ("write", "state.json.quarantine.json",
+               "attempt")
+        box = {"landed": True, "durable": False,
+               "mutation_seq": 1,
+               "mutation_seqs": {key: 1},
+               "mutation_dirs": {key: identity},
+               "mutations": {key: "landed"}}
+        sink = {"record_dir_identity": identity,
+                "generation": 1,
+                "denial_unknown_dirs": set()}
+        real_fsync = os.fsync
+        release = threading.Event()
+
+        def fsync(fd):
+            release.wait(10)
+            real_fsync(fd)
+            raise KeyboardInterrupt(
+                "worker interrupt after syscall "
+                "(injected)")
+
+        state = {"fired": False}
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_name == "_fsync_dir" \
+                    and event == "line" \
+                    and not state["fired"]:
+                text = linecache.getline(
+                    frame.f_code.co_filename,
+                    frame.f_lineno).strip()
+                if text == "while stage != \"done\":" \
+                        and frame.f_locals.get(
+                            "attempt_phase") == "harvest":
+                    state["fired"] = True
+                    raise KeyboardInterrupt(
+                        "interrupt at stage header "
+                        "(injected)")
+            return tracer
+
+        timer = threading.Timer(0.5, release.set)
+        with contextlib.contextmanager(
+                self._fsync_box_sink)(box, sink, fsync):
+            sys.settrace(tracer)
+            timer.start()
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._fsync_dir(parent)
+            finally:
+                sys.settrace(None)
+                timer.cancel()
+                release.set()
+        self.assertTrue(state["fired"])
+        self.assertTrue(box["unknown"])
+        self.assertTrue(sink.get("denial_unknown"))
 
     def test_pin_snapshot_interrupt_strands_no_box(
             self):
