@@ -671,7 +671,30 @@ def _launcher_ok(path, tree_root):
     continued substitution still does); and an unquoted
     heredoc operator (`<<`, `<<-`, `<<<`) fails the whole
     launcher closed — heredoc bodies are not modeled, and
-    body lines must never be scanned as commands."""
+    body lines must never be scanned as commands.
+
+    Fix round 17 (Sol r17 defects 1-3): heredoc and
+    comment detection follow the innermost context, so a
+    heredoc inside a $() nested in ${...} fails closed
+    while `<<` as ${...} word text stays text; a dangling
+    pipe/conditional or a `;` with no command before it
+    makes a substitution a syntax error, not a resolvable
+    dirname/readlink; and a backslash-newline inside
+    backticks is the inner shell's continuation.
+
+    Fix round 18 (Sol r18 defect 1): `$((` opens an
+    arithmetic frame, not a command substitution, so
+    `<<` inside it is the shift operator and `#` is
+    arithmetic text — `NOTE=${X:-$((1 << 2))}` certifies
+    with a valid invocation, as dash and bash assign 4.
+    Arithmetic is frame-balanced, never evaluated: the
+    frame closes only on `))` at inner-paren depth zero
+    (a lone `)` stays unterminated and fails closed),
+    expansions nested inside arithmetic push their own
+    frames (a heredoc inside a $() there still fails
+    closed), and an arithmetic expansion used as a path
+    source (ROOT=$((...))) fails closed as a
+    non-allowlisted form."""
     import os
     import re
     import shutil
@@ -880,13 +903,86 @@ def _launcher_ok(path, tree_root):
             index += 1
         return None, None
 
+    def _scan_arith(text, start, depth=0):
+        # Index just past the `))` closing the arithmetic
+        # expansion at text[start:start + 3] == "$((", or
+        # None (fix round 18, Sol r18 defect 1). Arithmetic
+        # is frame-balanced, not evaluated: nested parens
+        # balance, nested $()/${}/$(( expansions are
+        # scanned as their own frames, and the frame
+        # closes only on `))` at inner-paren depth zero —
+        # a lone `)` there is the dash `Missing '))'`
+        # syntax error, not a close, so `$((1) )` is
+        # unterminated here and fails closed. Quotes do
+        # not open inside arithmetic (the arithmetic
+        # parser owns those characters); a backslash
+        # escapes the next character.
+        if depth > 32:
+            return None
+        index = start + 3
+        inner = 0
+        while index < len(text):
+            char = text[index]
+            if char == "\\":
+                index += 2
+                continue
+            if char == "`":
+                _inner, end = _backtick_span(text, index)
+                if end is None:
+                    return None
+                index = end
+                continue
+            if char == "$" and index + 1 < len(text) \
+                    and text[index + 1] == "(":
+                if index + 2 < len(text) \
+                        and text[index + 2] == "(":
+                    end = _scan_arith(text, index, depth + 1)
+                else:
+                    end = _scan_balanced(
+                        text, index + 1, "(", ")", depth + 1)
+                if end is None:
+                    return None
+                index = end
+                continue
+            if char == "$" and index + 1 < len(text) \
+                    and text[index + 1] == "{":
+                end = _scan_balanced(
+                    text, index + 1, "{", "}", depth + 1)
+                if end is None:
+                    return None
+                index = end
+                continue
+            if char == "(":
+                inner += 1
+            elif char == ")":
+                if inner:
+                    inner -= 1
+                elif index + 1 < len(text) \
+                        and text[index + 1] == ")":
+                    return index + 2
+                else:
+                    return None
+            index += 1
+        return None
+
     def _scan_balanced(text, start, open_char, close_char,
                        depth=0):
         # Index just past the close_char matching the
         # open_char at text[start], honoring single/double
         # quotes and nested $()/${} expansions, or None.
+        # A `(` that is the first paren of a `$((`
+        # arithmetic expansion scans as arithmetic (fix
+        # round 18, Sol r18 defect 1), so a nested
+        # `$((1 << 2))` inside a ${...} or $() ends at
+        # its `))`, not at a paren count that happens to
+        # balance.
         if depth > 32:
             return None
+        if open_char == "(" and start > 0 \
+                and text[start - 1] == "$" \
+                and start + 1 < len(text) \
+                and text[start + 1] == "(":
+            return _scan_arith(text, start - 1, depth)
         index = start + 1
         level = 1
         quote = None
@@ -960,9 +1056,13 @@ def _launcher_ok(path, tree_root):
             return "$", start + 1, False
         char = text[start + 1]
         if char in "({":
-            end = _scan_balanced(
-                text, start + 1, char,
-                ")" if char == "(" else "}")
+            if char == "(" and start + 2 < len(text) \
+                    and text[start + 2] == "(":
+                end = _scan_arith(text, start)
+            else:
+                end = _scan_balanced(
+                    text, start + 1, char,
+                    ")" if char == "(" else "}")
             if end is None:
                 return None, None, False
             return text[start:end], end, True
@@ -1097,13 +1197,20 @@ def _launcher_ok(path, tree_root):
         # r12 defect 2): the operators decide whether an
         # assignment persists to the shell that runs later
         # segments. Quote state is restored when a command
-        # substitution closes.
+        # substitution closes. An arithmetic expansion is
+        # its own frame kind (fix round 18, Sol r18 defect
+        # 1): `|`/`&` inside `$((...))` are arithmetic
+        # operators, never segment separators, and the
+        # frame closes only on `))` at inner-paren depth
+        # zero. A `}` closes only a `${` opened inside
+        # the innermost frame, mirroring _scan_line.
         segments = []
         operators = []
         start = 0
         index = 0
         quote = None
-        stack = []  # [paren level, quote to restore]
+        # [paren level, quote to restore, brace level, kind]
+        stack = []
         brace_level = 0
         while index < len(code):
             char = code[index]
@@ -1129,24 +1236,33 @@ def _launcher_ok(path, tree_root):
                     continue
                 if char == "$" and index + 1 < len(code) \
                         and code[index + 1] == "(":
-                    stack.append([1, '"'])
+                    if index + 2 < len(code) \
+                            and code[index + 2] == "(":
+                        stack.append(
+                            [0, '"', brace_level, "arith"])
+                        index += 3
+                    else:
+                        stack.append(
+                            [1, '"', brace_level, "cmd"])
+                        index += 2
                     quote = None
-                    index += 2
                     continue
                 if char == "$" and index + 1 < len(code) \
                         and code[index + 1] == "{":
                     brace_level += 1
                     index += 2
                     continue
-                if char == "}" and brace_level:
+                if char == "}" and brace_level > (
+                        stack[-1][2] if stack else 0):
                     brace_level -= 1
                 index += 1
                 continue
-            if char == "'":
+            in_arith = bool(stack) and stack[-1][3] == "arith"
+            if char == "'" and not in_arith:
                 quote = "'"
                 index += 1
                 continue
-            if char == '"':
+            if char == '"' and not in_arith:
                 quote = '"'
                 index += 1
                 continue
@@ -1159,19 +1275,40 @@ def _launcher_ok(path, tree_root):
                 continue
             if char == "$" and index + 1 < len(code) \
                     and code[index + 1] == "(":
-                stack.append([1, None])
-                index += 2
+                if index + 2 < len(code) \
+                        and code[index + 2] == "(":
+                    stack.append(
+                        [0, None, brace_level, "arith"])
+                    index += 3
+                else:
+                    stack.append(
+                        [1, None, brace_level, "cmd"])
+                    index += 2
                 continue
             if char == "$" and index + 1 < len(code) \
                     and code[index + 1] == "{":
                 brace_level += 1
                 index += 2
                 continue
-            if char == "}" and brace_level:
+            if char == "}" and brace_level > (
+                    stack[-1][2] if stack else 0):
                 brace_level -= 1
                 index += 1
                 continue
             if stack:
+                if stack[-1][3] == "arith":
+                    if char == "(":
+                        stack[-1][0] += 1
+                    elif char == ")":
+                        if stack[-1][0]:
+                            stack[-1][0] -= 1
+                        elif index + 1 < len(code) \
+                                and code[index + 1] == ")":
+                            quote = stack.pop()[1]
+                            index += 2
+                            continue
+                    index += 1
+                    continue
                 if char == "(":
                     stack[-1][0] += 1
                 elif char == ")":
@@ -1481,6 +1618,13 @@ def _launcher_ok(path, tree_root):
             rhs = rhs[1:-1]
         if not rhs:
             return None
+        if rhs.startswith("$(("):
+            # An arithmetic expansion is frame-balanced,
+            # never evaluated, and never a $0-derived path
+            # source (fix round 18, Sol r18 defect 1):
+            # ROOT=$((...)) fails closed as a
+            # non-allowlisted form.
+            return None
         if rhs.startswith("$(") or rhs.startswith("`"):
             # $() and backtick substitutions share the
             # allowlist (fix round 13, Sol r13 residual b).
@@ -1526,6 +1670,10 @@ def _launcher_ok(path, tree_root):
         if not token.endswith("/" + SERVER_BINARY_NAME):
             return False
         if token.startswith("$") and not dollar_active:
+            return False
+        if token.startswith("$(("):
+            # Arithmetic is not a path source (fix round
+            # 18, Sol r18 defect 1).
             return False
         if token.startswith("$("):
             end = _scan_balanced(token, 1, "(", ")")
@@ -1619,8 +1767,27 @@ def _launcher_ok(path, tree_root):
         # does. Suppressing on any open brace let
         # `${X:-$(cat <<'EOF' ...` certify its heredoc
         # body as commands.
+        #
+        # An arithmetic expansion is its own frame kind
+        # (fix round 18, Sol r18 defect 1): `$((` pushes
+        # an arithmetic frame, not a command frame, so
+        # `<<` inside it is the shift operator and `#`
+        # is arithmetic text (base#digits), never a
+        # heredoc or comment — `NOTE=${X:-$((1 << 2))}`
+        # assigns 4 in dash and bash. The frame closes
+        # only on `))` at inner-paren depth zero; a lone
+        # `)` leaves it open, so `$((1) )` stays
+        # incomplete and fails closed at EOF. Expansions
+        # nested inside arithmetic push their own frames:
+        # a `$(...)` there is a command context again,
+        # so a heredoc inside it still fails closed,
+        # while a `${...}` there keeps `<<` as word
+        # text. Quotes do not open inside arithmetic.
+        # A `}` closes only a `${` opened inside the
+        # innermost frame.
         quote = None
-        stack = []  # [paren level, quote to restore, brace level]
+        # [paren level, quote to restore, brace level, kind]
+        stack = []
         brace_level = 0
         word_start = True
         index = 0
@@ -1651,10 +1818,18 @@ def _launcher_ok(path, tree_root):
                     continue
                 if char == "$" and index + 1 < len(text) \
                         and text[index + 1] == "(":
-                    stack.append([1, '"', brace_level])
+                    if index + 2 < len(text) \
+                            and text[index + 2] == "(":
+                        stack.append(
+                            [0, '"', brace_level, "arith"])
+                        word_start = False
+                        index += 3
+                    else:
+                        stack.append(
+                            [1, '"', brace_level, "cmd"])
+                        word_start = True
+                        index += 2
                     quote = None
-                    word_start = True
-                    index += 2
                     continue
                 if char == "$" and index + 1 < len(text) \
                         and text[index + 1] == "{":
@@ -1662,17 +1837,19 @@ def _launcher_ok(path, tree_root):
                     word_start = False
                     index += 2
                     continue
-                if char == "}" and brace_level:
+                if char == "}" and brace_level > (
+                        stack[-1][2] if stack else 0):
                     brace_level -= 1
                     word_start = False
                 index += 1
                 continue
-            if char == "'":
+            in_arith = bool(stack) and stack[-1][3] == "arith"
+            if char == "'" and not in_arith:
                 quote = "'"
                 word_start = False
                 index += 1
                 continue
-            if char == '"':
+            if char == '"' and not in_arith:
                 quote = '"'
                 word_start = False
                 index += 1
@@ -1686,9 +1863,17 @@ def _launcher_ok(path, tree_root):
                 continue
             if char == "$" and index + 1 < len(text) \
                     and text[index + 1] == "(":
-                stack.append([1, None, brace_level])
-                word_start = True
-                index += 2
+                if index + 2 < len(text) \
+                        and text[index + 2] == "(":
+                    stack.append(
+                        [0, None, brace_level, "arith"])
+                    word_start = False
+                    index += 3
+                else:
+                    stack.append(
+                        [1, None, brace_level, "cmd"])
+                    word_start = True
+                    index += 2
                 continue
             if char == "$" and index + 1 < len(text) \
                     and text[index + 1] == "{":
@@ -1696,23 +1881,40 @@ def _launcher_ok(path, tree_root):
                 word_start = False
                 index += 2
                 continue
-            if char == "}" and brace_level:
+            if char == "}" and brace_level > (
+                    stack[-1][2] if stack else 0):
                 brace_level -= 1
                 word_start = False
                 index += 1
                 continue
+            operators_live = (
+                not stack and brace_level == 0) or (
+                bool(stack) and stack[-1][3] == "cmd"
+                and brace_level <= stack[-1][2])
             if char == "<" and index + 1 < len(text) \
                     and text[index + 1] == "<" \
-                    and brace_level <= (
-                        stack[-1][2] if stack else 0):
+                    and operators_live:
                 return text, True, quote, False, True
-            if char == "#" and word_start \
-                    and brace_level <= (
-                        stack[-1][2] if stack else 0):
+            if char == "#" and word_start and operators_live:
                 return (text[:index],
                         bool(stack) or brace_level > 0,
                         None, False, False)
             if stack:
+                if stack[-1][3] == "arith":
+                    if char == "(":
+                        stack[-1][0] += 1
+                    elif char == ")":
+                        if stack[-1][0]:
+                            stack[-1][0] -= 1
+                        elif index + 1 < len(text) \
+                                and text[index + 1] == ")":
+                            quote = stack.pop()[1]
+                            word_start = False
+                            index += 2
+                            continue
+                    word_start = False
+                    index += 1
+                    continue
                 if char == "(":
                     stack[-1][0] += 1
                     word_start = True
@@ -1809,8 +2011,10 @@ def _launcher_ok(path, tree_root):
                 # there; joining with a space would merge
                 # `dirname` and `"$0"` into one command the
                 # shell never runs. A backslash before the
-                # newline inside backticks is literal text,
-                # not a continuation, so it is kept too.
+                # newline inside backticks is kept in the
+                # joined text so _backtick_span can remove
+                # it as the inner shell's line continuation
+                # (fix round 17, Sol r17 defect 3).
                 pending = code
                 joiner = "\n"
                 continue
@@ -7095,6 +7299,108 @@ def _offline_checks():
                                       b"\"$@\"\n" + b"#" * 64)),
                               _chmod(os.path.join(
                                   r, "CarlaUE4.sh"), 0o755))))
+
+        # Fix round 18 (Sol r18 defect 1): `$((` opens an
+        # arithmetic frame, so a shift inside it is not a
+        # heredoc — braced, top-level, double-quoted, and
+        # nested arithmetic all certify with a valid
+        # invocation, as dash and bash evaluate them. The
+        # frame closes only on `))` at inner-paren depth
+        # zero: a spaced or missing close stays
+        # unterminated and fails closed, a heredoc inside
+        # a $() nested in arithmetic still fails closed
+        # (the nested frame is a command context again),
+        # and arithmetic as a ROOT source fails closed
+        # because arithmetic is frame-balanced, never a
+        # $0-derived path.
+        def _arith_ok_tree(name, note_lines):
+            return mutate_tree(name, lambda r: (
+                _replace(os.path.join(r, "CarlaUE4.sh"),
+                         _write_bytes(
+                             b"#!/bin/sh\n" + note_lines
+                             + b"exec ./CarlaUE4/Binaries/"
+                             b"Linux/"
+                             b"CarlaUE4-Linux-Shipping "
+                             b"\"$@\"\n" + b"#" * 64)),
+                _chmod(os.path.join(r, "CarlaUE4.sh"),
+                       0o755)))
+
+        check("inventory: braced arithmetic shift passes",
+              _arith_ok_tree(
+                  "braced-arith-launcher-tree",
+                  b"NOTE=${X:-$((1 << 2))}\n"))
+        check("inventory: top-level arithmetic shift passes",
+              _arith_ok_tree(
+                  "toplevel-arith-launcher-tree",
+                  b"NOTE=$((1 << 2))\n"))
+        check("inventory: arithmetic nested parens passes",
+              _arith_ok_tree(
+                  "arith-parens-launcher-tree",
+                  b"NOTE=$(((1+2) << 3))\n"))
+        check("inventory: quoted arithmetic shift passes",
+              _arith_ok_tree(
+                  "quoted-arith-launcher-tree",
+                  b"NOTE=\"$((1 << 2))\"\n"))
+        check("inventory: nested arithmetic passes",
+              _arith_ok_tree(
+                  "nested-arith-launcher-tree",
+                  b"NOTE=$(( $((1 << 2)) + 1 ))\n"))
+        check("inventory: arithmetic braced operand passes",
+              _arith_ok_tree(
+                  "arith-braced-operand-launcher-tree",
+                  b"NOTE=$(( ${X:-1} << 2 ))\n"))
+        check("inventory: arithmetic cmdsub operand passes",
+              _arith_ok_tree(
+                  "arith-cmdsub-operand-launcher-tree",
+                  b"NOTE=$(( $(echo 5) + 1 ))\n"))
+        check("inventory: arithmetic pipe and and passes",
+              _arith_ok_tree(
+                  "arith-ops-launcher-tree",
+                  b"NOTE=$((1 | 2))\n"
+                  b"NOTE2=$((1 && 2))\n"))
+        check("inventory: multiline arithmetic passes",
+              _arith_ok_tree(
+                  "multiline-arith-launcher-tree",
+                  b"NOTE=$((1 +\n2))\n"))
+        check("inventory: braced arithmetic in cmdsub passes",
+              _arith_ok_tree(
+                  "cmdsub-braced-arith-launcher-tree",
+                  b"NOTE=$(echo ${X:-$((1 << 2))})\n"))
+        check("inventory: heredoc in cmdsub in arithmetic fails",
+              _launcher_tree(
+                  "arith-heredoc-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=$(( $(cat <<'EOF'\n"
+                  b"5\n"
+                  b"EOF\n"
+                  b") + 1 ))\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: unterminated arithmetic fails",
+              _launcher_tree(
+                  "unterminated-arith-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=$((1 << 2)\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: spaced arithmetic close fails",
+              _launcher_tree(
+                  "spaced-arith-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=$((1) )\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: arithmetic ROOT source fails",
+              _launcher_tree(
+                  "arith-root-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"ROOT=$((1 << 2))\n"
+                  b"exec \"$ROOT/CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\"\n"
+                  + b"#" * 64))
 
         def _pwdp_tree(root, data):
             os.makedirs(os.path.join(root, "nested", "deeper"))
