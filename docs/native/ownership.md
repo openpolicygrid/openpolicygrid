@@ -502,7 +502,16 @@ Transitions to quarantine:
   set done witnesses the finished bootstrap, and
   past the bound the harvest settles with ambiguity
   noted and the duplicate leaked, never closing it
-  under a possibly live owner. The whole
+  under a possibly live owner. Every duplicate
+  close — at a non-terminal settle or in the
+  closing stage — first cancels the claim under
+  the claim lock, so a bootstrap still pending its
+  claim is either observed claiming and leaks the
+  duplicate to its owner or observes the
+  cancellation and never runs the fsync on a
+  descriptor number a later attempt reused; a
+  cancellation that cannot be proven under the
+  lock leaks instead of closing. The whole
   sync runs as an explicit stage machine — setup,
   attempts, settling, closing — inside one
   iterative loop whose substates re-enter on any

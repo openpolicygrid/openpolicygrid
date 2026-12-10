@@ -15539,6 +15539,415 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(result["fds_before"],
                          result["fds_after"])
 
+    def test_r49_1_forced_settle_cancels_pending_claim(
+            self):
+        # r49-1 (red-team): the forced witness
+        # fallback settles while a bootstrap is
+        # paused before its claim store (the
+        # outcome read fault makes the synthetic
+        # error the witness). The settle must not
+        # close the duplicate under the pending
+        # claim: the late claim then fsyncs a
+        # descriptor number the next attempt
+        # reused (EBADF, or a close of the next
+        # attempt's duplicate). The close cancels
+        # the claim under the claim lock first,
+        # so the claiming owner is observed and
+        # its fsync completes on its own
+        # duplicate.
+        body = (
+            "from opg.native_supervisor import "
+            "_FsyncWorker\n"
+            "order = []\n"
+            "order_lock = threading.Lock()\n"
+            "def log(ev):\n"
+            "    with order_lock:\n"
+            "        order.append(ev)\n"
+            "real_fsync = os.fsync\n"
+            "real_close = os.close\n"
+            "def fsync_log(fd):\n"
+            "    log(('fsync-enter', "
+            "threading.get_ident(), fd))\n"
+            "    try:\n"
+            "        r = real_fsync(fd)\n"
+            "    except OSError:\n"
+            "        log(('fsync-ebadf', "
+            "threading.get_ident(), fd))\n"
+            "        raise\n"
+            "    log(('fsync-ok', "
+            "threading.get_ident(), fd))\n"
+            "    return r\n"
+            "def close_log(fd):\n"
+            "    log(('close', "
+            "threading.get_ident(), fd))\n"
+            "    return real_close(fd)\n"
+            "release_b1 = threading.Event()\n"
+            "b1_paused = threading.Event()\n"
+            "b1_ident = {}\n"
+            "class PausingLock:\n"
+            "    def __init__(self):\n"
+            "        self._real = threading.Lock()\n"
+            "    def __enter__(self):\n"
+            "        ident = threading.get_ident()\n"
+            "        self._real.__enter__()\n"
+            "        if ident != "
+            "threading.main_thread().ident "
+            "and not b1_paused.is_set():\n"
+            "            b1_ident['id'] = ident\n"
+            "            b1_paused.set()\n"
+            "            log(('b1-paused', ident))\n"
+            "            release_b1.wait(30)\n"
+            "            log(('b1-released', ident))\n"
+            "        return self\n"
+            "    def __exit__(self, *args):\n"
+            "        return self._real.__exit__(*args)\n"
+            "class FaultGetDict(dict):\n"
+            "    def get(self, k, d=None):\n"
+            "        raise KeyboardInterrupt("
+            "'outcome get KI always (injected)')\n"
+            "orig_init = _FsyncWorker.__init__\n"
+            "def patched_init(self, target, done, "
+            "outcome):\n"
+            "    entry = target.__defaults__[0]\n"
+            "    faulted = FaultGetDict()\n"
+            "    entry['outcome'] = faulted\n"
+            "    orig_init(self, target, done, "
+            "faulted)\n"
+            "    self._claim_lock = PausingLock()\n"
+            "threading.Timer(16, "
+            "release_b1.set).start()\n"
+            "with mock.patch.object("
+            "_FsyncWorker, '__init__', "
+            "patched_init):\n"
+            "    with mock.patch.object("
+            "os, 'fsync', fsync_log):\n"
+            "        with mock.patch.object("
+            "os, 'close', close_log):\n"
+            "            run()\n"
+            "            release_b1.set()\n"
+            "            for _ in range(100):\n"
+            "                with order_lock:\n"
+            "                    done_b1 = any("
+            "ev[0] in ('fsync-ok', "
+            "'fsync-ebadf') and ev[1] == "
+            "b1_ident.get('id') for ev in order)\n"
+            "                if done_b1:\n"
+            "                    break\n"
+            "                "
+            "threading.Event().wait(0.1)\n"
+            "result['order'] = [list(ev) "
+            "for ev in order]\n"
+            "result['b1_ident'] = "
+            "b1_ident.get('id')\n"
+            "result['main_ident'] = "
+            "threading.main_thread().ident\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=40)
+        order = result["order"]
+        self.assertTrue(
+            any(ev[0] == "b1-paused" for ev in order),
+            "pending-claim interleaving never "
+            "staged: %r" % (order,))
+        self.assertFalse(
+            any(ev[0] == "fsync-ebadf" for ev in order),
+            "fsync ran on a descriptor closed "
+            "under its pending claim: %r" % (order,))
+        b1_fsync = next(
+            (i for i, ev in enumerate(order)
+             if ev[0] == "fsync-ok"
+             and ev[1] == result["b1_ident"]), None)
+        self.assertIsNotNone(b1_fsync)
+        dup_fd = order[b1_fsync][2]
+        main_close = next(
+            (i for i, ev in enumerate(order)
+             if ev[0] == "close"
+             and ev[1] == result["main_ident"]
+             and ev[2] == dup_fd), None)
+        self.assertTrue(
+            main_close is None or b1_fsync < main_close,
+            "settle closed the duplicate before "
+            "the pending claim's fsync ran: %r"
+            % (order,))
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+
+    def test_r49_2_start_bound_cancels_pending_claim(
+            self):
+        # r49-1 (red-team): thread creation
+        # interrupted after the thread exists on
+        # every re-drive exhausts the start
+        # bound while the first bootstrap is
+        # paused before its claim. The bound
+        # settle must cancel the claim before
+        # closing the duplicate, so the worker
+        # starting just past the bound is
+        # adopted by its owner instead of
+        # fsyncing a closed, reused descriptor.
+        body = (
+            "from opg.native_supervisor import "
+            "_FsyncWorker\n"
+            "order = []\n"
+            "order_lock = threading.Lock()\n"
+            "def log(ev):\n"
+            "    with order_lock:\n"
+            "        order.append(ev)\n"
+            "real_fsync = os.fsync\n"
+            "real_close = os.close\n"
+            "def fsync_log(fd):\n"
+            "    log(('fsync-enter', "
+            "threading.get_ident(), fd))\n"
+            "    try:\n"
+            "        r = real_fsync(fd)\n"
+            "    except OSError:\n"
+            "        log(('fsync-ebadf', "
+            "threading.get_ident(), fd))\n"
+            "        raise\n"
+            "    log(('fsync-ok', "
+            "threading.get_ident(), fd))\n"
+            "    return r\n"
+            "def close_log(fd):\n"
+            "    log(('close', "
+            "threading.get_ident(), fd))\n"
+            "    return real_close(fd)\n"
+            "release_b1 = threading.Event()\n"
+            "b1_paused = threading.Event()\n"
+            "b1_ident = {}\n"
+            "class PausingLock:\n"
+            "    def __init__(self):\n"
+            "        self._real = threading.Lock()\n"
+            "    def __enter__(self):\n"
+            "        ident = threading.get_ident()\n"
+            "        self._real.__enter__()\n"
+            "        if ident != "
+            "threading.main_thread().ident "
+            "and not b1_paused.is_set():\n"
+            "            b1_ident['id'] = ident\n"
+            "            b1_paused.set()\n"
+            "            log(('b1-paused', ident))\n"
+            "            release_b1.wait(30)\n"
+            "            log(('b1-released', ident))\n"
+            "        return self\n"
+            "    def __exit__(self, *args):\n"
+            "        return self._real.__exit__(*args)\n"
+            "orig_init = _FsyncWorker.__init__\n"
+            "def patched_init(self, target, done, "
+            "outcome):\n"
+            "    orig_init(self, target, done, "
+            "outcome)\n"
+            "    self._claim_lock = PausingLock()\n"
+            "real_start_new_thread = "
+            "_thread.start_new_thread\n"
+            "def create_then_ki(fn, args):\n"
+            "    ident = "
+            "real_start_new_thread(fn, args)\n"
+            "    raise KeyboardInterrupt("
+            "'start interrupted after thread "
+            "create (injected)')\n"
+            "threading.Timer(20, "
+            "release_b1.set).start()\n"
+            "with mock.patch.object("
+            "_FsyncWorker, '__init__', "
+            "patched_init):\n"
+            "    with mock.patch.object("
+            "os, 'fsync', fsync_log):\n"
+            "        with mock.patch.object("
+            "os, 'close', close_log):\n"
+            "            with mock.patch.object("
+            "_thread, 'start_new_thread', "
+            "create_then_ki):\n"
+            "                run()\n"
+            "            release_b1.set()\n"
+            "            for _ in range(100):\n"
+            "                with order_lock:\n"
+            "                    done_b1 = any("
+            "ev[0] in ('fsync-ok', "
+            "'fsync-ebadf') and ev[1] == "
+            "b1_ident.get('id') for ev in order)\n"
+            "                if done_b1:\n"
+            "                    break\n"
+            "                "
+            "threading.Event().wait(0.1)\n"
+            "result['order'] = [list(ev) "
+            "for ev in order]\n"
+            "result['b1_ident'] = "
+            "b1_ident.get('id')\n"
+            "result['main_ident'] = "
+            "threading.main_thread().ident\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=45)
+        order = result["order"]
+        self.assertTrue(
+            any(ev[0] == "b1-paused" for ev in order),
+            "pending-claim interleaving never "
+            "staged: %r" % (order,))
+        self.assertFalse(
+            any(ev[0] == "fsync-ebadf" for ev in order),
+            "late starter fsynced a descriptor "
+            "closed under its pending claim: %r"
+            % (order,))
+        b1_fsync = next(
+            (i for i, ev in enumerate(order)
+             if ev[0] == "fsync-ok"
+             and ev[1] == result["b1_ident"]), None)
+        self.assertIsNotNone(b1_fsync)
+        dup_fd = order[b1_fsync][2]
+        main_close = next(
+            (i for i, ev in enumerate(order)
+             if ev[0] == "close"
+             and ev[1] == result["main_ident"]
+             and ev[2] == dup_fd), None)
+        self.assertTrue(
+            main_close is None or b1_fsync < main_close,
+            "start-bound settle closed the "
+            "duplicate before the late starter's "
+            "fsync ran: %r" % (order,))
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+
+    def test_r49_3_closing_cancels_pending_claim(
+            self):
+        # r49-1 (red-team): harvests return
+        # unresolved past their outer bound
+        # (the owner-terminal read faults for
+        # exactly the harvest cycles) while a
+        # bootstrap is paused before its claim,
+        # so the closing stage reaches the
+        # unresolved entry with the claim still
+        # pending. Closing must cancel the
+        # claim before closing the duplicate,
+        # never close it under the pending
+        # claim for the late fsync to hit a
+        # reused descriptor number.
+        body = (
+            "from opg.native_supervisor import "
+            "_FsyncWorker\n"
+            "order = []\n"
+            "order_lock = threading.Lock()\n"
+            "def log(ev):\n"
+            "    with order_lock:\n"
+            "        order.append(ev)\n"
+            "real_fsync = os.fsync\n"
+            "real_close = os.close\n"
+            "def fsync_log(fd):\n"
+            "    log(('fsync-enter', "
+            "threading.get_ident(), fd))\n"
+            "    try:\n"
+            "        r = real_fsync(fd)\n"
+            "    except OSError:\n"
+            "        log(('fsync-ebadf', "
+            "threading.get_ident(), fd))\n"
+            "        raise\n"
+            "    log(('fsync-ok', "
+            "threading.get_ident(), fd))\n"
+            "    return r\n"
+            "def close_log(fd):\n"
+            "    log(('close', "
+            "threading.get_ident(), fd))\n"
+            "    return real_close(fd)\n"
+            "release_b1 = threading.Event()\n"
+            "b1_paused = threading.Event()\n"
+            "b1_ident = {}\n"
+            "class PausingLock:\n"
+            "    def __init__(self):\n"
+            "        self._real = threading.Lock()\n"
+            "    def __enter__(self):\n"
+            "        ident = threading.get_ident()\n"
+            "        self._real.__enter__()\n"
+            "        if ident != "
+            "threading.main_thread().ident "
+            "and not b1_paused.is_set():\n"
+            "            b1_ident['id'] = ident\n"
+            "            b1_paused.set()\n"
+            "            log(('b1-paused', ident))\n"
+            "            release_b1.wait(30)\n"
+            "            log(('b1-released', ident))\n"
+            "        return self\n"
+            "    def __exit__(self, *args):\n"
+            "        return self._real.__exit__(*args)\n"
+            "class AttrReadFaultWorker("
+            "_FsyncWorker):\n"
+            "    fault_count = [1200]\n"
+            "    def __getattribute__(self, name):\n"
+            "        if name == '_owner_terminal' "
+            "and threading.get_ident() == "
+            "threading.main_thread().ident "
+            "and AttrReadFaultWorker"
+            ".fault_count[0] > 0:\n"
+            "            AttrReadFaultWorker"
+            ".fault_count[0] -= 1\n"
+            "            raise KeyboardInterrupt("
+            "'owner_terminal read KI "
+            "(injected)')\n"
+            "        return "
+            "super().__getattribute__(name)\n"
+            "orig_init = _FsyncWorker.__init__\n"
+            "def patched_init(self, target, done, "
+            "outcome):\n"
+            "    orig_init(self, target, done, "
+            "outcome)\n"
+            "    self._claim_lock = PausingLock()\n"
+            "    self.__class__ = "
+            "AttrReadFaultWorker\n"
+            "threading.Timer(20, "
+            "release_b1.set).start()\n"
+            "with mock.patch.object("
+            "_FsyncWorker, '__init__', "
+            "patched_init):\n"
+            "    with mock.patch.object("
+            "os, 'fsync', fsync_log):\n"
+            "        with mock.patch.object("
+            "os, 'close', close_log):\n"
+            "            run()\n"
+            "            release_b1.set()\n"
+            "            for _ in range(100):\n"
+            "                with order_lock:\n"
+            "                    done_b1 = any("
+            "ev[0] in ('fsync-ok', "
+            "'fsync-ebadf') and ev[1] == "
+            "b1_ident.get('id') for ev in order)\n"
+            "                if done_b1:\n"
+            "                    break\n"
+            "                "
+            "threading.Event().wait(0.1)\n"
+            "result['order'] = [list(ev) "
+            "for ev in order]\n"
+            "result['b1_ident'] = "
+            "b1_ident.get('id')\n"
+            "result['main_ident'] = "
+            "threading.main_thread().ident\n"
+            "result['faults_left'] = "
+            "AttrReadFaultWorker.fault_count[0]\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=45)
+        order = result["order"]
+        self.assertTrue(
+            any(ev[0] == "b1-paused" for ev in order),
+            "pending-claim interleaving never "
+            "staged: %r" % (order,))
+        self.assertEqual(result["faults_left"], 0)
+        self.assertFalse(
+            any(ev[0] == "fsync-ebadf" for ev in order),
+            "closing closed a duplicate under "
+            "its pending claim: %r" % (order,))
+        b1_fsync = next(
+            (i for i, ev in enumerate(order)
+             if ev[0] == "fsync-ok"
+             and ev[1] == result["b1_ident"]), None)
+        self.assertIsNotNone(b1_fsync)
+        dup_fd = order[b1_fsync][2]
+        main_close = next(
+            (i for i, ev in enumerate(order)
+             if ev[0] == "close"
+             and ev[1] == result["main_ident"]
+             and ev[2] == dup_fd), None)
+        self.assertTrue(
+            main_close is None or b1_fsync < main_close,
+            "closing closed the duplicate "
+            "before the pending claim's fsync "
+            "ran: %r" % (order,))
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside

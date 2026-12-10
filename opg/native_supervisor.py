@@ -2783,6 +2783,60 @@ class NativeSupervisor:
                 else:
                     entry["fd_closed"] = True
 
+        def _close_or_leak_entry_fd(entry):
+            # Close the duplicate only when no
+            # bootstrap can still claim it (r49-1):
+            # a non-terminal settle (the forced
+            # witness fallback, the start re-drive
+            # bound) or the closing stage may reach
+            # an entry whose bootstrap is still
+            # pending its claim, and closing the
+            # duplicate then lets the late claim
+            # fsync — and close — a descriptor
+            # number the next attempt has reused.
+            # The claim is cancelled under the
+            # claim lock before closing, exactly as
+            # the refusal path cancels it: a
+            # bootstrap claiming concurrently is
+            # observed and the duplicate leaks to
+            # its owner instead, and a bootstrap
+            # arriving later observes the
+            # cancellation and never runs the
+            # target. Lock-entry faults retry past
+            # finite interrupts; past the bound
+            # the close falls back to plain reads
+            # only on the terminal proof the
+            # harvest's re-check accepts
+            # (cancelled, unclaimed, terminal
+            # outcome recorded), and otherwise
+            # leaks — an unproven cancellation
+            # never closes under a possible claim.
+            worker = entry["worker"]
+            if worker is None or entry["fd"] is None \
+                    or entry["fd_closed"] \
+                    or worker._owner_terminal:
+                _close_entry_fd(entry)
+                return
+            failures = 0
+            while failures < 8:
+                try:
+                    with worker._claim_lock:
+                        if worker._claimed \
+                                and not worker._owner_terminal:
+                            entry["fd_closed"] = True
+                            return
+                        worker._cancelled = True
+                    _close_entry_fd(entry)
+                    return
+                except BaseException:
+                    failures += 1
+            if worker._cancelled \
+                    and not worker._claimed \
+                    and worker._terminal_outcome:
+                _close_entry_fd(entry)
+                return
+            entry["fd_closed"] = True
+
         def _classify_entry_outcome(entry):
             # Record the attempt's outcome before the
             # entry resolves: a worker interrupt
@@ -3024,18 +3078,15 @@ class NativeSupervisor:
                                         "failing closed"))
                                 entry["interrupted"] = True
                             _classify_entry_outcome(entry)
-                            if forced and worker is not None \
-                                    and worker._claimed \
-                                    and not worker._owner_terminal:
-                                # Leak the duplicate:
-                                # its owner closes it
-                                # in its own finally,
-                                # and closing it here
-                                # could close it under
-                                # a live fsync (r48-4).
-                                entry["fd_closed"] = True
-                            else:
-                                _close_entry_fd(entry)
+                            # Close only past a
+                            # cancelled claim, or leak
+                            # to a live or possibly
+                            # claiming owner (r49-1):
+                            # a forced or start-bound
+                            # settle may reach a
+                            # bootstrap still pending
+                            # its claim.
+                            _close_or_leak_entry_fd(entry)
                             entry["resolved"] = True
                             return
                         except BaseException as exc:
@@ -3246,20 +3297,15 @@ class NativeSupervisor:
         def _closing_step():
             nonlocal stage
             for entry in outstanding:
-                worker = entry["worker"]
-                if not entry["resolved"] \
-                        and worker is not None \
-                        and worker._claimed \
-                        and not worker._owner_terminal:
-                    # An unresolved entry whose owner
-                    # may still be running leaks its
-                    # duplicate (r48-4): the owner
-                    # closes it in its own finally,
-                    # and closing it here could close
-                    # it under a live fsync.
-                    entry["fd_closed"] = True
-                else:
-                    _close_entry_fd(entry)
+                # Close only past a cancelled
+                # claim, or leak to a live or
+                # possibly claiming owner (r49-1):
+                # an unresolved entry's bootstrap
+                # may still be pending its claim,
+                # and closing its duplicate here
+                # would let the late claim fsync
+                # a reused descriptor number.
+                _close_or_leak_entry_fd(entry)
             _close_dir_fd_step()
             stage = "done"
 
