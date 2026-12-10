@@ -6035,6 +6035,185 @@ async function assertLatchRaces(script) {
     assert.equal(out.roomStart, 20);
   }
 
+  // Fix41 residual (d): tickless-spend ordering
+  // in confirmFor. The r36 chain plus a tickless
+  // 503 (request 32, receipt 32): confirmFor
+  // spent the tickless receipt on competitor C
+  // during D's end, before the ticked correction
+  // (receipt 26) was attributed, so C vanished
+  // as a competitor and the ticked report ended
+  // E at tick 12 by elimination. Receipt order
+  // governs: the ticked correction delivered
+  // first confirms C at receipt 26, leaving the
+  // tickless receipt to end E at its latest
+  // tick 3 — the next candidate then recovers
+  // at E's tickless confirmation receipt 32.
+  // Pre-fix E ended at 12 and the next room
+  // recovered unconfirmed.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3},
+          {seq: 36, tick: 1, gen: 4}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, is503: true, gen: 1, receiptSeq: 22},
+          {seq: 26, tick: 12, is503: true, gen: 2, receiptSeq: 26},
+          {seq: 32, tick: null, is503: true, gen: 3, receiptSeq: 32}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.R, 3); // E ended at its latest tick, not 12
+    assert.equal(out.roomStart, 24); // E is the ended room
+    assert.equal(out.liveStart, 36); // next candidate recovers
+    assert.equal(out.confirmSeq, 32); // at E's tickless receipt
+  }
+
+  // Fix41 residual (d), two corrections: a
+  // second ticked correction (tick 13, receipt
+  // 30) delivered before the tickless receipt
+  // also confirms C, raising its final tick;
+  // neither correction ends E. Pre-fix the
+  // tickless spend on C left both corrections
+  // to end later rooms at ticks 12 and 13.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, is503: true, gen: 1, receiptSeq: 22},
+          {seq: 26, tick: 12, is503: true, gen: 2, receiptSeq: 26},
+          {seq: 30, tick: 13, is503: true, gen: 2, receiptSeq: 30},
+          {seq: 32, tick: null, is503: true, gen: 3, receiptSeq: 32}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.liveStart, null); // E ended, not Live
+    assert.equal(out.R, 3); // at its latest tick via the tickless
+    assert.equal(out.roomStart, 24);
+  }
+
+  // Fix41 residual (d), bind path: the same
+  // receipt-order preemption at
+  // bindTicklessReceipt. D ends by plain
+  // termination as an implied room, so C
+  // reaches earlierUnconfirmed without a
+  // confirmFor spend; the tickless receipt
+  // (request 32) would spend on C through the
+  // bind, but the ticked correction (request
+  // 34, receipt 30) was delivered first and
+  // confirms C, so receipt 32 confirms D and
+  // the second tickless receipt (38) ends E
+  // at its latest tick 3. Pre-fix the bind
+  // spent receipt 32 on C and the correction
+  // ended E at tick 12 by elimination.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3},
+          {seq: 36, tick: 1, gen: 4}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, gen: 1},
+          {seq: 32, tick: null, is503: true, gen: 3, receiptSeq: 32},
+          {seq: 34, tick: 12, is503: true, gen: 2, receiptSeq: 30},
+          {seq: 38, tick: null, is503: true, gen: 3, receiptSeq: 38}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.R, 3); // E ended at its latest tick, not 12
+    assert.equal(out.roomStart, 24);
+    assert.equal(out.liveStart, 36); // next candidate recovers
+    assert.equal(out.confirmSeq, 38); // at E's second tickless receipt
+  }
+
+  // Fix41 residual (d) control, tickless only:
+  // with no ticked correction, the tickless
+  // receipt still spends predecessor-first on
+  // C during D's end, and E continues Live on
+  // its continuation snapshot.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, is503: true, gen: 1, receiptSeq: 22},
+          {seq: 32, tick: null, is503: true, gen: 3, receiptSeq: 32}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        latestSeq: o.live ? o.live.latestSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.liveStart, 24); // E continues
+    assert.equal(out.latestSeq, 28);
+    assert.equal(out.confirmSeq, 22); // D's own receipt
+    assert.equal(out.R, 6); // chain end still D
+    assert.equal(out.roomStart, 20);
+  }
+
+  // Fix41 residual (d) control, ticked
+  // correction delivered after the tickless
+  // receipt (receipt 40 vs 32): the tickless
+  // receipt was the first confirmation
+  // delivered and spends on C first, so the
+  // ticked report then ends E at tick 12 by
+  // elimination and snapshot 28 recovers at
+  // its receipt 40. Receipt order, not request
+  // order, decides which confirmation lands
+  // first.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, is503: true, gen: 1, receiptSeq: 22},
+          {seq: 26, tick: 12, is503: true, gen: 2, receiptSeq: 40},
+          {seq: 32, tick: null, is503: true, gen: 3, receiptSeq: 32}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.R, 12); // E ended at the ticked report's tick
+    assert.equal(out.roomStart, 24);
+    assert.equal(out.liveStart, 28); // snapshot 28 is the next room
+    assert.equal(out.confirmSeq, 40); // recovered at the ticked receipt
+  }
+
   // Sol r30 defect 2: a late first snapshot must not
   // invalidate an in-flight poll for the same recovered
   // room. Snapshots at ticks 3 and 5 are issued in that

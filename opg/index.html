@@ -574,6 +574,39 @@ function adjudicate(ep){
   r.boundary<s.seq&&s.tick>=r.tick
   &&(()=>{const cNext=sortedCandidates.find(c2=>c2.seq>s.seq);
    return !cNext||s.tick>cNext.tick;})());
+ // The ticked 503s that confirm a room before a
+ // tickless receipt may spend on it: corrections
+ // delivered no later than that receipt (receipt
+ // order, ties by request order) and attributed
+ // to the room as its corrected final, in
+ // receipt order, each raising the room's final
+ // tick for the next. Receipt order governs
+ // predecessor confirmation at every spend site:
+ // spending the tickless receipt on a room an
+ // earlier-delivered correction already
+ // confirmed would consume a later room's own
+ // ending evidence, and the correction — its
+ // competitor gone — would then end the later
+ // room by elimination at the correction's
+ // tick. A correction delivered after the
+ // tickless receipt does not preempt: the
+ // tickless receipt was the first confirmation
+ // delivered and spends first.
+ const tickedCorrectionsBefore=(boundary,tick,spent,exclude=null)=>{
+  const spentReceipt=spent.receiptSeq??Infinity;
+  let corrTick=tick;const found=[];
+  for(const t of [...stops].sort((a,b)=>
+   (a.receiptSeq??Infinity)-(b.receiptSeq??Infinity)||a.seq-b.seq)){
+   if(t===exclude||used.has(t.seq)||!t.is503||t.loss||t.tick===null)continue;
+   const tReceipt=t.receiptSeq??Infinity;
+   if(tReceipt>spentReceipt
+    ||(tReceipt===spentReceipt&&t.seq>spent.seq))continue;
+   if(!correctionCompetitor(t,[{boundary,tick:corrTick}]))continue;
+   found.push(t);
+   if(t.tick>corrTick)corrTick=t.tick;
+  }
+  return found;
+ };
  // Loss confirmation for binding is judged at the latest
  // snapshot under adjudication: the snapshot whose body
  // contradicted the loss may be the recovery room's
@@ -997,6 +1030,21 @@ function adjudicate(ep){
     }
    }
    if(!room||!spent)break;
+   // The same receipt-order preemption as in
+   // confirmFor: an earlier-delivered ticked
+   // correction confirms this room first, and
+   // the tickless receipt stays available for
+   // the next room instead of being spent here.
+   const corrections=tickedCorrectionsBefore(room.boundary,
+    room.chain?chainTick:room.tick,spent);
+   if(corrections.length){
+    for(const t of corrections){used.add(t.seq);
+     (room.chain?chainSet:room.set).add(stopToken(t));}
+    if(room.chain)confirmSeq=Math.min(confirmSeq,
+     corrections[0].receiptSeq??Infinity);
+    else earlierUnconfirmed.splice(earlierUnconfirmed.indexOf(room),1);
+    continue;
+   }
    used.add(spent.seq);spentAny=true;
    spentSeq=Math.max(spentSeq,spent.seq);
    if(room.chain)confirmSeq=spent.receiptSeq??Infinity;
@@ -1213,6 +1261,17 @@ function adjudicate(ep){
     :earliestReceiptFor(room.boundary,roomTick,
      bound===Infinity?Infinity:bound-1,s);
    if(!spent){if(bound!==Infinity)continue;break;}
+   // An earlier-delivered ticked correction
+   // confirms this room before the tickless
+   // receipt may spend on it (see
+   // tickedCorrectionsBefore).
+   const corrections=tickedCorrectionsBefore(room.boundary,roomTick,spent,s);
+   if(corrections.length){
+    for(const t of corrections){used.add(t.seq);room.set.add(stopToken(t));}
+    if(room.pred)confirmPredSpent=true;
+    else earlierUnconfirmed.splice(earlierUnconfirmed.indexOf(room),1);
+    continue;
+   }
    used.add(spent.seq);
    if(spent===s)sSpentEarlier=true;
    if(room.pred)confirmPredSpent=true;
