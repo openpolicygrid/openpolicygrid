@@ -694,7 +694,18 @@ def _launcher_ok(path, tree_root):
     frames (a heredoc inside a $() there still fails
     closed), and an arithmetic expansion used as a path
     source (ROOT=$((...))) fails closed as a
-    non-allowlisted form."""
+    non-allowlisted form.
+
+    Fix round 19 (Sol r19 defect 1): a ${...} span
+    opened inside an arithmetic frame is scanned as its
+    own balanced span in _scan_line and _split_ops,
+    mirroring _scan_arith — quotes inside its word are
+    live and its parens never move the arithmetic depth
+    or close the frame, so `$(( ${X:-"("} + 1 ))`
+    certifies (dash and bash assign 2) while an exec
+    inside a quoted default word stays value text. A
+    heredoc inside a $() nested in the span still fails
+    closed, and an unterminated span fails closed."""
     import os
     import re
     import shutil
@@ -1203,7 +1214,12 @@ def _launcher_ok(path, tree_root):
         # operators, never segment separators, and the
         # frame closes only on `))` at inner-paren depth
         # zero. A `}` closes only a `${` opened inside
-        # the innermost frame, mirroring _scan_line.
+        # the innermost frame, mirroring _scan_line. A
+        # `${...}` span opened inside the arithmetic
+        # frame is balanced span text (fix round 19, Sol
+        # r19 defect 1): quotes inside it are live and
+        # its parens never move the arithmetic depth,
+        # mirroring _scan_line.
         segments = []
         operators = []
         start = 0
@@ -1257,7 +1273,13 @@ def _launcher_ok(path, tree_root):
                     brace_level -= 1
                 index += 1
                 continue
-            in_arith = bool(stack) and stack[-1][3] == "arith"
+            # Inside a ${...} span opened within the
+            # arithmetic frame (brace level above the
+            # frame's recorded level) quotes are live
+            # again (fix round 19, Sol r19 defect 1).
+            in_arith = bool(stack) \
+                and stack[-1][3] == "arith" \
+                and brace_level <= stack[-1][2]
             if char == "'" and not in_arith:
                 quote = "'"
                 index += 1
@@ -1297,6 +1319,13 @@ def _launcher_ok(path, tree_root):
                 continue
             if stack:
                 if stack[-1][3] == "arith":
+                    # Parens inside a ${...} span opened
+                    # within this frame are span text,
+                    # never arithmetic depth (fix round
+                    # 19, Sol r19 defect 1).
+                    if brace_level > stack[-1][2]:
+                        index += 1
+                        continue
                     if char == "(":
                         stack[-1][0] += 1
                     elif char == ")":
@@ -1785,6 +1814,24 @@ def _launcher_ok(path, tree_root):
         # text. Quotes do not open inside arithmetic.
         # A `}` closes only a `${` opened inside the
         # innermost frame.
+        #
+        # A `${...}` opened inside an arithmetic frame
+        # is scanned as its own balanced span (fix round
+        # 19, Sol r19 defect 1), mirroring _scan_arith's
+        # delegation to _scan_balanced: while the brace
+        # level stands above the arithmetic frame's
+        # recorded level, the span's word text is not
+        # arithmetic — quotes inside it are live and its
+        # parens never move the arithmetic depth or
+        # close the frame. Counting them rejected
+        # `$(( ${X:-"("} + 1 ))` (dash and bash assign
+        # 2) and let `)) }` inside a quoted default word
+        # close both contexts and expose the next line
+        # as a command. Nested expansions inside the
+        # span still push their own frames, so a heredoc
+        # inside a $() there still fails closed, and an
+        # unterminated span leaves the brace level open
+        # and fails closed at EOF.
         quote = None
         # [paren level, quote to restore, brace level, kind]
         stack = []
@@ -1843,7 +1890,13 @@ def _launcher_ok(path, tree_root):
                     word_start = False
                 index += 1
                 continue
-            in_arith = bool(stack) and stack[-1][3] == "arith"
+            # Inside a ${...} span opened within the
+            # arithmetic frame (brace level above the
+            # frame's recorded level) quotes are live
+            # again (fix round 19, Sol r19 defect 1).
+            in_arith = bool(stack) \
+                and stack[-1][3] == "arith" \
+                and brace_level <= stack[-1][2]
             if char == "'" and not in_arith:
                 quote = "'"
                 word_start = False
@@ -1901,6 +1954,14 @@ def _launcher_ok(path, tree_root):
                         None, False, False)
             if stack:
                 if stack[-1][3] == "arith":
+                    # Parens inside a ${...} span opened
+                    # within this frame are span text,
+                    # never arithmetic depth (fix round
+                    # 19, Sol r19 defect 1).
+                    if brace_level > stack[-1][2]:
+                        word_start = False
+                        index += 1
+                        continue
                     if char == "(":
                         stack[-1][0] += 1
                     elif char == ")":
@@ -7400,6 +7461,79 @@ def _offline_checks():
                   b"ROOT=$((1 << 2))\n"
                   b"exec \"$ROOT/CarlaUE4/Binaries/Linux/"
                   b"CarlaUE4-Linux-Shipping\"\n"
+                  + b"#" * 64))
+
+        # Fix round 19 (Sol r19 defect 1): a ${...} span
+        # inside arithmetic is scanned as its own balanced
+        # span — quotes inside its word are live and its
+        # parens never move the outer arithmetic depth, as
+        # _scan_arith already delegated the span. Counting
+        # them rejected `NOTE=$(( ${X:-"("} + 1 ))` (dash
+        # and bash assign 2) and certified a launcher whose
+        # only exec sat inside a quoted default word
+        # (bash assigns 2 without reaching it; dash errors
+        # on the arithmetic text — neither runs it). A
+        # heredoc inside a $() nested in the span is still
+        # a command context and fails closed, and an
+        # unterminated span fails closed at EOF.
+        check("inventory: braced paren in arithmetic passes",
+              _arith_ok_tree(
+                  "arith-braced-paren-launcher-tree",
+                  b"X=1\n"
+                  b"NOTE=$(( ${X:-\"(\"} + 1 ))\n"))
+        check("inventory: braced close paren in arithmetic passes",
+              _arith_ok_tree(
+                  "arith-braced-close-launcher-tree",
+                  b"X=1\n"
+                  b"NOTE=$(( ${X:-')'} + 1 ))\n"))
+        check("inventory: braced cmdsub parens in arithmetic passes",
+              _arith_ok_tree(
+                  "arith-braced-cmdsub-launcher-tree",
+                  b"X=1\n"
+                  b"NOTE=$(( ${X:-$(echo '(')} + 1 ))\n"))
+        check("inventory: braced length in arithmetic passes",
+              _arith_ok_tree(
+                  "arith-braced-length-launcher-tree",
+                  b"X=hello\n"
+                  b"NOTE=$(( ${#X} + 1 ))\n"))
+        check("inventory: nested braced paren in arithmetic passes",
+              _arith_ok_tree(
+                  "arith-nested-braced-launcher-tree",
+                  b"X=1\n"
+                  b"NOTE=$(( ${X:-${Y:-'('}} + 1 ))\n"))
+        check("inventory: braced shift text in arithmetic passes",
+              _arith_ok_tree(
+                  "arith-braced-shift-launcher-tree",
+                  b"X=1\n"
+                  b"NOTE=$(( ${X:-<<} + 1 ))\n"))
+        check("inventory: braced quoted body in arithmetic fails",
+              _launcher_tree(
+                  "arith-braced-body-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"X=1\n"
+                  b"NOTE=$(( ${X:-' )) }\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  b"# ' } + 1 ))\n"
+                  + b"#" * 64))
+        check("inventory: heredoc in braced cmdsub in arithmetic fails",
+              _launcher_tree(
+                  "arith-braced-heredoc-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=$(( ${X:-$(cat <<'EOF'\n"
+                  b"5\n"
+                  b"EOF\n"
+                  b")} + 1 ))\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: unterminated braced in arithmetic fails",
+              _launcher_tree(
+                  "arith-braced-unterm-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=$(( ${X:-1 + 2 ))\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
                   + b"#" * 64))
 
         def _pwdp_tree(root, data):
