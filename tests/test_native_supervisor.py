@@ -17802,6 +17802,358 @@ class NativeSupervisorTest(unittest.TestCase):
         with self.assertRaises(OSError):
             real_fstat(fd)
 
+    def test_r58_1_capture_interrupt_is_noted(
+            self):
+        # r58-1 (red-team round 14): the tuple
+        # capture swallowed interrupts (an F_GETFL
+        # fault returned no identity and the retry
+        # succeeded), so the close reported no
+        # noted interrupt and a cancelled call
+        # could report clean evidence. Capture
+        # interrupts now note into the close's
+        # ``noted``.
+        import fcntl
+
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent,
+            os.O_RDONLY | os.O_NONBLOCK
+            | os.O_DIRECTORY | os.O_CLOEXEC)
+        real_fcntl = fcntl.fcntl
+        state = {"fired": False}
+
+        def fcntl_mock(target, cmd, *args):
+            if not state["fired"] \
+                    and target == fd \
+                    and cmd == fcntl.F_GETFL:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "capture fcntl preempted "
+                    "(injected)")
+            return real_fcntl(target, cmd, *args)
+
+        saved_state = NativeSupervisor._kcmp_state
+        NativeSupervisor._kcmp_state = False
+        try:
+            with mock.patch.object(
+                    fcntl, "fcntl", fcntl_mock):
+                landed, noted = NativeSupervisor \
+                    ._close_descriptor_verified(fd)
+        finally:
+            NativeSupervisor._kcmp_state = saved_state
+        self.assertTrue(state["fired"])
+        self.assertTrue(landed)
+        self.assertIsInstance(
+            noted, KeyboardInterrupt)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def test_r58_2_guard_dup_interrupt_is_noted(
+            self):
+        # r58-1 (red-team round 14): a guard dup
+        # interrupted after creating the guard was
+        # re-derived from the snapshot diff, but
+        # the interrupt itself was swallowed.
+        # The re-derivation now notes it.
+        if not NativeSupervisor._kcmp_probe():
+            self.skipTest("kcmp unavailable")
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent,
+            os.O_RDONLY | os.O_NONBLOCK
+            | os.O_DIRECTORY | os.O_CLOEXEC)
+        real_dup = os.dup
+        state = {"fired": False}
+        fds_before = len(os.listdir("/proc/self/fd"))
+
+        def dup_mock(target):
+            own = real_dup(target)
+            if not state["fired"] and target == fd:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "guard dup return preempted "
+                    "(injected)")
+            return own
+
+        with mock.patch.object(os, "dup", dup_mock):
+            landed, noted = NativeSupervisor \
+                ._close_descriptor_verified(fd)
+        self.assertTrue(state["fired"])
+        self.assertTrue(landed)
+        self.assertIsInstance(
+            noted, KeyboardInterrupt)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+        self.assertEqual(
+            len(os.listdir("/proc/self/fd")),
+            fds_before - 1)
+
+    def test_r58_3_guard_scan_interrupt_is_noted(
+            self):
+        # r58-1 (red-team round 14): a guard-scan
+        # interrupt degraded the close to tuple
+        # verification (r57-7) but was swallowed,
+        # so the close reported clean. The scan
+        # fault now notes its interrupt.
+        if not NativeSupervisor._kcmp_probe():
+            self.skipTest("kcmp unavailable")
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent,
+            os.O_RDONLY | os.O_NONBLOCK
+            | os.O_DIRECTORY | os.O_CLOEXEC)
+        real_listdir = os.listdir
+        state = {"fired": False}
+
+        def listdir_mock(path):
+            if not state["fired"] \
+                    and path == "/proc/self/fd":
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "guard scan preempted "
+                    "(injected)")
+            return real_listdir(path)
+
+        with mock.patch.object(
+                os, "listdir", listdir_mock):
+            landed, noted = NativeSupervisor \
+                ._close_descriptor_verified(fd)
+        self.assertTrue(state["fired"])
+        self.assertTrue(landed)
+        self.assertIsInstance(
+            noted, KeyboardInterrupt)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def test_r58_4_probe_transient_failure_reprobes(
+            self):
+        # r58-2 (red-team round 14): the kcmp
+        # probe cached every failure as permanent
+        # unavailability — a transient EMFILE on
+        # its pipe, or an interrupt, demoted
+        # every later close to tuple verification
+        # forever. Transient failures now leave
+        # the cache unprobed and note interrupts;
+        # only a definitive answer caches False.
+        import errno
+        import platform
+
+        if platform.machine() not in (
+                "x86_64", "aarch64"):
+            self.skipTest("no kcmp syscall number")
+        saved_state = NativeSupervisor._kcmp_state
+        try:
+            NativeSupervisor._kcmp_state = None
+
+            def pipe_emfile():
+                raise OSError(
+                    errno.EMFILE, "EMFILE (injected)")
+
+            with mock.patch.object(
+                    os, "pipe", pipe_emfile):
+                self.assertIsNone(
+                    NativeSupervisor._kcmp_probe())
+            self.assertIsNone(
+                NativeSupervisor._kcmp_state)
+            self.assertTrue(
+                NativeSupervisor._kcmp_probe())
+
+            NativeSupervisor._kcmp_state = None
+
+            def pipe_ki():
+                raise KeyboardInterrupt(
+                    "probe pipe preempted "
+                    "(injected)")
+
+            with mock.patch.object(
+                    os, "pipe", pipe_ki):
+                self.assertIsNone(
+                    NativeSupervisor._kcmp_probe())
+            self.assertIsNone(
+                NativeSupervisor._kcmp_state)
+            self.assertIsInstance(
+                NativeSupervisor._take_close_noted(),
+                KeyboardInterrupt)
+            self.assertTrue(
+                NativeSupervisor._kcmp_probe())
+        finally:
+            NativeSupervisor._kcmp_state = saved_state
+
+    def test_r58_5_guard_extras_close_verified(
+            self):
+        # r58-1 (red-team round 14): proven extra
+        # guards closed single-shot, so an extra
+        # close preempted before landing leaked
+        # the extra guard. Extras now close
+        # through the verified path.
+        if not NativeSupervisor._kcmp_probe():
+            self.skipTest("kcmp unavailable")
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent,
+            os.O_RDONLY | os.O_NONBLOCK
+            | os.O_DIRECTORY | os.O_CLOEXEC)
+        real_dup = os.dup
+        real_close = os.close
+        real_same = NativeSupervisor \
+            ._fd_same_description
+        dups = []
+        state = {"dup_faults": 0,
+                 "same_faulted": False,
+                 "extra_close_fired": False}
+        fds_before = len(os.listdir("/proc/self/fd"))
+
+        def dup_mock(target):
+            own = real_dup(target)
+            if target == fd:
+                dups.append(own)
+                if state["dup_faults"] < 2:
+                    state["dup_faults"] += 1
+                    raise KeyboardInterrupt(
+                        "guard dup return preempted "
+                        "(injected)")
+            return own
+
+        def same_mock(target, guard):
+            # One unverifiable verdict during the
+            # first re-derivation leaves the first
+            # guard unclaimed, so the retry dup
+            # creates a second guard and the next
+            # re-derivation sees both.
+            if not state["same_faulted"]:
+                state["same_faulted"] = True
+                return None
+            return real_same(target, guard)
+
+        def close_mock(target):
+            if len(dups) >= 2 \
+                    and target == dups[1] \
+                    and not state[
+                        "extra_close_fired"]:
+                state["extra_close_fired"] = True
+                raise KeyboardInterrupt(
+                    "extra guard close preempted "
+                    "(injected)")
+            return real_close(target)
+
+        with mock.patch.object(
+                os, "dup", dup_mock), \
+                mock.patch.object(
+                    os, "close", close_mock), \
+                mock.patch.object(
+                    NativeSupervisor,
+                    "_fd_same_description",
+                    classmethod(
+                        lambda cls, a, b:
+                        same_mock(a, b))):
+            landed, noted = NativeSupervisor \
+                ._close_descriptor_verified(fd)
+        self.assertEqual(state["dup_faults"], 2)
+        self.assertTrue(state["extra_close_fired"])
+        self.assertTrue(landed)
+        self.assertIsInstance(
+            noted, KeyboardInterrupt)
+        for dup_fd in dups:
+            with self.assertRaises(OSError):
+                os.fstat(dup_fd)
+        self.assertEqual(
+            len(os.listdir("/proc/self/fd")),
+            fds_before - 1)
+
+    def test_r58_6_restore_exhaustion_heals(
+            self):
+        # r58-3 (red-team round 14): a restore
+        # fault burst past the bound stranded the
+        # sentinel on the caller's pin, and the
+        # next stamp saved the sentinel itself as
+        # its restore target, making the
+        # pollution permanent. The exhausted
+        # restore now records the stranded
+        # sentinel, and the next stamp restores
+        # the original offset.
+        body = (
+            "real_lseek = os.lseek\n"
+            "state = {'stamp_done': False, "
+            "'restore_faults': 0}\n"
+            "pin = NativeSupervisor._pin_dir(parent)\n"
+            "pin_fd = pin['fd']\n"
+            "def lseek_mock(fd, offset, whence):\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_SET "
+            "and offset > 0 "
+            "and not state['stamp_done']:\n"
+            "        state['stamp_done'] = True\n"
+            "        return real_lseek(fd, offset, "
+            "whence)\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_SET "
+            "and offset == 0 "
+            "and state['stamp_done'] "
+            "and state['restore_faults'] < 20:\n"
+            "        state['restore_faults'] += 1\n"
+            "        raise KeyboardInterrupt("
+            "'restore preempted (injected)')\n"
+            "    return real_lseek(fd, offset, "
+            "whence)\n"
+            "with mock.patch.object(os, 'lseek', "
+            "lseek_mock):\n"
+            "    run()\n"
+            "result['restore_faults'] = "
+            "state['restore_faults']\n"
+            "result['pin_offset'] = real_lseek("
+            "pin_fd, 0, os.SEEK_CUR)\n"
+            "NativeSupervisor._unpin_dir(pin)\n")
+        result = self._run_fsync_probe_subprocess(body)
+        # More faults than one restore bound
+        # proves an exhausted restore was healed
+        # by a later stamp, not merely retried.
+        self.assertGreaterEqual(
+            result["restore_faults"], 9)
+        self.assertEqual(result["pin_offset"], 0)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+
+    def test_r58_7_stamp_interrupt_is_noted(
+            self):
+        # r58-1 (red-team round 14): a stamp
+        # interrupt was swallowed by the stamp's
+        # fault handler, so the attempt reported
+        # clean evidence for a cancelled call.
+        # The stamp now notes its interrupts as
+        # attempt interrupts, like the restore
+        # (r57-4).
+        body = (
+            "real_lseek = os.lseek\n"
+            "state = {'fired': False}\n"
+            "pin = NativeSupervisor._pin_dir(parent)\n"
+            "pin_fd = pin['fd']\n"
+            "def lseek_mock(fd, offset, whence):\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_SET "
+            "and offset > 0 "
+            "and not state['fired']:\n"
+            "        state['fired'] = True\n"
+            "        real_lseek(fd, offset, whence)\n"
+            "        raise KeyboardInterrupt("
+            "'stamp return preempted "
+            "(injected)')\n"
+            "    return real_lseek(fd, offset, "
+            "whence)\n"
+            "with mock.patch.object(os, 'lseek', "
+            "lseek_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['pin_offset'] = real_lseek("
+            "pin_fd, 0, os.SEEK_CUR)\n"
+            "NativeSupervisor._unpin_dir(pin)\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertEqual(result["pin_offset"], 0)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside

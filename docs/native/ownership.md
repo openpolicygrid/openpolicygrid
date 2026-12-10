@@ -537,7 +537,21 @@ Transitions to quarantine:
   proven, with bounded capture and verification
   retries; a verification that itself faults
   proves nothing and the retry leaks instead of
-  closing blind (r57-2/3). The guard closes
+  closing blind (r57-2/3). Interrupts the
+  capture, guard-scan, guard-dup, verification,
+  and probe helpers absorb are noted into the
+  close's recorded interrupt (r58-1) — a faulted
+  helper proves nothing, but its interrupt still
+  propagates instead of letting a cancelled
+  call report clean evidence — and proven extra
+  guards close through the same verified path
+  instead of a single-shot close. The kcmp
+  probe caches unavailability only on a
+  definitive answer (r58-2): a transient pipe
+  EMFILE or a probe interrupt leaves it
+  unprobed for the next close instead of
+  demoting every later close to tuple
+  verification forever. The guard closes
   through the same verified path one level deep
   and the deepest guard single-attempt, so no
   level retries a close it cannot verify; the
@@ -551,10 +565,15 @@ Transitions to quarantine:
   the restore retries to the same bound as every
   other cleanup here and notes its interrupts as
   attempt interrupts instead of swallowing them
-  (r57-4), so a fault burst cannot strand the
-  sentinel for the next stamp to save as its own
-  restore target, and a cancelled call never
-  reports clean evidence. Pin release closes are
+  (r57-4), and the stamp notes its own
+  interrupts the same way (r58-1). A restore
+  that exhausts its bound records the stranded
+  sentinel (r58-3), so the next stamp on that
+  descriptor restores the original offset the
+  sentinel displaced instead of saving the
+  sentinel itself as its restore target and
+  making the pollution permanent, and a
+  cancelled call never reports clean evidence. Pin release closes are
   verified on the same terms (r57-5): an unpin
   close preempted before landing retries instead
   of leaking the pin descriptor with its entry
