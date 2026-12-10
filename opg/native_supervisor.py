@@ -24633,7 +24633,9 @@ def _install_fork_guard():
     )
     _patch(os, "os", process_routes)
     _patch(posix, "posix", process_routes)
-    _patch(subprocess, "subprocess", ("Popen",))
+    # CPython caches _posixsubprocess.fork_exec as subprocess._fork_exec
+    # at import time; patch both names so providers cannot bypass Popen.
+    _patch(subprocess, "subprocess", ("Popen", "_fork_exec"))
     try:
         import _posixsubprocess
     except ImportError:
@@ -24696,7 +24698,9 @@ def _absolutize_configured_path(raw_path):
     parent, _, final = raw_path.rpartition("/")
     if not parent:
         parent = "/" if raw_path.startswith("/") else "."
-    return os.path.join(os.path.realpath(parent), final)
+    # Strict resolution prevents non-strict realpath from collapsing an
+    # unresolvable component followed by '..' into a different directory.
+    return os.path.join(os.path.realpath(parent, strict=True), final)
 
 
 def _execute_worker_request(request, *, providers=None, _fork_guard=False):
@@ -25015,12 +25019,27 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
             proc.wait()
         except BaseException:
             pass
-    writer.join(timeout=5)
-    for stream in (proc.stdout, proc.stderr):
+    # Check immediately after wait confirms exit. Later cleanup work must
+    # not turn an on-time exit into a timeout or hide a late one.
+    if deadline is not None and status == "exited":
         try:
-            stream.close()
-        except (OSError, ValueError):
-            pass
+            if monotonic() >= deadline:
+                status = "timeout"
+        except BaseException:
+            status = "interrupted"
+    try:
+        writer.join(timeout=5)
+    except BaseException:
+        if status == "exited":
+            status = "interrupted"
+    finally:
+        # Thread.join raises if start failed; all three Popen pipes still
+        # belong to this collector and must be closed on every path.
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except BaseException:
+                pass
     return {"status": status, "stdout": b"".join(out_chunks)}
 
 

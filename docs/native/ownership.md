@@ -2409,10 +2409,11 @@ discarded past the cap so a flooding worker can neither exhaust
 parent memory nor block on a full pipe. All post-launch
 collection setup (writer thread, selector, pipe registration)
 runs inside the failure path: any exception after the process
-starts kills and reaps the worker and reports an unknown
-outcome. The collection deadline applies until exit is
-confirmed — a worker that closes both reply pipes and hangs is
-killed at the deadline, never waited on without bound. A
+starts kills and reaps the worker, closes all three parent pipes,
+and reports an unknown outcome. The collection deadline applies
+until exit is confirmed and is rechecked after wait returns — a
+worker that closes both reply pipes and hangs, or exits after its
+deadline while the parent is waiting, is reported as timed out. A
 missing, malformed, or
 interrupted reply — nonzero exit, timeout kill, oversized or
 invalid output, an interrupted collection, a reply too deeply
@@ -2435,7 +2436,8 @@ though `CLOEXEC` releases the flock at exec. The guard refuses
 `system`, `popen`, the `spawn*` and `exec*` families,
 `subprocess.Popen` itself (covering `run`/`call`/
 `check_output` and spawn-based multiprocessing at `Process`
-start), the `_posixsubprocess.fork_exec` primitive beneath it,
+start), both `_posixsubprocess.fork_exec` and the cached
+`subprocess._fork_exec` alias,
 pty spawn routes, and fork/forkserver multiprocessing contexts
 (including the default context). The coverage boundary is
 stated honestly: the guard is Python-level regression coverage
@@ -2453,7 +2455,9 @@ section 5 can kill it.
 
 The worker pins the lock and state directories (one pin when the
 configured directories resolve to the same directory identity —
-resolution follows symlinks and `..` through the filesystem,
+strict resolution requires every configured parent path to be
+lookup-valid before mutation and follows symlinks and `..` through
+the filesystem,
 never lexical path collapsing, so `D/alias/../state` pins the
 directory the pathname actually names), verifies each pinned
 identity against its pathname, and opens the stable regular lock

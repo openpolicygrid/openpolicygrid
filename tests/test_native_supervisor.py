@@ -33008,6 +33008,20 @@ class WorkerProcessTest(WorkerSubstrateTestBase):
                 module = importlib.import_module(module_name)
                 setattr(module, attr, original)
 
+    def test_r3_1_cached_subprocess_fork_exec_is_forbidden(self):
+        cached_fork = getattr(subprocess, "_fork_exec", None)
+        if cached_fork is None:
+            self.skipTest("subprocess has no cached _fork_exec alias")
+        replaced = _install_fork_guard()
+        try:
+            with self.assertRaises(SupervisorError):
+                subprocess._fork_exec()
+        finally:
+            import importlib
+            for name, original in replaced.items():
+                module_name, _, attr = name.rpartition(".")
+                setattr(importlib.import_module(module_name), attr, original)
+
     def test_worker_killed_mid_run_is_unknown_and_denies_successor(self):
         NativeSupervisor.initialize(self.lock_path)
         with self.assertRaises(WorkerOutcomeUnknown):
@@ -33741,6 +33755,50 @@ class WorkerSolR2FixTest(WorkerSubstrateTestBase):
                 factory="opg_fake_provider:make_provider",
                 config=self.fake_config(), horizon_ticks=4,
                 timeout_seconds=10 ** 400, worker_timeout_seconds=60)
+
+
+class WorkerSolR3FixTest(WorkerSubstrateTestBase):
+    """Sol R3 fix round: one regression test per remaining defect."""
+
+    def test_r3_2_unresolvable_parent_refused_before_mutation(self):
+        missing = os.path.join(self.dir, "missing")
+        configured = os.path.join(missing, "..", "host.lock")
+        with self.assertRaises(SupervisorError):
+            NativeSupervisor.initialize(configured)
+        self.assertFalse(os.path.exists(self.lock_path))
+        self.assertFalse(os.path.exists(self.state_path))
+
+    def test_r3_3_writer_start_failure_closes_all_pipes(self):
+        proc = _FakeWorkerProc(b"{}", op="initialize")
+        with mock.patch("opg.native_supervisor.subprocess.Popen",
+                        return_value=proc), \
+                mock.patch.object(threading.Thread, "start",
+                                  side_effect=RuntimeError("injected")):
+            result = _launch_worker(self.driver_request("initialize"))
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertEqual(proc.returncode, -9)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            self.assertTrue(stream.closed)
+
+    def test_r3_4_wait_return_after_deadline_is_timeout(self):
+        now = {"value": 0.0}
+
+        class LateExitProc(_FakeWorkerProc):
+            def wait(self, timeout=None):
+                now["value"] = 2.0
+                self.returncode = 0
+                return 0
+
+        reply = json.dumps({
+            "v": 1, "op": "initialize", "outcome": "initialized",
+            "state": "idle", "detail": "ok", "runner_invoked": False,
+            "result": None, "grantable": None}).encode()
+        proc = LateExitProc(reply, op="initialize")
+        with mock.patch("opg.native_supervisor.monotonic",
+                        side_effect=lambda: now["value"]):
+            collected = _collect_worker_reply(proc, b"{}", 1.0)
+        self.assertEqual(collected["status"], "timeout")
+        self.assertEqual(proc.returncode, 0)
 
 
 class _FakeWorkerProc:
