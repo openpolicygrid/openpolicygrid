@@ -1178,22 +1178,55 @@ class _FsyncWorker:
         return self._state
 
     def _bootstrap(self):
+        # The claim decision retries until it lands:
+        # an interrupt at the lock entry or at the
+        # marker set must not exit the wrapper with
+        # no claim taken and no terminal outcome —
+        # the launch already stands as launched, so
+        # nothing would ever set done and the
+        # harvest would wait forever (r46-1). The
+        # decision is idempotent (a retry after the
+        # claim landed observes it and only re-sets
+        # the marker), and the outcome store and
+        # the done set retry the same way, so every
+        # bootstrap exit leaves a terminal outcome:
+        # the owner records and signals, a cancelled
+        # claim signals, and a duplicate that lost
+        # the claim exits silently because the
+        # owner signals.
         owner = False
+        while True:
+            try:
+                with self._claim_lock:
+                    if not self._cancelled \
+                            and not self._claimed:
+                        self._claimed = True
+                        owner = True
+                    if owner:
+                        self._launched_marker.set()
+                break
+            except BaseException:
+                continue
         try:
-            with self._claim_lock:
-                if not self._cancelled \
-                        and not self._claimed:
-                    self._claimed = True
-                    owner = True
-                    self._launched_marker.set()
             if owner:
                 self._target()
         except BaseException as exc:
             if owner:
-                self._outcome.setdefault("error", exc)
+                while True:
+                    try:
+                        self._outcome.setdefault(
+                            "error", exc)
+                        break
+                    except BaseException:
+                        continue
         finally:
             if owner or self._cancelled:
-                self._done.set()
+                while True:
+                    try:
+                        self._done.set()
+                        break
+                    except BaseException:
+                        continue
 
     def _refuse(self, entry_state):
         # Resolve a native-launch RuntimeError. A
@@ -2325,6 +2358,30 @@ class NativeSupervisor:
                     _close_fd_quietly(candidate)
             return adopted
 
+        def _adopt_dup_guarded(entry):
+            # Adoption retries past interrupts
+            # delivered inside it: an interrupt at
+            # the adoption scan (or at its return)
+            # must not strand the duplicate the dup
+            # created — adoption is idempotent (the
+            # candidate set is recomputed from the
+            # snapshot diff on every pass, and a
+            # survivor closed as an extra on an
+            # earlier pass no longer appears), so
+            # re-running it re-derives the same
+            # ownership (r46-2).
+            while True:
+                try:
+                    return _adopt_dup(entry)
+                except BaseException as exc:
+                    entry["interrupted"] = True
+                    while True:
+                        try:
+                            _note_attempt_interrupt(exc)
+                            break
+                        except BaseException:
+                            continue
+
         def _acquire_dup(entry):
             # Acquire the worker's duplicate with no
             # interruptible ownership gap: the
@@ -2336,10 +2393,25 @@ class NativeSupervisor:
             # an OSError outcome (no worker starts,
             # the syscall never runs, and the fsync
             # never runs inline on this thread).
+            # dup_attempted is set before the dup
+            # runs: a re-entry after an interrupt
+            # escaped this helper (at the noting
+            # boundary, past the guarded adoption)
+            # re-derives ownership from the snapshot
+            # before dup'ing again, so a duplicate
+            # an earlier interrupted dup created is
+            # adopted instead of leaked beside a
+            # second duplicate (r46-2).
             if entry["fd_snapshot"] is None:
                 entry["fd_snapshot"] = _open_fd_set()
             while entry["fd"] is None \
                     and "error" not in entry["outcome"]:
+                if entry["dup_attempted"]:
+                    adopted = _adopt_dup_guarded(entry)
+                    if adopted is not None:
+                        entry["fd"] = adopted
+                        break
+                entry["dup_attempted"] = True
                 try:
                     entry["fd"] = os.dup(dir_fd)
                 except OSError as exc:
@@ -2348,7 +2420,7 @@ class NativeSupervisor:
                 except BaseException as exc:
                     _note_attempt_interrupt(exc)
                     entry["interrupted"] = True
-                    adopted = _adopt_dup(entry)
+                    adopted = _adopt_dup_guarded(entry)
                     if adopted is not None:
                         entry["fd"] = adopted
 
@@ -2674,6 +2746,7 @@ class NativeSupervisor:
                                         "worker": None,
                                         "fd": None,
                                         "fd_snapshot": None,
+                                        "dup_attempted": False,
                                         "done": done_event,
                                         "outcome": outcome,
                                         "interrupted": False,

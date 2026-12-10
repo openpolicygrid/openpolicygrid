@@ -14672,6 +14672,121 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(result["fds_before"],
                          result["fds_after"])
 
+    def test_r46_1_bootstrap_claim_interrupt_resolves(
+            self):
+        # r46-1 (red-team): an interrupt at the
+        # bootstrap's claim-lock entry, or at its
+        # completion-event set, must not exit the
+        # wrapper with no claim taken and no
+        # terminal outcome: the launch already
+        # stands as launched, so nothing would
+        # ever set done and the harvest would wait
+        # forever. The claim decision and the done
+        # set retry until they land, the target
+        # runs exactly once, and done is set.
+        from opg.native_supervisor import _FsyncWorker
+
+        class FlakyLock:
+            def __init__(self):
+                self._real = threading.Lock()
+                self.fired = False
+
+            def __enter__(self):
+                if not self.fired:
+                    self.fired = True
+                    raise KeyboardInterrupt(
+                        "claim lock entry (injected)")
+                return self._real.__enter__()
+
+            def __exit__(self, *args):
+                return self._real.__exit__(*args)
+
+        ran = []
+        done = threading.Event()
+        worker = _FsyncWorker(
+            target=lambda: ran.append(1), done=done,
+            outcome={})
+        worker._claim_lock = FlakyLock()
+        self.assertEqual(worker.start(), "launched")
+        self.assertTrue(
+            done.wait(5),
+            "bootstrap claim interrupt lost the "
+            "terminal outcome")
+        self.assertEqual(ran, [1])
+
+        class FlakyEvent(threading.Event):
+            def __init__(self):
+                super().__init__()
+                self.fired = False
+
+            def set(self):
+                if not self.fired:
+                    self.fired = True
+                    raise KeyboardInterrupt(
+                        "done set (injected)")
+                return super().set()
+
+        ran = []
+        done = FlakyEvent()
+        worker = _FsyncWorker(
+            target=lambda: ran.append(1), done=done,
+            outcome={})
+        self.assertEqual(worker.start(), "launched")
+        self.assertTrue(
+            done.wait(5),
+            "bootstrap done-set interrupt lost the "
+            "terminal outcome")
+        self.assertEqual(ran, [1])
+
+    def test_r46_2_dup_adoption_interrupt_no_fd_leak(
+            self):
+        # r46-2 (red-team): the dup succeeds but
+        # an interrupt at its return preempts
+        # registration, and a second interrupt
+        # inside the snapshot-diff adoption scan
+        # preempts the re-derivation. The sync
+        # must still adopt the created duplicate
+        # (or close it) instead of leaking it
+        # beside a second duplicate: descriptor
+        # count is unchanged and the proof lands.
+        body = (
+            "real_dup = os.dup\n"
+            "real_fstat = os.fstat\n"
+            "state = {'dup_fired': False,\n"
+            "         'fstat_fired': False}\n"
+            "def dup(fd):\n"
+            "    if not state['dup_fired']:\n"
+            "        state['dup_fired'] = True\n"
+            "        new_fd = real_dup(fd)\n"
+            "        raise KeyboardInterrupt("
+            "'interrupt at dup return (injected)')\n"
+            "    return real_dup(fd)\n"
+            "def fstat(fd):\n"
+            "    if state['dup_fired'] and "
+            "not state['fstat_fired']:\n"
+            "        state['fstat_fired'] = True\n"
+            "        raise KeyboardInterrupt("
+            "'interrupt inside adoption "
+            "(injected)')\n"
+            "    return real_fstat(fd)\n"
+            "fds_before = len(os.listdir('/proc/self/fd'))\n"
+            "with mock.patch.object(os, 'dup', dup), \\\n"
+            "        mock.patch.object("
+            "os, 'fstat', fstat):\n"
+            "    run()\n"
+            "result['dup_fired'] = state['dup_fired']\n"
+            "result['fstat_fired'] = state['fstat_fired']\n"
+            "result['fds_before'] = fds_before\n"
+            "result['fds_after'] = len("
+            "os.listdir('/proc/self/fd'))\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["dup_fired"])
+        self.assertTrue(result["fstat_fired"])
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+        self.assertEqual(result["fds_before"],
+                         result["fds_after"])
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside

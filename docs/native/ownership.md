@@ -408,7 +408,13 @@ Transitions to quarantine:
   set a launched marker, and whose finally always
   records the outcome and sets the completion event,
   so a bootstrap failure at any point still leaves a
-  terminal outcome. No started-wait, limbo entry,
+  terminal outcome. The claim decision retries until
+  it lands — an interrupt at the claim-lock entry or
+  at the marker set re-derives the same atomic
+  decision instead of exiting with no claim taken —
+  and the outcome store and completion set retry the
+  same way, so no bootstrap exit can strand the
+  harvest on a signal no thread will set. No started-wait, limbo entry,
   ident, or thread-state query is ever consulted to
   infer whether a thread exists. Launch state is a
   single field: an interrupt before launch is
@@ -431,7 +437,13 @@ Transitions to quarantine:
   be dup'd fails the attempt the same way, and a
   dup whose registration an interrupt preempts is
   re-derived from the pre-dup descriptor snapshot
-  instead of leaking. The caller harvests the
+  instead of leaking: adoption retries past
+  interrupts inside its own scan, and a dup attempt
+  is recorded before the dup runs, so a re-entry
+  after any escaped interrupt re-derives ownership
+  from the snapshot before dup'ing again rather
+  than stranding the first duplicate beside a
+  second. The caller harvests the
   worker through its completion event, absorbing
   interrupts while it waits: the outcome is
   classified and the minimal evidence published
