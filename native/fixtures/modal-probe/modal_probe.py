@@ -914,6 +914,203 @@ def _launcher_ok(path, tree_root):
             index += 1
         return None, None
 
+    def _scan_subscript(text, start, depth):
+        # Index just past the `]` closing the array
+        # subscript at text[start] == "[", or None (fix
+        # round 22, Sol r22 defect 1). The subscript is
+        # an arithmetic context scanned with fresh
+        # quoting: quotes are live, nested expansions
+        # scan as their own frames, and bare brackets
+        # balance (bash arithmetic array references).
+        # A bare `}` there is malformed and fails
+        # closed.
+        index = start + 1
+        level = 1
+        quote = None
+        while index < len(text):
+            char = text[index]
+            if quote == "'":
+                if char == "'":
+                    quote = None
+                index += 1
+                continue
+            if char == "\\" and quote != "'":
+                index += 2
+                continue
+            if quote == '"':
+                if char == '"':
+                    quote = None
+                    index += 1
+                    continue
+                if char == "`":
+                    _inner, end = _backtick_span(text, index)
+                    if end is None:
+                        return None
+                    index = end
+                    continue
+                if char == "$" and index + 1 < len(text) \
+                        and text[index + 1] in "({":
+                    end = _scan_balanced(
+                        text, index + 1, text[index + 1],
+                        ")" if text[index + 1] == "(" else "}",
+                        depth + 1, True)
+                    if end is None:
+                        return None
+                    index = end
+                    continue
+                index += 1
+                continue
+            if char == "'":
+                quote = "'"
+            elif char == '"':
+                quote = '"'
+            elif char == "`":
+                _inner, end = _backtick_span(text, index)
+                if end is None:
+                    return None
+                index = end
+                continue
+            elif char == "$" and index + 1 < len(text) \
+                    and text[index + 1] in "({":
+                end = _scan_balanced(
+                    text, index + 1, text[index + 1],
+                    ")" if text[index + 1] == "(" else "}",
+                    depth + 1, False)
+                if end is None:
+                    return None
+                index = end
+                continue
+            elif char == "[":
+                level += 1
+            elif char == "]":
+                level -= 1
+                if level == 0:
+                    return index + 1
+            elif char == "}":
+                return None
+            index += 1
+        return None
+
+    def _brace_head(text, start, dq_context, depth=0):
+        # Parse the head of the ${...} span whose word
+        # starts at text[start] (just past `${`): the
+        # optional `!` indirection and `#` length
+        # markers, the parameter name, an optional
+        # subscript, and the operator (fix round 22,
+        # Sol r22 defect 1). Returns (word_index,
+        # word_dq, subst_poison): word_index is where
+        # the operator's word or pattern begins,
+        # word_dq whether that word keeps double-quote
+        # context, and subst_poison whether a double
+        # quote inside single quotes in the word
+        # breaks the span boundary. None when a
+        # subscript expansion is unterminated.
+        #
+        # Word quoting inside ${...} is operator-aware
+        # in dash and bash POSIX: the default, assign,
+        # error, and alternate words (`:-`, `-`, `:=`,
+        # `=`, `:?`, `?`, `:+`, `+`) keep the enclosing
+        # double-quote context, so an apostrophe there
+        # is literal (`"${X:-don't}"` assigns
+        # `don't`); trim patterns (`%`, `%%`, `#`,
+        # `##`), substitution patterns and
+        # replacements (`/`, `//`, `/#`, `/%`),
+        # case-modification patterns (`^`, `^^`, `,`,
+        # `,,`), substring offsets (`:` not followed
+        # by a word operator), and `@` transforms
+        # parse with fresh quoting even inside double
+        # quotes, so single quotes there quote a
+        # literal `"` or `}` (`"${X%'"'}"` and
+        # `"${X%'}'}"` scan complete) and an unmatched
+        # apostrophe is a syntax error
+        # (`"${X%'}"; exec ...` never reaches the
+        # exec). Applying the default-word rule to
+        # trim patterns (fix round 21) hid the launch
+        # command after a valid trim assignment and
+        # treated the unmatched-apostrophe form as
+        # balanced. The `#` length marker (`${#X}`)
+        # is a head marker, not a trim. A span entered
+        # unquoted scans fresh for every operator.
+        #
+        # One lexical quirk is preserved: a double
+        # quote inside single quotes in a substitution
+        # pattern or replacement of a span entered
+        # from double quotes (`"${X/'"'/y}"`) loses
+        # the closing `}` in both dash (unterminated
+        # quoted string) and bash (no closing `}`),
+        # although the same quoting in a trim pattern
+        # scans complete; subst_poison marks that
+        # case so the span fails closed instead of
+        # certifying from a boundary the shells do
+        # not find.
+        index = start
+        indirect = False
+        if index + 1 < len(text) and text[index] == "!" \
+                and (text[index + 1].isalpha()
+                     or text[index + 1] == "_"
+                     or text[index + 1].isdigit()
+                     or text[index + 1] in "@*"):
+            indirect = True
+            index += 1
+        if index + 1 < len(text) and text[index] == "#" \
+                and (text[index + 1].isalpha()
+                     or text[index + 1] == "_"
+                     or text[index + 1].isdigit()
+                     or text[index + 1] in "@*"):
+            index += 1
+        if index < len(text) and (text[index].isalpha()
+                                  or text[index] == "_"):
+            index += 1
+            while index < len(text) and (
+                    text[index].isalnum()
+                    or text[index] == "_"):
+                index += 1
+        elif index < len(text) and text[index].isdigit():
+            while index < len(text) and text[index].isdigit():
+                index += 1
+        elif index < len(text) and text[index] in "@*#?$!-":
+            index += 1
+        else:
+            # No valid parameter name: scan the rest
+            # with fresh quoting so a `}` still closes
+            # the span at its shell boundary.
+            return start, False, False
+        if indirect and index < len(text) \
+                and text[index] == "*":
+            return index + 1, False, False
+        if index < len(text) and text[index] == "[":
+            end = _scan_subscript(text, index, depth)
+            if end is None:
+                return None
+            index = end
+        if index >= len(text):
+            return index, False, False
+        char = text[index]
+        if char == "}":
+            return index, False, False
+        if char == ":" and index + 1 < len(text) \
+                and text[index + 1] in "-+=?":
+            return index + 2, dq_context, False
+        if char in "-+=?":
+            return index + 1, dq_context, False
+        if char == ":":
+            return index + 1, False, False
+        if char in "%#":
+            if index + 1 < len(text) \
+                    and text[index + 1] == char:
+                index += 1
+            return index + 1, False, False
+        if char == "/":
+            return index + 1, False, dq_context
+        if char in "^,":
+            if index + 1 < len(text) \
+                    and text[index + 1] == char:
+                index += 1
+            return index + 1, False, False
+        if char == "@":
+            return index + 1, False, False
+        return index, False, False
+
     def _scan_arith(text, start, depth=0, dq_context=False):
         # Index just past the `))` closing the arithmetic
         # expansion at text[start:start + 3] == "$((", or
@@ -1010,6 +1207,16 @@ def _launcher_ok(path, tree_root):
         # re-quotes fresh, so dq_context applies only to
         # braced spans (and to arithmetic entered from
         # double quotes, whose braced spans inherit it).
+        #
+        # The word quoting is operator-aware (fix round
+        # 22, Sol r22 defect 1): _brace_head parses the
+        # parameter and operator, and only the default,
+        # assign, error, and alternate words keep the
+        # double-quote context; trim, substitution, and
+        # case-modification patterns and substring
+        # offsets scan with fresh quoting, so
+        # `"${X%'"'}"` ends at its closing `}` and
+        # `"${X%'}"; exec ...` stays unterminated.
         if depth > 32:
             return None
         if open_char == "(" and start > 0 \
@@ -1018,13 +1225,28 @@ def _launcher_ok(path, tree_root):
                 and text[start + 1] == "(":
             return _scan_arith(text, start - 1, depth,
                                dq_context)
-        dq_word = dq_context and open_char == "{"
+        dq_word = False
+        subst_poison = False
         index = start + 1
+        if open_char == "{":
+            head = _brace_head(text, start + 1,
+                               dq_context, depth)
+            if head is None:
+                return None
+            index, dq_word, subst_poison = head
         level = 1
         quote = None
         while index < len(text):
             char = text[index]
             if quote == "'":
+                if char == '"' and subst_poison:
+                    # A double quote inside single
+                    # quotes in a substitution pattern
+                    # loses the closing `}` in dash
+                    # and bash (fix round 22, Sol r22
+                    # defect 1): the span has no shell
+                    # boundary and fails closed.
+                    return None
                 if char == "'":
                     quote = None
                 index += 1
@@ -1291,17 +1513,40 @@ def _launcher_ok(path, tree_root):
         # exec inside the assignment segment. An
         # arithmetic frame records the same context
         # for braced spans nested inside it.
+        #
+        # The brace frame records the parsed head
+        # (fix round 22, Sol r22 defect 1): _brace_head
+        # decides from the operator whether the word
+        # keeps double-quote context (default, assign,
+        # error, alternate words) or scans with fresh
+        # quoting (trim, substitution, and
+        # case-modification patterns, substring
+        # offsets), so `"${X%'"'}"; exec ...` splits
+        # at the semicolon and `"${X%'}"; exec ...`
+        # never leaves the assignment segment. Until
+        # the head ends, the span scans with fresh
+        # quoting and a `}` is head text. A double
+        # quote inside single quotes in a substitution
+        # pattern of a double-quote-entered span
+        # poisons the frame: dash and bash lose the
+        # closing `}` there, so the frame never
+        # closes and the segment never splits.
         segments = []
         operators = []
         start = 0
         index = 0
         quote = None
         # [paren level, quote to restore, kind,
-        #  double-quote context]
+        #  double-quote context, brace head]
         stack = []
         while index < len(code):
             char = code[index]
             if quote == "'":
+                if char == '"' and stack \
+                        and stack[-1][2] == "brace" \
+                        and stack[-1][4][2]:
+                    stack[-1][4] = (len(code) + 1,
+                                    False, True)
                 if char == "'":
                     quote = None
                 index += 1
@@ -1325,27 +1570,36 @@ def _launcher_ok(path, tree_root):
                         and code[index + 1] == "(":
                     if index + 2 < len(code) \
                             and code[index + 2] == "(":
-                        stack.append([0, '"', "arith", True])
+                        stack.append([0, '"', "arith",
+                                      True, None])
                         index += 3
                     else:
-                        stack.append([1, '"', "cmd", False])
+                        stack.append([1, '"', "cmd",
+                                      False, None])
                         index += 2
                     quote = None
                     continue
                 if char == "$" and index + 1 < len(code) \
                         and code[index + 1] == "{":
                     # The span's word keeps this
-                    # double-quote context (fix round
-                    # 21, Sol r21 defect 1): a `}` inside
-                    # a nested double-quoted string in
-                    # the word is text and a single
-                    # quote is literal, so the brace
-                    # frame saves this quote, records
-                    # the context, and starts with no
-                    # nested quote open, as
-                    # _scan_balanced does when it
+                    # double-quote context only for
+                    # the word operators (fix rounds
+                    # 21-22, Sol r21-r22 defect 1):
+                    # _brace_head parses the operator,
+                    # so a `}` inside a nested
+                    # double-quoted string in a default
+                    # word is text and a single quote
+                    # is literal there, while a trim
+                    # pattern scans with fresh quoting,
+                    # as _scan_balanced does when it
                     # recurses into the span.
-                    stack.append([0, '"', "brace", True])
+                    head = _brace_head(code, index + 2,
+                                       True)
+                    if head is None:
+                        head = (len(code) + 1, False,
+                                False)
+                    stack.append([0, '"', "brace",
+                                  True, head])
                     quote = None
                     index += 2
                     continue
@@ -1357,12 +1611,19 @@ def _launcher_ok(path, tree_root):
             # and quotes are live again (fix round 19,
             # Sol r19 defect 1). In a braced span
             # entered from double quotes a single quote
-            # is literal text, not a quote opener (fix
-            # round 21, Sol r21 defect 1).
+            # is literal text, not a quote opener, only
+            # in a word-operator word (fix rounds
+            # 21-22, Sol r21-r22 defect 1): the brace
+            # frame's parsed head decides, and until
+            # the head ends the span scans fresh.
             in_arith = bool(stack) \
                 and stack[-1][2] == "arith"
-            dq_context = bool(stack) and stack[-1][3] \
-                and stack[-1][2] in ("brace", "arith")
+            dq_context = False
+            if stack and stack[-1][2] == "arith":
+                dq_context = stack[-1][3]
+            elif stack and stack[-1][2] == "brace" \
+                    and index >= stack[-1][4][0]:
+                dq_context = stack[-1][4][1]
             if char == "'" and not in_arith \
                     and not dq_context:
                 quote = "'"
@@ -1384,20 +1645,27 @@ def _launcher_ok(path, tree_root):
                 if index + 2 < len(code) \
                         and code[index + 2] == "(":
                     stack.append(
-                        [0, None, "arith", dq_context])
+                        [0, None, "arith", dq_context,
+                         None])
                     index += 3
                 else:
-                    stack.append([1, None, "cmd", False])
+                    stack.append([1, None, "cmd", False,
+                                  None])
                     index += 2
                 continue
             if char == "$" and index + 1 < len(code) \
                     and code[index + 1] == "{":
+                head = _brace_head(code, index + 2,
+                                   dq_context)
+                if head is None:
+                    head = (len(code) + 1, False, False)
                 stack.append(
-                    [0, None, "brace", dq_context])
+                    [0, None, "brace", dq_context, head])
                 index += 2
                 continue
             if char == "}" and stack \
-                    and stack[-1][2] == "brace":
+                    and stack[-1][2] == "brace" \
+                    and index >= stack[-1][4][0]:
                 # Only an unquoted `}` in the span's
                 # own quoting context reaches here:
                 # quoted `}` characters were consumed
@@ -1936,15 +2204,38 @@ def _launcher_ok(path, tree_root):
         # incomplete at EOF. An arithmetic frame
         # records the same context for braced spans
         # nested inside it.
+        #
+        # The brace frame records the parsed head
+        # (fix round 22, Sol r22 defect 1): _brace_head
+        # decides from the operator whether the word
+        # keeps double-quote context (default, assign,
+        # error, alternate words) or scans with fresh
+        # quoting (trim, substitution, and
+        # case-modification patterns, substring
+        # offsets), so `NOTE="${X%'"'}"; exec ...`
+        # scans complete and `NOTE="${X%'}"; exec ...`
+        # stays incomplete at EOF. Until the head
+        # ends, the span scans with fresh quoting and
+        # a `}` is head text. A double quote inside
+        # single quotes in a substitution pattern of
+        # a double-quote-entered span poisons the
+        # frame: dash and bash lose the closing `}`
+        # there, so the frame never closes and the
+        # line stays incomplete.
         quote = None
         # [paren level, quote to restore, kind,
-        #  double-quote context]
+        #  double-quote context, brace head]
         stack = []
         word_start = True
         index = 0
         while index < len(text):
             char = text[index]
             if quote == "'":
+                if char == '"' and stack \
+                        and stack[-1][2] == "brace" \
+                        and stack[-1][4][2]:
+                    stack[-1][4] = (len(text) + 1,
+                                    False, True)
                 if char == "'":
                     quote = None
                     word_start = False
@@ -1971,11 +2262,13 @@ def _launcher_ok(path, tree_root):
                         and text[index + 1] == "(":
                     if index + 2 < len(text) \
                             and text[index + 2] == "(":
-                        stack.append([0, '"', "arith", True])
+                        stack.append([0, '"', "arith",
+                                      True, None])
                         word_start = False
                         index += 3
                     else:
-                        stack.append([1, '"', "cmd", False])
+                        stack.append([1, '"', "cmd",
+                                      False, None])
                         word_start = True
                         index += 2
                     quote = None
@@ -1983,17 +2276,24 @@ def _launcher_ok(path, tree_root):
                 if char == "$" and index + 1 < len(text) \
                         and text[index + 1] == "{":
                     # The span's word keeps this
-                    # double-quote context (fix round
-                    # 21, Sol r21 defect 1): a `}` inside
-                    # a nested double-quoted string in
-                    # the word is text and a single
-                    # quote is literal, so the brace
-                    # frame saves this quote, records
-                    # the context, and starts with no
-                    # nested quote open, as
-                    # _scan_balanced does when it
+                    # double-quote context only for
+                    # the word operators (fix rounds
+                    # 21-22, Sol r21-r22 defect 1):
+                    # _brace_head parses the operator,
+                    # so a `}` inside a nested
+                    # double-quoted string in a default
+                    # word is text and a single quote
+                    # is literal there, while a trim
+                    # pattern scans with fresh quoting,
+                    # as _scan_balanced does when it
                     # recurses into the span.
-                    stack.append([0, '"', "brace", True])
+                    head = _brace_head(text, index + 2,
+                                       True)
+                    if head is None:
+                        head = (len(text) + 1, False,
+                                False)
+                    stack.append([0, '"', "brace",
+                                  True, head])
                     quote = None
                     word_start = False
                     index += 2
@@ -2006,12 +2306,19 @@ def _launcher_ok(path, tree_root):
             # and quotes are live again (fix round 19,
             # Sol r19 defect 1). In a braced span
             # entered from double quotes a single quote
-            # is literal text, not a quote opener (fix
-            # round 21, Sol r21 defect 1).
+            # is literal text, not a quote opener, only
+            # in a word-operator word (fix rounds
+            # 21-22, Sol r21-r22 defect 1): the brace
+            # frame's parsed head decides, and until
+            # the head ends the span scans fresh.
             in_arith = bool(stack) \
                 and stack[-1][2] == "arith"
-            dq_context = bool(stack) and stack[-1][3] \
-                and stack[-1][2] in ("brace", "arith")
+            dq_context = False
+            if stack and stack[-1][2] == "arith":
+                dq_context = stack[-1][3]
+            elif stack and stack[-1][2] == "brace" \
+                    and index >= stack[-1][4][0]:
+                dq_context = stack[-1][4][1]
             if char == "'" and not in_arith \
                     and not dq_context:
                 quote = "'"
@@ -2035,23 +2342,30 @@ def _launcher_ok(path, tree_root):
                 if index + 2 < len(text) \
                         and text[index + 2] == "(":
                     stack.append(
-                        [0, None, "arith", dq_context])
+                        [0, None, "arith", dq_context,
+                         None])
                     word_start = False
                     index += 3
                 else:
-                    stack.append([1, None, "cmd", False])
+                    stack.append([1, None, "cmd", False,
+                                  None])
                     word_start = True
                     index += 2
                 continue
             if char == "$" and index + 1 < len(text) \
                     and text[index + 1] == "{":
+                head = _brace_head(text, index + 2,
+                                   dq_context)
+                if head is None:
+                    head = (len(text) + 1, False, False)
                 stack.append(
-                    [0, None, "brace", dq_context])
+                    [0, None, "brace", dq_context, head])
                 word_start = False
                 index += 2
                 continue
             if char == "}" and stack \
-                    and stack[-1][2] == "brace":
+                    and stack[-1][2] == "brace" \
+                    and index >= stack[-1][4][0]:
                 # Only an unquoted `}` in the span's
                 # own quoting context reaches here:
                 # quoted `}` characters were consumed
@@ -8090,6 +8404,156 @@ def _offline_checks():
                   b")}\"\n"
                   b"exec ./CarlaUE4/Binaries/Linux/"
                   b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+
+        # Fix round 22 (Sol r22 defect 1): braced-span
+        # word quoting is operator-aware. The default,
+        # assign, error, and alternate words keep the
+        # enclosing double-quote context (an apostrophe
+        # is literal), while trim, substitution, and
+        # case-modification patterns and substring
+        # offsets parse with fresh quoting even inside
+        # double quotes: single quotes there quote a
+        # literal `"` or `}`, and an unmatched
+        # apostrophe is a syntax error in dash and
+        # bash. Applying the default-word rule to trim
+        # patterns (fix round 21) hid the launch
+        # command after `NOTE="${X%'"'}"; exec ...`
+        # and treated `NOTE="${X%'}"; exec ...` as
+        # balanced. The head parse (indirection and
+        # length markers, name, subscript, operator)
+        # is shared by _scan_line, _split_ops, and
+        # _scan_balanced/_expansion, so every scanner
+        # agrees on the span boundary. One lexical
+        # quirk is preserved: a double quote inside
+        # single quotes in a substitution pattern of
+        # a double-quote-entered span loses the
+        # closing `}` in dash and bash, so that span
+        # fails closed although the same quoting in
+        # a trim pattern scans complete.
+        def _dq_braced_tree(name, note, semi=False):
+            return mutate_tree(
+                name, lambda r: (
+                    _replace(os.path.join(r, "CarlaUE4.sh"),
+                             _write_bytes(
+                                 b"#!/bin/sh\n"
+                                 + note
+                                 + (b"; " if semi else b"\n")
+                                 + b"exec ./CarlaUE4/Binaries/"
+                                 b"Linux/"
+                                 b"CarlaUE4-Linux-Shipping "
+                                 b"\"$@\"\n" + b"#" * 64)),
+                    _chmod(os.path.join(r, "CarlaUE4.sh"),
+                           0o755)))
+
+        check("inventory: dq trim sq dq semicolon passes",
+              _dq_braced_tree(
+                  "dq-trim-sq-dq-semi-launcher-tree",
+                  b"NOTE=\"${X%\'\"\'}\"", semi=True))
+        check("inventory: dq trim sq dq passes",
+              _dq_braced_tree(
+                  "dq-trim-sq-dq-launcher-tree",
+                  b"NOTE=\"${X%\'\"\'}\""))
+        check("inventory: dq trim hash sq dq passes",
+              _dq_braced_tree(
+                  "dq-trim-hash-sq-dq-launcher-tree",
+                  b"NOTE=\"${X#\'\"\'}\""))
+        check("inventory: dq trim hashhash sq dq passes",
+              _dq_braced_tree(
+                  "dq-trim-hashhash-sq-dq-launcher-tree",
+                  b"NOTE=\"${X##\'\"\'}\""))
+        check("inventory: dq trim pctpct sq dq passes",
+              _dq_braced_tree(
+                  "dq-trim-pctpct-sq-dq-launcher-tree",
+                  b"NOTE=\"${X%%\'\"\'}\""))
+        check("inventory: dq trim dq brace passes",
+              _dq_braced_tree(
+                  "dq-trim-dq-brace-launcher-tree",
+                  b"NOTE=\"${X%\"}\"}\""))
+        check("inventory: dq trim sq brace passes",
+              _dq_braced_tree(
+                  "dq-trim-sq-brace-launcher-tree",
+                  b"NOTE=\"${X%\'}\'}\""))
+        check("inventory: dq subst sq brace passes",
+              _dq_braced_tree(
+                  "dq-subst-sq-brace-launcher-tree",
+                  b"NOTE=\"${X/\'}\'/y}\""))
+        check("inventory: dq subst repl sq brace passes",
+              _dq_braced_tree(
+                  "dq-subst-repl-sq-brace-launcher-tree",
+                  b"NOTE=\"${X/b/\'}\'}\""))
+        check("inventory: dq subst dq brace passes",
+              _dq_braced_tree(
+                  "dq-subst-dq-brace-launcher-tree",
+                  b"NOTE=\"${X/\"}\"/y}\""))
+        check("inventory: dq assign apostrophe passes",
+              _dq_braced_tree(
+                  "dq-assign-apostrophe-launcher-tree",
+                  b"NOTE=\"${X:=don't}\""))
+        check("inventory: dq alternate apostrophe passes",
+              _dq_braced_tree(
+                  "dq-alternate-apostrophe-launcher-tree",
+                  b"NOTE=\"${X:+don't}\""))
+        check("inventory: dq nested trim sq dq passes",
+              _dq_braced_tree(
+                  "dq-nested-trim-sq-dq-launcher-tree",
+                  b"NOTE=\"${X:-${Y%\'\"\'}}\""))
+        check("inventory: dq length passes",
+              _dq_braced_tree(
+                  "dq-length-launcher-tree",
+                  b"NOTE=\"${#X}\""))
+        check("inventory: dq positional trim sq dq passes",
+              _dq_braced_tree(
+                  "dq-positional-trim-sq-dq-tree",
+                  b"NOTE=\"${1%\'\"\'}\""))
+        check("inventory: unquoted trim sq dq passes",
+              _dq_braced_tree(
+                  "unquoted-trim-sq-dq-launcher-tree",
+                  b"NOTE=${X%\'\"\'}\n".rstrip(b"\n")))
+        check("inventory: unquoted trim sq brace passes",
+              _dq_braced_tree(
+                  "unquoted-trim-sq-brace-launcher-tree",
+                  b"NOTE=${X%\'}\'}"))
+        check("inventory: dq trim unmatched apostrophe fails",
+              _launcher_tree(
+                  "dq-trim-unmatched-apostrophe-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X%'}\"; "
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq trim dont fails",
+              _launcher_tree(
+                  "dq-trim-dont-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X%don't}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq subst dont fails",
+              _launcher_tree(
+                  "dq-subst-dont-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X/b/don't}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq subst sq dq fails",
+              _launcher_tree(
+                  "dq-subst-sq-dq-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X/\'\"\'/y}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq trim body exec hidden fails",
+              _launcher_tree(
+                  "dq-trim-body-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X%'\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  b"'}\"\n"
                   + b"#" * 64))
 
         def _pwdp_tree(root, data):
