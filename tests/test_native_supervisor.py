@@ -33815,23 +33815,62 @@ class WorkerSolR3FixTest(WorkerSubstrateTestBase):
             self.assertTrue(stream.closed)
 
     def test_r3_4_late_fake_exit_is_never_accepted(self):
-        # B-fail-closed: only parent-observed pidfd readiness plus a
-        # strictly pre-deadline clock sample can accept an exit. A
-        # fake proc offers no pidfd, so collection setup fails and
-        # the reply is never accepted, however late its wait returns.
-        class LateExitProc(_FakeWorkerProc):
-            def wait(self, timeout=None):
-                self.returncode = 0
-                return 0
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import os; os.write(1,b'{}')"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        real_select = __import__("selectors").DefaultSelector.select
+        def late_select(selector, timeout=None):
+            events = real_select(selector, timeout)
+            if any(key.data == "exit" for key, _ in events):
+                time.sleep(0.03)
+            return events
+        with mock.patch("selectors.DefaultSelector.select", late_select):
+            collected = _collect_worker_reply(proc, b"{}", 0.01)
+        self.assertEqual(collected["status"], "timeout")
 
-        reply = json.dumps({
-            "v": 1, "op": "initialize", "outcome": "initialized",
-            "state": "idle", "detail": "ok", "runner_invoked": False,
-            "result": None, "grantable": None}).encode()
-        proc = LateExitProc(reply, op="initialize")
-        collected = _collect_worker_reply(proc, b"{}", 1.0)
-        self.assertEqual(collected["status"], "interrupted")
-        self.assertEqual(proc.returncode, -9)
+    def test_r8_collector_rejects_timer_first_and_both_ready(self):
+        class ScriptedSelector:
+            mode = None
+            def __init__(self): self.inner = __import__("selectors").DefaultSelector()
+            def register(self, *args): return self.inner.register(*args)
+            def unregister(self, *args): return self.inner.unregister(*args)
+            def close(self): return self.inner.close()
+            def select(self, timeout=None):
+                keys = {key.data: key for key in self.inner.get_map().values()}
+                if self.mode == "timer": return [(keys["timer"], 1)]
+                return [(keys["exit"], 1), (keys["timer"], 1)]
+
+        for mode in ("timer", "both"):
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, start_new_session=True)
+            ScriptedSelector.mode = mode
+            got = _collect_worker_reply(
+                proc, b"{}", 5, deadline_ns=100,
+                _clock_ns=lambda: 99, _selector_factory=ScriptedSelector)
+            self.assertEqual(got["status"], "timeout", mode)
+
+    def test_r8_collector_samples_clock_after_pidfd_batch(self):
+        class ExitSelector:
+            def __init__(self): self.inner = __import__("selectors").DefaultSelector()
+            def register(self, *args): return self.inner.register(*args)
+            def unregister(self, *args): return self.inner.unregister(*args)
+            def close(self): return self.inner.close()
+            def select(self, timeout=None):
+                keys = {key.data: key for key in self.inner.get_map().values()}
+                return [(keys["exit"], 1)]
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        samples = iter((50, 50, 100))  # setup, selector timeout, post-readiness
+        got = _collect_worker_reply(
+            proc, b"{}", 5, deadline_ns=100,
+            _clock_ns=lambda: next(samples), _selector_factory=ExitSelector)
+        self.assertEqual(got["status"], "timeout")
 
 
 class WorkerSolR4FixTest(WorkerSubstrateTestBase):
@@ -33842,7 +33881,7 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
         proc = _FakeWorkerProc(b"{}", op="initialize")
         seen = {}
 
-        def capture(proc_arg, payload, timeout_seconds):
+        def capture(proc_arg, payload, timeout_seconds, **kwargs):
             seen["timeout"] = timeout_seconds
             return {"status": "interrupted", "stdout": b""}
 
@@ -33853,6 +33892,25 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
             result = _launch_worker(self.driver_request("initialize"))
         self.assertEqual(result["outcome"], "unknown")
         self.assertEqual(seen["timeout"], 120.0)
+
+    def test_r8_deadline_is_sampled_before_popen(self):
+        proc = _FakeWorkerProc(b"{}", op="initialize")
+        seen = {}
+        class Clock:
+            value = 100
+            @classmethod
+            def clock_gettime_ns(cls, _clock): return cls.value
+        def spawn(*args, **kwargs):
+            Clock.value = 10_000_000_100
+            return proc
+        def collect(_proc, _payload, _timeout, *, deadline_ns=None):
+            seen["deadline"] = deadline_ns
+            return {"status": "interrupted", "stdout": b""}
+        with mock.patch("opg.native_supervisor.time.clock_gettime_ns", Clock.clock_gettime_ns), \
+                mock.patch("opg.native_supervisor.subprocess.Popen", side_effect=spawn), \
+                mock.patch("opg.native_supervisor._collect_worker_reply", side_effect=collect):
+            _launch_worker(self.driver_request("initialize"), timeout_seconds=1)
+        self.assertEqual(seen["deadline"], 1_000_000_100)
 
     def test_r7_latch_rejects_both_ready_and_exact_deadline(self):
         self.assertTrue(_timely_exit_latched(100, 99, False))
@@ -33878,14 +33936,15 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
             for stream in (proc.stdin, proc.stdout, proc.stderr): stream.close()
 
     def test_r7_huge_timeout_fails_closed_without_overflow(self):
-        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"],
+        proc = subprocess.Popen([sys.executable, "-c", "import os; os.write(1,b'{}')"],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True)
-        result = _collect_worker_reply(proc, b"{}", 1e300)
-        self.assertIn(result["status"], ("exited", "timeout", "interrupted"))
+        result = _collect_worker_reply(proc, b"{}", 30 * 24 * 3600)
+        self.assertEqual(result["status"], "exited")
 
     def test_r7_malformed_null_reply_is_unknown(self):
         proc = _FakeWorkerProc(b"null", op="initialize")
+        proc.returncode = 0
         collected = {"status": "exited", "stdout": b"null"}
         with mock.patch("opg.native_supervisor.subprocess.Popen", return_value=proc), \
                 mock.patch("opg.native_supervisor._collect_worker_reply", return_value=collected):
@@ -33947,12 +34006,19 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
         reaped_at_killpg = []
+        real_waitpid = os.waitpid
+        reaped = set()
+
+        def record_waitpid(pid, options):
+            got, status = real_waitpid(pid, options)
+            if got: reaped.add(got)
+            return got, status
 
         def record_killpg(pgid, sig):
-            reaped_at_killpg.append(proc.returncode is not None)
+            reaped_at_killpg.append(proc.pid in reaped)
 
-        with mock.patch("opg.native_supervisor.os.killpg",
-                        side_effect=record_killpg):
+        with mock.patch("opg.native_supervisor.os.waitpid", side_effect=record_waitpid), \
+                mock.patch("opg.native_supervisor.os.killpg", side_effect=record_killpg):
             # 1s budget: interpreter startup + fork must land well
             # inside it even under load; the descendant's 3s hold
             # still outlasts the 2s finalization window.
