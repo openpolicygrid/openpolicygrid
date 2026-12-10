@@ -855,11 +855,20 @@ def _launcher_ok(path, tree_root):
         # (inner text, index just past the closing backtick),
         # or (None, None). Backslash escapes only $, `, and
         # backslash inside backticks; other backslashes stay
-        # literal (fix round 13, Sol r13 residual b).
+        # literal (fix round 13, Sol r13 residual b). A
+        # backslash-newline inside backticks is the inner
+        # shell's line continuation and is removed (fix
+        # round 17, Sol r17 defect 3): `dirname \` newline
+        # `"$0"` resolves in dash and bash, so keeping the
+        # pair literal would reject a valid launcher.
         inner = []
         index = start + 1
         while index < len(text):
             char = text[index]
+            if char == "\\" and index + 1 < len(text) \
+                    and text[index + 1] == "\n":
+                index += 2
+                continue
             if char == "\\" and index + 1 < len(text) \
                     and text[index + 1] in "$`\\":
                 inner.append(text[index + 1])
@@ -1182,7 +1191,13 @@ def _launcher_ok(path, tree_root):
                 # here instead of joining into one command.
                 # A newline right after a pipe or conditional
                 # operator is a continuation the shell
-                # ignores, not a separator.
+                # ignores, not a separator. The operator is
+                # recorded as "\n", not ";", because the two
+                # differ in separator grammar (fix round 17,
+                # Sol r17 defect 2): blank lines are legal
+                # anywhere, but a `;` with no command before
+                # it (`;;`, a leading `;`, `;` after a
+                # newline) is a syntax error.
                 if operators and operators[-1] in (
                         "|", "&&", "||") \
                         and not code[start:index].strip():
@@ -1190,7 +1205,7 @@ def _launcher_ok(path, tree_root):
                     start = index
                     continue
                 segments.append(code[start:index])
-                operators.append(";")
+                operators.append("\n")
                 index += 1
                 start = index
                 continue
@@ -1233,6 +1248,35 @@ def _launcher_ok(path, tree_root):
                  operators[position]
                  if position < len(operators) else None)
                 for position, segment in enumerate(segments)]
+
+    def _command_stages(inner):
+        # _split_ops stages of a substitution interior with
+        # the shell's separator grammar enforced, or None
+        # (fix round 17, Sol r17 defect 2). An operator
+        # with no command on its left (`;;`, a leading
+        # `;`, `;` after a newline or a pipe) and a pipe
+        # or conditional with no command on its right
+        # (`dirname "$0" |` before the closing paren) are
+        # syntax errors: the shell runs nothing, so the
+        # substitution must not resolve. Filtering empty
+        # segments away, as the dirname check once did,
+        # discards exactly the evidence of the dangling
+        # operator. Trailing terminator stages (`;`, `&`,
+        # blank lines) after the last command are dropped:
+        # `dirname "$0";` is one valid command.
+        stages = _split_ops(inner)
+        for position, (segment, before, after) in \
+                enumerate(stages):
+            if after in ("|", "&&", "||", "&", ";") \
+                    and not segment.strip():
+                return None
+            if position == len(stages) - 1 \
+                    and before in ("|", "&&", "||") \
+                    and not segment.strip():
+                return None
+        while stages and not stages[-1][0].strip():
+            stages.pop()
+        return stages
 
     def _dir_substitution(inner, resolved):
         # The directory spelling a `$(...)` substitution
@@ -1285,9 +1329,21 @@ def _launcher_ok(path, tree_root):
         # 16, Sol r16 defect 2): a newline inside the
         # substitution separates commands, so
         # `dirname` newline `"$0"` is two commands and
-        # dirname runs with no operand.
+        # dirname runs with no operand. The separator
+        # grammar is enforced too (fix round 17, Sol r17
+        # defect 2): a dangling pipe or conditional, or a
+        # `;` with no command before it, is a syntax
+        # error, and any pipe or conditional operator
+        # means the interior is not the plain dirname
+        # command the allowlist models.
+        stages = _command_stages(inner)
+        if stages is None:
+            return None
+        if any(after in ("|", "&&", "||")
+               for _segment, _before, after in stages):
+            return None
         commands = [segment for segment, _before, _after
-                    in _split_ops(inner) if segment.strip()]
+                    in stages if segment.strip()]
         if len(commands) != 1:
             return None
         words = _words(commands[0])
@@ -1324,8 +1380,15 @@ def _launcher_ok(path, tree_root):
         # [flags]` with no readlink operand. A readlink
         # mentioned as another command's argument (printf),
         # or operating on a different operand while $0 is
-        # piped past it, does not resolve.
-        stages = _split_ops(inner)
+        # piped past it, does not resolve. The separator
+        # grammar is enforced (fix round 17, Sol r17
+        # defect 2): a dangling operator is a syntax
+        # error, while a trailing `;` or blank line after
+        # the pipeline is one valid command list.
+        stages = _command_stages(inner)
+        if stages is None:
+            return False
+        stages = [stage for stage in stages if stage[0].strip()]
         texts = [stage[0].strip() for stage in stages]
         if len(stages) == 1:
             words = _words(texts[0])
@@ -1543,8 +1606,21 @@ def _launcher_ok(path, tree_root):
         # the `#` opens a quote; a previous-character check
         # sees the space, strips the quote as a comment,
         # and exposes the quoted body as a command.
+        #
+        # Heredoc and comment detection follow the
+        # innermost open context (fix round 17, Sol r17
+        # defect 1): each command-substitution frame
+        # records the brace level at which it opened, and
+        # `<<` / `#` are operators whenever the brace
+        # level has not risen above that frame's level —
+        # a `${...}` enclosing a `$(...)` does not
+        # suppress them, while a `${...}` opened inside
+        # the substitution (where `<<` is word text)
+        # does. Suppressing on any open brace let
+        # `${X:-$(cat <<'EOF' ...` certify its heredoc
+        # body as commands.
         quote = None
-        stack = []  # [paren level, quote to restore]
+        stack = []  # [paren level, quote to restore, brace level]
         brace_level = 0
         word_start = True
         index = 0
@@ -1575,7 +1651,7 @@ def _launcher_ok(path, tree_root):
                     continue
                 if char == "$" and index + 1 < len(text) \
                         and text[index + 1] == "(":
-                    stack.append([1, '"'])
+                    stack.append([1, '"', brace_level])
                     quote = None
                     word_start = True
                     index += 2
@@ -1610,7 +1686,7 @@ def _launcher_ok(path, tree_root):
                 continue
             if char == "$" and index + 1 < len(text) \
                     and text[index + 1] == "(":
-                stack.append([1, None])
+                stack.append([1, None, brace_level])
                 word_start = True
                 index += 2
                 continue
@@ -1627,9 +1703,12 @@ def _launcher_ok(path, tree_root):
                 continue
             if char == "<" and index + 1 < len(text) \
                     and text[index + 1] == "<" \
-                    and not brace_level:
+                    and brace_level <= (
+                        stack[-1][2] if stack else 0):
                 return text, True, quote, False, True
-            if char == "#" and word_start and not brace_level:
+            if char == "#" and word_start \
+                    and brace_level <= (
+                        stack[-1][2] if stack else 0):
                 return (text[:index],
                         bool(stack) or brace_level > 0,
                         None, False, False)
@@ -1700,6 +1779,7 @@ def _launcher_ok(path, tree_root):
         # while the taint preserves the fail-closed skip.
         logical = []
         pending = None
+        pending_operator = False
         joiner = " "
         tainted = False
         for line in lines[1:]:
@@ -1709,6 +1789,7 @@ def _launcher_ok(path, tree_root):
                 text = pending + joiner + text
                 tainted = tainted or line_tainted
                 pending = None
+                pending_operator = False
             else:
                 tainted = line_tainted
             code, incomplete, quote, backtick_open, \
@@ -1738,11 +1819,19 @@ def _launcher_ok(path, tree_root):
                     and not segments[-1][0].strip() \
                     and segments[-2][2] in ("||", "&&", "|"):
                 pending = code
+                pending_operator = True
                 joiner = " "
                 continue
             logical.append((code, tainted))
             tainted = False
         if pending is not None:
+            # A pipe or conditional still dangling at EOF
+            # is a syntax error the shell reports without
+            # running anything (fix round 17, Sol r17
+            # defect 2); appending the partial line would
+            # scan its left-hand command as if it ran.
+            if pending_operator:
+                return logical, True
             _code, incomplete, _quote, _backtick, \
                 heredoc = _scan_line(pending)
             if incomplete or heredoc:
@@ -6886,6 +6975,123 @@ def _offline_checks():
                                       b"exec ./CarlaUE4/Binaries/"
                                       b"Linux/"
                                       b"CarlaUE4-Linux-Shipping "
+                                      b"\"$@\"\n" + b"#" * 64)),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+
+        # Fix round 17 (Sol r17 defects 1-3): heredoc
+        # detection follows the innermost context, so a
+        # heredoc inside a $() nested in ${...} fails
+        # closed instead of certifying its body, while
+        # `<<` as ${...} word text stays text; a dangling
+        # pipe or conditional, or a `;` with no command
+        # before it, makes a substitution a syntax error
+        # rather than a resolvable dirname/readlink, while
+        # a trailing `;` stays one valid command; and a
+        # backslash-newline inside backticks is the inner
+        # shell's continuation, so a continued backtick
+        # dirname resolves.
+        check("inventory: heredoc inside braced substitution fails",
+              _launcher_tree("braced-heredoc-launcher-tree",
+                             b"#!/bin/sh\nNOTE=${X:-$(cat <<'EOF'\n"
+                             b")}\n"
+                             b"exec ./CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\n"
+                             b"EOF\n"
+                             b")}\n" + b"#" * 64))
+        check("inventory: heredoc in quoted braced substitution fails",
+              _launcher_tree("quoted-braced-heredoc-launcher-tree",
+                             b"#!/bin/sh\nNOTE=\"${X:-$(cat <<'EOF'\n"
+                             b")}\n"
+                             b"exec ./CarlaUE4/Binaries/Linux/"
+                             b"CarlaUE4-Linux-Shipping\n"
+                             b"EOF\n"
+                             b")}\"\n" + b"#" * 64))
+        check("inventory: braced default shift text passes",
+              mutate_tree("braced-shift-ok-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\n"
+                                      b"NOTE=${X:-<<}\n"
+                                      b"exec ./CarlaUE4/Binaries/"
+                                      b"Linux/"
+                                      b"CarlaUE4-Linux-Shipping "
+                                      b"\"$@\"\n" + b"#" * 64)),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: dangling pipe dirname fails",
+              _launcher_tree("dangling-pipe-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\" |\n)\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: dangling conditional dirname fails",
+              _launcher_tree("dangling-cond-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\" &&\n)\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: double semicolon dirname fails",
+              _launcher_tree("double-semi-launcher-tree",
+                             b"#!/bin/sh\nROOT=$(dirname \"$0\";;)\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: dirname trailing semicolon passes",
+              mutate_tree("dirname-semi-ok-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\n"
+                                      b"ROOT=$(dirname \"$0\";)\n"
+                                      b"exec \"$ROOT/CarlaUE4/"
+                                      b"Binaries/Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n" + b"#" * 64)),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: readlink pipeline trailing semicolon passes",
+              mutate_tree("readlink-semi-ok-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\n"
+                                      b"NAME=$(echo \"$0\" | "
+                                      b"xargs readlink -f;)\n"
+                                      b"ROOT=$(dirname \"$NAME\")\n"
+                                      b"exec \"$ROOT/CarlaUE4/"
+                                      b"Binaries/Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
+                                      b"\"$@\"\n" + b"#" * 64)),
+                              _chmod(os.path.join(
+                                  r, "CarlaUE4.sh"), 0o755))))
+        check("inventory: dangling pipe readlink fails",
+              _launcher_tree("dangling-readlink-launcher-tree",
+                             b"#!/bin/sh\nNAME=$(readlink -f \"$0\" |)\n"
+                             b"ROOT=$(dirname \"$NAME\")\n"
+                             b"exec \"$ROOT/CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping\"\n"
+                             + b"#" * 64))
+        check("inventory: dangling pipe at EOF fails",
+              _launcher_tree("dangling-eof-launcher-tree",
+                             b"#!/bin/sh\nexec ./CarlaUE4/Binaries/"
+                             b"Linux/CarlaUE4-Linux-Shipping |\n"
+                             + b"#" * 64))
+        check("inventory: backtick continuation dirname passes",
+              mutate_tree("backtick-continued-launcher-tree",
+                          lambda r: (
+                              _replace(os.path.join(
+                                  r, "CarlaUE4.sh"),
+                                  _write_bytes(
+                                      b"#!/bin/sh\nROOT=`dirname \\\n"
+                                      b"\"$0\"`\n"
+                                      b"exec \"$ROOT/CarlaUE4/"
+                                      b"Binaries/Linux/"
+                                      b"CarlaUE4-Linux-Shipping\" "
                                       b"\"$@\"\n" + b"#" * 64)),
                               _chmod(os.path.join(
                                   r, "CarlaUE4.sh"), 0o755))))
