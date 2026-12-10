@@ -652,7 +652,20 @@ so its death frees only pinned
 values and benign slot-only
 locations stand; state that cannot
 be enumerated stays a possible
-death. Held state is also
+death. Capture silences only a
+death that runs no code: a
+captured object whose type bears
+__del__ must also plant a death
+sentinel or stand as a possible
+death, since its finalizer can
+churn inspected state at the
+release itself. A sentinel counts
+only when the instance dict's
+referrers are the owner, the
+current stack, and inspection
+containers — a dict shared with a
+keeper outlives its owner and
+observes nothing. Held state is also
 snapshotted when an object is
 pinned: state that gains, loses,
 or hides values by release time —
@@ -664,7 +677,11 @@ descriptors only — slot member
 descriptors, the installed
 __dict__ getset, exception C
 slots — never the attribute
-protocol, and collection is
+protocol, and dict values read by
+storage iteration rather than key
+lookup, so no colliding key's
+comparison runs during
+enumeration — and collection is
 suspended while held state is
 re-verified, so re-inspection
 itself cannot churn the state it

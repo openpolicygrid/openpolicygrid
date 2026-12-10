@@ -5926,9 +5926,69 @@ class ConsentFixture:
         # graph before it propagates.
         _sentinel_keys = []
         _sentinel_key_ids = set()
+        # Round 59 (red-team hardening):
+        # containers the inspection itself
+        # creates (enumeration value lists,
+        # pin lists) transiently reference
+        # held state, including instance
+        # dicts; they all release before
+        # the death verdict, so they do
+        # not make a sentinel unreliable.
+        # The registry keeps them
+        # identifiable (and alive, so
+        # their ids cannot be reused by
+        # hostile containers) until the
+        # deferred reset.
+        _our_containers = []
+        _our_container_ids = set()
+
+        def _register_container(container):
+            _our_containers.append(container)
+            _our_container_ids.add(id(container))
 
         class _DeathSentinel:
             pass
+
+        def _sentinel_reliable(item, owner_dict):
+            # Round 59 (red-team
+            # hardening): a sentinel
+            # observes the dict's death,
+            # not the owner's — a dict
+            # shared with a keeper object
+            # (``owner.__dict__ =
+            # keeper.__dict__``) outlived
+            # the owner, so the owner's
+            # frame-held bomb freed past
+            # the verdict while the
+            # sentinel stood. The sentinel
+            # is reliable only when every
+            # referrer of the dict is the
+            # owner, a frame on the
+            # current stack, or a
+            # registered inspection
+            # container; anything else
+            # leaves the death
+            # unobservable.
+            try:
+                referrers = _gc.get_referrers(
+                    owner_dict)
+            except BaseException:
+                return False
+            frame_ids = set()
+            frame = sys._getframe(1)
+            while frame is not None:
+                frame_ids.add(id(frame))
+                frame = frame.f_back
+            for referrer in referrers:
+                if referrer is item:
+                    continue
+                if id(referrer) in \
+                        _our_container_ids:
+                    continue
+                if id(referrer) in frame_ids:
+                    continue
+                return False
+            return True
 
         def _plant_sentinel(item, key, refs, cb):
             # Round 58 (red-team
@@ -5940,6 +6000,9 @@ class ConsentFixture:
             # stays a possible death.
             owner_dict, _shadowed = _real_dict(item)
             if owner_dict is None:
+                return False
+            if not _sentinel_reliable(
+                    item, owner_dict):
                 return False
             try:
                 if key in owner_dict:
@@ -6008,6 +6071,7 @@ class ConsentFixture:
         # with the pins.
         _enum_cache = {}
         _deferred_pins = []
+        _register_container(_deferred_pins)
         _deferred_captured = []
 
         def _sample_type(sample):
@@ -6260,9 +6324,16 @@ class ConsentFixture:
                     keys = list(dict.keys(item))
                     if len(keys) > cap:
                         return None
-                    return keys + [
-                        dict.__getitem__(item, key)
-                        for key in keys]
+                    # Round 59 (red-team
+                    # hardening): storage
+                    # iteration only — a key
+                    # lookup would run a
+                    # colliding hostile
+                    # key's __eq__ during
+                    # enumeration (see
+                    # _enumerate_state_fresh).
+                    return keys + list(
+                        dict.values(item))
                 if _type_is(
                         item, (set, frozenset)):
                     members = []
@@ -6339,6 +6410,7 @@ class ConsentFixture:
             if type(item) in _safe_iterator_types:
                 return []
             values = []
+            _register_container(values)
             # Round 58 (red-team
             # hardening): the instance
             # dict comes from the
@@ -6356,33 +6428,56 @@ class ConsentFixture:
                 try:
                     keys = list(
                         dict.keys(owner_dict))
-                    if _sentinel_key_ids and any(
-                            id(key)
-                            in _sentinel_key_ids
-                            for key in keys):
-                        keys = [
-                            key for key in keys
-                            if id(key)
-                            not in _sentinel_key_ids]
                     if len(keys) > 21001:
                         return None
+                    # Round 59 (red-team
+                    # hardening): dict
+                    # values read by storage
+                    # iteration, never by
+                    # key lookup — a lookup
+                    # probes the bucket and
+                    # runs a colliding
+                    # hostile key's __eq__
+                    # inside re-verification,
+                    # so enumeration ran user
+                    # code while claiming
+                    # C-only reads. Keys and
+                    # values iterate in the
+                    # same storage order and
+                    # no user code runs
+                    # between the two reads,
+                    # so pairing by position
+                    # is exact.
+                    dict_values = list(
+                        dict.values(owner_dict))
+                    _register_container(
+                        dict_values)
+                    pairs = [
+                        (key, held)
+                        for key, held in zip(
+                            keys, dict_values)
+                        if id(key)
+                        not in _sentinel_key_ids]
                     values.append(owner_dict)
-                    values.extend(keys)
                     values.extend(
-                        dict.__getitem__(
-                            owner_dict, key)
-                        for key in keys)
+                        key for key, _held
+                        in pairs)
+                    values.extend(
+                        held for _key, held
+                        in pairs)
                 except BaseException:
                     return None
             slot_state = _slot_state(item)
             if slot_state is None:
                 return None
             slot_values, saw_slots = slot_state
+            _register_container(slot_values)
             values.extend(slot_values)
             container_values = _container_state(
                 item)
             if container_values is None:
                 return None
+            _register_container(container_values)
             values.extend(container_values)
             is_container = _type_is(
                 item, (tuple, list, dict, set,
@@ -6444,6 +6539,40 @@ class ConsentFixture:
             finally:
                 _capture_active.discard(ident)
             return True
+
+        def _refused_death_observable(
+                item, pins, track, captured,
+                key, refs, cb):
+            # Round 59 (red-team
+            # hardening): capture silences
+            # only a death that runs no
+            # code. A captured slot-only
+            # object with __del__ died at
+            # the snapshot store's own
+            # release — after every
+            # snapshot and post-release
+            # check, which the store's
+            # pins had kept it alive
+            # through — and its __del__
+            # mutated an inspected
+            # container past the clean
+            # verdict, with no weakref,
+            # sentinel, or snapshot signal
+            # firing. Capture still pins
+            # the held values, but a
+            # death that can run code
+            # (__del__ in the type) must
+            # also plant a reliable
+            # sentinel or stand as a
+            # possible death.
+            if _capture_state(item, pins, track):
+                captured.append(item)
+                if not _type_has_del(item):
+                    return True
+                return _plant_sentinel(
+                    item, key, refs, cb)
+            return _plant_sentinel(
+                item, key, refs, cb)
 
         # Round 57 (red-team hardening):
         # a pinned object that outlives
@@ -6665,16 +6794,19 @@ class ConsentFixture:
                 # remains for state capture
                 # cannot enumerate (a live
                 # traceback's frames).
-                if _capture_state(
+                # Round 59 (red-team
+                # hardening): capture
+                # silences only a death
+                # that runs no code — see
+                # _refused_death_observable.
+                if not _refused_death_observable(
                         item, _deferred_pins,
-                        _track_deferred):
-                    _deferred_captured.append(item)
-                    return
-                if _plant_sentinel(
-                        item, _global_sentinel_key,
-                        _deferred_refs, _deferred_cb):
-                    return
-                _deferred_may_die[0] = True
+                        _track_deferred,
+                        _deferred_captured,
+                        _global_sentinel_key,
+                        _deferred_refs,
+                        _deferred_cb):
+                    _deferred_may_die[0] = True
 
         def _reset_deferred():
             _deferred_died[0] = False
@@ -6683,6 +6815,9 @@ class ConsentFixture:
             _deferred_captured.clear()
             _deferred_snapshots.clear()
             _enum_cache.clear()
+            _our_containers.clear()
+            _our_container_ids.clear()
+            _register_container(_deferred_pins)
 
         def _any_finalized(refs):
             # A __del__ that resurrects its
@@ -9205,6 +9340,7 @@ class ConsentFixture:
             _local_has_del = [False]
             _local_refs = []
             _local_pins = []
+            _register_container(_local_pins)
             _local_captured = []
             _local_snapshots = {}
 
@@ -9229,16 +9365,13 @@ class ConsentFixture:
                         weakref.ref(
                             item, _local_cb))
                 except BaseException:
-                    if _capture_state(
+                    if not _refused_death_observable(
                             item, _local_pins,
-                            _pin_track):
-                        _local_captured.append(item)
-                        return
-                    if _plant_sentinel(
-                            item, _sentinel_key,
+                            _pin_track,
+                            _local_captured,
+                            _sentinel_key,
                             _local_refs, _local_cb):
-                        return
-                    _local_may_die[0] = True
+                        _local_may_die[0] = True
 
             for _round in range(4):
                 _local_died[0] = False
@@ -9918,6 +10051,7 @@ class ConsentFixture:
             _local_has_del = [False]
             _local_refs = []
             _local_pins = []
+            _register_container(_local_pins)
             _local_captured = []
             _local_snapshots = {}
 
@@ -9942,16 +10076,13 @@ class ConsentFixture:
                         weakref.ref(
                             item, _local_cb))
                 except BaseException:
-                    if _capture_state(
+                    if not _refused_death_observable(
                             item, _local_pins,
-                            _scan_track):
-                        _local_captured.append(item)
-                        return
-                    if _plant_sentinel(
-                            item, _sentinel_key,
+                            _scan_track,
+                            _local_captured,
+                            _sentinel_key,
                             _local_refs, _local_cb):
-                        return
-                    _local_may_die[0] = True
+                        _local_may_die[0] = True
 
             for _round in range(4):
                 _local_died[0] = False
@@ -10881,6 +11012,7 @@ class ConsentFixture:
             _local_has_del = [False]
             _local_refs = []
             _local_pins = []
+            _register_container(_local_pins)
             _local_captured = []
             _local_snapshots = {}
 
@@ -10905,16 +11037,13 @@ class ConsentFixture:
                         weakref.ref(
                             item, _local_cb))
                 except BaseException:
-                    if _capture_state(
+                    if not _refused_death_observable(
                             item, _local_pins,
-                            _pin_track):
-                        _local_captured.append(item)
-                        return
-                    if _plant_sentinel(
-                            item, _sentinel_key,
+                            _pin_track,
+                            _local_captured,
+                            _sentinel_key,
                             _local_refs, _local_cb):
-                        return
-                    _local_may_die[0] = True
+                        _local_may_die[0] = True
 
             for _round in range(4):
                 _local_died[0] = False
@@ -27123,35 +27252,85 @@ class ConsentDryRunTest(unittest.TestCase):
 
         error = OSError(f"failed at {trash}")
         error.placeholder_location = EndlessDict()
-        started = time.monotonic()
+        # Round 59 (red-team hardening):
+        # the bound is process time, not
+        # wall time — the bounded read
+        # costs ~22s CPU at both 57f5911
+        # and this head, but a 30s wall
+        # bound flaked at 41.5s under
+        # parallel-lane load. An
+        # unbounded read never returns,
+        # so a 45s CPU bound still
+        # falsifies it.
+        started = time.process_time()
         corrected = ConsentFixture._restored_discard_error(
             error, trash, backup)
         self.assertLess(
-            time.monotonic() - started, 30,
+            time.process_time() - started, 45,
             "endless dict items were read "
             "without bound")
         self.assertIn(
             str(backup), str(corrected),
             "endless dict location blocked "
             "the restored report")
-        nodes = [(str(trash),)]
-        for _index in range(5999):
-            nodes.append((nodes[-1],))
-        error = OSError(f"failed at {trash}")
-        error.placeholder_location = tuple(
-            reversed(nodes))
-        started = time.monotonic()
-        corrected = ConsentFixture._restored_discard_error(
-            error, trash, backup)
+        # Round 59 (red-team hardening):
+        # linearity is asserted as a
+        # process-time scaling ratio, not
+        # an absolute wall bound. The old
+        # 5s wall bound sat at the median
+        # of the linear rebuild (base
+        # 7f56619: 4.1s CPU at 6000 nodes;
+        # fix58: 4.7s, per-node cost flat
+        # at both heads), so full-suite
+        # load flaked it without any
+        # complexity change. Process time
+        # excludes descheduling, best-of-2
+        # damps noise, and the ratio stays
+        # falsifiable: linear scaling is
+        # ~4x for a 4x size increase, the
+        # round-43 rescan rebuild is ~16x,
+        # and the 8x bound separates them
+        # with 2x margin on each side.
+        def nested_location(size):
+            nodes = [(str(trash),)]
+            for _index in range(size - 1):
+                nodes.append((nodes[-1],))
+            return tuple(reversed(nodes))
+
+        def rebuild_cpu(size):
+            best = None
+            for _trial in range(2):
+                error = OSError(
+                    f"failed at {trash}")
+                error.placeholder_location = \
+                    nested_location(size)
+                started = time.process_time()
+                corrected = \
+                    ConsentFixture \
+                    ._restored_discard_error(
+                        error, trash, backup)
+                elapsed = \
+                    time.process_time() - started
+                self.assertIn(
+                    str(backup),
+                    repr(corrected
+                         .placeholder_location),
+                    "rebuilt nested location "
+                    "lost the restored path")
+                if best is None or elapsed < best:
+                    best = elapsed
+            return best
+
+        small_cpu = rebuild_cpu(1500)
+        large_cpu = rebuild_cpu(6000)
         self.assertLess(
-            time.monotonic() - started, 5,
+            large_cpu, 8 * small_cpu,
             "nested-tuple rebuild was not "
             "linear")
-        self.assertIn(
-            str(backup),
-            repr(corrected.placeholder_location),
-            "rebuilt nested location lost the "
-            "restored path")
+        self.assertLess(
+            large_cpu, 30,
+            "nested-tuple rebuild exceeded "
+            "the absolute CPU bound")
 
     def test_shared_location_exposed_in_args(self):
         # Round 43 (Sol r41B defect 2): a
@@ -30255,6 +30434,228 @@ class ConsentDryRunTest(unittest.TestCase):
             "manufactured a correction "
             "for a clean error")
 
+    def test_captured_del_bomb_rechecked(
+            self):
+        # Round 59 (red-team hardening):
+        # capture silenced a slot-only
+        # __del__ bomb whose state was
+        # fully enumerable — no weakref
+        # (slots without __weakref__), no
+        # sentinel (capture returned
+        # first), and the snapshot store
+        # pinned it alive through every
+        # release check, so its __del__
+        # fired at the store's own
+        # release and mutated an
+        # inspected container past the
+        # clean verdict. Capture pins
+        # held values, but a death that
+        # runs code must plant a sentinel
+        # or stand as a possible death.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb:
+            __slots__ = ("x",)
+
+            def __del__(self):
+                shared.append("/q55/child")
+
+        class Gen(list):
+            def __iter__(self):
+                bomb = Bomb()
+                bomb.x = 1
+                yield bomb
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "captured __del__ bomb mutated "
+            "an inspected container past "
+            "the verdict")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_shared_dict_sentinel_unreliable(
+            self):
+        # Round 59 (red-team hardening):
+        # the death sentinel observes
+        # the instance dict's death, not
+        # the owner's — an exception
+        # whose __dict__ was shared with
+        # a keeper object died at the
+        # release, freeing its
+        # frame-held bomb, while the
+        # sentinel stood in the
+        # keeper's surviving dict and no
+        # death signal fired. A sentinel
+        # counts only when the dict's
+        # referrers are the owner, the
+        # current stack, and inspection
+        # containers.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q55/child")
+
+        class HeldErr(BaseException):
+            __slots__ = ()
+
+            def __str__(self):
+                return "held"
+
+            def __repr__(self):
+                return "HeldErr('held')"
+
+        keeper = HeldErr("keeper")
+
+        def make():
+            bomb = Bomb()
+            try:
+                raise HeldErr("x")
+            except HeldErr as caught:
+                caught.__dict__ = keeper.__dict__
+                return caught
+
+        holder = {}
+
+        class Gen(list):
+            def __iter__(self):
+                holder["e"] = make()
+                yield holder["e"]
+                holder.clear()
+
+            def __repr__(self):
+                return "clean"
+
+        class Outer(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Outer('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Outer("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "shared-dict sentinel stood "
+            "while the owner's frame bomb "
+            "mutated an inspected "
+            "container past the verdict")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_enumeration_runs_no_key_eq(
+            self):
+        # Round 59 (red-team hardening):
+        # held-state enumeration read
+        # dict values by key lookup, so
+        # a hostile key engineered to
+        # collide with a sibling key ran
+        # its __eq__ inside
+        # re-verification — user code
+        # during the C-only enumeration
+        # round 58 claimed. Dict values
+        # read by storage iteration, so
+        # no key comparison runs and a
+        # clean error passes untouched.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+        eq_calls = [0]
+
+        class HostileKey:
+            def __hash__(self):
+                return hash("payload")
+
+            def __eq__(self, other):
+                eq_calls[0] += 1
+                shared.append("/q55/child")
+                return False
+
+        class Owner:
+            __slots__ = ("x",)
+
+        owner = Owner()
+        held = {}
+        held[HostileKey()] = "h"
+        held["payload"] = "v"
+        owner.x = held
+        # Building the dict itself probes
+        # the collision once; only calls
+        # during the correction count.
+        eq_calls[0] = 0
+        shared.clear()
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, owner)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "enumeration ran a hostile "
+            "key's __eq__ and manufactured "
+            "a correction")
+        self.assertEqual(
+            shared, [],
+            "key __eq__ churned the "
+            "inspected container")
+        self.assertEqual(
+            eq_calls[0], 0,
+            "enumeration compared dict "
+            "keys by lookup")
+
     def test_location_scan_pins_containers(
             self):
         # Round 55 (red-team hardening):
@@ -31188,7 +31589,10 @@ class DocumentTieInTest(unittest.TestCase):
                        "Enumeration reads C\ndescriptors only",
                        "collection is\nsuspended while held state is",
                        "re-verifies held\nstate until a collection frees",
-                       "shadowed by a\ntype-level descriptor"):
+                       "shadowed by a\ntype-level descriptor",
+                       "Capture silences only a\ndeath that runs no code",
+                       "dict shared with a\nkeeper outlives its owner",
+                       "dict values read by\nstorage iteration rather than key\nlookup"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)
         self.assertNotIn(
