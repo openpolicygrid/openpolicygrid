@@ -509,10 +509,25 @@ traversal after a space propagates as the
 original failure instead of rewriting as its
 first segment. Quoted content is judged at the
 level it denotes — decoded, rewritten, and
-re-encoded — and a quoted span so adjudicated
-is not re-judged at the raw level, so a
-representation's doubled backslashes denote
-the message spelling they encode.
+re-encoded — and a quoted span so adjudicated,
+rewritten or not, is
+not re-judged at the raw level, so a
+representation's doubled
+backslashes denote the message spelling they
+encode and a literal rewritten to a restored
+root that itself contains the tree's spelling
+survives the remaining passes intact. A
+whole-spelling quoted form stands only when
+the content it denotes adjudicates clean at
+that level: a denoted spelling whose own
+decoded reading escapes the tree vetoes the
+shallow reading, so a whole-path
+representation of an escaped traversal
+propagates as the original failure, and the
+structured restore probe applies the same
+decoded veto. At the denoted level a
+whole-spelling literal is adjudicated as that
+path, never re-tokenized as prose.
 Surrogate-pair escapes combine
 into the astral character they denote, and a
 bytes spelling decodes as bytes so a restored
@@ -520,7 +535,10 @@ child keeps its real name; the rewritten bytes
 spelling stays a valid literal under the quote
 its encoding chooses, and a quoted spelling
 rewritten inside longer text escapes the
-restored root's quote the same way. The representation is an exposure
+restored root's quote and any character a
+literal must escape — a newline or control
+in the restored root takes the fresh repr's
+escapes — the same way. The representation is an exposure
 like the rendering, formatting is an exposure
 too, and malformed notes never trigger
 a correction on their own; notes keep their
@@ -543,7 +561,10 @@ shared with the error's arguments stays exposed
 in both at its restored counterpart at any
 argument position — discovery streams the
 arguments over the same span the trigger
-streams — a cyclic
+streams, and discovery that exhausts its
+pull budget is inconclusive, so the location
+stays exposed at its restored counterpart
+rather than vanishing on a partial scan — a cyclic
 location keeps its sibling
 paths, an endless location iterator or dict-items
 source is read only within a pull bound —

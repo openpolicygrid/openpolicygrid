@@ -6348,6 +6348,46 @@ class ConsentFixture:
 
         trash_absolute, trash_segments = _segments(trash_text)
 
+        def _decoded_escapes(text):
+            # Round 46 (Sol r44A2 defect 1):
+            # the decoded-escape veto at the
+            # structured-value level — a
+            # value whose decoded reading
+            # enters the tree and escapes it
+            # does not restore, exactly as
+            # the token veto already ruled
+            # for spellings in text, so a
+            # whole-path argument spelling an
+            # escaped traversal propagates
+            # instead of restoring as its
+            # literal first segment.
+            for variant in _decode_variants(text):
+                if variant == text:
+                    continue
+                if variant.startswith("/") \
+                        != trash_absolute:
+                    continue
+                stack = []
+                had_prefix = False
+                for segment in variant.split("/"):
+                    if segment in ("", "."):
+                        continue
+                    if segment == "..":
+                        if stack and stack[-1] != "..":
+                            stack.pop()
+                        elif not trash_absolute:
+                            stack.append(segment)
+                    else:
+                        stack.append(segment)
+                    if stack[:len(trash_segments)] \
+                            == trash_segments:
+                        had_prefix = True
+                if had_prefix and \
+                        stack[:len(trash_segments)] \
+                        != trash_segments:
+                    return True
+            return False
+
         def restored_for(value):
             # Round 39 (D-3, D-8): every failure
             # mode of the probe — bytes decode,
@@ -6372,6 +6412,8 @@ class ConsentFixture:
                         return None
                     text = os.fsdecode(buffered)
                 if not _type_is(text, str):
+                    return None
+                if _decoded_escapes(text):
                     return None
                 absolute, stack = _segments(text)
                 if absolute != trash_absolute:
@@ -7058,8 +7100,28 @@ class ConsentFixture:
                 # spelling the same way — the
                 # fresh repr's quote and
                 # escapes keep it valid.
-                if quote in ("'", '"') \
-                        and quote in counterpart:
+                # Round 46 (Sol r44A2 defect 3):
+                # the quote is not the only
+                # character a literal must
+                # escape — a restored root
+                # bearing a newline, a control,
+                # or any other non-printable
+                # character breaks the plain
+                # spelling just as surely, so
+                # the verbatim form is used
+                # only when every character is
+                # literal-safe.
+                def _literal_safe(text):
+                    for char in text:
+                        if char == "\\" \
+                                or char == quote:
+                            return False
+                        if char != " " and not \
+                                char.isprintable():
+                            return False
+                    return True
+
+                if not _literal_safe(counterpart):
                     encoded = repr(counterpart)
                     return encoded[1:-1], encoded[0]
                 return counterpart, quote
@@ -7198,6 +7260,64 @@ class ConsentFixture:
                          replacement))
             return _apply_edits(text, edits)
 
+        def _denotes_tree(core):
+            # Round 46 (Sol r44A2 defect 1):
+            # whether any reading of a denoted
+            # spelling enters the quarantine
+            # tree at any point — the stack
+            # holds the tree's segments at
+            # some prefix of the walk, even
+            # when a later excursion leaves
+            # it again.
+            for variant in _decode_variants(core):
+                if variant.startswith("/") \
+                        != trash_absolute:
+                    continue
+                stack = []
+                for segment in variant.split("/"):
+                    if segment in ("", "."):
+                        continue
+                    if segment == "..":
+                        if stack and stack[-1] != "..":
+                            stack.pop()
+                        elif not trash_absolute:
+                            stack.append(segment)
+                    else:
+                        stack.append(segment)
+                    if stack[:len(trash_segments)] \
+                            == trash_segments:
+                        return True
+            return False
+
+        def _whole_spelling(core):
+            # Round 46 (Sol r44A2 defect 2):
+            # denoted content that is itself
+            # one whole path spelling — every
+            # space joins the spelling, or
+            # the spelling is the restored
+            # root with a joining tail — is
+            # adjudicated as that path, not
+            # re-tokenized as prose: a
+            # literal denoting the restored
+            # tree must not be rewritten a
+            # second time by the token
+            # reading of its tail.
+            if not core or core[0].isspace():
+                return False
+            if any(char.isspace() and char != " "
+                   for char in core):
+                return False
+            if core == backup_text:
+                return True
+            start = 0
+            if core.startswith(backup_text + "/"):
+                start = len(backup_text)
+            for index in range(start, len(core)):
+                if core[index] == " " and not \
+                        _space_continuation(core, index):
+                    return False
+            return "/" in core or "\\" in core
+
         def _quoted_pass(text, depth):
             pieces = []
             last_end = 0
@@ -7221,6 +7341,48 @@ class ConsentFixture:
                 restored = _quoted_restored(
                     content, bytes_style,
                     match.group(1))
+                if restored is not None:
+                    # Round 46 (Sol r44A2 defect
+                    # 1): the whole-spelling fast
+                    # path decodes one layer, so
+                    # a representation whose
+                    # doubled backslashes denote
+                    # an escaped traversal reads
+                    # as an apparent child with
+                    # literal escape-looking
+                    # text. The fast path stands
+                    # only when the denoted
+                    # content itself adjudicates
+                    # clean at the message level
+                    # it encodes: a denoted
+                    # spelling that enters the
+                    # tree but does not restore
+                    # there — its own decoded
+                    # reading escapes — vetoes
+                    # the shallow success, and
+                    # the recursive path below
+                    # decides instead.
+                    denoted = _decode_escapes(
+                        content,
+                        "bytes" if bytes_style
+                        else "char")
+                    if denoted != content:
+                        denoted_core = denoted
+                        if denoted_core.startswith(
+                                _phrase):
+                            denoted_core = (
+                                denoted_core[
+                                    len(_phrase):])
+                        if _denotes_tree(denoted_core) \
+                                and _token_restored(
+                                    denoted_core,
+                                    trash_segments,
+                                    backup_text,
+                                    decode=True,
+                                    absolute=(
+                                        trash_absolute)
+                                ) is None:
+                            restored = None
                 if restored is None and depth == 0:
                     # Round 45 (Sol r43A defect
                     # 1): quoted content is a
@@ -7237,20 +7399,72 @@ class ConsentFixture:
                         content,
                         "bytes" if bytes_style
                         else "char")
-                    inner, inner_changed = (
-                        _rewrite_exact(decoded, depth=1))
+                    decoded_core = decoded
+                    if decoded_core.startswith(_phrase):
+                        decoded_core = decoded_core[
+                            len(_phrase):]
+                    if _whole_spelling(decoded_core):
+                        inner_changed = False
+                        inner = decoded
+                    else:
+                        inner, inner_changed = (
+                            _rewrite_exact(
+                                decoded, depth=1))
                     if inner_changed:
                         restored = _encode_quoted_literal(
                             inner, match.group(1),
                             bytes_style)
                 if restored is None:
-                    protected.append(
-                        (match.start() + shift,
-                         match.end() + shift))
+                    # Round 46 (Sol r44A2 defect
+                    # 2): at the denoted level a
+                    # whole-spelling literal is
+                    # protected the same way, so
+                    # a representation embedding
+                    # a restored literal is not
+                    # re-tokenized one level
+                    # down; a prose literal at
+                    # that level stays open to
+                    # the token passes, which
+                    # rewrite the spellings it
+                    # carries.
+                    protect = depth == 0
+                    if not protect:
+                        denoted_core = _decode_escapes(
+                            content,
+                            "bytes" if bytes_style
+                            else "char")
+                        if denoted_core.startswith(
+                                _phrase):
+                            denoted_core = (
+                                denoted_core[
+                                    len(_phrase):])
+                        protect = _whole_spelling(
+                            denoted_core)
+                    if protect:
+                        protected.append(
+                            (match.start() + shift,
+                             match.end() + shift))
                     continue
                 quote = match.group(1)
                 if isinstance(restored, tuple):
                     restored, quote = restored
+                # Round 46 (Sol r44A2 defect
+                # 2): a rewritten span is
+                # adjudicated at the level it
+                # denotes exactly as an
+                # unrewritten one is, so it
+                # enters the protection list
+                # too — a restored root that
+                # itself contains the tree's
+                # spelling (a backup under a
+                # space-bearing parent) must
+                # not be rewritten a second
+                # time by the raw passes.
+                protected.append(
+                    (match.start() + shift,
+                     match.start() + shift
+                     + len(quote) * 2
+                     + len(restored)))
                 pieces.append(text[last_end:match.start()])
                 pieces.append(quote)
                 pieces.append(restored)
@@ -7273,14 +7487,20 @@ class ConsentFixture:
                 return rewritten, False
             changed = False
             outer_protected = _protected_spans[:]
-            if depth == 0:
-                rewritten, quoted_changed, \
-                    protected = _quoted_pass(
-                        rewritten, depth)
-                _protected_spans[:] = protected
-                changed = changed or quoted_changed
-            else:
-                _protected_spans[:] = []
+            # Round 46 (Sol r44A2 defect 2):
+            # the denoted level runs the
+            # quoted pass too — whole-path
+            # literals there restore and
+            # whole-spelling literals are
+            # protected — while its recursive
+            # branch stays closed, so the
+            # descent remains one literal
+            # layer deep.
+            rewritten, quoted_changed, \
+                protected = _quoted_pass(
+                    rewritten, depth)
+            _protected_spans[:] = protected
+            changed = changed or quoted_changed
             if trash_absolute:
                 rewritten, token_changed = _token_pass(
                     rewritten, trash_segments, backup_text,
@@ -8834,6 +9054,7 @@ class ConsentFixture:
                 # discovered instead of falling
                 # past a snapshot bound.
                 pull_budget = 5000000
+                discovery_incomplete = False
                 for args_value in args_values:
                     if not _type_is(
                             args_value, (tuple, list)):
@@ -8850,10 +9071,19 @@ class ConsentFixture:
                             break
                         try:
                             for member in arg_iterator:
-                                if not exact_args:
-                                    pull_budget -= 1
-                                    if pull_budget < 0:
-                                        break
+                                # Round 46 (Sol
+                                # r44A2 defect 4):
+                                # the member that
+                                # exhausts the
+                                # budget is counted,
+                                # never discarded,
+                                # and exhaustion
+                                # marks discovery
+                                # incomplete instead
+                                # of silently
+                                # losing whatever
+                                # sharing lay past
+                                # the bound.
                                 arg_ids.add(id(member))
                                 shared = (
                                     _shared_iterator(
@@ -8861,27 +9091,53 @@ class ConsentFixture:
                                 if shared is not None:
                                     arg_ids.add(
                                         id(shared))
+                                if not exact_args:
+                                    pull_budget -= 1
+                                    if pull_budget < 0:
+                                        discovery_incomplete = True
+                                        break
                         except BaseException:
                             break
                         if pull_budget < 0:
                             break
-                for attr in ("stranded_locations",
-                             "placeholder_location"):
-                    if attr not in intended_locations:
-                        continue
-                    try:
-                        raw_location = getattr(
-                            error, attr)
-                    except BaseException:
-                        continue
-                    location_ids = {id(raw_location)}
-                    shared = _shared_iterator(
-                        raw_location)
-                    if shared is not None:
-                        location_ids.add(id(shared))
-                    if location_ids & arg_ids:
-                        intended_args_extra.append(
-                            intended_locations[attr])
+                if discovery_incomplete:
+                    # Round 46 (Sol r44A2 defect
+                    # 4): an incomplete scan is
+                    # inconclusive, never proof
+                    # that a location is
+                    # unshared — every intended
+                    # location stays exposed in
+                    # the corrected args at its
+                    # restored counterpart, the
+                    # same conservative reading
+                    # every other exhausted
+                    # budget takes.
+                    intended_args_extra = [
+                        intended_locations[attr]
+                        for attr in (
+                            "stranded_locations",
+                            "placeholder_location")
+                        if attr in intended_locations]
+                if not discovery_incomplete:
+                    for attr in (
+                            "stranded_locations",
+                            "placeholder_location"):
+                        if attr not in intended_locations:
+                            continue
+                        try:
+                            raw_location = getattr(
+                                error, attr)
+                        except BaseException:
+                            continue
+                        location_ids = {
+                            id(raw_location)}
+                        shared = _shared_iterator(
+                            raw_location)
+                        if shared is not None:
+                            location_ids.add(id(shared))
+                        if location_ids & arg_ids:
+                            intended_args_extra.append(
+                                intended_locations[attr])
             except BaseException:
                 intended_args_extra = []
             # Round 40: the corrected error
@@ -24907,6 +25163,188 @@ class ConsentDryRunTest(unittest.TestCase):
             "doubled-backslash segment "
             "escaped correction")
 
+    def test_whole_path_repr_escaped_traversal_propagates(
+            self):
+        # Round 46 (Sol r44A2 defect 1): a
+        # whole-path representation doubles
+        # the backslashes of an escaped
+        # traversal, so the quoted fast
+        # path decoded one layer, saw an
+        # apparent child with literal
+        # escape-looking text, and
+        # corrected an error whose denoted
+        # spelling escapes the tree. The
+        # denoted content must adjudicate
+        # clean at the message level, and
+        # the structured restore probe
+        # applies the same decoded veto.
+        trash = Path("/q46")
+        backup = Path("/b46")
+        for spelling in (
+                r"/q46/sub\x2f..\x2f..\x2foutside",
+                r"/q46/sub\/..\/..\/outside"):
+            error = OSError(spelling)
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIs(
+                corrected, error,
+                "whole-path repr escaped "
+                "traversal was corrected")
+        error = OSError(
+            2, "failed", r"/q46/sub\x2f..\x2f..\x2foutside")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "escaped-traversal filename was "
+            "corrected")
+        error = OSError(r"/q46/sub\x2fchild")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "escaped child escaped "
+            "correction")
+        self.assertIn(
+            "/b46/sub/child", str(corrected),
+            "escaped child was not rewritten "
+            "to its restored counterpart")
+
+    def test_rewritten_quoted_span_survives_raw_passes(
+            self):
+        # Round 46 (Sol r44A2 defect 2): a
+        # quoted span the quoted pass
+        # rewrote was left out of the
+        # protection list, so the raw
+        # token pass rewrote the tree
+        # spelling inside the new literal
+        # a second time. Rewritten spans
+        # are protected like adjudicated
+        # ones, at both literal levels.
+        trash = Path("/q46/file")
+        backup = Path("/b46 /q46")
+        error = OSError("failed at '/q46/file/file/x'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            "'/b46 /q46/file/x'", str(corrected),
+            "rewritten quoted literal was "
+            "rewritten again by a raw pass")
+        self.assertNotIn(
+            "/b46 /b46", str(corrected),
+            "quoted literal was rewritten "
+            "twice")
+        error = OSError("failed at '/q46/file'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, Path("/q46"), Path("/b46"))
+        self.assertIn(
+            "'/b46/file'", str(corrected),
+            "quoted rewrite with a "
+            "space-free root was not intact")
+        error = OSError("failed at '/q46/file'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, Path("/q46"), Path("/b46 /q46"))
+        self.assertNotIn(
+            "/b46 /b46", str(corrected),
+            "quoted literal was rewritten "
+            "twice")
+        self.assertIn(
+            "tree restored at /b46 /q46",
+            str(corrected),
+            "restored tree not named")
+
+    def test_quoted_str_spelling_escapes_control_root(
+            self):
+        # Round 46 (Sol r44A2 defect 3): a
+        # restored root bearing a newline
+        # but no apostrophe was returned
+        # verbatim into a plain str
+        # spelling, putting a raw newline
+        # inside a single-quoted literal.
+        # The verbatim form is used only
+        # when every character is
+        # literal-safe; otherwise the
+        # fresh repr's escapes keep the
+        # spelling valid.
+        trash = Path("/q46")
+        for backup in (Path("/b46\nx"),
+                       Path("/b46\tx")):
+            error = OSError("failed at '/q46/file'")
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIn(
+                repr(str(backup) + "/file"),
+                str(corrected),
+                "quoted spelling does not "
+                "escape the restored root's "
+                "control character")
+        error = OSError("failed at '/q46/file'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, Path("/b46'x"))
+        self.assertIn(
+            '"/b46\'x/file"', str(corrected),
+            "apostrophe root not requoted")
+
+    def test_generated_args_budget_exhaustion_keeps_location(
+            self):
+        # Round 46 (Sol r44A2 defect 4): a
+        # generated args source yielding
+        # more padding than the discovery
+        # budget silently lost the shared
+        # location past the bound — the
+        # exhausting member was discarded
+        # and the partial identity set
+        # used without an incomplete
+        # status. Exhaustion is
+        # inconclusive: the location stays
+        # exposed at its restored
+        # counterpart.
+        trash = self.root / ".opg-discard-b446-token"
+        backup = self.root / "b446-backup"
+
+        class LocIter:
+            def __init__(self):
+                self.done = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self.done:
+                    raise StopIteration
+                self.done = True
+                return str(trash / "child")
+
+        class GenArgs(list):
+            def __iter__(self):
+                for _pad in range(5000001):
+                    yield 0
+                yield shared
+
+        class ArgsErr(OSError):
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        shared = LocIter()
+        error = ArgsErr(f"failed at {trash}")
+        error.placeholder_location = shared
+        error.args = GenArgs()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertTrue(
+            any(str(backup / "child") in repr(arg)
+                for arg in corrected.args),
+            "shared location past the "
+            "discovery budget lost from "
+            "corrected args")
+
     def test_subclass_attribute_masking_base_slot(
             self):
         # Round 45 (Sol r43A defect 2): a
@@ -25356,7 +25794,13 @@ class DocumentTieInTest(unittest.TestCase):
                        "decoded reading\ngoverns the structural verdict",
                        "vetoes every raw reading",
                        "judged at the\nlevel it denotes",
-                       "not re-judged at the raw level",
+                       "rewritten or not, is\nnot re-judged at the raw level",
+                       "vetoes the\nshallow reading",
+                       "whole-path\nrepresentation of an escaped traversal",
+                       "same\ndecoded veto",
+                       "never re-tokenized as prose",
+                       "any character a\nliteral must escape",
+                       "exhausts its\npull budget is inconclusive",
                        "valid literal under the quote",
                        "stable reads round-trip",
                        "passes\nmerge by multiplicity",
