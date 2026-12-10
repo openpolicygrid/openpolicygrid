@@ -5208,6 +5208,27 @@ class NativeSupervisor:
                     box.get("durable_attempt_events")
                     or {}).get(synced_identity, 0):
             classification_pending = True
+        # Ambiguity the minimal publication retained
+        # for this directory keeps the classification
+        # pending beside this proof even when the
+        # marker evidence above is absent (r52-2):
+        # the marker recording itself can be
+        # preempted — at noting time and again at
+        # the publication's re-stamp — leaving the
+        # retained unknown flags as the only record
+        # that unbounded ambiguity stands past this
+        # completion. The publication clears those
+        # flags exactly when its completion settles
+        # the ambiguity, so a retained unknown here
+        # always postdates this proof's coverage;
+        # recording pending=False over it would
+        # split the ambiguity readers (pending
+        # resolved, unknown standing) and destroy
+        # the pending evidence the publication
+        # stamped before this recording ran.
+        if synced_identity in (
+                box.get("unknown_identities") or set()):
+            classification_pending = True
         boxes = sink.setdefault("denial_fsync_boxes", [])
         if all(existing is not box for existing in boxes):
             boxes.append(box)

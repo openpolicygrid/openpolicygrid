@@ -16344,6 +16344,100 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertFalse(result["denial_unknown"])
         self.assertTrue(result["proven"])
 
+    def test_r52_3_recorder_preserves_retained_pending(
+            self):
+        # r52-2 (red-team): a bound-settled attempt
+        # whose ambiguity sample faults leaves
+        # unbounded ambiguity, and the marker
+        # recording faults both at noting time and
+        # at the minimal publication's re-stamp, so
+        # no marker event reaches the box. The
+        # publication retains the ambiguity (unknown
+        # flags standing, classification pending
+        # stamped) beside the abandoned owner's
+        # late completion, but the recorder —
+        # whose only unbounded evidence was the
+        # absent marker — overwrote the pending
+        # flag with False, splitting the ambiguity
+        # readers (pending resolved, unknown
+        # standing). Retained unknown for the
+        # synced directory keeps the classification
+        # pending beside the recorded proof.
+        body = (
+            "import inspect\n"
+            "class FaultDict(dict):\n"
+            "    sample_armed = [False]\n"
+            "    def get(self, k, default=None):\n"
+            "        if k == 'mutation_seq' and "
+            "FaultDict.sample_armed[0]:\n"
+            "            FaultDict.sample_armed[0] "
+            "= False\n"
+            "            raise KeyboardInterrupt("
+            "'mutation_seq sample KI "
+            "(injected)')\n"
+            "        return super().get(k, default)\n"
+            "    def __setitem__(self, k, v):\n"
+            "        if k == "
+            "'fsync_event_counter':\n"
+            "            for frame in "
+            "inspect.stack():\n"
+            "                if frame.function == "
+            "'_record_unbounded_marker':\n"
+            "                    raise "
+            "KeyboardInterrupt('marker alloc KI "
+            "(injected)')\n"
+            "        return super().__setitem__(k, v)\n"
+            "box = FaultDict(box)\n"
+            "real_fsync = os.fsync\n"
+            "real_close = os.close\n"
+            "release1 = threading.Event()\n"
+            "fd1_closed = threading.Event()\n"
+            "fsync_calls = [0]\n"
+            "fd1 = [None]\n"
+            "call_lock = threading.Lock()\n"
+            "def fsync_mock(fd):\n"
+            "    with call_lock:\n"
+            "        fsync_calls[0] += 1\n"
+            "        n = fsync_calls[0]\n"
+            "    if n == 1:\n"
+            "        fd1[0] = fd\n"
+            "        FaultDict.sample_armed[0] "
+            "= True\n"
+            "        release1.wait(60)\n"
+            "        return real_fsync(fd)\n"
+            "    if n == 2:\n"
+            "        release1.set()\n"
+            "        fd1_closed.wait(10)\n"
+            "    raise OSError(5, 'retry fsync EIO "
+            "(injected)')\n"
+            "def close_mock(fd):\n"
+            "    r = real_close(fd)\n"
+            "    if fd == fd1[0]:\n"
+            "        fd1_closed.set()\n"
+            "    return r\n"
+            "with mock.patch.object("
+            "os, 'fsync', fsync_mock):\n"
+            "    with mock.patch.object("
+            "os, 'close', close_mock):\n"
+            "        run()\n"
+            "result['fsync_calls'] = fsync_calls[0]\n"
+            "result['pending'] = bool(sink.get("
+            "'denial_classification_pending'))\n"
+            "result['unresolved'] = bool("
+            "NativeSupervisor"
+            "._classification_unresolved(sink))\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=90)
+        self.assertEqual(result["fsync_calls"], 3)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["unknown"])
+        self.assertTrue(result["denial_unknown"])
+        self.assertTrue(result["pending"])
+        self.assertTrue(result["unresolved"])
+        self.assertTrue(result["proven"])
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside

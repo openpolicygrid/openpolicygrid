@@ -639,6 +639,15 @@ Transitions to quarantine:
   pending beside a proof it postdates however the current
   sequence compares to the covered one, while a completion
   whose attempt started after the marker arose settles it.
+  The marker recording itself can be preempted — at noting
+  time and again at the publication's re-stamp — so the
+  recorder also preserves the pending flag whenever the
+  minimal publication retained ambiguity for the synced
+  directory: the publication clears its unknown flags
+  exactly when its completion settles the ambiguity, so a
+  retained unknown at recording time always postdates the
+  proof's coverage and the ambiguity readers never split
+  (pending resolved beside unknown standing).
   The aggregate fallback attributes a landing by its own
   sequence and directory entries: a retry's sequenced
   landing credits even when the prior attempt's not_landed
