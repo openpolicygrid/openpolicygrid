@@ -24893,12 +24893,13 @@ def _launch_worker(request, *, timeout_seconds=None):
     if timeout_seconds is None:
         timeout_seconds = _WORKER_DEFAULT_TIMEOUT_SECONDS
     try:
-        import math
         now_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-        delta_ns = ((2**63 - 1) - now_ns if timeout_seconds > ((2**63 - 1) - now_ns) / 1_000_000_000
-                    else max(0, int(timeout_seconds * 1_000_000_000)))
-        launch_deadline_ns = now_ns + delta_ns
-    except (TypeError, ValueError, OverflowError):
+        max_delta = (2**63 - 1) - now_ns
+        # Avoid float rounding at the signed nanosecond ceiling.
+        from decimal import Decimal
+        requested = int(Decimal(str(timeout_seconds)) * Decimal(1_000_000_000))
+        launch_deadline_ns = now_ns + min(max_delta, max(0, requested))
+    except (TypeError, ValueError, OverflowError, OSError):
         launch_deadline_ns = 0
     try:
         proc = subprocess.Popen(
@@ -24909,9 +24910,12 @@ def _launch_worker(request, *, timeout_seconds=None):
     except OSError as exc:
         return _worker_result(req.op, "refused",
                               detail=f"worker launch failed: {exc}")
-    if timeout_seconds is None:
-        timeout_seconds = _WORKER_DEFAULT_TIMEOUT_SECONDS
     try:
+        if timeout_seconds is None:
+            timeout_seconds = _WORKER_DEFAULT_TIMEOUT_SECONDS
+        _sweep_worker_orphans()
+        if launch_deadline_ns == 0:
+            raise OSError("worker deadline clock unavailable")
         collected = _collect_worker_reply(proc, payload, timeout_seconds,
                                           deadline_ns=launch_deadline_ns)
     except BaseException:
@@ -24968,23 +24972,104 @@ def _launch_worker(request, *, timeout_seconds=None):
 _WORKER_ORPHANS = []
 
 
+def _sweep_worker_orphans():
+    """Reap retained workers opportunistically using Popen's locked poll."""
+    alive = []
+    for proc in tuple(_WORKER_ORPHANS):
+        try:
+            if proc.poll() is None:
+                alive.append(proc)
+        except BaseException:
+            alive.append(proc)
+    _WORKER_ORPHANS[:] = alive
+
+
 def _bounded_worker_wait(proc, timeout=0.2):
     """Bound post-kill waiting; retain unreaped Popen objects safely."""
-    end = time.monotonic() + timeout
-    poll = getattr(proc, "poll", None)
-    if poll is None:
-        try:
-            proc.wait(timeout=max(0.0, end - time.monotonic()))
-            return True
-        except BaseException:
-            _WORKER_ORPHANS.append(proc)
-            return False
-    while poll() is None and time.monotonic() < end:
-        time.sleep(min(0.01, max(0.0, end-time.monotonic())))
-    if poll() is None:
+    if proc not in _WORKER_ORPHANS:
         _WORKER_ORPHANS.append(proc)
+    _sweep_worker_orphans()
+    end = time.monotonic() + timeout
+    try:
+        while proc.poll() is None and time.monotonic() < end:
+            time.sleep(min(0.01, max(0.0, end-time.monotonic())))
+        if proc.poll() is None:
+            return False
+        _WORKER_ORPHANS[:] = [item for item in _WORKER_ORPHANS if item is not proc]
+        return True
+    except BaseException:
         return False
-    return True
+
+
+def _pidfd_open_owned(pid, slot):
+    """Acquire a pidfd with signal delivery blocked until its slot owns it."""
+    import ctypes
+    import signal
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        fd = os.pidfd_open(pid, 0)
+        slot["pidfd"].value = fd
+        return fd
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def _timerfd_create_owned(create, clock_id, flags, slot):
+    """Create and record a timerfd before pending termination signals resume."""
+    import signal
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        fd = create(clock_id, flags)
+        if fd >= 0:
+            slot["timerfd"] = fd
+        return fd
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def _signal_worker_members(pgid):
+    """Kill identities still in pgid using pidfds, never a reusable PGID."""
+    import ctypes
+    sent = []
+    if not hasattr(signal, "pidfd_send_signal"):
+        return sent
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open(f"/proc/{pid}/stat", encoding="ascii") as handle:
+                stat = handle.read()
+            fields = stat[stat.rfind(")") + 2:].split()
+            member_pgid = int(fields[2])
+            if member_pgid != pgid:
+                continue
+            member_slot = {"pidfd": ctypes.c_int(-1)}
+            try:
+                _pidfd_open_owned(pid, member_slot)
+            except BaseException:
+                fd = member_slot["pidfd"].value
+                if fd >= 0:
+                    try: os.close(fd)
+                    except BaseException: pass
+                raise
+            fd = member_slot["pidfd"].value
+        except (OSError, ValueError, IndexError):
+            continue
+        try:
+            with open(f"/proc/{pid}/stat", encoding="ascii") as handle:
+                verify = handle.read()
+            fields = verify[verify.rfind(")") + 2:].split()
+            if int(fields[2]) != pgid:
+                continue
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            sent.append(pid)
+        except (OSError, ValueError, IndexError):
+            pass
+        finally:
+            try: os.close(fd)
+            except OSError: pass
+    return sent
 
 
 def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
@@ -25002,12 +25087,12 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
     status = "exited"
     selector = None
     owner = {"pidfd": ctypes.c_int(-1), "timerfd": -1, "reaped": False}
-    baseline_fds = set()
     pidfd = None
     timerfd = -1
     view = memoryview(payload)
     stdin_fd = proc.stdin.fileno()
     try:
+        _sweep_worker_orphans()
         if timeout_seconds is None:
             # Calls without an explicit budget (initialize/inspect)
             # get a finite default so the deadline latch always has
@@ -25017,9 +25102,8 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
             raise ValueError("finite worker timeout required")
         start_ns = clock_ns()
         max_delta = (2**63 - 1) - start_ns
-        timeout_ns = (max_delta if timeout_seconds > max_delta / 1_000_000_000
-                      else int(timeout_seconds * 1_000_000_000))
-        baseline_fds = {int(x) for x in os.listdir('/proc/self/fd') if x.isdigit()}
+        numerator, denominator = timeout_seconds.as_integer_ratio()
+        timeout_ns = min(max_delta, max(0, numerator * 1_000_000_000 // denominator))
         deadline_ns = (start_ns + timeout_ns) if deadline_ns is None else deadline_ns
         libc = ctypes.CDLL(None, use_errno=True)
         class Timespec(ctypes.Structure):
@@ -25030,21 +25114,14 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
         libc.timerfd_create.restype = ctypes.c_int
         libc.timerfd_settime.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(Itimerspec), ctypes.c_void_p]
         libc.timerfd_settime.restype = ctypes.c_int
-        tfd = libc.timerfd_create(time.CLOCK_MONOTONIC, os.O_CLOEXEC | os.O_NONBLOCK)
+        tfd = _timerfd_create_owned(libc.timerfd_create, time.CLOCK_MONOTONIC,
+                                    os.O_CLOEXEC | os.O_NONBLOCK, owner)
         if tfd < 0:
             raise OSError(ctypes.get_errno(), "timerfd_create")
-        owner["timerfd"] = tfd
         spec = Itimerspec(Timespec(0, 0), Timespec(deadline_ns // 1_000_000_000, deadline_ns % 1_000_000_000))
         if libc.timerfd_settime(tfd, 1, ctypes.byref(spec), None) != 0:
             raise OSError(ctypes.get_errno(), "timerfd_settime")
-        # The c_int is the pre-registered result slot: syscall writes directly
-        # into it, avoiding a Python-level unowned pidfd interval.
-        libc.syscall.restype = ctypes.c_long
-        acquired = libc.syscall(434, ctypes.c_int(proc.pid), ctypes.c_uint(0))
-        if acquired < 0:
-            raise OSError(ctypes.get_errno(), "pidfd_open unavailable")
-        owner["pidfd"].value = int(acquired)
-        pidfd = owner["pidfd"].value
+        pidfd = _pidfd_open_owned(proc.pid, owner)
         selector = (selector_factory or selectors.DefaultSelector)()
         os.set_blocking(stdin_fd, False)
         selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
@@ -25055,23 +25132,28 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
         selector.register(tfd, selectors.EVENT_READ, "timer")
         output_fds = {proc.stdout.fileno(), proc.stderr.fileno()}
         timely = False
-        write_complete = False
+        write_complete = not bool(view)
         while True:
             events = selector.select(min(3600.0, max(0.0, (deadline_ns-clock_ns())/1e9)))
             kinds = {key.data for key, _ in events}
-            if "timer" in kinds or not events:
+            if "timer" in kinds:
                 status = "timeout"
                 break
+            if not events:
+                if clock_ns() >= deadline_ns:
+                    status = "timeout"
+                    break
+                continue
             if "exit" in kinds:
                 sample = clock_ns()
                 if not _timely_exit_latched(deadline_ns, sample, "timer" in kinds):
                     status = "timeout"
                     break
                 finalize_until_ns = min((2**63 - 1), sample + 2_000_000_000)
-                child, ws = os.waitpid(proc.pid, 0)
-                if child:
-                    proc._handle_exitstatus(ws)
-                    owner["reaped"] = True
+                proc.wait()
+                owner["reaped"] = proc.returncode is not None
+                try: selector.unregister(pidfd)
+                except BaseException: pass
                 timely = True
                 # The same absolute timer is the finalization cutoff. If it
                 # and EOF arrive together, ambiguity fails closed.
@@ -25144,20 +25226,7 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
         if status != "exited":
             try:
                 if os.name == "posix" and isinstance(proc, subprocess.Popen):
-                    # Kernel state, not cached Popen bookkeeping, decides
-                    # whether this process-group id is still safe to signal.
-                    try:
-                        reaped, ws = os.waitpid(proc.pid, os.WNOHANG)
-                        if reaped:
-                            proc._handle_exitstatus(ws)
-                            owner["reaped"] = True
-                    except ChildProcessError:
-                        owner["reaped"] = True
-                    if not owner["reaped"]:
-                        os.killpg(proc.pid, 9)
-                        if (pidfd is not None
-                                and hasattr(signal, "pidfd_send_signal")):
-                            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                    _signal_worker_members(proc.pid)
                 elif pidfd is not None and hasattr(signal, "pidfd_send_signal"):
                     signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                 elif proc.returncode is None:
@@ -25169,27 +25238,32 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                 selector.close()
             except BaseException:
                 pass
-        owned = {owner["pidfd"].value, owner["timerfd"]}
-        try:
-            current_fds = set(int(x) for x in os.listdir('/proc/self/fd') if x.isdigit())
-        except BaseException:
-            current_fds = set()
-            status = "interrupted"
-        for fd in current_fds - baseline_fds:
-            if fd in owned: continue
-            try:
-                info = open(f'/proc/self/fdinfo/{fd}', encoding='ascii').read()
-                if (f'Pid:\t{proc.pid}\n' in info or 'clockid:\t1\n' in info): owned.add(fd)
-            except BaseException:
-                # A descriptor may disappear concurrently; slot-held fds are
-                # still attempted below regardless of fdinfo inspection.
-                pass
+        owned = (("pidfd", owner["pidfd"].value), ("timerfd", owner["timerfd"]))
         close_error = None
-        for fd in owned:
-            if fd < 0: continue
-            try: os.close(fd)
-            except BaseException as exc:
-                if close_error is None: close_error = exc
+        closed = set()
+        def close_pass():
+            nonlocal close_error
+            for _kind, fd in owned:
+                if fd < 0 or fd in closed:
+                    continue
+                closed.add(fd)
+                try: os.close(fd)
+                except BaseException as exc:
+                    if close_error is None: close_error = exc
+        try:
+            close_pass()
+        except BaseException:
+            status = "interrupted"
+        finally:
+            # A signal may arrive between iterations, outside os.close's
+            # guard. Retry every not-yet-attempted slot in a second pass.
+            for _kind, fd in owned:
+                if fd < 0 or fd in closed:
+                    continue
+                closed.add(fd)
+                try: os.close(fd)
+                except BaseException as exc:
+                    if close_error is None: close_error = exc
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             try:
                 stream.close()

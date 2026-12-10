@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+import opg.native_supervisor as native_supervisor_module
 
 from opg.carla_episode import EpisodeCleanupError
 from opg.carla_plan import plan_digest, validate_plan
@@ -39,6 +40,7 @@ from opg.native_supervisor import (
     _WORKER_OPEN_BUDGET,
     _acquire_worker_lock,
     _collect_worker_reply,
+    _signal_worker_members,
     _timely_exit_latched,
     _execute_worker_request,
     _install_fork_guard,
@@ -33819,14 +33821,32 @@ class WorkerSolR3FixTest(WorkerSubstrateTestBase):
             [sys.executable, "-c", "import os; os.write(1,b'{}')"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True)
-        real_select = __import__("selectors").DefaultSelector.select
-        def late_select(selector, timeout=None):
-            events = real_select(selector, timeout)
-            if any(key.data == "exit" for key, _ in events):
-                time.sleep(0.03)
-            return events
-        with mock.patch("selectors.DefaultSelector.select", late_select):
-            collected = _collect_worker_reply(proc, b"{}", 0.01)
+        class ExitOnlyLateSelector:
+            def __init__(self): self.inner = __import__("selectors").DefaultSelector()
+            def register(self, *args): return self.inner.register(*args)
+            def unregister(self, *args): return self.inner.unregister(*args)
+            def close(self): return self.inner.close()
+            def select(self, timeout=None):
+                keys = {key.data: key for key in self.inner.get_map().values()}
+                events = self.inner.select(0.05)
+                if any(key.data == "exit" for key, _ in events):
+                    clock_state["value"] = 10_000_000
+                    return [(keys["exit"], 1)]
+                return []
+        clock_state = {"value": 0}
+        latch_results = []
+        real_latch = _timely_exit_latched
+        def record_latch(deadline, sample, timer_ready):
+            result = real_latch(deadline, sample, timer_ready)
+            latch_results.append((sample, result))
+            return result
+        with mock.patch("opg.native_supervisor._timely_exit_latched",
+                        side_effect=record_latch):
+            collected = _collect_worker_reply(
+                proc, b"{}", 1.0, deadline_ns=10_000_000,
+                _clock_ns=lambda: clock_state["value"],
+                _selector_factory=ExitOnlyLateSelector)
+        self.assertEqual(latch_results, [(10_000_000, False)])
         self.assertEqual(collected["status"], "timeout")
 
     def test_r8_collector_rejects_timer_first_and_both_ready(self):
@@ -33860,17 +33880,220 @@ class WorkerSolR3FixTest(WorkerSubstrateTestBase):
             def close(self): return self.inner.close()
             def select(self, timeout=None):
                 keys = {key.data: key for key in self.inner.get_map().values()}
-                return [(keys["exit"], 1)]
+                events = self.inner.select(0.05)
+                if any(key.data == "exit" for key, _ in events):
+                    return [(keys["exit"], 1)]
+                return []
 
         proc = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
+            [sys.executable, "-c", "import time; time.sleep(0.05)"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True)
-        samples = iter((50, 50, 100))  # setup, selector timeout, post-readiness
-        got = _collect_worker_reply(
-            proc, b"{}", 5, deadline_ns=100,
-            _clock_ns=lambda: next(samples), _selector_factory=ExitSelector)
+        now = {"value": 50}
+        class AdvancingExitSelector(ExitSelector):
+            def select(self, timeout=None):
+                events = super().select(timeout)
+                if events:
+                    now["value"] = 100
+                return events
+        latch_samples = []
+        real_latch = _timely_exit_latched
+        def capture_latch(deadline, sample, timer_ready):
+            latch_samples.append(sample)
+            return real_latch(deadline, sample, timer_ready)
+        with mock.patch("opg.native_supervisor._timely_exit_latched",
+                        side_effect=capture_latch):
+            got = _collect_worker_reply(
+                proc, b"{}", 5, deadline_ns=100,
+                _clock_ns=lambda: now["value"], _selector_factory=AdvancingExitSelector)
+        self.assertEqual(latch_samples, [100])
         self.assertEqual(got["status"], "timeout")
+
+
+class WorkerSolR9CompletionTest(WorkerSubstrateTestBase):
+    """Completion regressions for the R9 cleanup and collection fixes."""
+
+    def test_empty_selector_chunk_before_deadline_is_intermediate(self):
+        class EmptyThenRealSelector:
+            def __init__(self):
+                self.inner = __import__("selectors").DefaultSelector()
+                self.first = True
+            def register(self, *args): return self.inner.register(*args)
+            def unregister(self, *args): return self.inner.unregister(*args)
+            def close(self): return self.inner.close()
+            def select(self, timeout=None):
+                if self.first:
+                    self.first = False
+                    return []
+                return self.inner.select(timeout)
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; data=sys.stdin.buffer.read(); "
+             "sys.stdout.buffer.write(data)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        result = _collect_worker_reply(proc, b"request", 2.0,
+                                       _selector_factory=EmptyThenRealSelector)
+        self.assertEqual(result["status"], "exited")
+        self.assertEqual(result["stdout"], b"request")
+
+    def test_blocking_write_after_partial_write_retries_remaining_bytes(self):
+        request = b"x" * 8192
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; data=sys.stdin.buffer.read(); "
+             "sys.stdout.buffer.write(str(len(data)).encode())"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        real_write = os.write
+        calls = {"n": 0}
+        def partial_then_block(fd, data):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_write(fd, data[:37])
+            if calls["n"] == 2:
+                raise BlockingIOError()
+            return real_write(fd, data)
+        with mock.patch("opg.native_supervisor.os.write", side_effect=partial_then_block):
+            result = _collect_worker_reply(proc, request, 2.0)
+        self.assertEqual(result["status"], "exited")
+        self.assertEqual(result["stdout"], str(len(request)).encode())
+        self.assertGreaterEqual(calls["n"], 3)
+
+    def test_incomplete_stdin_write_rejects_timely_valid_reply(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import os; os.write(1,b'{}')"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        with mock.patch("opg.native_supervisor.os.write",
+                        side_effect=BrokenPipeError()):
+            result = _collect_worker_reply(proc, b"request", 2.0)
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual(result["stdout"], b"{}")
+
+    def test_launch_clock_failure_returns_unknown_and_cleans_process(self):
+        proc = _FakeWorkerProc(b"{}", op="initialize")
+        with mock.patch("opg.native_supervisor.time.clock_gettime_ns",
+                        side_effect=OSError("clock unavailable")), \
+                mock.patch("opg.native_supervisor.subprocess.Popen", return_value=proc):
+            result = _launch_worker(self.driver_request("initialize"))
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertEqual(proc.returncode, -9)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            self.assertTrue(stream.closed)
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "requires pidfd support")
+    def test_pidfd_masked_acquisition_records_before_pending_interrupt(self):
+        import signal
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        slot = {"pidfd": __import__("ctypes").c_int(-1)}
+        calls = []
+        def mask(how, value):
+            calls.append(how)
+            if how == signal.SIG_SETMASK:
+                raise KeyboardInterrupt("pending interrupt delivered")
+            return set()
+        with mock.patch("opg.native_supervisor.signal.pthread_sigmask", side_effect=mask):
+            with self.assertRaises(KeyboardInterrupt):
+                native_supervisor_module._pidfd_open_owned(proc.pid, slot)
+        fd = slot["pidfd"].value
+        self.assertGreaterEqual(fd, 0)
+        os.close(fd)
+        proc.wait()
+        self.assertEqual(calls, [signal.SIG_BLOCK, signal.SIG_SETMASK])
+
+    def test_timerfd_masked_acquisition_records_before_pending_interrupt(self):
+        import signal
+        read_fd, write_fd = os.pipe()
+        slot = {"timerfd": -1}
+        calls = []
+        def mask(how, value):
+            calls.append(how)
+            if how == signal.SIG_SETMASK:
+                raise KeyboardInterrupt("pending interrupt delivered")
+            return set()
+        try:
+            with mock.patch("opg.native_supervisor.signal.pthread_sigmask",
+                            side_effect=mask):
+                with self.assertRaises(KeyboardInterrupt):
+                    native_supervisor_module._timerfd_create_owned(
+                        lambda _clock, _flags: read_fd, 1, 0, slot)
+            self.assertEqual(slot["timerfd"], read_fd)
+            os.close(slot["timerfd"])
+            self.assertEqual(calls, [signal.SIG_BLOCK, signal.SIG_SETMASK])
+            with self.assertRaises(OSError): os.fstat(read_fd)
+        finally:
+            os.close(write_fd)
+
+    def test_interrupted_close_loop_attempts_each_owned_fd_once(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read(); print('{}')"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        owned = set()
+        closed = []
+        real_close = os.close
+        real_pidfd_open = native_supervisor_module._pidfd_open_owned
+        real_timerfd_create = native_supervisor_module._timerfd_create_owned
+        def track_pidfd(*args):
+            fd = real_pidfd_open(*args)
+            owned.add(fd)
+            return fd
+        def track_timerfd(*args):
+            fd = real_timerfd_create(*args)
+            owned.add(fd)
+            return fd
+        def interrupt_after_close(fd):
+            if fd in owned and fd not in closed:
+                closed.append(fd)
+                real_close(fd)
+                raise KeyboardInterrupt("between owned descriptor closes")
+            if fd in owned:
+                closed.append(fd)
+            return real_close(fd)
+        with mock.patch("opg.native_supervisor._pidfd_open_owned",
+                        side_effect=track_pidfd), \
+                mock.patch("opg.native_supervisor._timerfd_create_owned",
+                           side_effect=track_timerfd), \
+                mock.patch("opg.native_supervisor.os.close",
+                           side_effect=interrupt_after_close):
+            result = _collect_worker_reply(proc, b"", 2.0)
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual(len(owned), 2)
+        self.assertEqual(len(closed), 2)
+        self.assertEqual(len(set(closed)), 2)
+        for fd in owned:
+            with self.assertRaises(OSError): os.fstat(fd)
+
+    def test_cleanup_does_not_close_unrelated_fd(self):
+        foreign_r, foreign_w = os.pipe()
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read(); print('{}')"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            result = _collect_worker_reply(proc, b"", 2.0)
+            self.assertEqual(result["status"], "exited")
+            os.fstat(foreign_r)
+            os.fstat(foreign_w)
+        finally:
+            os.close(foreign_r); os.close(foreign_w)
+
+    def test_orphan_sweep_reaps_child_after_interrupted_bounded_wait(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        with mock.patch("opg.native_supervisor.time.sleep",
+                        side_effect=KeyboardInterrupt("injected wait interruption")):
+            self.assertFalse(native_supervisor_module._bounded_worker_wait(proc, 1.0))
+        self.assertIn(proc, native_supervisor_module._WORKER_ORPHANS)
+        proc.kill()
+        until = time.monotonic() + 2
+        while time.monotonic() < until and proc in native_supervisor_module._WORKER_ORPHANS:
+            native_supervisor_module._sweep_worker_orphans()
+            time.sleep(0.01)
+        self.assertNotIn(proc, native_supervisor_module._WORKER_ORPHANS)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(proc.pid, os.WNOHANG)
 
 
 class WorkerSolR4FixTest(WorkerSubstrateTestBase):
@@ -34002,31 +34225,38 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
             [sys.executable, "-c",
              "import os,time; p=os.fork(); "
              "os.write(1,b'{\\\"v\\\":1}'); "
-             "os._exit(0) if p else time.sleep(3)"],
+             "os._exit(0) if p else time.sleep(30)"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
-        reaped_at_killpg = []
-        real_waitpid = os.waitpid
-        reaped = set()
-
-        def record_waitpid(pid, options):
-            got, status = real_waitpid(pid, options)
-            if got: reaped.add(got)
-            return got, status
-
-        def record_killpg(pgid, sig):
-            reaped_at_killpg.append(proc.pid in reaped)
-
-        with mock.patch("opg.native_supervisor.os.waitpid", side_effect=record_waitpid), \
-                mock.patch("opg.native_supervisor.os.killpg", side_effect=record_killpg):
-            # 1s budget: interpreter startup + fork must land well
-            # inside it even under load; the descendant's 3s hold
-            # still outlasts the 2s finalization window.
-            collected = _collect_worker_reply(proc, b"{}", 1.0)
-        # B-fail-closed owned cleanup may signal the group only
-        # while the worker leader is still unreaped (its pgid
-        # cannot be recycled then); never after reaping.
-        self.assertTrue(all(not reaped for reaped in reaped_at_killpg))
+        # Some sandboxed runners expose host PIDs in /proc but namespace PIDs
+        # through Popen; per-member pidfd signaling cannot be exercised there.
+        if not os.path.exists(f"/proc/{proc.pid}/stat"):
+            proc.kill(); proc.wait()
+            self.skipTest("procfs PID namespace does not match Popen PID namespace")
+        latch = []
+        signaled = []
+        signal_calls = []
+        real_latch = _timely_exit_latched
+        real_signal = _signal_worker_members
+        def record_latch(deadline, sample, timer_ready):
+            result = real_latch(deadline, sample, timer_ready)
+            latch.append((sample, deadline, result))
+            return result
+        def record_signal(pgid):
+            signal_calls.append(pgid)
+            members = real_signal(pgid)
+            signaled.extend(members)
+            return members
+        with mock.patch("opg.native_supervisor._timely_exit_latched",
+                        side_effect=record_latch), \
+                mock.patch("opg.native_supervisor._signal_worker_members",
+                           side_effect=record_signal):
+            # The leader exits immediately. Its descendant keeps stdout open
+            # beyond the fixed two-second finalization window.
+            collected = _collect_worker_reply(proc, b"{}", 10.0)
+        self.assertTrue(latch and latch[0][2])
+        self.assertLess(latch[0][0], latch[0][1])
+        self.assertTrue(signaled, f"timeout cleanup must signal a live group member; calls={signal_calls}")
         self.assertEqual(collected["status"], "timeout")
         self.assertIn(b'{"v":1}', collected["stdout"])
 
