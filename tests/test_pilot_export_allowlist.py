@@ -9721,6 +9721,25 @@ class ConsentFixture:
             _discovery_probe_cache = {}
             _discovery_retained = [0]
             _discovery_retained_cap = 210000
+            # Round 53 (red-team hardening):
+            # identities discovery records
+            # stay pinned for the discovery
+            # — a generated member freed
+            # after its probe would leave
+            # an id a later allocation
+            # reuses, and a location read
+            # back as a fresh object would
+            # inherit the dead member's
+            # identity as false sharing.
+            # Exact args pin their own
+            # members and retained args
+            # pin theirs, so only live
+            # generated members pin here,
+            # under the same aggregate cap:
+            # past it discovery is
+            # inconclusive rather than
+            # conclusive on reused ids.
+            _discovery_pinned = {}
 
             def _discovery_iterator_id(item):
                 if _type_is(
@@ -9742,14 +9761,23 @@ class ConsentFixture:
                 if exact_container \
                         and id(item) in \
                         _discovery_probe_cache:
-                    return _discovery_probe_cache[
-                        id(item)]
+                    # Round 53: a cached probe
+                    # result stands only for
+                    # the very object probed —
+                    # the cache pins it, so a
+                    # reused id can never
+                    # inherit a stale result.
+                    cached_item, cached_id = (
+                        _discovery_probe_cache[
+                            id(item)])
+                    if cached_item is item:
+                        return cached_id
                 iterator = iter(item)
                 if _type_attr(iterator, "__next__") \
                         is None:
                     if exact_container:
                         _discovery_probe_cache[
-                            id(item)] = None
+                            id(item)] = (item, None)
                     return None
                 already_retained = \
                     id(iterator) in _iterator_members \
@@ -9772,7 +9800,8 @@ class ConsentFixture:
                             "budget")
                 if exact_container:
                     _discovery_probe_cache[
-                        id(item)] = id(iterator)
+                        id(item)] = (
+                            item, id(iterator))
                 return id(iterator)
 
             try:
@@ -9895,6 +9924,28 @@ class ConsentFixture:
                                 # sharing lay past
                                 # the bound.
                                 arg_ids.add(id(member))
+                                # Round 53: a live
+                                # generated member
+                                # pins for the
+                                # discovery so its
+                                # recorded id cannot
+                                # be reused by a
+                                # later allocation.
+                                if not exact_args \
+                                        and retained_args \
+                                        is None \
+                                        and id(member) \
+                                        not in \
+                                        _discovery_pinned:
+                                    _discovery_pinned[
+                                        id(member)] = \
+                                        member
+                                    if len(
+                                            _discovery_pinned) \
+                                            > \
+                                            _discovery_retained_cap:
+                                        discovery_incomplete = True
+                                        break
                                 try:
                                     iterator_id = (
                                         _discovery_iterator_id(
@@ -26985,6 +27036,113 @@ class ConsentDryRunTest(unittest.TestCase):
             "omitted the location instead "
             "of taking the fallback")
 
+    def test_discovery_pins_transient_identities(
+            self):
+        # Round 53 (red-team hardening):
+        # discovery recorded generated
+        # args members by bare id and
+        # cached exact-container probes
+        # by bare id, so a transient
+        # member freed after its probe
+        # left an id a later allocation
+        # could reuse — a location read
+        # back through a property as a
+        # fresh list inherited the dead
+        # member's identity and was
+        # exposed as shared though
+        # nothing was shared. Generated
+        # members stay pinned for the
+        # discovery, and a cached probe
+        # result stands only for the
+        # very object it probed.
+        trash = Path("/q53")
+        backup = Path("/r53")
+
+        class PropErr(OSError):
+            def __str__(self):
+                return "failed /q53"
+
+            def __repr__(self):
+                return "PropErr('failed /q53')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+            @property
+            def placeholder_location(self):
+                return ["/q53/child"]
+
+            @placeholder_location.setter
+            def placeholder_location(self, value):
+                pass
+
+        class Gen(list):
+            def __iter__(self):
+                for _ in range(500):
+                    yield [None, None, None]
+
+            def __repr__(self):
+                return "clean"
+
+        error = PropErr("failed /q53")
+        error.args = Gen()
+        error.stranded_locations = ["/q53/other"]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertNotIn(
+            ["/r53/child"], corrected.args,
+            "fresh location inherited a "
+            "dead transient member's id")
+        self.assertNotIn(
+            ["/r53/other"], corrected.args,
+            "conclusive discovery exposed "
+            "an unshared location")
+        shared_loc = ["/q53/child"]
+
+        class GenShared(list):
+            def __iter__(self):
+                for _ in range(500):
+                    yield [None, None, None]
+                yield shared_loc
+
+            def __repr__(self):
+                return "clean"
+
+        class FixedErr(OSError):
+            def __str__(self):
+                return "failed /q53"
+
+            def __repr__(self):
+                return "FixedErr('failed /q53')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = FixedErr("failed /q53")
+        error.args = GenShared()
+        error.placeholder_location = shared_loc
+        error.stranded_locations = ["/q53/other"]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            ["/r53/child"], corrected.args,
+            "genuinely shared location "
+            "was omitted beside transients")
+        self.assertNotIn(
+            ["/r53/other"], corrected.args,
+            "conclusive discovery exposed "
+            "an unshared location")
+
     def test_tail_backslash_run_matches_promptly(
             self):
         # Round 49 (Sol r44B-loop defect 4):
@@ -27588,6 +27746,8 @@ class DocumentTieInTest(unittest.TestCase):
                        "same Path conversion the\nrebuild applies",
                        "probes an exact container once\nper identity",
                        "one aggregate\nbudget",
+                       "Identities\ndiscovery records stay pinned",
+                       "stands only for the very object\nit probed",
                        "atomic\nescape units",
                        "any character a\nliteral must escape",
                        "exhausts its\npull budget is inconclusive",

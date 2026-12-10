@@ -607,7 +607,13 @@ per identity and charges retained
 members to one aggregate
 budget; exhausting it is inconclusive,
 so locations stay exposed at their
-restored counterparts. Tail
+restored counterparts. Identities
+discovery records stay pinned for the
+discovery, so a generated member freed
+after its probe cannot lend its id to
+a later allocation, and a cached probe
+result stands only for the very object
+it probed. Tail
 and excursion matching consume atomic
 escape units, so a long backslash run
 matches in linear time.
