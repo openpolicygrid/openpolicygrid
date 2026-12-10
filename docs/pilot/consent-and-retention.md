@@ -494,23 +494,34 @@ boundary and normalizes the whole spelling —
 leading excursions and space-bearing segments
 included — so an unrelated longer path never
 rewrites while an unquoted alias denoting the
-tree always does. Surrogate-pair escapes combine
+tree always does. Space runs and multi-chunk
+space-bearing segments normalize as part of the
+whole spelling, and a prefix split that does not
+denote the tree retries shorter valid prefixes,
+so a child repeating a prefix segment still
+reports at its restored counterpart.
+Surrogate-pair escapes combine
 into the astral character they denote, and a
 bytes spelling decodes as bytes so a restored
-child keeps its real name. The representation is an exposure
+child keeps its real name; the rewritten bytes
+spelling stays a valid literal under the quote
+its encoding chooses. The representation is an exposure
 like the rendering, formatting is an exposure
 too, and malformed notes never trigger
 a correction on their own; notes keep their
 exact sequence, order and multiplicity included,
+stable reads round-trip without gaining copies,
 and every rendering of a note is checked. A
 shared location leaf keeps a
 single snapshot at every reference across the
 trigger, the scan, and the rewrite, a location
 shared with the error's arguments stays exposed
-in both at its restored counterpart, a cyclic
+in both at its restored counterpart at any
+argument position, a cyclic
 location keeps its sibling
 paths, an endless location iterator or dict-items
-source is read only within a bound, generated
+source is read only within a pull bound —
+repeating members included — generated
 members are charged once with partial chunks
 inspected, location rebuilding is linear, and
 budget exhaustion is inconclusive — it counts
@@ -550,7 +561,9 @@ and must name the restored tree
 and no quarantine form, or a plain error reports
 the restore instead. A corrected candidate whose
 type overrides an audited exposure, or whose
-instance state — slot state included — names the
+instance state — slot state included, discovered
+from the slot descriptors class creation
+installed — names the
 quarantine tree under a novel attribute, is
 rejected for a plain error and its traceback is
 cleared, so no planted attribute or frame
