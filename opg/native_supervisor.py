@@ -2241,6 +2241,7 @@ class NativeSupervisor:
         settling_failures = 0
         closing_failures = 0
         redrive_failures = 0
+        redrive_key = None
         outstanding = []
         current_entry = None
         current_entry_attempt = -1
@@ -3917,7 +3918,38 @@ class NativeSupervisor:
                                 # the bounded sequence
                                 # classifies it, exactly
                                 # like a preempted
-                                # binding.
+                                # binding. The count is
+                                # keyed to the (attempt,
+                                # substate) it re-drives
+                                # (r54-1): escapes spent
+                                # in an earlier substate
+                                # reset only that
+                                # substate's internal
+                                # counters, and escapes
+                                # spent in an earlier
+                                # attempt — which the
+                                # classify advance, unlike
+                                # the handler advances,
+                                # does not reset — must
+                                # not consume a later
+                                # substate's or attempt's
+                                # budget, or a healthy
+                                # attempt fails on its
+                                # first finite escape.
+                                # Each (attempt,
+                                # substate) still bounds
+                                # at 8, attempts at 3,
+                                # so the keying cannot
+                                # reopen an unbounded
+                                # re-entry.
+                                redrive_current = (
+                                    attempt_index,
+                                    attempt_phase)
+                                if redrive_current \
+                                        != redrive_key:
+                                    redrive_key = \
+                                        redrive_current
+                                    redrive_failures = 0
                                 redrive_failures += 1
                                 if redrive_failures >= 8:
                                     attempt_phase = "bind"

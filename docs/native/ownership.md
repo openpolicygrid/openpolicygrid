@@ -572,7 +572,22 @@ Transitions to quarantine:
   line would reset every internal bound and strand
   the sync; finite escapes still re-drive and
   recover, and past the re-drive bound the attempt
-  fails into the bounded sequence instead. Every
+  fails into the bounded sequence instead. The
+  re-drive count is keyed to the (attempt,
+  substate) it re-drives: escapes spent in an
+  earlier substate reset only that substate's
+  internal counters, and escapes spent in an
+  earlier attempt must not consume a later
+  substate's or attempt's budget, or a healthy
+  attempt fails on its first finite escape before
+  its completed worker is harvested. Each
+  (attempt, substate) still bounds at the same
+  count and attempts remain bounded, so the
+  keying cannot reopen an unbounded re-entry,
+  and an interrupt struck at the keying itself
+  leaves the stage loop for the bounded safety
+  net rather than skipping or double-counting
+  the bound into a loop. Every
   retry in the machine is bounded:
   a recorder that raises on every call gives up
   its obligation (the box proof stamped by the

@@ -16438,6 +16438,274 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertTrue(result["unresolved"])
         self.assertTrue(result["proven"])
 
+    def test_r54_1_classify_advance_resets_redrive(
+            self):
+        # r54-1 (red-team): the re-drive count is
+        # keyed to the (attempt, substate) it
+        # re-drives. The classify advance — unlike
+        # the handler advances — did not reset it,
+        # so seven finite run escapes spent by an
+        # EIO attempt carried into the next attempt
+        # and its first finite escape exhausted it
+        # before its completed worker was ever
+        # harvested. Keyed counting lets the
+        # healthy attempt harvest and classify its
+        # completion; only the confirming attempt
+        # remains.
+        body = (
+            "import linecache\n"
+            "real_fsync = os.fsync\n"
+            "fsync_calls = [0]\n"
+            "lock = threading.Lock()\n"
+            "def fsync_mock(fd):\n"
+            "    with lock:\n"
+            "        fsync_calls[0] += 1\n"
+            "        n = fsync_calls[0]\n"
+            "    if n == 1:\n"
+            "        raise OSError(5, 'attempt0 "
+            "fsync EIO (injected)')\n"
+            "    return real_fsync(fd)\n"
+            "fired = {'n': 0}\n"
+            "state = {'harvested': False, "
+            "'budget': 7}\n"
+            "harvest_calls = {'n': 0}\n"
+            "def on_line(code, lineno):\n"
+            "    if code.co_name != '_fsync_dir':\n"
+            "        return\n"
+            "    text = linecache.getline(\n"
+            "        code.co_filename, "
+            "lineno).strip()\n"
+            "    if text == '_harvest_entry(entry)' "
+            "and not state['harvested']:\n"
+            "        state['harvested'] = True\n"
+            "        state['budget'] = "
+            "fired['n'] + 1\n"
+            "    if text == '_harvest_entry(entry)':\n"
+            "        harvest_calls['n'] += 1\n"
+            "    if text == 'attempt_phase = "
+            "\"harvest\"':\n"
+            "        if fired['n'] < "
+            "state['budget']:\n"
+            "            fired['n'] += 1\n"
+            "            raise KeyboardInterrupt(\n"
+            "                'run harvest "
+            "assignment KI (injected)')\n"
+            "mon = sys.monitoring\n"
+            "mon.use_tool_id(3, 'r54-classify-probe')\n"
+            "mon.register_callback(\n"
+            "    3, mon.events.LINE, on_line)\n"
+            "mon.set_events(3, mon.events.LINE)\n"
+            "try:\n"
+            "    with mock.patch.object(\n"
+            "            os, 'fsync', fsync_mock):\n"
+            "        run()\n"
+            "finally:\n"
+            "    mon.set_events(3, 0)\n"
+            "    mon.free_tool_id(3)\n"
+            "result['fired'] = fired['n']\n"
+            "result['fsync_calls'] = fsync_calls[0]\n"
+            "result['harvest_calls'] = "
+            "harvest_calls['n']\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=60)
+        self.assertEqual(result["fired"], 8)
+        self.assertEqual(result["fsync_calls"], 3)
+        self.assertEqual(result["harvest_calls"], 3)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+        self.assertFalse(result["unknown"])
+        self.assertFalse(result["denial_unknown"])
+        self.assertTrue(result["proven"])
+
+    def test_r54_2_substate_transition_resets_redrive(
+            self):
+        # r54-1 (red-team), substate scope: seven
+        # finite run escapes followed by seven
+        # finite harvest escapes in one attempt
+        # exhausted the attempt on the harvest's
+        # first escape, because the run's escapes
+        # consumed the harvest's budget even though
+        # they reset none of the harvest's internal
+        # counters. Keyed per substate, the harvest
+        # recovers inside the attempt and only the
+        # confirming attempt follows.
+        body = (
+            "import linecache\n"
+            "real_fsync = os.fsync\n"
+            "fsync_calls = [0]\n"
+            "lock = threading.Lock()\n"
+            "def fsync_mock(fd):\n"
+            "    with lock:\n"
+            "        fsync_calls[0] += 1\n"
+            "    return real_fsync(fd)\n"
+            "fired = {'run': 0, 'worker': 0, "
+            "'outer': 0}\n"
+            "def on_line(code, lineno):\n"
+            "    text = linecache.getline(\n"
+            "        code.co_filename, "
+            "lineno).strip()\n"
+            "    if code.co_name == '_fsync_dir' "
+            "and text == 'attempt_phase = "
+            "\"harvest\"':\n"
+            "        if fired['run'] < 7:\n"
+            "            fired['run'] += 1\n"
+            "            raise KeyboardInterrupt(\n"
+            "                'run harvest "
+            "assignment KI (injected)')\n"
+            "    if code.co_name == "
+            "'_harvest_entry':\n"
+            "        if text == 'worker = "
+            "entry[\"worker\"]':\n"
+            "            if fired['worker'] < 7:\n"
+            "                fired['worker'] += 1\n"
+            "                raise "
+            "KeyboardInterrupt(\n"
+            "                    'harvest worker "
+            "line KI (injected)')\n"
+            "        if text == 'outer_failures "
+            "+= 1':\n"
+            "            if fired['outer'] < 7:\n"
+            "                fired['outer'] += 1\n"
+            "                raise "
+            "KeyboardInterrupt(\n"
+            "                    'harvest outer "
+            "handler KI (injected)')\n"
+            "mon = sys.monitoring\n"
+            "mon.use_tool_id(3, 'r54-substate-probe')\n"
+            "mon.register_callback(\n"
+            "    3, mon.events.LINE, on_line)\n"
+            "mon.set_events(3, mon.events.LINE)\n"
+            "try:\n"
+            "    with mock.patch.object(\n"
+            "            os, 'fsync', fsync_mock):\n"
+            "        run()\n"
+            "finally:\n"
+            "    mon.set_events(3, 0)\n"
+            "    mon.free_tool_id(3)\n"
+            "result['fired_run'] = fired['run']\n"
+            "result['fired_worker'] = "
+            "fired['worker']\n"
+            "result['fsync_calls'] = fsync_calls[0]\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=60)
+        self.assertEqual(result["fired_run"], 7)
+        self.assertEqual(result["fired_worker"], 7)
+        self.assertEqual(result["fsync_calls"], 2)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+        self.assertFalse(result["unknown"])
+        self.assertFalse(result["denial_unknown"])
+        self.assertTrue(result["proven"])
+
+    def test_r54_3_finite_escapes_under_bound_recover(
+            self):
+        # r54-1 boundary guard: seven finite
+        # escapes in one substate — one under the
+        # bound — still re-drive and recover
+        # inside the attempt; the keying must not
+        # fail a healthy attempt early. The eighth
+        # escape would fail the attempt into the
+        # bounded sequence (r52-1/r52-2).
+        body = (
+            "import linecache\n"
+            "fired = {'n': 0}\n"
+            "harvest_calls = {'n': 0}\n"
+            "def on_line(code, lineno):\n"
+            "    if code.co_name != '_fsync_dir':\n"
+            "        return\n"
+            "    text = linecache.getline(\n"
+            "        code.co_filename, "
+            "lineno).strip()\n"
+            "    if text == 'attempt_phase = "
+            "\"harvest\"' and fired['n'] < 7:\n"
+            "        fired['n'] += 1\n"
+            "        raise KeyboardInterrupt(\n"
+            "            'run harvest assignment "
+            "KI (injected)')\n"
+            "    if text == '_harvest_entry(entry)':\n"
+            "        harvest_calls['n'] += 1\n"
+            "mon = sys.monitoring\n"
+            "mon.use_tool_id(3, 'r54-boundary-probe')\n"
+            "mon.register_callback(\n"
+            "    3, mon.events.LINE, on_line)\n"
+            "mon.set_events(3, mon.events.LINE)\n"
+            "try:\n"
+            "    run()\n"
+            "finally:\n"
+            "    mon.set_events(3, 0)\n"
+            "    mon.free_tool_id(3)\n"
+            "result['fired'] = fired['n']\n"
+            "result['harvest_calls'] = "
+            "harvest_calls['n']\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=60)
+        self.assertEqual(result["fired"], 7)
+        self.assertEqual(result["harvest_calls"], 2)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+        self.assertFalse(result["unknown"])
+        self.assertFalse(result["denial_unknown"])
+        self.assertTrue(result["proven"])
+
+    def test_r54_4_bookkeeping_fault_stays_bounded(
+            self):
+        # r54-1 bookkeeping guard: an interrupt
+        # struck at the re-drive keying itself —
+        # inside the stage handler — cannot skip
+        # or double-count the bound into a loop:
+        # the handler's own raise leaves the stage
+        # loop for the bounded safety net, which
+        # harvests the completed worker and
+        # publishes its proof while the interrupt
+        # propagates.
+        body = (
+            "import linecache\n"
+            "fired = {'escape': 0, 'book': 0}\n"
+            "def on_line(code, lineno):\n"
+            "    if code.co_name != '_fsync_dir':\n"
+            "        return\n"
+            "    text = linecache.getline(\n"
+            "        code.co_filename, "
+            "lineno).strip()\n"
+            "    if text == 'attempt_phase = "
+            "\"harvest\"' and fired['escape'] < 3:\n"
+            "        fired['escape'] += 1\n"
+            "        raise KeyboardInterrupt(\n"
+            "            'run harvest assignment "
+            "KI (injected)')\n"
+            "    if text == 'redrive_current = (' "
+            "and fired['book'] < 1:\n"
+            "        fired['book'] += 1\n"
+            "        raise KeyboardInterrupt(\n"
+            "            'redrive keying KI "
+            "(injected)')\n"
+            "mon = sys.monitoring\n"
+            "mon.use_tool_id(3, 'r54-bookkeeping-probe')\n"
+            "mon.register_callback(\n"
+            "    3, mon.events.LINE, on_line)\n"
+            "mon.set_events(3, mon.events.LINE)\n"
+            "try:\n"
+            "    run()\n"
+            "finally:\n"
+            "    mon.set_events(3, 0)\n"
+            "    mon.free_tool_id(3)\n"
+            "result['fired_escape'] = "
+            "fired['escape']\n"
+            "result['fired_book'] = fired['book']\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=60)
+        self.assertEqual(result["fired_escape"], 1)
+        self.assertEqual(result["fired_book"], 1)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+        self.assertFalse(result["unknown"])
+        self.assertFalse(result["denial_unknown"])
+        self.assertTrue(result["proven"])
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside
