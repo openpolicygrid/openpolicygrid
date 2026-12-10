@@ -389,7 +389,27 @@ Transitions to quarantine:
   a landing past the covered sequence keeps the directory's
   ambiguity recorded in the box and the shared sink, with the
   classification pending, instead of vanishing beside the older
-  completion's proof.
+  completion's proof. The completed attempt's bound sequences
+  are stamped before its completion flag, and recovery keys on
+  the stamp itself, so an interrupt landing between the flag
+  and the stamp cannot discard a returned fsync's proof; the
+  retry initialization runs inside the attempt guard, so an
+  interrupt delivered between attempts is one more failed
+  attempt the recovery publication classifies, never a bare
+  exit that drops an earlier attempt's ambiguity. Publishing
+  an older completion likewise never closes a newer landing's
+  classification: the pending flag is recorded before the
+  completion recorder runs, and the recorder preserves it in
+  the same update as the proof whenever a landing or
+  ambiguity past the covered sequence stands, so an interrupt
+  at the recorder's return leaves proof, ambiguity, and
+  pending classification coexisting. A landed record carrying
+  no sequence entry is explicitly unsequenced — no completion
+  can be shown to reach it — and the aggregate fallback
+  credits only a landing whose sequence and directory
+  recorded while its per-mutation record was preempted,
+  never an unsequenced record beside another directory's
+  sequenced landing.
   The binding covers landings recovered from destination
   evidence rather than from a mutation's own completion: a
   landing whose classification an interrupt preempted is
@@ -461,7 +481,10 @@ Transitions to quarantine:
   pin entry is registered, before the caller's cleanup could
   be entered — still releases the pin instead of stranding a
   descriptor a later same-thread sync would adopt after the
-  path moved. Reset outcome
+  path moved. Seal classification retries and the fallback's
+  verification rounds register their pin cleanup the same
+  way, reclaiming the orphaned entry an interrupted
+  acquisition registered before the round retries. Reset outcome
   decisions classify the seal before any rollback mutation
   runs — rollback unlinks the commit record, and a durable
   seal classified only afterwards would read as missing — and
@@ -507,7 +530,15 @@ Transitions to quarantine:
   inspected identity, so the replacement is recorded from
   the load's own replaced signal before the unreadable round
   is skipped, never dropped for the final sample to resolve
-  as durable denial. The decision stamp likewise
+  as durable denial. Recorded replacement evidence counts
+  even when no verification load completes: a pin failure
+  whose sample named a replacement — the path restored
+  before later rounds fail without sampling a mismatch —
+  and a load that raised after setting its replaced signal
+  both keep the classification pending, because gating the
+  mismatch on a completed load would resolve durable denial
+  over a path observed to have left the synced directory.
+  The decision stamp likewise
   derives from evidence bound to the decision — the seal
   attempt's bound directory, the mutation binding, the
   inspected identity, the seal rename's recorded landing
