@@ -2126,10 +2126,10 @@ never a spent slot. Restore adoption gates on the child receipt
 before any tuple probe: a landed slot is spent and replacement
 reserves a fresh number, an armed slot resolves through its own
 replay first, and an unreadable receipt fails closed. Stamp
-publication stores the unproven flags first and the stamped
-identity last, proven means recorded True, and the
-may-have-landed flag sets before registration so an interrupted
-candidate retires instead of abandoning a registry record.
+publication is one generation-bound proof store, proven means
+recorded True inside that proof, and the may-have-landed flag
+sets before registration so an interrupted candidate retires
+instead of abandoning a registry record.
 Stamp records are never marked dead on a landed close's say-so —
 a surviving alias outside the receipt may still carry the
 sentinel — and growth is bounded at registration, which refuses
@@ -2151,6 +2151,54 @@ Residuals unchanged: a bounded leak when descriptor identity is
 genuinely unprovable, a foreign dup2 onto a reserved slot out
 of scope, operator storage replacement acceptable, and sentinel
 collision negligible by randomization.
+
+Fix round 67 (Sol R51) binds every stamp proof to its attempt
+generation: a fresh attempt bumps the generation in one checked
+store before any other mutation, the candidate and proven flags
+publish inside that single proof object, and no exhausted store
+can leave a candidate paired with a prior attempt's proven flag
+for replay to inherit. The landed outcome publishes only as
+the last store, after the child gate, so no receipt consumer
+reads spent over a live child. Every exhausted read is unknown,
+never empty or false: a faulted displaced probe proves landing
+only for a provably gone number, an exhausted registry lookup
+leaves continuity unproven, and an unreadable orphan slot keeps
+its record. The displaced witness proves itself a live alias —
+its receipt's stamp names the description proven, and its
+number still matches that stamp — before any kcmp verdict, a
+landed witness proves nothing about the target, and continuity
+publishes the not-landed marker before the restoration seek, so
+an exhausted confirmation probe never leaves a live descriptor
+at the armed resting tuple unmarked. Heal suppression is a set
+threaded through every child reclaim, guard acquisition, and
+orphan close, unioning instead of replacing, so child replay
+cannot heal an outer close's live stamp. Guard publication is
+ensured in the cleanup finally on every path, the box clears
+only behind a confirmed publication, and an unpublished
+unlanded guard publishes into a stamp record tagged with its
+target receipt — its own record, or the target's once stamped —
+so replay and capture reclaim it instead of the fallback
+reporting success over it; record drops reclaim published
+orphans first and mark the record restored when a reclaim
+fails, keeping it reachable for the next capture. Registry
+retirement is a single-store state flip verified by read-back,
+and retired records evict at capacity, so an exhausted pop no
+longer leaves a candidate registered live. The reaper records
+each lease in a reap-pending set before its first attempt, and
+status and lease acquisition drain it on entry, so retry
+exhaustion no longer strands the flock unmarked. Compatibility
+claim-lock ownership derives from the lock itself — a witness
+proving it free, else a recursive probe distinguishing this
+thread's hold from another's — an acquisition that landed and
+then raised is adopted instead of undercounted, the release
+drain ends only on witness or probe proof, and the witness
+falls through to its own release attempts on any acquisition
+fault, so it never returns while holding. The guard captures
+its descriptor-flags baseline at acquisition, independently of
+the full identity capture; a missing baseline stops the retry
+instead of proceeding on kcmp alone, and the not-landed marker
+requires a conclusive flags verification against that baseline,
+withholding the marker when the reads fault.
 
 **NOT RUN — host evidence pending.** The following require an
 owner-approved dedicated GPU host (T02) and are T24 qualification work,
