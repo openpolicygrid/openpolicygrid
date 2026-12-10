@@ -659,11 +659,34 @@ or hides values by release time —
 a payload swapped into a holder
 that outlives the release — counts
 as a death and re-runs the
-inspection, while a benign source
-minting fresh enumerable links
-per read passes, its links'
-deaths freeing only pinned
-values. A streamed
+inspection. Enumeration reads C
+descriptors only — slot member
+descriptors, the installed
+__dict__ getset, exception C
+slots — never the attribute
+protocol, and collection is
+suspended while held state is
+re-verified, so re-inspection
+itself cannot churn the state it
+verifies; a shadowed __dict__
+stays a possible death. Release,
+when a death could run code,
+collects and re-verifies held
+state until a collection frees
+nothing, so a cycle freed by
+the release collection cannot
+land a second cycle's mutation
+past the verdict. A chain or
+notes channel shadowed by a
+type-level descriptor, or
+served through a __getattr__ or
+__getattribute__ override on
+the exception class, counts as
+naming: benign reads prove
+nothing about the next consumer
+read, and the C-slot links are
+followed directly so a stand-in
+cannot hide the real link. A streamed
 source whose iterator raises —
 acquiring it or traversing it — is
 inconclusive too, never exhausted:

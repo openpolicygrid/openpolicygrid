@@ -5860,9 +5860,20 @@ class ConsentFixture:
             if entry is not None and entry[0] is klass:
                 return entry[1]
             try:
-                cached = any(
-                    "__del__" in vars(base)
-                    for base in klass.__mro__)
+                mro = _class_mro(klass)
+                if mro is None:
+                    cached = True
+                else:
+                    cached = False
+                    for base in mro:
+                        namespace = \
+                            _class_namespace(base)
+                        if namespace is None:
+                            cached = True
+                            break
+                        if "__del__" in namespace:
+                            cached = True
+                            break
             except BaseException:
                 cached = True
             _del_type_cache[id(klass)] = (klass, cached)
@@ -5920,12 +5931,15 @@ class ConsentFixture:
             pass
 
         def _plant_sentinel(item, key, refs, cb):
-            try:
-                owner_dict = object.__getattribute__(
-                    item, "__dict__")
-            except BaseException:
-                return False
-            if type(owner_dict) is not dict:
+            # Round 58 (red-team
+            # hardening): plant only in
+            # the real instance dict (see
+            # _real_dict) — a shadowed
+            # __dict__ leaves the death
+            # unobservable and the owner
+            # stays a possible death.
+            owner_dict, _shadowed = _real_dict(item)
+            if owner_dict is None:
                 return False
             try:
                 if key in owner_dict:
@@ -6018,35 +6032,133 @@ class ConsentFixture:
                 _sample_type(iter(range(0))),
             ) if entry is not None)
 
+        # Round 58 (red-team hardening):
+        # type introspection reads go
+        # through type's own C
+        # descriptors, never attribute
+        # access on the class — a
+        # hostile metaclass
+        # __getattribute__ intercepting
+        # __mro__/__dict__/__name__
+        # reads runs user code inside
+        # held-state enumeration, and
+        # enumeration must stay free of
+        # user code so re-inspection
+        # itself cannot churn the state
+        # it is verifying.
+        _type_namespace = vars(type)
+        _mro_descriptor = _type_namespace.get(
+            "__mro__")
+        _type_dict_descriptor = (
+            _type_namespace.get("__dict__"))
+        _type_name_descriptor = (
+            _type_namespace.get("__name__"))
+
+        def _class_mro(klass):
+            try:
+                return _mro_descriptor.__get__(
+                    klass, type(klass))
+            except BaseException:
+                return None
+
+        def _class_namespace(klass):
+            try:
+                return _type_dict_descriptor \
+                    .__get__(klass, type(klass))
+            except BaseException:
+                return None
+
+        def _class_name(klass):
+            try:
+                name = _type_name_descriptor \
+                    .__get__(klass, type(klass))
+            except BaseException:
+                return ""
+            return name if type(name) is str \
+                else ""
+
+        def _real_dict(item):
+            # Round 58 (red-team
+            # hardening): the instance
+            # dict is read through the
+            # getset descriptor type
+            # creation installed, never
+            # the attribute protocol — a
+            # __dict__ property returning
+            # a stand-in dict took the
+            # death sentinel meant for
+            # the owner, so the owner's
+            # death freed its frame-held
+            # payload past the check.
+            # Returns (dict_or_None,
+            # shadowed): shadowed marks a
+            # __dict__ defined as anything
+            # but the installed getset.
+            mro = _class_mro(type(item))
+            if mro is None:
+                return None, True
+            for base in mro:
+                namespace = _class_namespace(base)
+                if namespace is None:
+                    return None, True
+                if "__dict__" in namespace:
+                    descriptor = namespace[
+                        "__dict__"]
+                    if type(descriptor) is not \
+                            types.GetSetDescriptorType:
+                        return None, True
+                    try:
+                        owner_dict = \
+                            descriptor.__get__(
+                                item, type(item))
+                    except BaseException:
+                        return None, False
+                    if type(owner_dict) is dict:
+                        return owner_dict, False
+                    return None, True
+            return None, False
+
         _slot_names_cache = {}
 
         def _slot_names(klass):
-            # Mangled slot names across
-            # the MRO, identity-cached
-            # per class; None when the
-            # slot layout cannot be
-            # enumerated.
+            # Slot member descriptors
+            # across the MRO,
+            # identity-cached per class;
+            # None when the slot layout
+            # cannot be enumerated.
+            # Round 58 (red-team
+            # hardening): slots read
+            # through the member
+            # descriptor the declaring
+            # class installed, never the
+            # attribute protocol — a
+            # subclass property shadowing
+            # a base slot ran user code
+            # during re-inspection and
+            # churned an inspected
+            # container after its own
+            # comparison, landing a
+            # quarantine leaf past the
+            # verdict.
             entry = _slot_names_cache.get(
                 id(klass))
             if entry is not None \
                     and entry[0] is klass:
                 return entry[1]
             names = []
-            try:
-                mro = klass.__mro__
-            except BaseException:
+            mro = _class_mro(klass)
+            if mro is None:
                 _slot_names_cache[id(klass)] = (
                     klass, None)
                 return None
             for base in mro:
-                try:
-                    namespace = vars(base)
-                    slots = namespace.get(
-                        "__slots__")
-                except BaseException:
+                namespace = _class_namespace(base)
+                if namespace is None:
                     _slot_names_cache[
                         id(klass)] = (klass, None)
                     return None
+                slots = namespace.get(
+                    "__slots__")
                 if slots is None:
                     continue
                 if type(slots) is str:
@@ -6067,9 +6179,19 @@ class ConsentFixture:
                                 and not name.endswith(
                                     "__"):
                             mangled = (
-                                "_" + base.__name__
+                                "_" + _class_name(
+                                    base)
                                 .lstrip("_") + name)
-                        names.append(mangled)
+                        descriptor = namespace.get(
+                            mangled)
+                        if type(descriptor) is not \
+                                types.MemberDescriptorType:
+                            _slot_names_cache[
+                                id(klass)] = (
+                                    klass, None)
+                            return None
+                        names.append(
+                            (mangled, descriptor))
                         if len(names) > 10000:
                             _slot_names_cache[
                                 id(klass)] = (
@@ -6091,11 +6213,11 @@ class ConsentFixture:
             if names is None:
                 return None
             values = []
-            for mangled in names:
+            for _mangled, descriptor in names:
                 try:
                     values.append(
-                        object.__getattribute__(
-                            item, mangled))
+                        descriptor.__get__(
+                            item, type(item)))
                 except AttributeError:
                     continue
                 except BaseException:
@@ -6163,6 +6285,7 @@ class ConsentFixture:
             for name in (
                 "args", "__cause__",
                 "__context__",
+                "__suppress_context__",
                 "__traceback__")}
 
         def _exc_slot(item, name):
@@ -6216,15 +6339,20 @@ class ConsentFixture:
             if type(item) in _safe_iterator_types:
                 return []
             values = []
-            try:
-                owner_dict = \
-                    object.__getattribute__(
-                        item, "__dict__")
-            except BaseException:
-                owner_dict = None
+            # Round 58 (red-team
+            # hardening): the instance
+            # dict comes from the
+            # installed getset descriptor
+            # (see _real_dict); a
+            # shadowed __dict__ hides
+            # real dict storage from
+            # enumeration, so the state
+            # stands unenumerable.
+            owner_dict, dict_shadowed = \
+                _real_dict(item)
+            if dict_shadowed:
+                return None
             if owner_dict is not None:
-                if type(owner_dict) is not dict:
-                    return None
                 try:
                     keys = list(
                         dict.keys(owner_dict))
@@ -6374,27 +6502,93 @@ class ConsentFixture:
             finally:
                 _snapshot_depth[0] -= 1
 
-        def _snapshot_changed(store):
+        def _snapshot_changed(store, keep=False):
+            # Round 58 (red-team
+            # hardening): collection is
+            # suspended while held state
+            # is re-enumerated — an
+            # allocation-triggered
+            # collection mid-check could
+            # free a cycle whose __del__
+            # churns an entry already
+            # compared. Enumeration
+            # itself runs no user code
+            # (C descriptors only), so
+            # with collection suspended
+            # the check cannot churn the
+            # state it verifies. keep
+            # retains the pin-time
+            # entries for the
+            # post-release verification.
             changed = False
             entries = list(store.values())
-            store.clear()
+            if not keep:
+                store.clear()
             release_cache = {}
-            for item, before in entries:
-                try:
-                    after = _enumerate_state(
-                        item, release_cache)
-                except BaseException:
-                    after = None
-                if after is None:
-                    changed = True
-                    continue
-                before_ids = {
-                    id(value) for value in before}
-                after_ids = {
-                    id(value) for value in after}
-                if before_ids != after_ids:
-                    changed = True
+            was_enabled = _gc.isenabled()
+            _gc.disable()
+            try:
+                for item, before in entries:
+                    try:
+                        after = _enumerate_state(
+                            item, release_cache)
+                    except BaseException:
+                        after = None
+                    if after is None:
+                        changed = True
+                        continue
+                    before_ids = {
+                        id(value) for value in before}
+                    after_ids = {
+                        id(value) for value in after}
+                    if before_ids != after_ids:
+                        changed = True
+            finally:
+                if was_enabled:
+                    _gc.enable()
             return changed
+
+        def _post_release_changed(
+                store, armed=False):
+            # Round 58 (red-team
+            # hardening): deaths at pin
+            # release and cycles freed by
+            # collection mutate inspected
+            # state after the pre-release
+            # snapshot check — a cycle
+            # bomb freed by the release
+            # collection creates a second
+            # cycle whose own collection
+            # lands the mutation past the
+            # verdict. Collect and
+            # re-verify against pin time
+            # until a collection frees
+            # nothing and the held state
+            # still matches; exhausting
+            # the passes counts as a
+            # change. The loop runs only
+            # when armed — a death could
+            # run code (a death-trackable
+            # pin or a possible death):
+            # with only exact builtin
+            # leaves and containers
+            # pinned, pin release frees
+            # nothing that runs user
+            # code, and a full
+            # collection per nested
+            # release made deep-chain
+            # inspection quadratic in
+            # heap size.
+            if not armed:
+                return False
+            for _pass in range(4):
+                freed = _gc.collect()
+                if _snapshot_changed(
+                        store, keep=True):
+                    return True
+                if freed == 0:
+                    return False
+            return True
 
         def _strip_sentinels(root):
             seen = {}
@@ -6427,12 +6621,9 @@ class ConsentFixture:
                         stack.extend(list(item))
                     except BaseException:
                         pass
-                try:
-                    owner_dict = object.__getattribute__(
-                        item, "__dict__")
-                except BaseException:
-                    owner_dict = None
-                if type(owner_dict) is dict:
+                owner_dict, _shadowed = \
+                    _real_dict(item)
+                if owner_dict is not None:
                     stack.append(owner_dict)
                 if _type_is(item, BaseException):
                     for attr in ("args", "__cause__",
@@ -9196,8 +9387,11 @@ class ConsentFixture:
                             # unreadable notes never count
                             # as a naming; readable notes
                             # are scanned as values.
-                            _notes_hostile, notes = (
-                                collect_notes(item))
+                            _notes_hostile, notes, \
+                                notes_shadowed = (
+                                    collect_notes(item))
+                            if notes_shadowed:
+                                return True
                             for note in notes:
                                 stack.append(
                                     (0, note, generated, False))
@@ -9465,7 +9659,8 @@ class ConsentFixture:
                 # hid values since pinning
                 # counts as a death.
                 if _snapshot_changed(
-                        _local_snapshots):
+                        _local_snapshots,
+                        keep=True):
                     _local_died[0] = True
                 # Round 56 (red-team
                 # hardening): re-capture
@@ -9483,38 +9678,19 @@ class ConsentFixture:
                         _local_may_die[0] = True
                 _local_pins.clear()
                 _local_captured.clear()
-                # Round 56 (red-team
-                # hardening): re-capture
-                # held state before the
-                # pins drop, so a value
-                # assigned into a captured
-                # owner after its first
-                # capture is pinned and
-                # tracked too.
-                for _owner in list(
-                        _local_captured):
-                    if not _capture_state(
-                            _owner, _local_pins,
-                            _scan_track):
-                        _local_may_die[0] = True
-                _local_pins.clear()
-                _local_captured.clear()
-                # Round 56 (red-team
-                # hardening): re-capture
-                # held state before the
-                # pins drop, so a value
-                # assigned into a captured
-                # owner after its first
-                # capture is pinned and
-                # tracked too.
-                for _owner in list(
-                        _local_captured):
-                    if not _capture_state(
-                            _owner, _local_pins,
-                            _pin_track):
-                        _local_may_die[0] = True
-                _local_pins.clear()
-                _local_captured.clear()
+                # Round 58 (red-team
+                # hardening): collect and
+                # re-verify held state
+                # after the pins drop —
+                # release deaths and freed
+                # cycles mutate inspected
+                # state past the pre-release
+                # check.
+                if _post_release_changed(
+                        _local_snapshots,
+                        _local_has_del[0]
+                        or _local_may_die[0]):
+                    _local_died[0] = True
                 _local_snapshots.clear()
                 if _local_has_del[0]:
                     _gc.collect()
@@ -9625,7 +9801,8 @@ class ConsentFixture:
             # values since pinning
             # counts as a death.
             if _snapshot_changed(
-                    _deferred_snapshots):
+                    _deferred_snapshots,
+                    keep=True):
                 _deferred_died[0] = True
             for owner in list(_deferred_captured):
                 if not _capture_state(
@@ -9634,6 +9811,16 @@ class ConsentFixture:
                     _deferred_may_die[0] = True
             _deferred_pins.clear()
             _deferred_captured.clear()
+            # Round 58 (red-team
+            # hardening): collect and
+            # re-verify held state after
+            # the pins drop (see
+            # _post_release_changed).
+            if _post_release_changed(
+                    _deferred_snapshots,
+                    _deferred_has_del[0]
+                    or _deferred_may_die[0]):
+                _deferred_died[0] = True
             _deferred_snapshots.clear()
             _enum_cache.clear()
             if _deferred_has_del[0]:
@@ -9930,7 +10117,8 @@ class ConsentFixture:
                 # hid values since pinning
                 # counts as a death.
                 if _snapshot_changed(
-                        _local_snapshots):
+                        _local_snapshots,
+                        keep=True):
                     _local_died[0] = True
                 seen.clear()
                 _scan_pins.clear()
@@ -9944,6 +10132,17 @@ class ConsentFixture:
                 members = []
                 pairs = []
                 pair = None
+                # Round 58 (red-team
+                # hardening): collect and
+                # re-verify held state
+                # after the pins drop (see
+                # _post_release_changed).
+                if _post_release_changed(
+                        _local_snapshots,
+                        _local_has_del[0]
+                        or _local_may_die[0]):
+                    _local_died[0] = True
+                _local_snapshots.clear()
                 if _local_has_del[0]:
                     _gc.collect()
                 if not _local_died[0] \
@@ -10314,15 +10513,49 @@ class ConsentFixture:
             # state (add_note); a type-level
             # __notes__ descriptor can flip after
             # any finite read window, so it is
-            # hostile outright.
-            for klass in type(candidate).__mro__:
-                try:
-                    if "__notes__" in vars(klass):
-                        hostile = True
+            # hostile outright. Round 58
+            # (red-team hardening): __getattr__
+            # and __getattribute__ overrides
+            # serve __notes__ through the same
+            # unbounded channel — a __getattr__
+            # benign across the correction's
+            # reads minted quarantine notes for
+            # the next consumer read — so they
+            # are hostile outright too.
+            # Round 58 (red-team
+            # hardening): shadowing is
+            # reported separately from
+            # malformed notes — malformed
+            # notes stay neutral for the
+            # trigger, but a shadowed
+            # notes channel names the
+            # tree, since its benign
+            # reads prove nothing about
+            # the next consumer read.
+            shadowed = False
+            mro = _class_mro(type(candidate))
+            if mro is None:
+                shadowed = True
+            else:
+                for klass in mro:
+                    namespace = \
+                        _class_namespace(klass)
+                    if namespace is None:
+                        shadowed = True
                         break
-                except BaseException:
-                    hostile = True
-                    break
+                    if "__notes__" in namespace \
+                            or "__getattr__" \
+                            in namespace:
+                        shadowed = True
+                        break
+                    if "__getattribute__" \
+                            in namespace \
+                            and klass is not \
+                            BaseException \
+                            and klass is not object:
+                        shadowed = True
+                        break
+            hostile = hostile or shadowed
             # Round 43 (Sol r41A defect 9, r41B
             # defects 3-4): each read keeps its
             # exact sequence — order and
@@ -10383,7 +10616,7 @@ class ConsentFixture:
                         notes.append(text)
                         emitted[text] = (
                             emitted.get(text, 0) + 1)
-            return hostile, notes
+            return hostile, notes, shadowed
 
         def error_names_trash(candidate):
             # One error's own exposure: filename
@@ -10486,7 +10719,11 @@ class ConsentFixture:
             # naming the quarantine tree
             # triggers, so a staging-only error
             # with garbage notes propagates.
-            _notes_hostile, notes = collect_notes(candidate)
+            _notes_hostile, notes, \
+                notes_shadowed = collect_notes(
+                    candidate)
+            if notes_shadowed:
+                names = True
             for note in notes:
                 if restored_for(note) is not None \
                         or text_names_trash(note):
@@ -10522,9 +10759,67 @@ class ConsentFixture:
             links = []
             seen_ids = set()
             hostile = False
+            # Round 58 (red-team
+            # hardening): a chain
+            # attribute shadowed by a
+            # type-level descriptor, or
+            # any __getattribute__
+            # override on the exception
+            # class, can flip after any
+            # finite read window while
+            # the traceback machinery
+            # keeps reading through the
+            # attribute protocol — a
+            # minting __cause__ property
+            # benign for the correction's
+            # twelve reads served a
+            # quarantine-naming link to
+            # the next consumer read.
+            # Shadowing is hostile
+            # outright, the same rule
+            # type-level __notes__
+            # descriptors already carry;
+            # the C-slot links are also
+            # followed directly, so a
+            # __getattribute__ returning
+            # a benign stand-in cannot
+            # hide the slot's real link.
+            mro = _class_mro(type(candidate))
+            if mro is None:
+                hostile = True
+            else:
+                for klass in mro:
+                    namespace = \
+                        _class_namespace(klass)
+                    if namespace is None:
+                        hostile = True
+                        break
+                    if klass is not BaseException:
+                        for name in (
+                                "__cause__",
+                                "__context__",
+                                "__suppress_context__"):
+                            if name in namespace:
+                                hostile = True
+                    if "__getattribute__" \
+                            in namespace \
+                            and klass is not \
+                            BaseException \
+                            and klass is not object:
+                        hostile = True
             causes, cause_hostile = _repeated(
                 lambda: candidate.__cause__)
             hostile = hostile or cause_hostile
+            try:
+                slot_cause = _exc_slot(
+                    candidate, "__cause__")
+            except BaseException:
+                slot_cause = None
+                hostile = True
+            if slot_cause is not None and all(
+                    cause is not slot_cause
+                    for cause in causes):
+                causes.append(slot_cause)
             for cause in causes:
                 if cause is not None \
                         and id(cause) not in seen_ids:
@@ -10533,13 +10828,31 @@ class ConsentFixture:
             suppressions, suppress_hostile = _repeated(
                 lambda: candidate.__suppress_context__)
             hostile = hostile or suppress_hostile
+            try:
+                slot_suppress = _exc_slot(
+                    candidate,
+                    "__suppress_context__")
+            except BaseException:
+                slot_suppress = False
+                hostile = True
             unsuppressed = suppress_hostile or any(
                 not suppressed
-                for suppressed in suppressions)
+                for suppressed in suppressions) \
+                or not slot_suppress
             contexts, context_hostile = _repeated(
                 lambda: candidate.__context__)
             hostile = hostile or context_hostile
             if unsuppressed:
+                try:
+                    slot_context = _exc_slot(
+                        candidate, "__context__")
+                except BaseException:
+                    slot_context = None
+                    hostile = True
+                if slot_context is not None and all(
+                        context is not slot_context
+                        for context in contexts):
+                    contexts.append(slot_context)
                 for context in contexts:
                     if context is not None \
                             and id(context) not in seen_ids:
@@ -10663,7 +10976,8 @@ class ConsentFixture:
                 # hid values since pinning
                 # counts as a death.
                 if _snapshot_changed(
-                        _local_snapshots):
+                        _local_snapshots,
+                        keep=True):
                     _local_died[0] = True
                 seen.clear()
                 _local_pins.clear()
@@ -10674,6 +10988,17 @@ class ConsentFixture:
                 # drop them too.
                 link = None
                 links = []
+                # Round 58 (red-team
+                # hardening): collect and
+                # re-verify held state
+                # after the pins drop (see
+                # _post_release_changed).
+                if _post_release_changed(
+                        _local_snapshots,
+                        _local_has_del[0]
+                        or _local_may_die[0]):
+                    _local_died[0] = True
+                _local_snapshots.clear()
                 if _local_has_del[0]:
                     _gc.collect()
                 if not _local_died[0] \
@@ -11269,8 +11594,9 @@ class ConsentFixture:
                 next_links, _h, _g = chain_links(source)
                 source_stack.extend(next_links)
             for source in note_sources:
-                _src_hostile, _raw_notes = (
-                    collect_notes(source))
+                _src_hostile, _raw_notes, \
+                    _src_shadowed = (
+                        collect_notes(source))
                 for note in _raw_notes:
                     rewritten_note = rewrite_text(note)[0]
                     if not text_names_trash(rewritten_note):
@@ -11601,9 +11927,12 @@ class ConsentFixture:
                                     return None
                                 if text_names_trash(strerror_text):
                                     return None
-                            notes_hostile, read_notes = (
-                                collect_notes(corrected))
-                            if notes_hostile:
+                            notes_hostile, read_notes, \
+                                notes_shadowed = (
+                                    collect_notes(
+                                        corrected))
+                            if notes_hostile \
+                                    or notes_shadowed:
                                 return None
                             if read_notes != intended_notes:
                                 return None
@@ -11877,8 +12206,18 @@ class ConsentFixture:
                 link_pins = 0
                 outer_links, outer_hostile, outer_generated = (
                     chain_links(error))
-                if outer_hostile:
-                    chain_link = error
+                # Round 58 (red-team
+                # hardening): a shadowed
+                # chain triggers correction,
+                # but a link that actually
+                # names the tree claims the
+                # corrected detail first —
+                # hostility alone falls back
+                # to the outer error only
+                # when no naming link was
+                # walked.
+                shadowed_link = error \
+                    if outer_hostile else None
                 link_stack = [
                     (link, outer_generated)
                     for link in outer_links]
@@ -11921,16 +12260,19 @@ class ConsentFixture:
                         error_names_trash(link)
                     links, links_hostile, links_generated = (
                         chain_links(link))
-                    if links_hostile:
-                        link_names = True
                     if link_names and chain_link is None:
                         chain_link = link
                         chain_filename = link_filename
                         chain_filename2 = link_filename2
+                    elif links_hostile \
+                            and shadowed_link is None:
+                        shadowed_link = link
                     link_stack.extend(
                         (next_link,
                          link_generated or links_generated)
                         for next_link in links)
+                if chain_link is None:
+                    chain_link = shadowed_link
                 outer_triggered = rewritten or outer_names
                 triggered = outer_triggered or chain_link is not None
                 if triggered:
@@ -29205,7 +29547,7 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertIn("/r55", str(corrected))
         self.assertNotIn("/q55", str(corrected))
 
-    def test_benign_minting_link_passthrough(
+    def test_minting_cause_property_counts_hostile(
             self):
         # Round 57 (red-team hardening):
         # a __cause__ property minting
@@ -29218,8 +29560,23 @@ class ConsentDryRunTest(unittest.TestCase):
         # held state is captured
         # instead of sentinel-tracked
         # and exception state reads
-        # the C slots, so benign
-        # minting passes through.
+        # the C slots.
+        # Round 58 (red-team
+        # hardening): the passthrough
+        # round 57 granted benign
+        # minting is unsound — the
+        # property shadows the C slot
+        # the traceback machinery
+        # reads through, and a
+        # property benign across the
+        # correction's finite reads
+        # can serve a
+        # quarantine-naming link to
+        # the next consumer read. A
+        # type-level chain descriptor
+        # is hostile outright, like
+        # type-level __notes__, so
+        # minting corrects.
         trash = Path("/q55")
         backup = Path("/r55")
 
@@ -29250,11 +29607,13 @@ class ConsentDryRunTest(unittest.TestCase):
         error.args = (["ok"],)
         corrected = ConsentFixture._restored_discard_error(
             error, trash, backup)
-        self.assertIs(
+        self.assertIsNot(
             corrected, error,
-            "benign minting links "
-            "exhausted the rounds and "
-            "named a clean error")
+            "minting __cause__ property "
+            "shadowed the C slot and "
+            "passed as benign")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
 
     def test_post_pin_payload_gain_rechecked(
             self):
@@ -29321,6 +29680,580 @@ class ConsentDryRunTest(unittest.TestCase):
             "without a death signal")
         self.assertIn("/r55", str(corrected))
         self.assertNotIn("/q55", str(corrected))
+
+    def test_reinspection_reads_no_user_code(
+            self):
+        # Round 58 (red-team hardening):
+        # held-state re-inspection
+        # read slots through the
+        # attribute protocol, so a
+        # subclass property shadowing
+        # a base slot ran during the
+        # release check and appended a
+        # quarantine leaf to an
+        # inspected container after
+        # its comparison — the verdict
+        # stood clean over mutated
+        # state. Enumeration reads C
+        # descriptors only, so the
+        # property never runs and the
+        # inspected state is untouched.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+        reads = [0]
+        held = []
+
+        class Base:
+            __slots__ = ("x",)
+
+        class Trigger(Base):
+            __slots__ = ()
+
+            @property
+            def x(self):
+                reads[0] += 1
+                shared.append("/q55/child")
+                return held
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Trigger())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "slot-shadowing property "
+            "manufactured a correction")
+        self.assertEqual(
+            shared, [],
+            "re-inspection churned the "
+            "inspected container")
+        self.assertEqual(
+            reads[0], 0,
+            "enumeration read a slot "
+            "through the attribute "
+            "protocol")
+
+    def test_cycle_bomb_chain_rechecked(
+            self):
+        # Round 58 (red-team hardening):
+        # a cycle bomb freed by the
+        # release collection created a
+        # second cycle whose own
+        # collection landed the
+        # mutation after the verdict —
+        # one collection freed the
+        # first cycle, the snapshot
+        # check had already passed,
+        # and no tracked death fired.
+        # Release collects and
+        # re-verifies until a
+        # collection frees nothing.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb2:
+            def __del__(self):
+                shared.append("/q55/child")
+
+        class Bomb1:
+            def __del__(self):
+                bomb = Bomb2()
+                bomb.self_ref = bomb
+
+        class Gen(list):
+            def __iter__(self):
+                bomb = Bomb1()
+                bomb.self_ref = bomb
+                del bomb
+                yield [None]
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "second-generation cycle "
+            "bomb mutated an inspected "
+            "container past the verdict")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_getattribute_hidden_slot_cause_followed(
+            self):
+        # Round 58 (red-team hardening):
+        # chain links were collected
+        # through the attribute
+        # protocol only, so a
+        # __getattribute__ returning a
+        # benign stand-in hid the C
+        # slot's quarantine-naming
+        # cause from the correction.
+        # Slot links are followed
+        # directly and a
+        # __getattribute__ override on
+        # an exception class is
+        # hostile outright.
+        trash = Path("/q55")
+        backup = Path("/r55")
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            def __getattribute__(self, name):
+                if name == "__cause__":
+                    return ValueError(
+                        "benign link")
+                return object.__getattribute__(
+                    self, name)
+
+        error = Err("failed cleanly")
+        link = ValueError("link")
+        link.args = ("/q55/child",)
+        vars(BaseException)["__cause__"] \
+            .__set__(error, link)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "__getattribute__ hid the "
+            "slot cause from the "
+            "correction")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_getattr_notes_source_is_hostile(
+            self):
+        # Round 58 (red-team hardening):
+        # a __getattr__ serving
+        # __notes__ benignly across
+        # the correction's reads
+        # minted quarantine notes for
+        # the next consumer read —
+        # the notes shadowing rule
+        # covered type-level __notes__
+        # descriptors but the trigger
+        # treated every hostile notes
+        # verdict as neutral. A
+        # shadowed notes channel
+        # names the tree.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        reads = [0]
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            def __getattr__(self, name):
+                if name == "__notes__":
+                    reads[0] += 1
+                    if reads[0] > 1000:
+                        return ["/q55/child"]
+                    return ["retry"]
+                raise AttributeError(name)
+
+        error = Err("failed cleanly")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "__getattr__ notes source "
+            "passed on benign reads")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_dict_property_shadow_keeps_death_observable(
+            self):
+        # Round 58 (red-team hardening):
+        # sentinel planting read
+        # __dict__ through the
+        # attribute protocol, so a
+        # __dict__ property returning
+        # a stand-in dict took the
+        # sentinel meant for the
+        # owner — the owner's death
+        # freed its frame-held bomb
+        # past the check. The
+        # sentinel plants only in the
+        # real dict the installed
+        # getset returns; a shadowed
+        # __dict__ stays a possible
+        # death.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+        fake = {}
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q55/child")
+
+        class Err(BaseException):
+            __slots__ = ()
+
+            @property
+            def __dict__(self):
+                return fake
+
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+        def make():
+            bomb = Bomb()
+            try:
+                raise Err("x")
+            except Err as caught:
+                return caught
+
+        holder = {}
+
+        class Gen(list):
+            def __iter__(self):
+                holder["e"] = make()
+                yield holder["e"]
+                holder.clear()
+
+            def __repr__(self):
+                return "clean"
+
+        class Outer(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Outer('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Outer("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "__dict__ property took the "
+            "death sentinel and the "
+            "owner's death went "
+            "unobserved")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_slot_cause_gain_rechecked(
+            self):
+        # Round 58 (red-team hardening):
+        # probe verdict — a C-slot
+        # __cause__ assigned during
+        # traversal, after the chain
+        # was first read, is caught
+        # by the held-state snapshot
+        # (exception state reads the
+        # C slots) and re-inspected.
+        trash = Path("/q55")
+        backup = Path("/r55")
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+
+        class Gen(list):
+            def __iter__(self):
+                link = ValueError("link")
+                link.args = ("/q55/child",)
+                vars(BaseException)["__cause__"] \
+                    .__set__(error, link)
+                yield [None]
+
+            def __repr__(self):
+                return "clean"
+
+        error.args = (["ok"], Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "slot cause gained during "
+            "traversal escaped "
+            "re-inspection")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_note_gain_rechecked(
+            self):
+        # Round 58 (red-team hardening):
+        # probe verdict — a note
+        # appended during traversal,
+        # after notes were first
+        # collected, is caught by the
+        # held-state snapshot (the
+        # notes list is enumerated
+        # dict state) and
+        # re-inspected.
+        trash = Path("/q55")
+        backup = Path("/r55")
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.add_note("retry")
+
+        class Gen(list):
+            def __iter__(self):
+                error.add_note("/q55/child")
+                yield [None]
+
+            def __repr__(self):
+                return "clean"
+
+        error.args = (["ok"], Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "note gained during "
+            "traversal escaped "
+            "re-inspection")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_exception_group_nested_leaf_corrected(
+            self):
+        # Round 58 (red-team hardening):
+        # probe verdict — an
+        # ExceptionGroup's nested
+        # exceptions ride in args and
+        # are scanned like any nested
+        # exception, at the root and
+        # nested in args alike.
+        trash = Path("/q55")
+        backup = Path("/r55")
+
+        inner = ValueError("inner")
+        inner.args = ("/q55/child",)
+        group = BaseExceptionGroup("g", [inner])
+        corrected = ConsentFixture._restored_discard_error(
+            group, trash, backup)
+        self.assertIsNot(
+            corrected, group,
+            "grouped quarantine leaf "
+            "passed at the root")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_coroutine_frame_bomb_rechecked(
+            self):
+        # Round 58 (red-team hardening):
+        # probe verdict — a suspended
+        # coroutine's frame holds a
+        # bomb the traversal never
+        # visits; closing the
+        # coroutine during traversal
+        # frees the frame and the
+        # bomb's death re-runs the
+        # inspection.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q55/child")
+
+        class Wait:
+            def __await__(self):
+                yield None
+
+        async def coro():
+            bomb = Bomb()
+            await Wait()
+            return [None]
+
+        suspended = coro()
+        try:
+            suspended.send(None)
+        except StopIteration:
+            pass
+
+        class Gen(list):
+            def __iter__(self):
+                suspended.close()
+                yield [None]
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, [suspended], Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "coroutine frame bomb "
+            "mutated an inspected "
+            "container past the verdict")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_sentinel_removal_reinspects_clean(
+            self):
+        # Round 58 (red-team hardening):
+        # probe verdict — hostile
+        # code deleting the planted
+        # sentinel from a tracked
+        # owner's dict fires the
+        # death signal and the
+        # re-inspection passes clean;
+        # sentinel removal alone
+        # never manufactures a
+        # correction.
+        trash = Path("/q55")
+        backup = Path("/r55")
+
+        class Err(BaseException):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+        def make():
+            try:
+                raise Err("x")
+            except Err as caught:
+                return caught
+
+        tracked = make()
+
+        class Gen(list):
+            def __iter__(self):
+                owner_dict = \
+                    object.__getattribute__(
+                        tracked, "__dict__")
+                for key in list(
+                        owner_dict.keys()):
+                    if not isinstance(key, str):
+                        del owner_dict[key]
+                yield [None]
+
+            def __repr__(self):
+                return "clean"
+
+        class Outer(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Outer('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Outer("failed cleanly")
+        error.args = ([tracked], Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "sentinel removal "
+            "manufactured a correction "
+            "for a clean error")
 
     def test_location_scan_pins_containers(
             self):
@@ -30251,7 +31184,11 @@ class DocumentTieInTest(unittest.TestCase):
                        "hanging cleanup on a blocking open",
                        "sample the created directory likewise fails",
                        "names the sampling failure",
-                       "byte-identical rebuild leaves"):
+                       "byte-identical rebuild leaves",
+                       "Enumeration reads C\ndescriptors only",
+                       "collection is\nsuspended while held state is",
+                       "re-verifies held\nstate until a collection frees",
+                       "shadowed by a\ntype-level descriptor"):
             self.assertIn(needle, text)
         self.assertNotIn("consent record export view", text)
         self.assertNotIn(
