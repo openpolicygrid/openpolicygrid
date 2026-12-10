@@ -5914,6 +5914,7 @@ class ConsentFixture:
         # are stripped from the returned
         # graph before it propagates.
         _sentinel_keys = []
+        _sentinel_key_ids = set()
 
         class _DeathSentinel:
             pass
@@ -5960,6 +5961,38 @@ class ConsentFixture:
         # enumerated stays a possible
         # death.
         _capture_active = set()
+        # Round 57 (red-team
+        # hardening): capture is
+        # memoized per object through
+        # the enumeration cache — a
+        # 100001-link chain otherwise
+        # re-captures 64 links deep
+        # per link. The cache holds
+        # its objects only until the
+        # release check clears it, so
+        # a captured owner is free
+        # to die at release; state
+        # changes past the cache are
+        # caught by the snapshot
+        # check's fresh enumeration.
+        # Round 57 (red-team
+        # hardening): pin-time state
+        # enumerations are cached per
+        # inspection phase — the
+        # deferred snapshot, local
+        # snapshot, and capture of
+        # one object share a single
+        # enumeration. Snapshots
+        # always enumerate fresh and
+        # refresh the cache; release
+        # re-enumeration is fresh
+        # too. The cache holds its
+        # objects across local
+        # releases — deaths deferred
+        # there fire at the deferred
+        # release, which clears it
+        # with the pins.
+        _enum_cache = {}
         _deferred_pins = []
         _deferred_captured = []
 
@@ -5985,15 +6018,25 @@ class ConsentFixture:
                 _sample_type(iter(range(0))),
             ) if entry is not None)
 
-        def _slot_state(item):
-            # Returns (values, saw_slots)
-            # or None when enumeration
-            # fails.
-            values = []
-            saw_slots = False
+        _slot_names_cache = {}
+
+        def _slot_names(klass):
+            # Mangled slot names across
+            # the MRO, identity-cached
+            # per class; None when the
+            # slot layout cannot be
+            # enumerated.
+            entry = _slot_names_cache.get(
+                id(klass))
+            if entry is not None \
+                    and entry[0] is klass:
+                return entry[1]
+            names = []
             try:
-                mro = type(item).__mro__
+                mro = klass.__mro__
             except BaseException:
+                _slot_names_cache[id(klass)] = (
+                    klass, None)
                 return None
             for base in mro:
                 try:
@@ -6001,49 +6044,81 @@ class ConsentFixture:
                     slots = namespace.get(
                         "__slots__")
                 except BaseException:
+                    _slot_names_cache[
+                        id(klass)] = (klass, None)
                     return None
                 if slots is None:
                     continue
-                saw_slots = True
                 if type(slots) is str:
                     slots = (slots,)
-                names = []
                 try:
                     for name in slots:
-                        names.append(name)
+                        if type(name) is not str:
+                            _slot_names_cache[
+                                id(klass)] = (
+                                    klass, None)
+                            return None
+                        if name in (
+                                "__dict__",
+                                "__weakref__"):
+                            continue
+                        mangled = name
+                        if name.startswith("__") \
+                                and not name.endswith(
+                                    "__"):
+                            mangled = (
+                                "_" + base.__name__
+                                .lstrip("_") + name)
+                        names.append(mangled)
                         if len(names) > 10000:
+                            _slot_names_cache[
+                                id(klass)] = (
+                                    klass, None)
                             return None
                 except BaseException:
+                    _slot_names_cache[
+                        id(klass)] = (klass, None)
                     return None
-                for name in names:
-                    if type(name) is not str:
-                        return None
-                    if name in (
-                            "__dict__",
-                            "__weakref__"):
-                        continue
-                    mangled = name
-                    if name.startswith("__") \
-                            and not name.endswith(
-                                "__"):
-                        mangled = (
-                            "_" + base.__name__
-                            .lstrip("_") + name)
-                    try:
-                        values.append(
-                            object.__getattribute__(
-                                item, mangled))
-                    except AttributeError:
-                        continue
-                    except BaseException:
-                        return None
-            return values, saw_slots
+            _slot_names_cache[id(klass)] = (
+                klass, names)
+            return names
+
+        def _slot_state(item):
+            # Returns (values, saw_slots)
+            # or None when enumeration
+            # fails.
+            names = _slot_names(type(item))
+            if names is None:
+                return None
+            values = []
+            for mangled in names:
+                try:
+                    values.append(
+                        object.__getattribute__(
+                            item, mangled))
+                except AttributeError:
+                    continue
+                except BaseException:
+                    return None
+            return values, bool(names)
 
         def _container_state(item):
             # Returns held members or
             # None when storage cannot be
             # enumerated within the cap.
             cap = 21001
+            exact = type(item)
+            if exact not in (
+                    tuple, list, dict, set,
+                    frozenset):
+                try:
+                    if not issubclass(
+                            exact,
+                            (tuple, list, dict,
+                             set, frozenset)):
+                        return []
+                except BaseException:
+                    return None
             try:
                 if _type_is(item, tuple):
                     count = tuple.__len__(item)
@@ -6082,12 +6157,64 @@ class ConsentFixture:
                 return None
             return []
 
-        def _capture_state(item, pins, track):
+
+        _exc_descriptors = {
+            name: vars(BaseException).get(name)
+            for name in (
+                "args", "__cause__",
+                "__context__",
+                "__traceback__")}
+
+        def _exc_slot(item, name):
+            # Round 57 (red-team
+            # hardening): exception
+            # state reads go through
+            # the BaseException slot
+            # descriptors, never the
+            # attribute protocol — a
+            # property overriding
+            # __cause__ mints a fresh
+            # link per read, and
+            # identity-comparing minted
+            # reads made every benign
+            # minting source read as a
+            # state change.
+            descriptor = _exc_descriptors.get(
+                name)
+            if descriptor is not None:
+                try:
+                    return descriptor.__get__(
+                        item, type(item))
+                except BaseException:
+                    pass
+            return object.__getattribute__(
+                item, name)
+
+        def _enumerate_state(item,
+                             cache=None,
+                             refresh=False):
+            if cache is not None \
+                    and not refresh:
+                entry = cache.get(id(item))
+                if entry is not None \
+                        and entry[0] is item:
+                    return entry[1]
+            values = _enumerate_state_fresh(
+                item)
+            if cache is not None:
+                cache[id(item)] = (item, values)
+            return values
+
+        def _enumerate_state_fresh(item):
+            # Held values of item, or
+            # None when its state cannot
+            # be enumerated within the
+            # caps. Sentinel entries the
+            # inspection itself planted
+            # are excluded so planting
+            # never reads as a change.
             if type(item) in _safe_iterator_types:
-                return True
-            ident = id(item)
-            if ident in _capture_active:
-                return True
+                return []
             values = []
             try:
                 owner_dict = \
@@ -6097,12 +6224,20 @@ class ConsentFixture:
                 owner_dict = None
             if owner_dict is not None:
                 if type(owner_dict) is not dict:
-                    return False
+                    return None
                 try:
                     keys = list(
                         dict.keys(owner_dict))
+                    if _sentinel_key_ids and any(
+                            id(key)
+                            in _sentinel_key_ids
+                            for key in keys):
+                        keys = [
+                            key for key in keys
+                            if id(key)
+                            not in _sentinel_key_ids]
                     if len(keys) > 21001:
-                        return False
+                        return None
                     values.append(owner_dict)
                     values.extend(keys)
                     values.extend(
@@ -6110,34 +6245,32 @@ class ConsentFixture:
                             owner_dict, key)
                         for key in keys)
                 except BaseException:
-                    return False
+                    return None
             slot_state = _slot_state(item)
             if slot_state is None:
-                return False
+                return None
             slot_values, saw_slots = slot_state
             values.extend(slot_values)
             container_values = _container_state(
                 item)
             if container_values is None:
-                return False
+                return None
             values.extend(container_values)
             is_container = _type_is(
                 item, (tuple, list, dict, set,
                        frozenset))
             if _type_is(item, BaseException):
                 try:
-                    traceback = \
-                        object.__getattribute__(
-                            item, "__traceback__")
+                    traceback = _exc_slot(
+                        item, "__traceback__")
                     if traceback is not None:
-                        return False
+                        return None
                     for attr in ("args", "__cause__",
                                  "__context__"):
                         values.append(
-                            object.__getattribute__(
-                                item, attr))
+                            _exc_slot(item, attr))
                 except BaseException:
-                    return False
+                    return None
             elif owner_dict is None \
                     and not saw_slots \
                     and not is_container:
@@ -6145,6 +6278,34 @@ class ConsentFixture:
                 # channel: C-internal
                 # references stay
                 # unobservable.
+                return None
+            return values
+
+        def _capture_state(item, pins, track):
+            # Round 57 (red-team
+            # hardening): capture
+            # recursion is depth-bounded
+            # — a 100001-link chain
+            # recursed past the stack
+            # and the error read as a
+            # clean verdict. Past the
+            # bound the sentinel
+            # fallback tracks the link
+            # and the iterative walk
+            # reaches the rest.
+            if len(_capture_active) > 64:
+                return False
+            ident = id(item)
+            entry = _enum_cache.get(ident)
+            if entry is not None \
+                    and entry[0] is item \
+                    and entry[1] is not None:
+                return True
+            if ident in _capture_active:
+                return True
+            values = _enumerate_state(
+                item, _enum_cache)
+            if values is None:
                 return False
             _capture_active.add(ident)
             try:
@@ -6155,6 +6316,85 @@ class ConsentFixture:
             finally:
                 _capture_active.discard(ident)
             return True
+
+        # Round 57 (red-team hardening):
+        # a pinned object that outlives
+        # the release can churn payload
+        # in state the traversal never
+        # visits — a hostile stream
+        # reassigns a holder's bomb
+        # after the holder was pinned,
+        # the replaced bomb dies and
+        # mutates an inspected
+        # container, and no death
+        # signal fires because the
+        # holder itself never died.
+        # Every pinned object's held
+        # state is snapshotted at pin
+        # time (values pinned and
+        # tracked too); at release the
+        # state is re-enumerated and
+        # any gained, lost, or
+        # unenumerable state counts as
+        # a death and re-runs the
+        # inspection.
+        _deferred_snapshots = {}
+
+        _snapshot_depth = [0]
+
+        def _snapshot_into(store, item, pins,
+                           track):
+            if type(item) in (
+                    str, bytes, bytearray, int,
+                    float, complex, bool,
+                    type(None)):
+                return
+            if _snapshot_depth[0] > 64:
+                return
+            ident = id(item)
+            if ident in store:
+                return
+            try:
+                values = _enumerate_state(
+                    item, _enum_cache,
+                    refresh=True)
+            except BaseException:
+                return
+            if values is None:
+                return
+            store[ident] = (item, values)
+            _snapshot_depth[0] += 1
+            try:
+                for value in values:
+                    pins.append(value)
+                for value in values:
+                    track(value)
+            except BaseException:
+                pass
+            finally:
+                _snapshot_depth[0] -= 1
+
+        def _snapshot_changed(store):
+            changed = False
+            entries = list(store.values())
+            store.clear()
+            release_cache = {}
+            for item, before in entries:
+                try:
+                    after = _enumerate_state(
+                        item, release_cache)
+                except BaseException:
+                    after = None
+                if after is None:
+                    changed = True
+                    continue
+                before_ids = {
+                    id(value) for value in before}
+                after_ids = {
+                    id(value) for value in after}
+                if before_ids != after_ids:
+                    changed = True
+            return changed
 
         def _strip_sentinels(root):
             seen = {}
@@ -6199,15 +6439,19 @@ class ConsentFixture:
                                  "__context__"):
                         try:
                             stack.append(
-                                object.__getattribute__(
-                                    item, attr))
+                                _exc_slot(item, attr))
                         except BaseException:
                             pass
 
         _global_sentinel_key = object()
         _sentinel_keys.append(_global_sentinel_key)
+        _sentinel_key_ids.add(
+            id(_global_sentinel_key))
 
         def _track_deferred(item):
+            _snapshot_into(
+                _deferred_snapshots, item,
+                _deferred_pins, _track_deferred)
             if not _death_trackable(item):
                 return
             _deferred_has_del[0] = True
@@ -6215,14 +6459,29 @@ class ConsentFixture:
                 _deferred_refs.append(
                     weakref.ref(item, _deferred_cb))
             except BaseException:
-                if _plant_sentinel(
-                        item, _global_sentinel_key,
-                        _deferred_refs, _deferred_cb):
-                    return
+                # Round 57 (red-team
+                # hardening): capture
+                # before sentinel — a
+                # benign minted exception
+                # whose held state is fully
+                # enumerable frees only
+                # pinned values when it
+                # dies, so its death is not
+                # a signal; a sentinel
+                # planted first made every
+                # benign mint exhaust the
+                # rounds. The sentinel
+                # remains for state capture
+                # cannot enumerate (a live
+                # traceback's frames).
                 if _capture_state(
                         item, _deferred_pins,
                         _track_deferred):
                     _deferred_captured.append(item)
+                    return
+                if _plant_sentinel(
+                        item, _global_sentinel_key,
+                        _deferred_refs, _deferred_cb):
                     return
                 _deferred_may_die[0] = True
 
@@ -6231,6 +6490,8 @@ class ConsentFixture:
             _deferred_may_die[0] = False
             _deferred_pins.clear()
             _deferred_captured.clear()
+            _deferred_snapshots.clear()
+            _enum_cache.clear()
 
         def _any_finalized(refs):
             # A __del__ that resurrects its
@@ -8754,15 +9015,21 @@ class ConsentFixture:
             _local_refs = []
             _local_pins = []
             _local_captured = []
+            _local_snapshots = {}
 
             def _local_cb(_ref):
                 _local_died[0] = True
 
             _sentinel_key = object()
             _sentinel_keys.append(_sentinel_key)
+            _sentinel_key_ids.add(
+                id(_sentinel_key))
 
             def _pin_track(item):
                 _track_deferred(item)
+                _snapshot_into(
+                    _local_snapshots, item,
+                    _local_pins, _pin_track)
                 if not _death_trackable(item):
                     return
                 _local_has_del[0] = True
@@ -8771,14 +9038,14 @@ class ConsentFixture:
                         weakref.ref(
                             item, _local_cb))
                 except BaseException:
-                    if _plant_sentinel(
-                            item, _sentinel_key,
-                            _local_refs, _local_cb):
-                        return
                     if _capture_state(
                             item, _local_pins,
                             _pin_track):
                         _local_captured.append(item)
+                        return
+                    if _plant_sentinel(
+                            item, _sentinel_key,
+                            _local_refs, _local_cb):
                         return
                     _local_may_die[0] = True
 
@@ -9192,6 +9459,14 @@ class ConsentFixture:
                 iterator = None
                 pair = None
                 stored = None
+                # Round 57 (red-team
+                # hardening): held state
+                # that gained, lost, or
+                # hid values since pinning
+                # counts as a death.
+                if _snapshot_changed(
+                        _local_snapshots):
+                    _local_died[0] = True
                 # Round 56 (red-team
                 # hardening): re-capture
                 # held state before the
@@ -9240,6 +9515,7 @@ class ConsentFixture:
                         _local_may_die[0] = True
                 _local_pins.clear()
                 _local_captured.clear()
+                _local_snapshots.clear()
                 if _local_has_del[0]:
                     _gc.collect()
                 if not _local_died[0] \
@@ -9343,6 +9619,14 @@ class ConsentFixture:
             # tracked too; an owner whose
             # state became unenumerable
             # stands as a possible death.
+            # Round 57 (red-team
+            # hardening): held state
+            # that gained, lost, or hid
+            # values since pinning
+            # counts as a death.
+            if _snapshot_changed(
+                    _deferred_snapshots):
+                _deferred_died[0] = True
             for owner in list(_deferred_captured):
                 if not _capture_state(
                         owner, _deferred_pins,
@@ -9350,6 +9634,8 @@ class ConsentFixture:
                     _deferred_may_die[0] = True
             _deferred_pins.clear()
             _deferred_captured.clear()
+            _deferred_snapshots.clear()
+            _enum_cache.clear()
             if _deferred_has_del[0]:
                 _gc.collect()
 
@@ -9446,15 +9732,21 @@ class ConsentFixture:
             _local_refs = []
             _local_pins = []
             _local_captured = []
+            _local_snapshots = {}
 
             def _local_cb(_ref):
                 _local_died[0] = True
 
             _sentinel_key = object()
             _sentinel_keys.append(_sentinel_key)
+            _sentinel_key_ids.add(
+                id(_sentinel_key))
 
             def _scan_track(item):
                 _track_deferred(item)
+                _snapshot_into(
+                    _local_snapshots, item,
+                    _local_pins, _scan_track)
                 if not _death_trackable(item):
                     return
                 _local_has_del[0] = True
@@ -9463,14 +9755,14 @@ class ConsentFixture:
                         weakref.ref(
                             item, _local_cb))
                 except BaseException:
-                    if _plant_sentinel(
-                            item, _sentinel_key,
-                            _local_refs, _local_cb):
-                        return
                     if _capture_state(
                             item, _local_pins,
                             _scan_track):
                         _local_captured.append(item)
+                        return
+                    if _plant_sentinel(
+                            item, _sentinel_key,
+                            _local_refs, _local_cb):
                         return
                     _local_may_die[0] = True
 
@@ -9632,8 +9924,18 @@ class ConsentFixture:
                 # the clean verdict stands — a
                 # deferred __del__ fires now
                 # and any death rescans.
+                # Round 57 (red-team
+                # hardening): held state
+                # that gained, lost, or
+                # hid values since pinning
+                # counts as a death.
+                if _snapshot_changed(
+                        _local_snapshots):
+                    _local_died[0] = True
                 seen.clear()
                 _scan_pins.clear()
+                _local_pins.clear()
+                _local_captured.clear()
                 # Round 56 (red-team hardening):
                 # loop locals pin the last
                 # scanned members past the
@@ -10267,15 +10569,21 @@ class ConsentFixture:
             _local_refs = []
             _local_pins = []
             _local_captured = []
+            _local_snapshots = {}
 
             def _local_cb(_ref):
                 _local_died[0] = True
 
             _sentinel_key = object()
             _sentinel_keys.append(_sentinel_key)
+            _sentinel_key_ids.add(
+                id(_sentinel_key))
 
             def _pin_track(item):
                 _track_deferred(item)
+                _snapshot_into(
+                    _local_snapshots, item,
+                    _local_pins, _pin_track)
                 if not _death_trackable(item):
                     return
                 _local_has_del[0] = True
@@ -10284,14 +10592,14 @@ class ConsentFixture:
                         weakref.ref(
                             item, _local_cb))
                 except BaseException:
-                    if _plant_sentinel(
-                            item, _sentinel_key,
-                            _local_refs, _local_cb):
-                        return
                     if _capture_state(
                             item, _local_pins,
                             _pin_track):
                         _local_captured.append(item)
+                        return
+                    if _plant_sentinel(
+                            item, _sentinel_key,
+                            _local_refs, _local_cb):
                         return
                     _local_may_die[0] = True
 
@@ -10349,7 +10657,17 @@ class ConsentFixture:
                 # the clean verdict stands — a
                 # deferred __del__ fires now
                 # and any death re-walks.
+                # Round 57 (red-team
+                # hardening): held state
+                # that gained, lost, or
+                # hid values since pinning
+                # counts as a death.
+                if _snapshot_changed(
+                        _local_snapshots):
+                    _local_died[0] = True
                 seen.clear()
+                _local_pins.clear()
+                _local_captured.clear()
                 # Round 56 (red-team hardening):
                 # walk locals pin the last
                 # links past the release —
@@ -28817,6 +29135,190 @@ class ConsentDryRunTest(unittest.TestCase):
             "minted link bomb died at "
             "frame exit and rewrote the "
             "returned error's args")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_hostile_metaclass_cache_verdict_not_lent(
+            self):
+        # Round 56 (red-team hardening):
+        # the __del__-type cache keyed
+        # by the class object, so a
+        # hostile metaclass whose
+        # __eq__/__hash__ collide lent
+        # a benign class's cached
+        # verdict to a bomb class and
+        # the bomb's death went
+        # untracked. The cache keys
+        # by identity.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Meta(type):
+            def __hash__(cls):
+                return 4242
+
+            def __eq__(cls, other):
+                return True
+
+        class Benign(metaclass=Meta):
+            pass
+
+        class Bomb(metaclass=Meta):
+            def __del__(self):
+                shared.append("/q55/child")
+
+        class Gen(list):
+            def __iter__(self):
+                yield Benign()
+                yield Bomb()
+                yield [None]
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "hostile metaclass lent a "
+            "cached verdict to a bomb "
+            "class and its death mutated "
+            "an inspected container")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_benign_minting_link_passthrough(
+            self):
+        # Round 57 (red-team hardening):
+        # a __cause__ property minting
+        # a fresh benign link per read
+        # exhausted the rounds — the
+        # minted links' deaths counted
+        # as signals and the state
+        # enumeration read the minting
+        # property itself. Enumerable
+        # held state is captured
+        # instead of sentinel-tracked
+        # and exception state reads
+        # the C slots, so benign
+        # minting passes through.
+        trash = Path("/q55")
+        backup = Path("/r55")
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+            @property
+            def __cause__(self):
+                return ValueError("benign link")
+
+            @__cause__.setter
+            def __cause__(self, value):
+                pass
+
+        error = Err("failed cleanly")
+        error.args = (["ok"],)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "benign minting links "
+            "exhausted the rounds and "
+            "named a clean error")
+
+    def test_post_pin_payload_gain_rechecked(
+            self):
+        # Round 57 (red-team hardening):
+        # a holder pinned by the
+        # traversal outlived the
+        # release, and a hostile
+        # stream reassigned its bomb
+        # after pinning — the replaced
+        # bomb died and mutated an
+        # inspected container while
+        # the holder itself never
+        # died, so no death signal
+        # fired. Held state is
+        # snapshotted at pin time and
+        # any change at release
+        # re-runs the inspection.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q55/child")
+
+        class Holder:
+            pass
+
+        holder = Holder()
+        holder.bomb = Bomb()
+
+        class Gen(list):
+            def __iter__(self):
+                yield [None]
+                holder.bomb = Bomb()
+
+            def __repr__(self):
+                return "clean"
+
+        class Err(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Err('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Err("failed cleanly")
+        error.args = (shared, [holder], Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "payload gained after "
+            "pinning mutated an "
+            "inspected container "
+            "without a death signal")
         self.assertIn("/r55", str(corrected))
         self.assertNotIn("/q55", str(corrected))
 

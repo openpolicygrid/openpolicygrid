@@ -652,7 +652,18 @@ so its death frees only pinned
 values and benign slot-only
 locations stand; state that cannot
 be enumerated stays a possible
-death. A streamed
+death. Held state is also
+snapshotted when an object is
+pinned: state that gains, loses,
+or hides values by release time —
+a payload swapped into a holder
+that outlives the release — counts
+as a death and re-runs the
+inspection, while a benign source
+minting fresh enumerable links
+per read passes, its links'
+deaths freeing only pinned
+values. A streamed
 source whose iterator raises —
 acquiring it or traversing it — is
 inconclusive too, never exhausted:
