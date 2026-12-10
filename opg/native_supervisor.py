@@ -2794,8 +2794,21 @@ class NativeSupervisor:
                 # sentinel offset on a descriptor
                 # that may be the caller's pin,
                 # polluting its file position for
-                # every later user of that pin.
-                for _ in range(3):
+                # every later user of that pin. The
+                # bound matches every other cleanup
+                # bound here (r57-4): at three, a
+                # four-fault burst stranded the
+                # sentinel, and the next stamp then
+                # saved the sentinel itself as the
+                # offset to restore, making the
+                # pollution permanent. Restore
+                # interrupts are noted as attempt
+                # interrupts, never swallowed: a
+                # silently swallowed interrupt would
+                # let the attempt report clean
+                # evidence for a call its caller
+                # cancelled.
+                for _ in range(8):
                     try:
                         os.lseek(
                             dir_fd,
@@ -2803,8 +2816,22 @@ class NativeSupervisor:
                                 "dup_saved_offset", 0),
                             os.SEEK_SET)
                         return
-                    except BaseException:
+                    except OSError:
                         pass
+                    except BaseException as exc:
+                        entry["interrupted"] = True
+                        note_failures = 0
+                        while True:
+                            try:
+                                _note_attempt_interrupt(
+                                    exc)
+                                break
+                            except OSError:
+                                break
+                            except BaseException:
+                                note_failures += 1
+                                if note_failures >= 8:
+                                    break
 
             with cls._fd_reclaim_lock:
                 if "dup_sentinel" not in entry:
@@ -4806,10 +4833,11 @@ class NativeSupervisor:
                             break
             except BaseException:
                 pass
-            try:
-                os.close(fd)
-            except BaseException:
-                pass
+            # Verified close (r57-5): a single-shot
+            # close preempted before landing would
+            # leak the just-opened descriptor with
+            # no entry left to reclaim it.
+            cls._close_descriptor_verified(fd)
             raise
         return entry
 
@@ -4862,10 +4890,21 @@ class NativeSupervisor:
                 if failures >= 8:
                     raise
         if removed:
-            try:
-                os.close(entry["fd"])
-            except BaseException:
-                pass
+            # The close retries verified (r57-5):
+            # a single-shot close preempted before
+            # landing stranded the pin descriptor
+            # open with its entry already off the
+            # stack, leaking one descriptor per
+            # faulted release with no reclaim path
+            # left. The verified close retries
+            # past finite interrupts and never
+            # retries into a reused number; its
+            # noted interrupt stays swallowed for
+            # the reason above — the pin's work
+            # is already classified, and a close
+            # fault must not replace that outcome.
+            cls._close_descriptor_verified(
+                entry["fd"])
 
     @classmethod
     def _pin_stack_snapshot(cls):
@@ -4909,8 +4948,21 @@ class NativeSupervisor:
             if pin is not None:
                 cls._unpin_dir(pin)
             return
+        # Each unpin is isolated (r57-6): a faulting
+        # unpin — the pin's own or one orphan's —
+        # must not abort the release and strand
+        # every later orphan across all bounded
+        # retries. The first noted interrupt
+        # propagates after every reclaim was
+        # attempted, so the bounded release still
+        # retries the whole release and no genuine
+        # interrupt is swallowed.
+        noted = None
         if pin is not None:
-            cls._unpin_dir(pin)
+            try:
+                cls._unpin_dir(pin)
+            except BaseException as exc:
+                noted = exc
         # Reclaim every orphaned entry absent from the
         # snapshot, not only the first (r55-2): nested
         # acquisitions whose own releases were
@@ -4929,7 +4981,13 @@ class NativeSupervisor:
                     continue
                 if all(entry is not prior
                        for prior in pins_before):
-                    cls._unpin_dir(entry)
+                    try:
+                        cls._unpin_dir(entry)
+                    except BaseException as exc:
+                        if noted is None:
+                            noted = exc
+        if noted is not None:
+            raise noted
 
     @classmethod
     def _release_pin_bounded(cls, pin, pins_before):

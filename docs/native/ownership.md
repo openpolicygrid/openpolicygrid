@@ -547,7 +547,24 @@ Transitions to quarantine:
   whose registration an interrupt preempts still
   restores the saved offset once the entry is
   terminal (r56-2), so a faulted stamp never
-  leaves the sentinel offset on a caller's pin.
+  leaves the sentinel offset on a caller's pin;
+  the restore retries to the same bound as every
+  other cleanup here and notes its interrupts as
+  attempt interrupts instead of swallowing them
+  (r57-4), so a fault burst cannot strand the
+  sentinel for the next stamp to save as its own
+  restore target, and a cancelled call never
+  reports clean evidence. Pin release closes are
+  verified on the same terms (r57-5): an unpin
+  close preempted before landing retries instead
+  of leaking the pin descriptor with its entry
+  already off the stack, and the pin-acquisition
+  failure close likewise. Each unpin in a release
+  is isolated (r57-6): one faulting orphan cannot
+  abort the release and strand every later orphan
+  across the bounded retries; the first noted
+  interrupt propagates after every reclaim was
+  attempted.
   The caller harvests the
   worker through its terminal flags, absorbing
   interrupts while it waits: the outcome is

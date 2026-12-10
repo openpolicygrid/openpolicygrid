@@ -17517,6 +17517,262 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertEqual(result["fds_delta"], 0)
         self.assertTrue(result["durable"])
 
+    def test_r57_6_unpin_close_fault_leaks_no_fd(
+            self):
+        # r57-5 (red-team round 13): the unpin
+        # close was single-shot — an interrupt
+        # preempting it before landing stranded
+        # the pin descriptor open with its entry
+        # already off the stack, leaking one
+        # descriptor per faulted release with no
+        # reclaim path left. The verified close
+        # retries past the fault and lands.
+        from pathlib import Path
+
+        parent = os.path.dirname(self.state_path)
+        real_close = os.close
+        fds_before = len(os.listdir("/proc/self/fd"))
+        for _cycle in range(3):
+            pin = NativeSupervisor._pin_dir(parent)
+            pin_fd = pin["fd"]
+            state = {"fired": False}
+
+            def close_mock(fd, _pf=pin_fd, _s=state):
+                if not _s["fired"] and fd == _pf:
+                    _s["fired"] = True
+                    raise KeyboardInterrupt(
+                        "unpin close preempted "
+                        "(injected)")
+                return real_close(fd)
+
+            with mock.patch.object(
+                    os, "close", close_mock):
+                NativeSupervisor._release_pin_bounded(
+                    pin, [])
+            self.assertTrue(state["fired"])
+            with self.assertRaises(OSError):
+                os.fstat(pin_fd)
+        stack = getattr(
+            NativeSupervisor._pinned_dir_local,
+            "stack", [])
+        self.assertEqual(stack, [])
+        self.assertEqual(
+            len(os.listdir("/proc/self/fd")),
+            fds_before)
+
+    def test_r57_7_faulting_orphan_strands_no_other(
+            self):
+        # r57-6 (red-team round 13): one orphan's
+        # faulting unpin aborted the release's
+        # orphan loop, stranding every later
+        # orphan across all bounded retries.
+        # Each unpin is isolated: the remaining
+        # orphans are still reclaimed in the
+        # same pass, and the noted interrupt
+        # propagates afterwards.
+        parent = os.path.dirname(self.state_path)
+        pin_a = NativeSupervisor._pin_dir(parent)
+        pin_b = NativeSupervisor._pin_dir(parent)
+        pin_c = NativeSupervisor._pin_dir(parent)
+        real_unpin = NativeSupervisor._unpin_dir
+
+        def unpin_mock(entry):
+            if entry is pin_b:
+                raise KeyboardInterrupt(
+                    "orphan removal fault (injected)")
+            return real_unpin(entry)
+
+        try:
+            with mock.patch.object(
+                    NativeSupervisor, "_unpin_dir",
+                    classmethod(
+                        lambda cls, e: unpin_mock(e))):
+                with self.assertRaises(
+                        KeyboardInterrupt):
+                    NativeSupervisor \
+                        ._release_pin_bounded(
+                            pin_c, [])
+            stack = getattr(
+                NativeSupervisor._pinned_dir_local,
+                "stack", [])
+            self.assertFalse(
+                any(e is pin_a for e in stack))
+            self.assertTrue(
+                any(e is pin_b for e in stack))
+            self.assertFalse(
+                any(e is pin_c for e in stack))
+            with self.assertRaises(OSError):
+                os.fstat(pin_a["fd"])
+            os.fstat(pin_b["fd"])
+            with self.assertRaises(OSError):
+                os.fstat(pin_c["fd"])
+        finally:
+            for pin in (pin_a, pin_b, pin_c):
+                try:
+                    real_unpin(pin)
+                except BaseException:
+                    pass
+
+    def test_r57_8_restore_bound_tolerates_five_faults(
+            self):
+        # r57-4 (red-team round 13): the offset
+        # restore retried only three times; a
+        # five-fault burst stranded the sentinel
+        # offset on the caller's pin, and the
+        # next stamp saved the sentinel itself
+        # as the offset to restore, making the
+        # pollution permanent. The bound now
+        # matches every other cleanup bound.
+        body = (
+            "real_lseek = os.lseek\n"
+            "state = {'stamp_done': False, "
+            "'restore_faults': 0}\n"
+            "pin = NativeSupervisor._pin_dir(parent)\n"
+            "pin_fd = pin['fd']\n"
+            "def lseek_mock(fd, offset, whence):\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_SET "
+            "and offset > 0 "
+            "and not state['stamp_done']:\n"
+            "        state['stamp_done'] = True\n"
+            "        return real_lseek(fd, offset, "
+            "whence)\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_SET "
+            "and offset == 0 "
+            "and state['stamp_done'] "
+            "and state['restore_faults'] < 5:\n"
+            "        state['restore_faults'] += 1\n"
+            "        raise KeyboardInterrupt("
+            "'restore preempted (injected)')\n"
+            "    return real_lseek(fd, offset, "
+            "whence)\n"
+            "with mock.patch.object(os, 'lseek', "
+            "lseek_mock):\n"
+            "    run()\n"
+            "result['restore_faults'] = "
+            "state['restore_faults']\n"
+            "result['pin_offset'] = real_lseek("
+            "pin_fd, 0, os.SEEK_CUR)\n"
+            "NativeSupervisor._unpin_dir(pin)\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertEqual(result["restore_faults"], 5)
+        self.assertEqual(result["pin_offset"], 0)
+        self.assertTrue(result["durable"])
+
+    def test_r57_9_restore_interrupt_is_noted(
+            self):
+        # r57-4 (red-team round 13): a restore
+        # interrupt was swallowed silently, so
+        # the attempt reported clean evidence
+        # for a call its caller cancelled. The
+        # interrupt is now noted as an attempt
+        # interrupt and propagates, while the
+        # retried restore still lands.
+        body = (
+            "real_lseek = os.lseek\n"
+            "state = {'stamp_done': False, "
+            "'fired': False}\n"
+            "pin = NativeSupervisor._pin_dir(parent)\n"
+            "pin_fd = pin['fd']\n"
+            "def lseek_mock(fd, offset, whence):\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_SET "
+            "and offset > 0 "
+            "and not state['stamp_done']:\n"
+            "        state['stamp_done'] = True\n"
+            "        return real_lseek(fd, offset, "
+            "whence)\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_SET "
+            "and offset == 0 "
+            "and state['stamp_done'] "
+            "and not state['fired']:\n"
+            "        state['fired'] = True\n"
+            "        raise KeyboardInterrupt("
+            "'restore preempted (injected)')\n"
+            "    return real_lseek(fd, offset, "
+            "whence)\n"
+            "with mock.patch.object(os, 'lseek', "
+            "lseek_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['pin_offset'] = real_lseek("
+            "pin_fd, 0, os.SEEK_CUR)\n"
+            "NativeSupervisor._unpin_dir(pin)\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertEqual(result["pin_offset"], 0)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+
+    def test_r57_10_pin_failure_close_fault_leaks_no_fd(
+            self):
+        # r57-5 (red-team round 13): the pin
+        # acquisition failure path closed the
+        # just-opened descriptor single-shot; a
+        # close preempted before landing leaked
+        # it with no entry left to reclaim it.
+        # The verified close retries and lands.
+        parent = os.path.dirname(self.state_path)
+        real_open = os.open
+        real_close = os.close
+        opened = {}
+        state = {"fired": False}
+
+        def open_mock(path, flags, mode=0o777, *,
+                      dir_fd=None):
+            fd = real_open(path, flags, mode,
+                           dir_fd=dir_fd) \
+                if dir_fd is not None else \
+                real_open(path, flags, mode)
+            if dir_fd is None \
+                    and str(path) == parent \
+                    and flags & os.O_DIRECTORY:
+                opened["fd"] = fd
+            return fd
+
+        def close_mock(fd):
+            if not state["fired"] \
+                    and opened.get("fd") == fd:
+                state["fired"] = True
+                raise KeyboardInterrupt(
+                    "pin failure close preempted "
+                    "(injected)")
+            return real_close(fd)
+
+        stack = getattr(
+            NativeSupervisor._pinned_dir_local,
+            "stack", None)
+        real_stack = stack if stack is not None else []
+        NativeSupervisor._pinned_dir_local.stack = \
+            real_stack
+
+        class FaultyStack(list):
+            def append(self, item):
+                raise KeyboardInterrupt(
+                    "pin registration preempted "
+                    "(injected)")
+
+        faulty = FaultyStack(real_stack)
+        NativeSupervisor._pinned_dir_local.stack = faulty
+        try:
+            with mock.patch.object(
+                    os, "open", open_mock), \
+                    mock.patch.object(
+                        os, "close", close_mock):
+                with self.assertRaises(
+                        KeyboardInterrupt):
+                    NativeSupervisor._pin_dir(parent)
+            self.assertTrue(state["fired"])
+            with self.assertRaises(OSError):
+                os.fstat(opened["fd"])
+            self.assertEqual(list(faulty), [])
+        finally:
+            NativeSupervisor._pinned_dir_local.stack = \
+                real_stack
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside
