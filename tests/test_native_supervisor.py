@@ -38,6 +38,7 @@ from opg.native_supervisor import (
     _WorkerRefused,
     _WORKER_OPEN_BUDGET,
     _acquire_worker_lock,
+    _collect_worker_reply,
     _execute_worker_request,
     _install_fork_guard,
     _launch_worker,
@@ -31970,6 +31971,8 @@ class _Provider:
     def __init__(self, config):
         self.config = config
         _mark(config, "factory")
+        if config.get("chdir_to"):
+            os.chdir(config["chdir_to"])
         if config.get("mode") == "probe":
             self._probe("factory")
 
@@ -32044,6 +32047,26 @@ class _Provider:
             import multiprocessing
             multiprocessing.get_context("fork")
             _mark(config, "fork_mp_child")
+            return {"cleanup_status": "complete"}
+        if mode == "popen_preexec":
+            import subprocess
+            def _preexec():
+                _mark(config, "preexec")
+            subprocess.Popen(["/bin/true"], close_fds=True,
+                             preexec_fn=_preexec)
+            _mark(config, "popen_escaped")
+            return {"cleanup_status": "complete"}
+        if mode == "exec_attempt":
+            os.execv("/bin/true", ["/bin/true"])
+            _mark(config, "exec_escaped")
+            return {"cleanup_status": "complete"}
+        if mode == "system_attempt":
+            os.system("true")
+            _mark(config, "system_escaped")
+            return {"cleanup_status": "complete"}
+        if mode == "spawn_attempt":
+            os.spawnv(os.P_WAIT, "/bin/true", ["/bin/true"])
+            _mark(config, "spawn_escaped")
             return {"cleanup_status": "complete"}
         if mode == "kill":
             os._exit(3)
@@ -32153,6 +32176,11 @@ def main():
             with open(state_path, "w") as handle:
                 handle.write('{"schema": "opg.native-supervisor-'
                              'state.v9", "state": "idle"}')
+        if patch.get("name") == "insert_idle_at_lock_fsync" and \
+                patch.get("at", 1) == report["fsync_calls"]:
+            with open(state_path, "w") as handle:
+                handle.write(json.dumps(
+                    _make_worker_record("idle", "inserted orphan")))
         if patch.get("fsync_fail_at") == report["fsync_calls"]:
             raise OSError(5, "injected fsync failure")
         return real_fsync(fd)
@@ -32181,6 +32209,16 @@ def main():
                 raise RuntimeError("injected failure after exclusive create")
             return fd
         os.open = ambiguous_excl
+    elif patch.get("name") == "probe_enoent_after_open":
+        def enoent_probe(name, flags, mode=0o777, *, dir_fd=None):
+            report["open_attempts"] += 1
+            fd = real_open(name, flags, mode, dir_fd=dir_fd)
+            report["opened_fds"].append(fd)
+            if name == lock_name and not flags & os.O_CREAT:
+                report["secret_fd"] = fd
+                raise FileNotFoundError(2, "injected ENOENT after real open")
+            return fd
+        os.open = enoent_probe
     elif patch.get("name") == "excl_eexist_after_open":
         def eexist_excl(name, flags, mode=0o777, *, dir_fd=None):
             report["open_attempts"] += 1
@@ -32560,12 +32598,13 @@ class WorkerDescriptorBudgetTest(WorkerSubstrateTestBase):
     def test_initialize_and_inspect_open_counts(self):
         report = self.run_driver(self.driver_request("initialize"))
         self.assertEqual(report["result"]["outcome"], "initialized")
-        # Fresh branch: 1 pin + 1 existence probe (ENOENT) + 1
-        # exclusive create + 1 temp.
-        self.assertEqual(report["open_attempts"], 4)
+        # R2 defect 2: existence is decided by lstat probes (no
+        # opens), so the fresh branch is 1 pin + 1 exclusive
+        # create + 1 temp.
+        self.assertEqual(report["open_attempts"], 3)
         report = self.run_driver(self.driver_request("initialize"))
         self.assertEqual(report["result"]["outcome"], "refused")
-        # Preexisting branch: 1 pin + 1 probe open + 1 read.
+        # Preexisting branch: 1 pin + 1 lock open + 1 read.
         self.assertEqual(report["open_attempts"], 3)
         self.assertLessEqual(report["open_attempts"],
                              _WORKER_OPEN_BUDGET["initialize"])
@@ -32598,9 +32637,10 @@ class WorkerDescriptorBudgetTest(WorkerSubstrateTestBase):
             self.driver_request("initialize"),
             patch={"name": "open_ambiguous_excl"})
         self.assertEqual(report["result"]["outcome"], "unknown")
-        # Pin + existence probe + the ambiguous create attempt;
+        # R2 defect 2: pin + the ambiguous create attempt (the
+        # existence decision was an lstat probe, not an open);
         # no fallback open followed.
-        self.assertEqual(report["open_attempts"], 3)
+        self.assertEqual(report["open_attempts"], 2)
         self.assertTrue(os.path.exists(self.lock_path))
         self.assertFalse(os.path.exists(self.state_path))
         # The created inode is prior-use evidence: missing state
@@ -32815,7 +32855,11 @@ class WorkerRecoveryTest(WorkerSubstrateTestBase):
         report = self.run_driver(
             self.driver_request(),
             patch={"name": "replace_fail_before", "at": 1})
-        self.assertEqual(report["result"]["outcome"], "denied")
+        # R2 defect 6: replace was attempted, so the quarantine
+        # publication is uncertain and the outcome is unknown —
+        # never a definite denial hiding the uncertainty. The
+        # predecessor record still denies every successor.
+        self.assertEqual(report["result"]["outcome"], "unknown")
         self.assertEqual(report["provider_calls"], [])
         self.assertEqual(self.read_record()["state"], "running")
         with self.assertRaises(QuarantinedError):
@@ -32955,16 +32999,14 @@ class WorkerProcessTest(WorkerSubstrateTestBase):
             with self.assertRaises(SupervisorError):
                 multiprocessing.get_context()
         finally:
+            # R2 defect 3 widened the guard to subprocess and
+            # exec/spawn routes; restore every patched module
+            # generically by its dotted name.
+            import importlib
             for name, original in replaced.items():
-                if name.startswith("multiprocessing."):
-                    setattr(multiprocessing,
-                            name.split(".", 1)[1], original)
-                elif name.startswith("posix."):
-                    setattr(posix, name.split(".", 1)[1], original)
-                elif name.startswith("os."):
-                    setattr(os, name.split(".", 1)[1], original)
-                else:
-                    setattr(os, name, original)
+                module_name, _, attr = name.rpartition(".")
+                module = importlib.import_module(module_name)
+                setattr(module, attr, original)
 
     def test_worker_killed_mid_run_is_unknown_and_denies_successor(self):
         NativeSupervisor.initialize(self.lock_path)
@@ -33171,9 +33213,10 @@ class WorkerSolR1FixTest(WorkerSubstrateTestBase):
             self.driver_request("initialize"),
             patch={"name": "excl_eexist_after_open"})
         self.assertEqual(report["result"]["outcome"], "unknown")
-        # Pin + existence probe + the ambiguous exclusive attempt;
+        # R2 defect 2: pin + the ambiguous exclusive attempt (the
+        # existence decision was an lstat probe, not an open);
         # no fallback open and no state read followed.
-        self.assertEqual(report["open_attempts"], 3)
+        self.assertEqual(report["open_attempts"], 2)
         self.assertTrue(os.path.exists(self.lock_path))
         self.assertFalse(os.path.exists(self.state_path))
 
@@ -33185,16 +33228,14 @@ class WorkerSolR1FixTest(WorkerSubstrateTestBase):
             with self.assertRaises(SupervisorError):
                 posix.fork()
         finally:
+            # R2 defect 3 widened the guard to subprocess and
+            # exec/spawn routes; restore every patched module
+            # generically by its dotted name.
+            import importlib
             for name, original in replaced.items():
-                if name == "multiprocessing.get_context":
-                    import multiprocessing
-                    multiprocessing.get_context = original
-                elif name.startswith("posix."):
-                    setattr(posix, name.split(".", 1)[1], original)
-                elif name.startswith("os."):
-                    setattr(os, name.split(".", 1)[1], original)
-                else:
-                    setattr(os, name, original)
+                module_name, _, attr = name.rpartition(".")
+                module = importlib.import_module(module_name)
+                setattr(module, attr, original)
         NativeSupervisor.initialize(self.lock_path)
         with self.assertRaises(QuarantinedError):
             self.run_fake("fork_posix")
@@ -33433,6 +33474,275 @@ class WorkerSolR1FixTest(WorkerSubstrateTestBase):
         self.assertEqual(order[0], "factory")
 
 
+class WorkerSolR2FixTest(WorkerSubstrateTestBase):
+    """Sol R2 fix round: one regression test per blocking defect."""
+
+    # Defect 1: refused initialization must not make an orphaned
+    # idle record grantable (no lock may be left behind for it).
+    def test_r2_1_refused_init_leaves_orphan_non_grantable(self):
+        self.write_record(_make_worker_record("idle", "orphan"),
+                          lock=False)
+        with self.assertRaises(QuarantinedError):
+            NativeSupervisor.initialize(self.lock_path)
+        self.assertFalse(os.path.exists(self.lock_path))
+        with self.assertRaises(QuarantinedError):
+            NativeSupervisor.inspect_state(self.lock_path)
+        with self.assertRaises(QuarantinedError):
+            self.run_fake()
+        self.assertNotIn("run", [m["event"] for m in self.markers()])
+        # Evidence appearing after lock creation (injected at the
+        # lock-directory fsync) is neutralized under the flock:
+        # the orphan idle is quarantined, never grantable.
+        subdir = tempfile.mkdtemp(dir=self.dir)
+        lock = os.path.join(subdir, "host.lock")
+        state = lock + ".state.json"
+        request = self.driver_request("initialize")
+        request["lock_path"] = lock
+        request["state_path"] = state
+        report = self.run_driver(
+            request, patch={"name": "insert_idle_at_lock_fsync",
+                            "at": 1})
+        self.assertEqual(report["result"]["outcome"], "denied")
+        with open(state, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["state"], "quarantined")
+        with self.assertRaises(QuarantinedError):
+            NativeSupervisor.run_once(
+                lock, state_path=state,
+                factory="opg_fake_provider:make_provider",
+                config={"marker_path": os.path.join(subdir, "m"),
+                        "mode": "complete", "state_path": state},
+                horizon_ticks=4, timeout_seconds=30,
+                worker_timeout_seconds=60)
+
+    # Defect 2: an ambiguous plain-probe open ends the operation
+    # with no second open (no exclusive-creation fallback).
+    def test_r2_2_plain_probe_ambiguous_open_ends_operation(self):
+        NativeSupervisor.initialize(self.lock_path)
+        report = self.run_driver(
+            self.driver_request("initialize"),
+            patch={"name": "probe_enoent_after_open"})
+        self.assertEqual(report["result"]["outcome"], "unknown")
+        # Pin + the ambiguous lock open; no fallback open followed.
+        self.assertEqual(report["open_attempts"], 2)
+        self.assertNotIn(report["secret_fd"], report["closed_fds"])
+
+    # Defect 3: subprocess/exec/system/spawn process creation is
+    # refused inside the lease worker before it can inherit fds.
+    def test_r2_3_process_creation_routes_refused(self):
+        for mode, escaped in (
+                ("popen_preexec", "popen_escaped"),
+                ("exec_attempt", "exec_escaped"),
+                ("system_attempt", "system_escaped"),
+                ("spawn_attempt", "spawn_escaped")):
+            with self.subTest(mode=mode):
+                subdir = tempfile.mkdtemp(dir=self.dir)
+                lock = os.path.join(subdir, "host.lock")
+                state = lock + ".state.json"
+                marker = os.path.join(subdir, "m")
+                NativeSupervisor.initialize(lock, state_path=state)
+                with self.assertRaises(QuarantinedError):
+                    NativeSupervisor.run_once(
+                        lock, state_path=state,
+                        factory="opg_fake_provider:make_provider",
+                        config={"marker_path": marker, "mode": mode,
+                                "state_path": state},
+                        horizon_ticks=4, timeout_seconds=30,
+                        worker_timeout_seconds=60)
+                events = []
+                if os.path.exists(marker):
+                    with open(marker, encoding="utf-8") as handle:
+                        events = [json.loads(line)["event"]
+                                  for line in handle if line.strip()]
+                self.assertNotIn(escaped, events)
+                self.assertNotIn("preexec", events)
+                with open(state, encoding="utf-8") as handle:
+                    self.assertEqual(json.load(handle)["state"],
+                                     "quarantined")
+
+    # Defect 4: malformed final components and overlong derived
+    # names are refused before any mutation.
+    def test_r2_4_malformed_paths_refused_before_mutation(self):
+        for bad_lock in (self.lock_path + "/.", self.lock_path + "/",
+                         self.lock_path + "/.."):
+            with self.subTest(bad_lock=bad_lock):
+                with self.assertRaises(ValueError):
+                    NativeSupervisor.initialize(bad_lock)
+                self.assertFalse(os.path.exists(self.lock_path))
+                self.assertFalse(os.path.exists(self.state_path))
+        long_state = os.path.join(self.dir, "s" * 245)
+        with self.assertRaises(ValueError):
+            NativeSupervisor.initialize(self.lock_path,
+                                        state_path=long_state)
+        self.assertFalse(os.path.exists(self.lock_path))
+        for mutation in (
+                {"lock_path": self.lock_path + "/."},
+                {"lock_path": self.lock_path + "/"},
+                {"state_path": self.state_path + "/."},
+                {"state_path": long_state},
+                # Derived state name (lock + ".state.json")
+                # exceeds the name bound.
+                {"lock_path": os.path.join(self.dir, "l" * 250),
+                 "state_path": None},
+                {"lock_path": os.path.join(self.dir, "l" * 256)},
+        ):
+            case = self.driver_request("initialize")
+            case.update(mutation)
+            with self.assertRaises(_WorkerRefused, msg=repr(mutation)):
+                _validate_worker_request(case)
+
+    # Defect 5: factory chdir cannot redirect relative paths.
+    def test_r2_5_factory_chdir_cannot_redirect_relative_paths(self):
+        dir_a = os.path.join(self.dir, "a")
+        dir_b = os.path.join(self.dir, "b")
+        os.mkdir(dir_a)
+        os.mkdir(dir_b)
+        for directory in (dir_a, dir_b):
+            NativeSupervisor.initialize(
+                os.path.join(directory, "host.lock"))
+        with open(os.path.join(dir_b, "host.lock.state.json"),
+                  "rb") as handle:
+            b_before = handle.read()
+        old_cwd = os.getcwd()
+        self.addCleanup(os.chdir, old_cwd)
+        os.chdir(dir_a)
+        result = NativeSupervisor.run_once(
+            "host.lock", factory="opg_fake_provider:make_provider",
+            config={"marker_path": os.path.join(dir_a, "m"),
+                    "mode": "complete",
+                    "state_path": os.path.join(
+                        dir_a, "host.lock.state.json"),
+                    "chdir_to": dir_b},
+            horizon_ticks=4, timeout_seconds=30,
+            worker_timeout_seconds=60)
+        self.assertEqual(result["outcome"], "completed")
+        with open(os.path.join(dir_b, "host.lock.state.json"),
+                  "rb") as handle:
+            self.assertEqual(handle.read(), b_before)
+
+    # Defect 6: uncertain recovery quarantine surfaces unknown.
+    def test_r2_6_recovery_quarantine_uncertainty_is_unknown(self):
+        binding = {"plan_sha256": None, "horizon_ticks": 4,
+                   "expected_ticks": 5, "timeout_seconds": 30}
+        self.write_record(_make_worker_record("running", "interrupted",
+                                              lease=binding))
+        # Quarantine publication: temp fsync 1, state-dir fsync 2
+        # (replace already installed the quarantine record).
+        report = self.run_driver(self.driver_request(),
+                                 patch={"fsync_fail_at": 2})
+        self.assertEqual(report["result"]["outcome"], "unknown")
+        self.assertEqual(report["provider_calls"], [])
+        self.assertEqual(self.read_record()["state"], "quarantined")
+        subdir = tempfile.mkdtemp(dir=self.dir)
+        lock = os.path.join(subdir, "host.lock")
+        state = lock + ".state.json"
+        open(lock, "w").close()
+        with open(state, "w", encoding="utf-8") as handle:
+            json.dump(_make_worker_record("running", "interrupted",
+                                          lease=binding), handle)
+        request = self.driver_request()
+        request["lock_path"] = lock
+        request["state_path"] = state
+        report = self.run_driver(
+            request, patch={"name": "replace_fail_before", "at": 1})
+        self.assertEqual(report["result"]["outcome"], "unknown")
+        self.assertEqual(report["provider_calls"], [])
+
+    # Defect 7: contradictory failure replies are unknown outcomes.
+    def test_r2_7_contradictory_failure_replies_are_unknown(self):
+        def reply(outcome, **overrides):
+            base = {"v": 1, "op": "run", "outcome": outcome,
+                    "state": None, "detail": "", "runner_invoked": False,
+                    "result": None, "grantable": None}
+            base.update(overrides)
+            return base
+        for bad in (
+                reply("refused", runner_invoked=True),
+                reply("unavailable", runner_invoked=True),
+                reply("denied", state="quarantined",
+                      runner_invoked=False),
+                reply("denied", runner_invoked=True),
+                reply("refused", state="idle"),
+                reply("unavailable", result={"x": 1}),
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                _validate_worker_result(bad, "run")
+            with self.assertRaises(WorkerOutcomeUnknown, msg=repr(bad)):
+                NativeSupervisor._worker_outcome_or_raise(bad)
+        proc = _FakeWorkerProc(
+            json.dumps(reply("refused", runner_invoked=True)).encode(),
+            op="run")
+        with mock.patch("opg.native_supervisor.subprocess.Popen",
+                        return_value=proc):
+            result = _launch_worker(self.driver_request())
+        self.assertEqual(result["outcome"], "unknown")
+
+    # Defect 8: collector setup failure after launch is unknown
+    # and the launched worker is killed and reaped.
+    def test_r2_8_collector_setup_failure_is_unknown(self):
+        proc = _FakeWorkerProc(b"{}", op="initialize")
+        with mock.patch("opg.native_supervisor.subprocess.Popen",
+                        return_value=proc), \
+                mock.patch("selectors.DefaultSelector",
+                           side_effect=InterruptedError("injected")):
+            result = _launch_worker(self.driver_request("initialize"))
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertEqual(proc.returncode, -9)
+        proc = _FakeWorkerProc(b"{}", op="initialize")
+        with mock.patch("opg.native_supervisor.subprocess.Popen",
+                        return_value=proc), \
+                mock.patch.object(threading.Thread, "start",
+                                  side_effect=RuntimeError("injected")):
+            result = _launch_worker(self.driver_request("initialize"))
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertEqual(proc.returncode, -9)
+
+    # Defect 9: closing both reply pipes does not disable the
+    # worker deadline.
+    def test_r2_9_pipe_close_does_not_disable_deadline(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import os, time; os.close(1); os.close(2); "
+             "time.sleep(2)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, close_fds=True)
+        started = time.time()
+        collected = _collect_worker_reply(proc, b"{}", 0.1)
+        elapsed = time.time() - started
+        self.assertEqual(collected["status"], "timeout")
+        self.assertLess(elapsed, 1.0)
+        self.assertIsNotNone(proc.returncode)
+
+    # Defect 10: out-of-range integers are corrupt evidence,
+    # never an escaping OverflowError.
+    def test_r2_10_huge_int_timeout_is_corrupt_evidence(self):
+        with self.assertRaises(_WorkerRefused):
+            _validate_worker_binding(
+                {"plan_sha256": None, "horizon_ticks": 4,
+                 "timeout_seconds": 10 ** 400})
+        text = ('{"schema": "opg.native-supervisor-state.v2", '
+                '"state": "running", "detail": "huge", '
+                '"lease": {"plan_sha256": null, "horizon_ticks": 4, '
+                '"expected_ticks": 5, "timeout_seconds": '
+                + "1" + "0" * 400 + '}, "reset_id": null}')
+        open(self.lock_path, "w").close()
+        with open(self.state_path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        info = NativeSupervisor.inspect_state(self.lock_path)
+        self.assertFalse(info["grantable"])
+        self.assertIn("corrupt", info["detail"])
+        with self.assertRaises(QuarantinedError):
+            self.run_fake()
+        with open(self.state_path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), text)
+        self.assertNotIn("run", [m["event"] for m in self.markers()])
+        with self.assertRaises(ValueError):
+            NativeSupervisor.run_once(
+                self.lock_path,
+                factory="opg_fake_provider:make_provider",
+                config=self.fake_config(), horizon_ticks=4,
+                timeout_seconds=10 ** 400, worker_timeout_seconds=60)
+
+
 class _FakeWorkerProc:
     """Minimal Popen stand-in serving a canned reply on real pipes."""
 
@@ -33461,8 +33771,11 @@ class _FakeWorkerProc:
         return self.returncode
 
     def wait(self, timeout=None):
-        self.returncode = 0
-        return 0
+        # R2 defect 8: model real Popen — wait after kill
+        # reports the kill status, never overwrites it with 0.
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
 
     def kill(self):
         self.returncode = -9

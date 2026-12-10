@@ -2371,29 +2371,49 @@ The request is a bounded JSON object (64 KiB) carrying paths, a
 worker-side provider factory selector (`module:attr`), JSON config
 value data, and the lease binding values. The worker validates
 the request completely before any mutation — paths are bounded,
-NUL-free file paths naming different files for lock and state
+NUL-free file paths whose raw final components name files (a
+trailing slash or `/.`/`/..` final component is refused, never
+normalized away), every derived name (state, legacy markers,
+publication temps) fits the filesystem name bound before
+anything is created, lock and state name different files
 (publication replaces the state pathname, so a state path naming
-the lock inode is rejected), config numbers are finite, and the
-plan digest is an exact 64-character lowercase hex string. It
-then resolves and constructs providers locally (import and
-construction are mutation-free and complete before the first
-lease-owned open), and only then pins directories and opens the
-flock. Arbitrary closures, live clients, and lock descriptors
-never cross the boundary.
+the lock inode is rejected), config numbers are finite, numeric
+binding fields are range-checked without float conversion (a
+huge JSON integer is refused, never an escaping overflow), and
+the plan digest is an exact 64-character lowercase hex string.
+Configured paths are then canonicalized to absolute form —
+physical parent resolution, final component preserved verbatim —
+before any factory code runs, so a factory that changes the
+worker's working directory cannot redirect relative ownership
+paths. The worker then resolves and constructs providers
+locally (import and construction are mutation-free and complete
+before the first lease-owned open), and only then pins
+directories and opens the flock. Arbitrary closures, live
+clients, and lock descriptors never cross the boundary.
 
 The child's inherited descriptor set is exactly its standard
 streams (pipes created by the parent): `close_fds` is on, no
 descriptors are passed, and every worker open is `CLOEXEC`. The
 reply is a bounded JSON object on stdout, usable only after
 confirmed worker exit with status 0 and strict result validation:
-each operation's success outcome must carry the exact state and
-runner facts that operation can produce, so a malformed success
+each operation's outcome must carry the exact state, result, and
+runner facts that operation can produce. A malformed success
 reply (for example an `initialize` reply claiming `completed`
-with `running` state) is an unknown outcome, never a success.
+with `running` state) and a self-contradictory failure reply (a
+`refused` or `unavailable` outcome claiming the runner was
+invoked, or a `quarantined` denial that disagrees with its
+runner facts) are unknown outcomes, never definitive results.
 Reply collection enforces the 64 KiB cap during capture — stdout
 past the cap kills the worker, and stderr is drained and
 discarded past the cap so a flooding worker can neither exhaust
-parent memory nor block on a full pipe. A missing, malformed, or
+parent memory nor block on a full pipe. All post-launch
+collection setup (writer thread, selector, pipe registration)
+runs inside the failure path: any exception after the process
+starts kills and reaps the worker and reports an unknown
+outcome. The collection deadline applies until exit is
+confirmed — a worker that closes both reply pipes and hangs is
+killed at the deadline, never waited on without bound. A
+missing, malformed, or
 interrupted reply — nonzero exit, timeout kill, oversized or
 invalid output, an interrupted collection, a reply too deeply
 nested to parse — is an unknown outcome whenever the operation
@@ -2403,17 +2423,29 @@ automatically. A launch failure before the process started is a
 refusal.
 
 From before the first lease-owned open through process exit, the
-worker prohibits raw fork, fork-only multiprocessing, and
-`posix_spawn` routes that could retain the descriptor table past
-worker exit (`CLOEXEC` closes descriptors at exec and cannot
-enforce this rule). The guard closes every Python fork route
-reachable by provider code — `os.fork` and the `posix` module's
-alias, `forkpty`, `posix_spawn`/`posix_spawnp` on both modules,
-and fork/forkserver multiprocessing contexts (including the
-default context). The Python guard provides regression coverage;
-native provider process creation remains part of the production
-audit in ticket 4. Parent death, a broken reply channel, and
-timeout reporting confer no authority to write state. A live hung
+worker prohibits every Python-level process-creation and
+process-replacement route that could retain the descriptor
+table past worker exit or replace the worker: a forked
+descendant (including a `subprocess.Popen` `preexec_fn` child
+that never reaches exec) would keep the flock's open file
+description alive past worker exit, and an exec would inherit
+the reply channel and could forge the worker's reply even
+though `CLOEXEC` releases the flock at exec. The guard refuses
+`os`/`posix` fork, `forkpty`, `posix_spawn`/`posix_spawnp`,
+`system`, `popen`, the `spawn*` and `exec*` families,
+`subprocess.Popen` itself (covering `run`/`call`/
+`check_output` and spawn-based multiprocessing at `Process`
+start), the `_posixsubprocess.fork_exec` primitive beneath it,
+pty spawn routes, and fork/forkserver multiprocessing contexts
+(including the default context). The coverage boundary is
+stated honestly: the guard is Python-level regression coverage
+for Python-reachable routes only. Native code — ctypes,
+extension modules, provider native libraries — can still call
+`fork`/`clone` beneath it; closing those routes is the ticket
+4/T24 production process-creation audit, and no claim is made
+here that the Python guard covers them. Parent death, a broken
+reply channel, and timeout reporting confer no authority to
+write state. A live hung
 worker retains ownership; the external hard-timeout boundary of
 section 5 can kill it.
 
@@ -2441,29 +2473,41 @@ fsyncs, before and after every publication, and immediately
 before runner entry; a detected identity change or unsafe file
 type fails closed before any grant or runner entry.
 
-Retained handles are raw integers with no finalizers. If an open
-may have allocated a descriptor before raising, the operation
-ends and the worker exits: no search by number, no retry, no
-cleanup close, no further world action. Initialization probes
-for a preexisting lock inode with a plain open first; only an
-unambiguous `ENOENT` probe proceeds to exclusive creation, and
-any exception from the exclusive-create open itself — including
-an `EEXIST` raised after a real open allocated a descriptor —
-ends the operation with no fallback open.
+Retained handles are raw integers with no finalizers. No errno
+from a failed open proves that no descriptor was allocated — a
+fault between allocation and return can raise any errno,
+including `ENOENT` or `EEXIST`, after a real open — so the
+worker never classifies open failures by errno. Existence and
+type decisions (lock presence, state presence and type,
+directory pinning, stale publication temps) are made with
+`lstat` probes, which allocate no descriptor and whose failures
+are unambiguous. Any exception from an actual open — any errno,
+any interrupt, any non-integer result — ends the operation as
+an unknown outcome and the worker exits: no second open, no
+search by number, no retry, no cleanup close, no further world
+action. A race between a probe and its open surfaces as an open
+exception and fails closed the same way; successors judge the
+durable evidence afresh. Initialization decides lock creation
+from the probe: a probe-proven absent inode proceeds to
+exclusive creation, and a rival creation racing the probe ends
+the operation unknown rather than falling back.
 
 Published per-operation open budgets (counting every substrate
 open the worker attempts from the first lease-owned open;
+configured paths are canonicalized to absolute form and
 provider factory imports and construction complete before the
-first pin, interpreter startup opens precede it too, and the
+first pin — canonicalization stats only and attempts no opens —
+interpreter startup opens precede the first pin too, and the
 inherited standard streams are not worker opens, so all three
-are outside the budget; opens a provider itself performs inside
-the episode are provider behavior under the ticket 4 audit, not
+are outside the budget; `lstat` identity and existence probes
+attempt no opens; opens a provider itself performs inside the
+episode are provider behavior under the ticket 4 audit, not
 substrate opens):
 
 | Operation | Bound | Accounting |
 |---|---|---|
 | run | 8 | 2 directory pins (1 shared) + 1 lock + 1 authoritative read + up to 4 publication temps (`leased → running → cleaned → idle`) |
-| initialize | 6 | 2 pins (1 shared) + 1 existence-probe open; fresh branch + 1 exclusive-create attempt + 1 temp (5 split, 4 shared); preexisting branch + 1 read (4 split, 3 shared) |
+| initialize | 6 | 2 pins (1 shared) + 1 lock open (existence decided by `lstat` probes, which attempt no opens); fresh branch: exclusive create + 1 temp (4 split, 3 shared); preexisting branch + 1 read (4 split, 3 shared); post-creation evidence refusal that neutralizes a grantable orphan + 1 read + 1 quarantine temp (5 split, 4 shared); pre-creation evidence refusal attempts only the pins |
 | inspect | 4 | 2 pins (1 shared) + 1 lock + 1 read |
 | migration (ticket 6, reserved) | 8 | 2 pins + 1 lock + up to 4 legacy reads + 1 temp |
 
@@ -2525,19 +2569,39 @@ pinned record and its directory and confirms path identity —
 covering an `idle` left visible by an interrupted replace or
 directory sync. A failed check refuses the grant. A recovered
 `leased`, `running`, or `cleaned` denies and requires explicit
-reset; the worker records quarantine under the flock, and if
-that write fails the predecessor record still denies. Missing,
-corrupt, unsupported, or unreadable state denies without being
-rewritten.
+reset; the worker records quarantine under the flock. A
+quarantine publication that fails before replace leaves the
+predecessor record denying, so the denial is definite; an
+uncertain quarantine publication (replace attempted, including
+a state-directory fsync failure after a successful replace) is
+reported as an unknown outcome, never hidden behind a definite
+denial, and the runner is never entered. Missing, corrupt,
+unsupported, or unreadable state denies without being
+rewritten; out-of-range or unconvertible numeric fields (for
+example a `timeout_seconds` of 10^400) are corrupt evidence on
+the same path, never an escaping conversion error.
 
 Only explicit initialization creates fresh `idle`: it requires
 exclusive creation of the lock inode, durable lock-directory
-evidence, and absence of authoritative or legacy evidence under
-the flock, probed no-follow so that any existing entry —
-including a dangling symlink at the authoritative or any legacy
-pathname — blocks fresh initialization. Normal run and inspect
-operations never create a lock inode; a preexisting inode,
-including an empty one, makes missing state a denial.
+evidence, and absence of authoritative or legacy evidence,
+probed no-follow so that any existing entry — including a
+dangling symlink at the authoritative or any legacy pathname —
+blocks fresh initialization. Freshness is proven before the
+lock inode is created: when no lock entry exists, evidence is
+probed first and any presence refuses initialization without
+creating the inode, so a refused initialization can never pair
+a new lock with an orphaned record and make it grantable.
+Evidence is re-probed under the flock after creation; evidence
+appearing in between (a rival flock winner or a
+non-cooperating writer) refuses initialization and is
+neutralized first — a grantable orphan `idle` is quarantined
+under the flock, or, if that publication fails before replace,
+the just-created lock inode is removed and the removal made
+durable — while absent, corrupt, unsupported, or non-`idle`
+evidence already denies with the lock in place and is left
+unrewritten. Normal run and inspect operations never create a
+lock inode; a preexisting inode, including an empty one, makes
+missing state a denial.
 
 ### 7.4 Crash-prefix successor decisions (implemented boundaries)
 
@@ -2581,9 +2645,11 @@ allowed successor action.
 
 | Prefix | Visible | Crash-recovered | Successor action |
 |---|---|---|---|
-| Before lock-inode creation | No lock, no state | Same | Run/inspect deny; explicit initialization may proceed only after proving freshness. |
-| Inode created, lock-directory fsync outstanding | Lock present, state absent | Inode may be lost (back to before-creation) or present with absent state | Present lock + absent state denies run and re-initialization; lost inode returns to the row above. |
+| Before lock-inode creation, no evidence | No lock, no state | Same | Run/inspect deny; explicit initialization may proceed only after proving freshness. |
+| Before lock-inode creation, evidence present (orphaned record or legacy entry, no lock) | Evidence present, no lock | Same | Run/inspect deny (no lock inode); initialization refuses at the pre-creation probe and creates no lock, so the orphan can never become grantable through a cooperating operation. |
+| Inode created, lock-directory fsync outstanding | Lock present; state absent (freshness was proven before creation; state can be present only if a non-cooperating writer inserted it after the probe) | Inode may be lost (back to before-creation, where the pre-creation probe re-judges any evidence) or present with absent state | Present lock + absent state denies run and re-initialization; lost inode returns to the rows above. |
 | Lock-directory fsync done, before first publication | Lock present (durable), state absent | Same | Denies; the first `idle` publication below governs from temp creation on. |
+| Evidence re-probe after creation finds evidence (rival flock winner or non-cooperating insertion between probe and flock) | Lock present; evidence as found | Same | Initialization refuses. A grantable orphan `idle` is quarantined under the flock (or the just-created inode is removed durably if quarantine fails before replace), so successors deny; absent/corrupt/unsupported/non-`idle` evidence already denies unrewritten. Death before neutralization completes is governed by the quarantine-publication rows below; a cooperating rival could have granted in the creation-to-flock window only on evidence a non-cooperating writer inserted after the freshness probe, outside the operator-controlled-directory premise. |
 
 **Fresh `idle` publication (initialization; predecessor: absent).**
 
