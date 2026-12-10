@@ -752,7 +752,21 @@ function adjudicate(ep){
    }
   }
   for(const t of [...stops].sort((a,b)=>a.seq-b.seq)){
-   if(t.seq<=startSeq||t.tick===null||consumed.has(t.seq))continue;
+   if(t.tick===null||consumed.has(t.seq))continue;
+   // A report requested before the room started that
+   // advanceBefore left available to end it is this
+   // room's evidence exactly as the end search
+   // nominates it (tick at or above the start tick,
+   // loss reports bound to this room): its corrected
+   // final raises the reference just as a report
+   // requested after the start does. Skipping every
+   // pre-start report understated the final tick
+   // whenever the ending report and its correction
+   // were both requested before the room's first
+   // snapshot, and binding bounds judged against the
+   // understated final misassigned later reports.
+   if(t.seq<=startSeq&&!(available&&available.has(t.seq)
+    &&t.tick>=startTick))continue;
    if(t.loss){
     if(t.roomStart===startSeq&&t.tick>=ref){ref=t.tick;spent.push(t.seq);}
     continue;
@@ -762,7 +776,8 @@ function adjudicate(ep){
    const cNext=sortedCandidates.find(c2=>c2.seq>t.seq);
    if(!cNext||t.tick>cNext.tick){ref=t.tick;spent.push(t.seq);}
   }
-  return {ref,spent};
+  return {ref,spent,endSeq:endStop?endStop.seq:null,
+   endTick:endStop?endStop.tick:null};
  };
  // The implied-room intervals after a room's boundary,
  // simulated from the stops and candidates themselves —
@@ -1397,6 +1412,38 @@ function adjudicate(ep){
      if(s.tick===R){RConfirmSeq=Math.min(RConfirmSeq,threshold);RStopSet.add(stopToken(s));}
      else{pushEarlier(roomKey(),RStopSet,RBoundary,RConfirmSeq,R);RConfirmSeq=threshold;RPredKey=roomKey();RBoundary=s.seq;RPredStopSet=new Set(RStopSet);RStopSet=new Set([stopToken(s)]);RFromRoomEnd=false;RRoomStart=null;RGen=undefined;}
      R=s.tick;if(s.msg)endMsg=s.msg;}
+    else if(RFromRoomEnd&&s.seq>RBoundary
+     &&s.gen!==undefined&&RGen!==undefined&&s.gen<RGen
+     &&earlierUnconfirmed.some(r=>r.boundary<s.seq
+      &&s.tick>=r.tick
+      &&(()=>{const cNext=sortedCandidates.find(c2=>c2.seq>s.seq);
+       return !cNext||s.tick>cNext.tick;})())){
+     // A corrected final issued in an earlier
+     // generation than the chain-end room's, while
+     // the earlier room it corrects is still
+     // unconfirmed, is that earlier room's report,
+     // however late it was requested: it confirms
+     // the earlier room and never raises the
+     // chain-end room's reference or joins its stop
+     // set. Raising the reference here would
+     // re-attribute the chain-end room's own
+     // corrected final, scanned next, as an implied
+     // room's stop with a request-sequence
+     // threshold, letting a candidate issued before
+     // that receipt recover past an unconfirmed
+     // room. With no unconfirmed earlier room to
+     // correct, the report is a later implied
+     // room's stop and raises the reference below.
+     used.add(s.seq);
+     const earlierIdx=earlierUnconfirmed
+      .map((r,i)=>[r,i]).filter(([r])=>r.boundary<s.seq
+       &&s.tick>=r.tick).pop();
+     if(earlierIdx){
+      if(earlierIdx[0].key===RPredKey&&RPredStopSet)
+       RPredStopSet.add(stopToken(s));
+      earlierUnconfirmed.splice(earlierIdx[1],1);
+     }
+    }
     else if(RFromRoomEnd&&s.seq>RBoundary){
      // Above a reference set by ending a candidate room, a stop
      // issued after that room started is that room's own stop
@@ -1458,6 +1505,7 @@ function adjudicate(ep){
   }
  };
  for(const c of [...ep.candidates].sort((a,b)=>a.seq-b.seq)){
+  const candidateStartR=R;
   advanceBefore(c);
   if(live){
    if(c.tick>=live.latestTick){live.latestSeq=c.seq;live.latestTick=c.tick;continue;}
@@ -1511,10 +1559,44 @@ function adjudicate(ep){
      if(c2.tick<nextLatest){nextStart=c2.seq;nextTick=c2.tick;break;}
      nextLatest=c2.tick;
     }
-    const nextFinal=nextStart===null?null
-     :eventualCandidateFinal(nextStart,nextTick,used,
-      new Set(stops.filter(t=>!used.has(t.seq)&&t.seq<=nextStart)
-       .map(t=>t.seq))).ref;
+    // The guard's estimate for a report must not
+    // include that report itself: a corrected final
+    // counted in the next room's eventual final
+    // raises the threshold that then excludes the
+    // same report from this room, assigning it to
+    // the next room on its own evidence alone.
+    // Attribution to the next room requires
+    // independent evidence placing the report in
+    // that room's span: the next room's eventual
+    // final computed without the report already
+    // reaches its tick, or the next room has its
+    // own ending report requested before this one,
+    // which this 503 then corrects.
+    const nextFinalCache=new Map();
+    const nextRoomOwns=s=>{
+     if(nextStart===null||s.seq<=nextStart)return false;
+     if(!nextFinalCache.has(s.seq)){
+      const excl=new Set(used);excl.add(s.seq);
+      nextFinalCache.set(s.seq,
+       eventualCandidateFinal(nextStart,nextTick,excl,
+        new Set(stops.filter(t=>!used.has(t.seq)
+         &&t.seq!==s.seq&&t.seq<=nextStart)
+         .map(t=>t.seq))));
+     }
+     const est=nextFinalCache.get(s.seq);
+     if(s.tick<=est.ref)return true;
+     if(!s.is503||est.endSeq===null||est.endSeq>=s.seq)return false;
+     // The next room's ending report is independent
+     // evidence only when it is not itself a report
+     // that ends this room: this room's own
+     // termination report, available to nominate the
+     // next room's ending in the estimate, cannot
+     // make a later 503 the next room's correction.
+     const endRep=stops.find(t=>t.seq===est.endSeq);
+     return !endRep||!qualifies(endRep,c.tick,R,c.seq)
+      ||(endRep.gen!==undefined&&roomGenFor(c.seq)!==undefined
+       &&endRep.gen>roomGenFor(c.seq));
+    };
     const roomGen=roomGenFor(c.seq);
     for(const s of endOrder){
      if(used.has(s.seq)||!qualifies(s,c.tick,R,c.seq))continue;
@@ -1526,8 +1608,37 @@ function adjudicate(ep){
      // however its tick compares.
      if(s.tick!==null&&s.gen!==undefined&&roomGen!==undefined
       &&s.gen>roomGen)continue;
-     if(s.tick!==null&&nextStart!==null&&s.seq>nextStart
-      &&s.tick<=nextFinal)continue;
+     if(s.tick!==null&&nextRoomOwns(s))continue;
+     // A ticked 503 issued in an earlier generation
+     // than this room's is an earlier room's
+     // corrected final unless this room's own span,
+     // established without it, already reaches its
+     // tick: a correction requested after this
+     // room's snapshot cannot end this room at a
+     // tick this room never reached, however the
+     // deliveries were ordered. A 503 at or below
+     // the independently established final tick
+     // stays eligible — a held poll reporting this
+     // room's own ending tick is this room's
+     // evidence. Plain termination reports are
+     // ending reports, attributed by tick order,
+     // and stay eligible at any generation: a room
+     // held behind an unconfirmed predecessor never
+     // advanced the generation its termination poll
+     // was issued in.
+     if(s.tick!==null&&s.is503&&s.gen!==undefined
+      &&roomGen!==undefined&&s.gen<roomGen){
+      if(!nextFinalCache.has('own:'+s.seq)){
+       const excl=new Set(used);excl.add(s.seq);
+       nextFinalCache.set('own:'+s.seq,
+        eventualCandidateFinal(c.seq,c.tick,excl,
+         new Set(stops.filter(t=>!used.has(t.seq)
+          &&t.seq!==s.seq&&t.seq<=c.seq)
+          .map(t=>t.seq))).ref);
+      }
+      if(s.tick>Math.max(nextFinalCache.get('own:'+s.seq),
+       candidateStartR))continue;
+     }
      // A loss stop is bound at receipt to the room whose poll
      // failed (roomStart): it ends only that room, or joins that
      // room's stop set as a repeat report when another report
@@ -1575,7 +1686,7 @@ function adjudicate(ep){
      }
      endRoom(end,reference,c.seq,RConfirmSeq,RBoundary,roomKey(),RStopSet,lossLatestSeq);break;
     }
-    live={startSeq:c.seq,startTick:c.tick,latestSeq:c.seq,latestTick:c.tick,confirmSeq:RConfirmSeq,predBoundary:RBoundary,predKey:roomKey(),predStopSet:new Set(RStopSet),gen:roomGenFor(c.seq)};
+    live={startSeq:c.seq,startTick:c.tick,latestSeq:c.seq,latestTick:c.tick,confirmSeq:RConfirmSeq,predBoundary:RBoundary,predKey:roomKey(),predStopSet:new Set(RStopSet),gen:roomGenFor(c.seq),startR0:candidateStartR};
     // A room replay leaves live with its predecessor
     // confirmed recovers into its generation and
     // advances the bearing count for the rooms after
@@ -1633,7 +1744,19 @@ function adjudicate(ep){
   }
   if(sweepBound){}
   else if(live&&qualifies(s,live.startTick,live.startR,live.startSeq)
-   &&!(s.loss&&s.roomStart!==live.startSeq))
+   &&!(s.loss&&s.roomStart!==live.startSeq)
+   // Same earlier-generation span guard as the
+   // candidate end search: an earlier room's
+   // corrected final above the live room's
+   // independently established final tick does
+   // not end the live room in the sweep either.
+   &&!(s.tick!==null&&s.is503&&s.gen!==undefined
+    &&live.gen!==undefined&&s.gen<live.gen
+    &&s.tick>Math.max(eventualCandidateFinal(live.startSeq,
+     live.startTick,new Set([...used,s.seq]),
+     new Set(stops.filter(t=>!used.has(t.seq)
+      &&t.seq!==s.seq&&t.seq<=live.startSeq)
+      .map(t=>t.seq))).ref,live.startR0??liveStartR)))
    endRoom(s,s.tick??live.latestTick,live.startSeq,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,lossLatestSeq);
   else if(live){
    // Same predecessor scoping as in advanceBefore: only a receipt
@@ -1838,8 +1961,26 @@ function applyChain(fromSnapshot,arrivingSeq=-1){
   items.sort((a,b)=>a.seq-b.seq);
   stopEvidencePending=items.length>=2&&items.some(item=>item.pending);
  }
+ // A candidate issued before the confirming 503 was
+ // even requested recovers when its snapshot body
+ // delivers after that 503's receipt: the body is
+ // fresh evidence of the successor room, issued
+ // before the confirmation poll existed. A
+ // candidate issued between the 503's request and
+ // its receipt stays held — its snapshot may
+ // reflect the pre-confirmation state — until a
+ // fresh snapshot is issued after the receipt.
+ const confirmStop=out.live&&out.live.confirmSeq!==Infinity
+  ?ep.stops.find(s=>s.seq===out.live.confirmSeq
+   ||s.receiptSeq===out.live.confirmSeq):null;
+ const liveCand=out.live?ep.candidates.find(
+  c2=>c2.seq===out.live.latestSeq):null;
+ const bodyDeliveredAfterConfirm=!!(confirmStop&&liveCand
+  &&out.live.startSeq<confirmStop.seq
+  &&(liveCand.receiptSeq??Infinity)>(confirmStop.receiptSeq??Infinity));
  const confirmed=out.live&&!stopEvidencePending&&(out.live.confirmSeq!==Infinity
-  ?out.live.latestSeq>out.live.confirmSeq&&(!roomEnded||!activePollOutstanding)
+  ?(out.live.latestSeq>out.live.confirmSeq||bodyDeliveredAfterConfirm)
+   &&(!roomEnded||!activePollOutstanding)
   :lossConfirmsRoom(ep,out.live.predKey,out.live.predStopSet,out.live.latestSeq,
     [{key:out.RPredKey,set:out.RPredStopSet}])
    &&!pollOutstanding);
