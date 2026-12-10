@@ -592,80 +592,102 @@ function adjudicate(ep){
  // tickless receipt does not preempt: the
  // tickless receipt was the first confirmation
  // delivered and spends first.
- // The generation in force at a request sequence:
- // the generation the latest candidate room started
- // at or before it recovered into, or the base
- // generation before any candidate room. A ticked
- // report issued in that generation was issued
- // while that room was the live room, so it is
- // that room's own report; a report issued in an
- // earlier generation predates the room's recovery
- // and may be an earlier room's corrected final.
- const eraGenAt=seq=>{
-  let g=ep.baseGen;
+ // The candidate rooms' starts and the reference
+ // each started under, simulated from the stops
+ // and candidates exactly as impliedBound
+ // simulates them, with one report excluded so
+ // the report under attribution never raises the
+ // reference it is judged against. A candidate
+ // is a room start when its tick regresses below
+ // the reference in force after the stops issued
+ // before it are processed (the candidate
+ // loop's own test); a candidate at or above
+ // that reference is a continuation snapshot of
+ // the room in force. Continuations never create
+ // an era and never inflate a generation: the
+ // room that was live when a report was issued
+ // is the room whose start is latest at or
+ // before the report's request, identified by
+ // its first snapshot, and its generation is
+ // roomGenFor of that start — a continuation's
+ // own issue generation is the room's
+ // generation, so deriving a generation from
+ // the continuation would count the room's
+ // recovery twice. Each start records startR0,
+ // the reference replay held when the candidate
+ // loop reached it (candidateStartR, captured
+ // before advanceBefore consumes the stops
+ // issued before it): a ticked report at or
+ // below startR0 ends the era room as its held
+ // poll (the span guard excludes only reports
+ // above it), so it is that room's ending
+ // evidence, never an earlier room's corrected
+ // final. The reference a room succeeds is its
+ // predecessor's ending tick: replay consumes
+ // only the predecessor's ending stop here,
+ // since a corrected-final raiser in the
+ // eventual final is interval evidence for
+ // binding bounds, but replay attributes the
+ // raiser stop itself to the room it was issued
+ // for — an earlier room's correction or a
+ // later room's ending stop — so consuming it
+ // here, or raising the reference by it, would
+ // misstate the span the next room started
+ // under. A tickless-ended room's reference is
+ // its tickless final tick.
+ const simulatedRoomStarts=excludeSeq=>{
+  let Rsim=ep.baseRef,Rprev=ep.baseRef;
+  const consumed=new Set([excludeSeq]),available=new Set();
+  const starts=[];
+  const tickedStops=stops.filter(t=>!t.loss&&t.tick!==null
+   &&t.seq>ep.startSeq).sort((a,b)=>a.seq-b.seq);
+  let stopIdx=0;
+  const processStop=t=>{
+   if(consumed.has(t.seq))return;
+   const cNext=sortedCandidates.find(c2=>c2.seq>t.seq);
+   if(t.tick<ep.baseRef&&(!cNext||t.tick<cNext.tick)){
+    consumed.add(t.seq);Rsim=t.tick;return;
+   }
+   if(cNext&&t.tick>cNext.tick){
+    if(t.tick<=Rsim){consumed.add(t.seq);Rsim=t.tick;return;}
+    if(t.tick>ep.baseRef){consumed.add(t.seq);Rsim=t.tick;return;}
+   }
+   available.add(t.seq);
+  };
   for(const c2 of sortedCandidates){
-   if(c2.seq>seq)break;
-   const cg=roomGenFor(c2.seq);
+   if(c2.seq<=ep.startSeq)continue;
+   const startR0=Rprev;
+   while(stopIdx<tickedStops.length
+    &&tickedStops[stopIdx].seq<c2.seq)
+    processStop(tickedStops[stopIdx++]);
+   if(c2.tick===0||c2.tick<Rsim){
+    starts.push({seq:c2.seq,startR0});
+    const {ref,endSeq,endTick}=eventualCandidateFinal(c2.seq,c2.tick,consumed,available);
+    if(endSeq!==null)consumed.add(endSeq);
+    Rsim=endSeq!==null?endTick:ref;
+   }
+   Rprev=Rsim;
+  }
+  return starts;
+ };
+ // The generation in force at a request
+ // sequence: the generation the latest room
+ // started at or before it recovered into, or
+ // the base generation before any candidate
+ // room. A ticked report issued in that
+ // generation was issued while that room was
+ // the live room, so it is that room's own
+ // report; a report issued in an earlier
+ // generation predates the room's recovery and
+ // may be an earlier room's corrected final.
+ const eraGenAt=(seq,starts)=>{
+  let g=ep.baseGen;
+  for(const st of starts){
+   if(st.seq>seq)break;
+   const cg=roomGenFor(st.seq);
    if(cg!==undefined)g=g===undefined?cg:Math.max(g,cg);
   }
   return g;
- };
- // The reference in force just before a candidate
- // room started: the final tick of the room it
- // succeeds, simulated from the stops and
- // candidates exactly as impliedBound simulates
- // them, with one report excluded so the report
- // under attribution never raises the reference
- // it is judged against. A ticked report at or
- // below this reference ends the era room as its
- // held poll (the span guard excludes only
- // reports above it), so it is that room's
- // ending evidence, never an earlier room's
- // corrected final.
- const refBeforeCandidate=(targetSeq,excludeSeq)=>{
-  let Rsim=ep.baseRef;
-  const consumed=new Set([excludeSeq]),available=new Set();
-  const events=[
-   ...sortedCandidates.filter(c2=>c2.seq>ep.startSeq).map(c2=>({seq:c2.seq,cand:c2})),
-   ...stops.filter(t=>!t.loss&&t.tick!==null&&t.seq>ep.startSeq).map(t=>({seq:t.seq,stop:t})),
-  ].sort((a,b)=>a.seq-b.seq);
-  for(const ev of events){
-   if(ev.seq>=targetSeq)break;
-   if(ev.cand){
-    const c2=ev.cand;
-    if(c2.tick===0||c2.tick<Rsim){
-     // Replay consumes only the room's ending
-     // stop here, and the reference the next
-     // room starts under is that ending tick:
-     // a corrected-final raiser in the eventual
-     // final is interval evidence for binding
-     // bounds, but replay attributes the raiser
-     // stop itself to the room it was issued
-     // for — an earlier room's correction or a
-     // later room's ending stop — so consuming
-     // it here, or raising the reference by it,
-     // would misstate the span the next room
-     // started under. A tickless-ended room's
-     // reference is its tickless final tick.
-     const {ref,endSeq,endTick}=eventualCandidateFinal(c2.seq,c2.tick,consumed,available);
-     if(endSeq!==null)consumed.add(endSeq);
-     Rsim=endSeq!==null?endTick:ref;
-    }
-    continue;
-   }
-   const t=ev.stop;
-   if(consumed.has(t.seq))continue;
-   const cNext=sortedCandidates.find(c2=>c2.seq>t.seq);
-   if(t.tick<ep.baseRef&&(!cNext||t.tick<cNext.tick)){
-    consumed.add(t.seq);Rsim=t.tick;continue;
-   }
-   if(cNext&&t.tick>cNext.tick){
-    if(t.tick<=Rsim){consumed.add(t.seq);Rsim=t.tick;continue;}
-    if(t.tick>ep.baseRef){consumed.add(t.seq);Rsim=t.tick;continue;}
-   }
-   available.add(t.seq);
-  }
-  return Rsim;
  };
  // Whether advanceBefore would attribute this
  // ticked report to the room at `boundary` as
@@ -687,27 +709,35 @@ function adjudicate(ep){
  // predecessor and leave the later room to
  // end at a tickless receipt's tick instead
  // of its reported final tick.
- const correctionAttributable=(t,boundary,refCache)=>{
+ const correctionAttributable=(t,boundary,startsCache)=>{
+  if(!startsCache.has(t.seq))
+   startsCache.set(t.seq,simulatedRoomStarts(t.seq));
+  const starts=startsCache.get(t.seq);
   let eraRoom=null;
-  for(const c2 of sortedCandidates){
-   if(c2.seq>t.seq)break;
-   eraRoom=c2;
+  for(const st of starts){
+   if(st.seq>t.seq)break;
+   eraRoom=st;
   }
   const eraSeq=eraRoom?eraRoom.seq:ep.startSeq;
   if(boundary===eraSeq)return true;
-  const eraGen=eraGenAt(t.seq);
+  // The generation check applies only to reports
+  // carrying a generation tag, exactly as the
+  // live span guard requires defined generations
+  // before its earlier-generation exclusion: an
+  // untagged report is judged by the competitor
+  // test and the span test below alone, never
+  // consumed or spared through a generation
+  // path it carries no evidence for.
+  const eraGen=eraGenAt(t.seq,starts);
   if(t.gen!==undefined&&eraGen!==undefined&&t.gen>=eraGen
-   &&!(boundary>=eraSeq&&eraGenAt(boundary)===t.gen))
+   &&!(boundary>=eraSeq&&eraGenAt(boundary,starts)===t.gen))
    return false;
-  const cacheKey=eraSeq+':'+t.seq;
-  if(!refCache.has(cacheKey))
-   refCache.set(cacheKey,refBeforeCandidate(eraSeq,t.seq));
-  return t.tick>refCache.get(cacheKey);
+  return t.tick>(eraRoom?eraRoom.startR0:ep.baseRef);
  };
  const tickedCorrectionsBefore=(boundary,tick,spent,exclude=null)=>{
   const spentReceipt=spent.receiptSeq??Infinity;
   let corrTick=tick;const found=[];
-  const refCache=new Map();
+  const startsCache=new Map();
   for(const t of [...stops].sort((a,b)=>
    (a.receiptSeq??Infinity)-(b.receiptSeq??Infinity)||a.seq-b.seq)){
    if(t===exclude||used.has(t.seq)||!t.is503||t.loss||t.tick===null)continue;
@@ -715,7 +745,7 @@ function adjudicate(ep){
    if(tReceipt>spentReceipt
     ||(tReceipt===spentReceipt&&t.seq>spent.seq))continue;
    if(!correctionCompetitor(t,[{boundary,tick:corrTick}]))continue;
-   if(!correctionAttributable(t,boundary,refCache))continue;
+   if(!correctionAttributable(t,boundary,startsCache))continue;
    found.push(t);
    if(t.tick>corrTick)corrTick=t.tick;
   }
@@ -1765,8 +1795,21 @@ function adjudicate(ep){
   }
  };
  for(const c of [...ep.candidates].sort((a,b)=>a.seq-b.seq)){
-  const candidateStartR=R;
+  let candidateStartR=R;
+  const liveBefore=live;
   advanceBefore(c);
+  // When advanceBefore ends the live predecessor
+  // room — its ending stop deferred past a
+  // continuation snapshot, so the room ends only
+  // here — this candidate starts under the
+  // reference that ending set, not the reference
+  // held before it: the predecessor's final tick
+  // is the span this room started under, and
+  // judging its held polls against the older
+  // reference would let an earlier room's
+  // corrected final above that final tick end
+  // this room instead of confirming its own.
+  if(liveBefore&&!live)candidateStartR=R;
   if(live){
    if(c.tick>=live.latestTick){live.latestSeq=c.seq;live.latestTick=c.tick;continue;}
    // Tick regression: a new room. The regressed room's stop has no
@@ -1945,6 +1988,37 @@ function adjudicate(ep){
      }
      end=s;break;
     }
+    // A ticked ending stop requested after a
+    // same-room continuation snapshot does not
+    // end the room at its first snapshot: the
+    // continuation was issued while this room
+    // was the live room, so the room stays live
+    // through it and the stop ends the room in
+    // advanceBefore (or the sweep) with the
+    // continuation as its latest snapshot.
+    // Ending the room here would split the
+    // continuation into a separate room at the
+    // next candidate — a room with no ending
+    // evidence of its own, regressed
+    // unconfirmed by the candidate after it —
+    // and the room's own ending report would
+    // confirm a predecessor the continuation
+    // never belonged to. A snapshot whose tick
+    // regresses below the room's running latest
+    // tick is a later room's, not a
+    // continuation, and a snapshot above the
+    // stop's tick contradicts the stop's final
+    // tick; neither defers the ending.
+    let deferredEnd=null;
+    if(end&&end.tick!==null){
+     let latest=c.tick;
+     for(const c2 of sortedCandidates){
+      if(c2.seq<=c.seq)continue;
+      if(c2.seq>=end.seq||c2.tick<latest)break;
+      latest=c2.tick;
+      if(c2.tick<=end.tick){deferredEnd=end;end=null;break;}
+     }
+    }
     if(end){
      // A tickless stop's final tick is unknown; the reference is the
      // room's last known tick, including same-room snapshots issued
@@ -1970,7 +2044,17 @@ function adjudicate(ep){
     // advances the bearing count for the rooms after
     // it; a room whose predecessor is still
     // unconfirmed never applies and advances nothing.
-    if(predConfirmed(roomKey(),RStopSet,RConfirmSeq))genBearing++;
+    // A room left live only by the continuation
+    // deferral above advances the count only when
+    // it actually applied before its deferred
+    // ending stop was delivered: its snapshots may
+    // all have delivered after that stop, in which
+    // case the room never became the live
+    // generation and the next room recovers into
+    // the generation it would have taken.
+    if(predConfirmed(roomKey(),RStopSet,RConfirmSeq)
+     &&(!deferredEnd||appliedEvidence(c.seq,live.gen,
+      deferredEnd,RConfirmSeq,RStopSet)))genBearing++;
     liveStartR=R;
     break;
    }
