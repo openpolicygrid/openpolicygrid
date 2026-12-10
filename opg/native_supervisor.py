@@ -229,12 +229,13 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import stat as _stat
 import subprocess
 import sys
 import threading
 import time
-from time import monotonic
+from time import monotonic, monotonic_ns as _monotonic_ns
 import uuid
 import weakref
 
@@ -24710,14 +24711,16 @@ def _absolutize_configured_path(raw_path):
     root_fd = None
     current_fd = None
     try:
-        root_fd = os.open(os.sep, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        dir_flags = (getattr(os, "O_PATH", os.O_RDONLY)
+                     | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
+        root_fd = os.open(os.sep, dir_flags)
         current_fd = root_fd
         while pending:
             component = pending.pop(0)
             if not component or component == ".":
                 continue
             if component == "..":
-                next_fd = os.open("..", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=current_fd)
+                next_fd = os.open("..", dir_flags, dir_fd=current_fd)
                 if current_fd != root_fd:
                     os.close(current_fd)
                 current_fd = next_fd
@@ -24741,7 +24744,7 @@ def _absolutize_configured_path(raw_path):
                     resolved = []
                 pending = target_parts + pending
                 continue
-            next_fd = os.open(component, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=current_fd)
+            next_fd = os.open(component, dir_flags, dir_fd=current_fd)
             if current_fd != root_fd:
                 os.close(current_fd)
             current_fd = next_fd
@@ -24936,6 +24939,12 @@ def _launch_worker(request, *, timeout_seconds=None):
                    "inspect durable state before any retry")
     try:
         data = _strict_json_loads(collected["stdout"].decode("utf-8"))
+        completed_ns = data.pop("_core_completed_ns", None)
+        if (type(completed_ns) is not int or completed_ns < 0
+                or (timeout_seconds is not None
+                    and completed_ns
+                    > int(collected["deadline"] * 1_000_000_000))):
+            raise ValueError("worker completion was not timely-attested")
         return _validate_worker_result(data, req.op)
     except (ValueError, UnicodeDecodeError, RecursionError):
         return _worker_result(
@@ -24952,6 +24961,7 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
     chunks, out_total, err_total = [], 0, 0
     status = "exited"
     selector = None
+    pidfd_holder = [None]
     pidfd = None
     deadline = None
     view = memoryview(payload)
@@ -24966,7 +24976,13 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
             selector.register(stream.fileno(), selectors.EVENT_READ, kind)
         if os.name == "posix" and hasattr(os, "pidfd_open") and hasattr(proc, "pid"):
             try:
-                pidfd = os.pidfd_open(proc.pid, 0)
+                old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+                try:
+                    acquired = os.pidfd_open(proc.pid, 0)
+                    pidfd_holder[0] = acquired
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+                pidfd = acquired
                 selector.register(pidfd, selectors.EVENT_READ, "exit")
             except OSError:
                 if pidfd is not None:
@@ -24974,22 +24990,35 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
                 pidfd = None
         output_fds = {proc.stdout.fileno(), proc.stderr.fileno()}
         exited = False
-        post_exit_drains = 0
         while output_fds or not exited:
-            if exited:
-                if post_exit_drains >= 10:
-                    break
-                post_exit_drains += 1
-                remaining = 0.01
-            else:
-                remaining = None if deadline is None else deadline - monotonic()
+            if pidfd is None and not exited and hasattr(proc, "wait"):
+                wait_slice = (0.01 if deadline is None else
+                              max(0.0, min(0.01, deadline - monotonic())))
+                try:
+                    proc.wait(timeout=wait_slice)
+                    exited = True
+                except subprocess.TimeoutExpired:
+                    pass
+            # Readiness is checked first so a timely exit is not hidden by
+            # collector descheduling at the deadline boundary.
+            ready_events = selector.select(0)
+            ready = bool(ready_events)
+            remaining = None if deadline is None else deadline - monotonic()
             if remaining is not None and remaining <= 0:
-                status = "timeout"
-                break
-            events = selector.select(remaining)
-            if not events:
-                if exited:
+                if not ready:
+                    status = "timeout"
                     break
+            wait_for = 0 if ready else remaining
+            if pidfd is None and wait_for is not None:
+                wait_for = min(wait_for, 0.01)
+            elif pidfd is None and wait_for is None:
+                wait_for = 0.01
+            events = ready_events if ready else selector.select(wait_for)
+            if not events:
+                if pidfd is None and exited:
+                    continue
+                if pidfd is None and (deadline is None or monotonic() < deadline):
+                    continue
                 status = "timeout"
                 break
             for key, _mask in events:
@@ -25033,6 +25062,10 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
                     if not data:
                         selector.unregister(key.fd)
                         output_fds.discard(key.fd)
+                        if (kind == "stdout" and deadline is not None
+                                and monotonic() > deadline):
+                            status = "timeout"
+                            break
                     elif kind == "stdout":
                         out_total += len(data)
                         if out_total > cap:
@@ -25043,31 +25076,22 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
                         err_total = min(cap, err_total + len(data))
             if status != "exited":
                 break
-            if pidfd is None and not exited and not output_fds:
-                # Compatibility path for platforms without pidfd and small
-                # process doubles. Bracket wait with clock samples; if the
-                # interval straddles the deadline, classify conservatively.
-                before = monotonic() if deadline is not None else None
-                remaining = None if deadline is None else max(0, deadline - before)
-                try:
-                    proc.wait(timeout=remaining)
-                    exited = True
-                    after = monotonic() if deadline is not None else None
-                    if (deadline is not None and
-                            (before >= deadline or after >= deadline)):
-                        status = "timeout"
-                        break
-                except subprocess.TimeoutExpired:
-                    status = "timeout"
-                    break
+        if status == "exited" and output_fds:
+            status = "timeout"
     except BaseException:
         status = "interrupted"
     finally:
         if status != "exited":
             try:
                 if os.name == "posix" and isinstance(proc, subprocess.Popen):
-                    os.killpg(proc.pid, 9)
-                else:
+                    if proc.returncode is None:
+                        os.killpg(proc.pid, 9)
+                        if (pidfd is not None
+                                and hasattr(signal, "pidfd_send_signal")):
+                            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                elif pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                elif proc.returncode is None:
                     proc.kill()
             except BaseException:
                 pass
@@ -25076,9 +25100,9 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
                 selector.close()
             except BaseException:
                 pass
-        if pidfd is not None:
+        if pidfd_holder[0] is not None:
             try:
-                os.close(pidfd)
+                os.close(pidfd_holder[0])
             except OSError:
                 pass
         for stream in (proc.stdin, proc.stdout, proc.stderr):
@@ -25092,11 +25116,19 @@ def _collect_worker_reply(proc, payload, timeout_seconds):
             proc.wait(timeout=0.2)
         except BaseException:
             pass
-    return {"status": status, "stdout": b"".join(chunks)}
+    return {"status": status, "stdout": b"".join(chunks), "deadline": deadline}
 
 
 def _emit_worker_result(result):
-    payload = json.dumps(result).encode("utf-8") + b"\n"
+    # Serialize the full response before sampling the completion clock.
+    # The fixed-width numeric placeholder lets trusted core code stamp the
+    # already-built reply immediately before the first write.
+    stamped = dict(result)
+    stamped["_core_completed_ns"] = 99999999999999999999
+    payload = json.dumps(stamped).encode("utf-8") + b"\n"
+    placeholder = b'"_core_completed_ns": 99999999999999999999'
+    stamp = f'"_core_completed_ns": {_monotonic_ns()}'.encode("ascii")
+    payload = payload.replace(placeholder, stamp, 1)
     view = memoryview(payload)
     while view:
         written = os.write(1, view)

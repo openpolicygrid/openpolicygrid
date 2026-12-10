@@ -33828,11 +33828,138 @@ class WorkerSolR3FixTest(WorkerSubstrateTestBase):
         with mock.patch("opg.native_supervisor.monotonic",
                         side_effect=lambda: now["value"]):
             collected = _collect_worker_reply(proc, b"{}", 1.0)
+        # This fake has no trusted core timestamp and its stdout EOF is
+        # observed beyond the deadline, so the collector cannot accept it.
         self.assertEqual(collected["status"], "timeout")
-        self.assertEqual(proc.returncode, -9)
+        self.assertEqual(proc.returncode, 0)
 
 
 class WorkerSolR4FixTest(WorkerSubstrateTestBase):
+    def test_r6_worker_stamp_controls_deadline_after_collector_delay(self):
+        reply = {
+            "v": 1, "op": "initialize", "outcome": "initialized",
+            "state": "idle", "detail": "ok", "runner_invoked": False,
+            "result": None, "grantable": None,
+        }
+        deadline = time.monotonic() + 1.0
+        for stamp, expected in ((int(deadline * 1_000_000_000) - 1,
+                                 "initialized"),
+                                (int(deadline * 1_000_000_000) + 1,
+                                 "unknown")):
+            proc = _FakeWorkerProc(b"{}", op="initialize")
+            proc.returncode = 0
+            stamped = dict(reply, _core_completed_ns=stamp)
+            collected = {"status": "exited",
+                         "stdout": json.dumps(stamped).encode(),
+                         "deadline": deadline}
+            with self.subTest(stamp=stamp), \
+                    mock.patch("opg.native_supervisor.subprocess.Popen",
+                               return_value=proc), \
+                    mock.patch("opg.native_supervisor._collect_worker_reply",
+                               return_value=collected):
+                result = _launch_worker(
+                    self.driver_request("initialize"), timeout_seconds=1.0)
+            self.assertEqual(result["outcome"], expected)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                stream.close()
+
+    def test_r6_search_only_parent_walk_uses_path_descriptors(self):
+        parent = os.path.join(self.dir, "search-only")
+        child = os.path.join(parent, "private")
+        os.mkdir(parent)
+        os.mkdir(child)
+        os.chmod(parent, 0o111)
+        if os.geteuid() == 0 and hasattr(os, "fork"):
+            nobody = 65534
+            try:
+                os.chown(parent, nobody, -1)
+                os.chown(child, nobody, -1)
+            except OSError:
+                self.skipTest("container has no mapped unprivileged uid")
+            # The unprivileged child may be unable to traverse the
+            # checkout's parent directories, so load the module from a
+            # world-readable copy inside the test directory.
+            import importlib.util
+            import shutil
+            import sys as _sys
+            os.chmod(self.dir, 0o755)
+            module_copy = os.path.join(self.dir, "native_supervisor_probe.py")
+            shutil.copyfile(
+                os.path.join(os.path.dirname(__file__), "..", "opg",
+                             "native_supervisor.py"),
+                module_copy)
+            os.chmod(module_copy, 0o644)
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    os.setgid(nobody)
+                    os.setuid(nobody)
+                    spec = importlib.util.spec_from_file_location(
+                        "native_supervisor_probe", module_copy)
+                    probe = importlib.util.module_from_spec(spec)
+                    _sys.modules["native_supervisor_probe"] = probe
+                    spec.loader.exec_module(probe)
+                    value = probe._absolutize_configured_path(
+                        os.path.join(child, "lock"))
+                    os._exit(0 if value == os.path.join(child, "lock") else 2)
+                except BaseException:
+                    os._exit(1)
+            _child, status = os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        else:
+            self.skipTest("permission proof requires root to drop privileges")
+
+    def test_r6_descendant_holding_stdout_prevents_prefix_acceptance(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import os,time; p=os.fork(); "
+             "os.write(1,b'{\\\"v\\\":1}'); "
+             "os._exit(0) if p else time.sleep(.3)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
+        proc.wait(timeout=2)
+        with mock.patch("opg.native_supervisor.os.killpg") as killpg:
+            collected = _collect_worker_reply(proc, b"{}", 0.08)
+        killpg.assert_not_called()
+        self.assertEqual(collected["status"], "timeout")
+        self.assertIn(b'{"v":1}', collected["stdout"])
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "pidfd_open"),
+                         "requires pidfd support")
+    def test_r6_pidfd_is_closed_if_registration_is_interrupted(self):
+        import signal
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
+        opened = []
+        real_open = os.pidfd_open
+        from selectors import DefaultSelector
+        real_register = DefaultSelector.register
+
+        def open_and_record(*args):
+            current_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+            self.assertIn(signal.SIGINT, current_mask)
+            fd = real_open(*args)
+            opened.append(fd)
+            return fd
+
+        def interrupt_exit_registration(self, fileobj, events, data=None):
+            if data == "exit":
+                raise KeyboardInterrupt("injected after pidfd acquisition")
+            return real_register(self, fileobj, events, data)
+
+        with mock.patch("opg.native_supervisor.os.pidfd_open",
+                        side_effect=open_and_record), \
+                mock.patch.object(DefaultSelector, "register",
+                                  interrupt_exit_registration):
+            collected = _collect_worker_reply(proc, b"{}", 2.0)
+        self.assertEqual(collected["status"], "interrupted")
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+
     def test_r5_symlink_target_enotdir_refused_without_mutation(self):
         regular = os.path.join(self.dir, "f")
         with open(regular, "w", encoding="utf-8") as handle:
@@ -33984,7 +34111,8 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
         with mock.patch.object(threading.Thread, "start",
                                side_effect=AssertionError("writer thread started")):
             result = _collect_worker_reply(proc, b"{}", 2.0)
-        self.assertEqual(result, {"status": "exited", "stdout": b"{}"})
+        self.assertEqual(result["status"], "exited")
+        self.assertEqual(result["stdout"], b"{}")
         self.assertTrue(proc.stdin.closed)
 
     def test_r5_large_request_writer_does_not_wait_for_inherited_reader(self):

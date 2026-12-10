@@ -2417,14 +2417,19 @@ is covered by cleanup: any exception after the process starts
 kills and reaps the worker, closes all three parent pipes, and
 reports an unknown outcome. A single selector loop writes nonblocking stdin while draining stdout
 and stderr; there is no writer thread, thread-start fd-reuse window, or
-writer join. The deadline applies to the selector wait for worker exit.
-On POSIX, pidfd readiness within the remaining wait budget attests that
-the worker exited in time, independent of delay before reaping or
-reading buffered output. On timeout, the worker process group is killed,
-writing stops, and all parent pipes close. Where pidfds are unavailable,
-a bounded wait timeout controls exit confirmation. A worker that closes both reply pipes and
-hangs, or whose exit is first confirmed after its deadline, is
-reported as timed out. A
+writer join. The deadline bounds worker operation completion. The trusted
+worker core stamps its reply with `CLOCK_MONOTONIC` immediately after the
+operation returns and immediately before writing; provider code cannot
+interpose on that stamp. The parent accepts completion only when that stamp
+is at or before the absolute deadline, worker exit is confirmed, and stdout
+reaches EOF by the deadline. Pidfd readiness is a fast path for exit
+confirmation, not deadline evidence. Without pidfds, the same worker
+timestamp is authoritative; the parent never decides from its clock after
+reaping. The selector checks pidfd readiness before declaring timeout.
+Cleanup signals the process group only while its worker leader is unreaped,
+then performs a bounded wait. A descendant holding stdout past the deadline
+prevents acceptance of a partial reply. On timeout, writing stops and
+parent pipes close. A
 missing, malformed, or
 interrupted reply — nonzero exit, timeout kill, oversized or
 invalid output, an interrupted collection, a reply too deeply
