@@ -551,14 +551,21 @@ Transitions to quarantine:
   the note store, the take, the scan iteration,
   a capture return, or the kcmp syscall call
   notes and re-derives instead of escaping the
-  close and leaking its guard, and a verdict
+  close and leaking its guard — the take's
+  captured note is sticky across its retries,
+  so a clear that lands and then faults cannot
+  reset it away (r60-1), and guard acquisition
+  itself retries escapes bounded, so a probe
+  or lock-boundary escape cannot abort the
+  close before any close attempt (r60-3) — and a verdict
   syscall answering EINTR, EAGAIN, or EPERM is
   unverifiable — the close leaks fail-closed
   with its guard closed rather than retrying
   blind. The kcmp
   probe caches unavailability only on a
   definitive answer (r58-2, extended r59-2): a
-  transient pipe EMFILE, a probe interrupt, a
+  transient pipe EMFILE or EINTR (r60-2), a
+  probe interrupt, a
   transient syscall errno (EINTR/EAGAIN), or a
   transient libc load failure leaves it
   unprobed for the next close instead of
@@ -593,10 +600,18 @@ Transitions to quarantine:
   sentinel before the stamp lseek lands, the
   exhaustion read retries bounded and notes
   its interrupts, and the registry insert
-  retries bounded with a plain-attribute
-  fallback slot for a persistent insert fault,
-  so no single faulted registration step loses
-  the record. A landed verified close removes
+  retries bounded with preallocated
+  plain-attribute fallback slots for a
+  persistent insert fault, so no single
+  faulted registration step loses the record
+  and a second descriptor stranding cannot
+  overwrite the first one's record before its
+  next stamp consumes it; each store
+  supersedes the other per descriptor, and
+  the stamp prefers a slot record naming the
+  offset actually on the description, so a
+  stale dict record can never shadow the
+  current stranded record (r60-4). A landed verified close removes
   exactly the registry entry it snapshotted at
   entry (r59-4), so entries for dead
   descriptions do not accumulate until a later

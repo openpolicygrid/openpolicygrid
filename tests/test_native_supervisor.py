@@ -18527,10 +18527,12 @@ class NativeSupervisorTest(unittest.TestCase):
         saved_registry = \
             NativeSupervisor._stranded_dup_sentinels
         saved_fallback = \
-            NativeSupervisor._stranded_dup_sentinel_fallback
+            NativeSupervisor \
+            ._stranded_dup_sentinel_fallback_slots
         NativeSupervisor._stranded_dup_sentinels = {}
-        NativeSupervisor._stranded_dup_sentinel_fallback = \
-            None
+        NativeSupervisor \
+            ._stranded_dup_sentinel_fallback_slots = [
+                [None, None] for _ in range(8)]
         try:
             fd = os.open(
                 parent,
@@ -18585,7 +18587,8 @@ class NativeSupervisorTest(unittest.TestCase):
         finally:
             NativeSupervisor._stranded_dup_sentinels = \
                 saved_registry
-            NativeSupervisor._stranded_dup_sentinel_fallback = \
+            NativeSupervisor \
+                ._stranded_dup_sentinel_fallback_slots = \
                 saved_fallback
 
     def test_r59_8_stranded_rival_kcmp_close(self):
@@ -18815,6 +18818,268 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertIsInstance(
             NativeSupervisor._take_close_noted(),
             KeyboardInterrupt)
+
+    def test_r60_1_take_clear_lands_then_raises(self):
+        # r60-1 (red-team round 16): a take whose
+        # clear landed and then faulted re-read
+        # the cleared store on its retry and
+        # returned None, losing the note its
+        # first pass had captured — a helper-only
+        # interrupt then reported clean evidence.
+        # The captured note is now sticky across
+        # the take's retries.
+        class FaultyLocal:
+            def __init__(self):
+                self._noted = None
+                self.faults = 0
+
+            @property
+            def noted(self):
+                return self._noted
+
+            @noted.setter
+            def noted(self, value):
+                self._noted = value
+                if value is None and self.faults < 1:
+                    self.faults += 1
+                    raise KeyboardInterrupt(
+                        "take clear landed then "
+                        "raised (injected)")
+
+        faulty = FaultyLocal()
+        real_local = NativeSupervisor._close_noted_local
+        NativeSupervisor._close_noted_local = faulty
+        try:
+            original = KeyboardInterrupt("original")
+            NativeSupervisor._note_close_interrupt(
+                original)
+            taken = NativeSupervisor._take_close_noted()
+        finally:
+            NativeSupervisor._close_noted_local = \
+                real_local
+        self.assertEqual(faulty.faults, 1)
+        self.assertIs(taken, original)
+        self.assertIsNone(faulty._noted)
+
+    def test_r60_2_probe_pipe_eintr_reprobes(self):
+        # r60-2 (red-team round 16): the probe's
+        # pipe branch cached an EINTR answer as
+        # permanent unavailability, unlike the
+        # load and syscall branches. A transient
+        # pipe EINTR now reprobes.
+        import errno
+        import platform
+
+        if platform.machine() not in (
+                "x86_64", "aarch64"):
+            self.skipTest("no kcmp syscall number")
+        saved_state = NativeSupervisor._kcmp_state
+        real_pipe = os.pipe
+        state = {"calls": 0}
+
+        def pipe_mock():
+            state["calls"] += 1
+            if state["calls"] == 1:
+                raise OSError(
+                    errno.EINTR, "EINTR (injected)")
+            return real_pipe()
+
+        NativeSupervisor._kcmp_state = None
+        try:
+            with mock.patch.object(
+                    os, "pipe", pipe_mock):
+                self.assertIsNone(
+                    NativeSupervisor._kcmp_probe())
+                self.assertIsNone(
+                    NativeSupervisor._kcmp_state)
+                self.assertTrue(
+                    NativeSupervisor._kcmp_probe())
+        finally:
+            NativeSupervisor._kcmp_state = saved_state
+
+    def test_r60_3_guard_acquisition_escape_contained(
+            self):
+        # r60-3 (red-team round 16): an escape
+        # from guard acquisition (a probe return
+        # preempted) aborted the verified close
+        # before any close attempt, leaking the
+        # descriptor an unpin could never retry.
+        # Acquisition now retries escapes
+        # bounded and the close lands with the
+        # interrupt noted.
+        if not NativeSupervisor._kcmp_probe():
+            self.skipTest("kcmp unavailable")
+        parent = os.path.dirname(self.state_path)
+        fd = os.open(
+            parent,
+            os.O_RDONLY | os.O_NONBLOCK
+            | os.O_DIRECTORY | os.O_CLOEXEC)
+        real_probe = NativeSupervisor._kcmp_probe
+        state = {"calls": 0}
+
+        def probe_mock():
+            state["calls"] += 1
+            if state["calls"] == 1:
+                raise KeyboardInterrupt(
+                    "probe return preempted "
+                    "(injected)")
+            return real_probe()
+
+        fds_before = len(os.listdir("/proc/self/fd"))
+        with mock.patch.object(
+                NativeSupervisor, "_kcmp_probe",
+                classmethod(
+                    lambda cls: probe_mock())):
+            landed, noted = NativeSupervisor \
+                ._close_descriptor_verified(fd)
+        self.assertTrue(state["calls"] >= 2)
+        self.assertTrue(landed)
+        self.assertIsInstance(
+            noted, KeyboardInterrupt)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+        self.assertEqual(
+            len(os.listdir("/proc/self/fd")),
+            fds_before - 1)
+
+    def test_r60_4_registry_supersede_heals(self):
+        # r60-4 (red-team round 16): a stranded
+        # record registered into the fallback
+        # while a stale dict record for the same
+        # fd survived was shadowed by the dict
+        # at the next stamp, which cleared both
+        # and saved the sentinel as its restore
+        # target. Registration now supersedes
+        # across stores and the stamp prefers a
+        # slot record naming the offset actually
+        # on the description.
+        body = (
+            "real_lseek = os.lseek\n"
+            "state = {'stamp_done': False, "
+            "'restore_faults': 0, 'sets': 0}\n"
+            "pin = NativeSupervisor._pin_dir(parent)\n"
+            "pin_fd = pin['fd']\n"
+            "class FaultyRegistry(dict):\n"
+            "    def __setitem__(self, k, v):\n"
+            "        state['sets'] += 1\n"
+            "        if state['sets'] > 1:\n"
+            "            raise MemoryError("
+            "'registry insert (injected)')\n"
+            "        return super().__setitem__(k, v)\n"
+            "NativeSupervisor._stranded_dup_sentinels = FaultyRegistry()\n"
+            "def lseek_mock(fd, offset, whence):\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_SET "
+            "and offset > 0 "
+            "and not state['stamp_done']:\n"
+            "        state['stamp_done'] = True\n"
+            "        return real_lseek(fd, offset, "
+            "whence)\n"
+            "    if fd == pin_fd "
+            "and whence == os.SEEK_SET "
+            "and offset == 0 "
+            "and state['stamp_done'] "
+            "and state['restore_faults'] < 16:\n"
+            "        state['restore_faults'] += 1\n"
+            "        raise KeyboardInterrupt("
+            "'restore preempted (injected)')\n"
+            "    return real_lseek(fd, offset, "
+            "whence)\n"
+            "with mock.patch.object(os, 'lseek', "
+            "lseek_mock):\n"
+            "    run()\n"
+            "result['restore_faults'] = "
+            "state['restore_faults']\n"
+            "result['pin_offset'] = real_lseek("
+            "pin_fd, 0, os.SEEK_CUR)\n"
+            "NativeSupervisor._unpin_dir(pin)\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertEqual(result["restore_faults"], 16)
+        self.assertEqual(result["pin_offset"], 0)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+
+    def test_r60_5_fallback_slots_survive_second_strand(
+            self):
+        # r60-4 (red-team round 16): the single
+        # fallback slot lost a stranded record
+        # when a second descriptor stranded
+        # before the first one's next stamp
+        # consumed it, and the first stamp then
+        # saved its sentinel permanently. The
+        # preallocated slots now hold several
+        # descriptors' records at once.
+        body = (
+            "real_lseek = os.lseek\n"
+            "state = {'faulting': True}\n"
+            "pin = NativeSupervisor._pin_dir(parent)\n"
+            "pin_fd = pin['fd']\n"
+            "parent2 = tempfile.mkdtemp()\n"
+            "st2 = os.stat(parent2)\n"
+            "identity2 = (st2.st_dev, st2.st_ino)\n"
+            "key2 = ('write', "
+            "'state.json.quarantine.json', "
+            "'attempt')\n"
+            "box2 = {'landed': True, "
+            "'durable': False, 'mutation_seq': 1, "
+            "'mutation_seqs': {key2: 1}, "
+            "'mutation_dirs': {key2: identity2}, "
+            "'mutations': {key2: 'landed'}}\n"
+            "sink2 = {'record_dir_identity': "
+            "identity2, 'generation': 1, "
+            "'denial_unknown_dirs': set()}\n"
+            "def run2():\n"
+            "    NativeSupervisor"
+            "._durability_box_local.box = box2\n"
+            "    NativeSupervisor"
+            "._ambiguity_sink_local.box = sink2\n"
+            "    NativeSupervisor"
+            "._mutation_side_local.side = "
+            "'denial'\n"
+            "    try:\n"
+            "        NativeSupervisor._fsync_dir("
+            "parent2)\n"
+            "    except BaseException:\n"
+            "        pass\n"
+            "    finally:\n"
+            "        NativeSupervisor"
+            "._durability_box_local.box = None\n"
+            "        NativeSupervisor"
+            "._ambiguity_sink_local.box = None\n"
+            "        NativeSupervisor"
+            "._mutation_side_local.side = None\n"
+            "pin2 = NativeSupervisor._pin_dir(parent2)\n"
+            "pin2_fd = pin2['fd']\n"
+            "class FaultyRegistry(dict):\n"
+            "    def __setitem__(self, k, v):\n"
+            "        raise MemoryError("
+            "'registry insert (injected)')\n"
+            "NativeSupervisor._stranded_dup_sentinels = FaultyRegistry()\n"
+            "def lseek_mock(fd, offset, whence):\n"
+            "    if state['faulting'] "
+            "and fd in (pin_fd, pin2_fd) "
+            "and whence == os.SEEK_SET "
+            "and offset == 0:\n"
+            "        raise KeyboardInterrupt("
+            "'restore preempted (injected)')\n"
+            "    return real_lseek(fd, offset, "
+            "whence)\n"
+            "with mock.patch.object(os, 'lseek', "
+            "lseek_mock):\n"
+            "    run()\n"
+            "    run2()\n"
+            "    state['faulting'] = False\n"
+            "    run()\n"
+            "result['pin_offset'] = real_lseek("
+            "pin_fd, 0, os.SEEK_CUR)\n"
+            "result['pin2_offset'] = real_lseek("
+            "pin2_fd, 0, os.SEEK_CUR)\n"
+            "NativeSupervisor._unpin_dir(pin)\n"
+            "NativeSupervisor._unpin_dir(pin2)\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertEqual(result["pin_offset"], 0)
+        self.assertTrue(result["durable"])
 
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):

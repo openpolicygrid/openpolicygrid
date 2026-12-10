@@ -2906,7 +2906,16 @@ class NativeSupervisor:
                     # stamp saved the sentinel as
                     # its target. A persistent
                     # insert fault falls back to
-                    # the plain-attribute slot.
+                    # the plain-attribute slots.
+                    # Either store supersedes the
+                    # other for this fd (r60-4): a
+                    # dict insert clears the fd's
+                    # slots and a slot registration
+                    # pops the fd's dict entry, so
+                    # a stale record in one store
+                    # can never shadow the newer
+                    # record in the other at the
+                    # next stamp.
                     registered = False
                     for _ in range(8):
                         try:
@@ -2916,14 +2925,41 @@ class NativeSupervisor:
                             break
                         except BaseException as exc:
                             _note_bounded(exc)
-                    if not registered:
+                    if registered:
+                        cls._clear_stranded_fallback(
+                            dir_fd)
+                    else:
+                        slot_registered = False
                         for _ in range(8):
                             try:
-                                cls._stranded_dup_sentinel_fallback = \
-                                    (dir_fd, record)
+                                slots = cls \
+                                    ._stranded_dup_sentinel_fallback_slots
+                                target = None
+                                for slot in slots:
+                                    if slot[0] == dir_fd:
+                                        target = slot
+                                        break
+                                if target is None:
+                                    for slot in slots:
+                                        if slot[0] is None:
+                                            target = slot
+                                            break
+                                if target is None:
+                                    target = slots[0]
+                                target[0] = dir_fd
+                                target[1] = record
+                                slot_registered = True
                                 break
                             except BaseException as exc:
                                 _note_bounded(exc)
+                        if slot_registered:
+                            for _ in range(8):
+                                try:
+                                    cls._stranded_dup_sentinels \
+                                        .pop(dir_fd, None)
+                                    break
+                                except BaseException as exc:
+                                    _note_bounded(exc)
                 elif current is not None \
                         and entry.get(
                             "dup_registry_match"):
@@ -2943,6 +2979,29 @@ class NativeSupervisor:
                         stranded = \
                             cls._stranded_registry_get(
                                 dir_fd)
+                        if stranded is not None \
+                                and current_offset \
+                                != stranded["sentinel"]:
+                            # A slot record naming
+                            # the offset actually on
+                            # this description is
+                            # the current stranded
+                            # record even when a
+                            # stale dict entry
+                            # shadows it (r60-4):
+                            # registration keeps one
+                            # store authoritative,
+                            # but a supersede pop
+                            # that faulted past its
+                            # bound can leave both.
+                            slot_record = \
+                                cls._stranded_fallback_get(
+                                    dir_fd)
+                            if slot_record is not None \
+                                    and current_offset \
+                                    == slot_record[
+                                        "sentinel"]:
+                                stranded = slot_record
                         if stranded is not None:
                             identity = \
                                 cls._fd_description_identity(
@@ -4623,23 +4682,55 @@ class NativeSupervisor:
     # already hold it).
     _stranded_dup_sentinels = {}
 
-    # Plain-attribute fallback for the registry
-    # (r59-3): when a registry insert faults
-    # persistently (a MemoryError the bounded
-    # insert retries cannot clear), the stranded
-    # record lands here as (fd, record) instead,
+    # Plain-attribute fallback slots for the
+    # registry (r59-3, widened r60-4): when a
+    # registry insert faults persistently (a
+    # MemoryError the bounded insert retries
+    # cannot clear), the stranded record lands
+    # in a slot here as [fd, record] instead,
     # so the next stamp still restores the
-    # original offset. One slot suffices: the
-    # stamp path consumes it before any later
-    # registration needs it, and the dict stays
-    # the primary store. Guarded by
+    # original offset. The slots are
+    # preallocated mutable pairs — writing one
+    # allocates nothing — and there are
+    # several: the single slot r59 shipped
+    # lost a stranded record whenever a
+    # second descriptor stranded before the
+    # first one's next stamp consumed it
+    # (concurrent fsyncs of different
+    # directories, or interleaved pins), and
+    # the losing descriptor's next stamp then
+    # saved its sentinel as its restore
+    # target. Registration keeps at most one
+    # store authoritative per fd: a dict
+    # insert clears the fd's slots, a slot
+    # registration pops the fd's dict entry,
+    # so a stale dict record can never shadow
+    # a newer slot record (r60-4). Guarded by
     # _fd_reclaim_lock like the dict.
-    _stranded_dup_sentinel_fallback = None
+    _stranded_dup_sentinel_fallback_slots = [
+        [None, None] for _ in range(8)]
+
+    @classmethod
+    def _stranded_fallback_get(cls, fd):
+        # The fallback-slot record for fd, or
+        # None. Bounded-retry and never raising
+        # like the registry get.
+        for _ in range(8):
+            try:
+                for slot in cls \
+                        ._stranded_dup_sentinel_fallback_slots:
+                    if slot[0] == fd \
+                            and slot[1] is not None:
+                        return slot[1]
+                return None
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        return None
 
     @classmethod
     def _stranded_registry_get(cls, fd):
         # The registry record for fd (dict first,
-        # then the fallback slot), or None.
+        # then the fallback slots), or None.
         # Bounded-retry and never raising
         # (r59-1): callers include the verified
         # close's entry, where an escape would
@@ -4650,30 +4741,24 @@ class NativeSupervisor:
                     cls._stranded_dup_sentinels.get(fd)
                 if record is not None:
                     return record
-                fallback = \
-                    cls._stranded_dup_sentinel_fallback
-                if fallback is not None \
-                        and fallback[0] == fd:
-                    return fallback[1]
-                return None
+                return cls._stranded_fallback_get(fd)
             except BaseException as exc:
                 cls._note_close_interrupt(exc)
         return None
 
     @classmethod
     def _clear_stranded_fallback(cls, fd):
-        # Drop the fallback slot when it names
-        # fd. Bounded and never raising; called
+        # Drop every fallback slot naming fd.
+        # Bounded and never raising; called
         # from stamp/restore windows that already
         # hold _fd_reclaim_lock.
         for _ in range(8):
             try:
-                fallback = \
-                    cls._stranded_dup_sentinel_fallback
-                if fallback is not None \
-                        and fallback[0] == fd:
-                    cls._stranded_dup_sentinel_fallback = \
-                        None
+                for slot in cls \
+                        ._stranded_dup_sentinel_fallback_slots:
+                    if slot[0] == fd:
+                        slot[0] = None
+                        slot[1] = None
                 return
             except BaseException as exc:
                 cls._note_close_interrupt(exc)
@@ -4696,13 +4781,12 @@ class NativeSupervisor:
                             fd) is record:
                         cls._stranded_dup_sentinels.pop(
                             fd, None)
-                    fallback = \
-                        cls._stranded_dup_sentinel_fallback
-                    if fallback is not None \
-                            and fallback[0] == fd \
-                            and fallback[1] is record:
-                        cls._stranded_dup_sentinel_fallback = \
-                            None
+                    for slot in cls \
+                            ._stranded_dup_sentinel_fallback_slots:
+                        if slot[0] == fd \
+                                and slot[1] is record:
+                            slot[0] = None
+                            slot[1] = None
                 return
             except BaseException as exc:
                 cls._note_close_interrupt(exc)
@@ -4766,17 +4850,26 @@ class NativeSupervisor:
         # take used to escape _finish after the
         # close had landed, and the caller's retry
         # then reset the note away unrecorded.
-        noted = None
+        # The captured note is sticky across the
+        # retries (r60-1): a clear that lands and
+        # then faults — or an interrupt at the
+        # return after the clear — used to make
+        # the retry re-read the cleared store
+        # and return None, losing the note the
+        # first pass had already captured.
+        captured = None
         for _ in range(8):
             try:
-                noted = getattr(
+                current = getattr(
                     cls._close_noted_local,
                     "noted", None)
+                if captured is None:
+                    captured = current
                 cls._close_noted_local.noted = None
-                return noted
+                return captured
             except BaseException:
                 continue
-        return noted
+        return captured
 
     @classmethod
     def _peek_close_noted(cls):
@@ -4833,9 +4926,12 @@ class NativeSupervisor:
         except OSError as exc:
             if exc.errno in (errno.EMFILE,
                              errno.ENFILE,
-                             errno.EAGAIN):
+                             errno.EAGAIN,
+                             errno.EINTR):
                 # Transient descriptor exhaustion
-                # (r58-2): reprobe once descriptors
+                # (r58-2; EINTR added r60-2, matching
+                # the load and syscall branches):
+                # reprobe once descriptors
                 # free up; only a definitive answer
                 # (unknown platform, missing libc,
                 # a syscall that answered with an
@@ -5008,6 +5104,28 @@ class NativeSupervisor:
 
     @classmethod
     def _acquire_close_guard(cls, fd, _guard_depth=0):
+        # Bounded-retry wrapper (r60-3): an
+        # escape from the acquisition — a probe
+        # return preempted, a return or lock
+        # boundary interrupt — used to abort
+        # the verified close before any close
+        # attempt, leaking the descriptor (an
+        # unpin whose stack entry was already
+        # removed could never retry it). The
+        # wrapper notes escapes and re-derives
+        # the guard like the verdict and scan
+        # wrappers; past the bound the close
+        # degrades to tuple verification.
+        for _ in range(8):
+            try:
+                return cls._acquire_close_guard_once(
+                    fd, _guard_depth)
+            except BaseException as exc:
+                cls._note_close_interrupt(exc)
+        return None
+
+    @classmethod
+    def _acquire_close_guard_once(cls, fd, _guard_depth=0):
         """Duplicate fd as a close-verification guard.
 
         The dup runs under the reclaim lock against
