@@ -555,6 +555,25 @@ function adjudicate(ep){
   if(confirmSeq===Infinity)earlierUnconfirmed.push({key,set:new Set(set),boundary,tick});
  };
  const sortedCandidates=[...ep.candidates].sort((a,b)=>a.seq-b.seq);
+ // Whether some earlier room still awaits this ticked
+ // 503 as its corrected final: an unconfirmed room
+ // whose boundary precedes the report and whose final
+ // tick the report reaches, attributed exactly as
+ // advanceBefore attributes an earlier room's
+ // correction — the report must also pass the next
+ // candidate's tick, or it is that candidate room's
+ // span evidence rather than a correction. The
+ // earlier-generation span guard excludes a 503 from
+ // ending a room only while such a competing
+ // interpretation exists; with no competitor, a poll
+ // requested after the room's first snapshot is that
+ // room's held poll by elimination, however far past
+ // the room's independently established span it
+ // reports.
+ const correctionCompetitor=(s,rooms)=>rooms.some(r=>
+  r.boundary<s.seq&&s.tick>=r.tick
+  &&(()=>{const cNext=sortedCandidates.find(c2=>c2.seq>s.seq);
+   return !cNext||s.tick>cNext.tick;})());
  // Loss confirmation for binding is judged at the latest
  // snapshot under adjudication: the snapshot whose body
  // contradicted the loss may be the recovery room's
@@ -1620,12 +1639,24 @@ function adjudicate(ep){
      // the independently established final tick
      // stays eligible — a held poll reporting this
      // room's own ending tick is this room's
-     // evidence. Plain termination reports are
-     // ending reports, attributed by tick order,
-     // and stay eligible at any generation: a room
-     // held behind an unconfirmed predecessor never
-     // advanced the generation its termination poll
-     // was issued in.
+     // evidence. Above that span the exclusion
+     // holds only while a competing interpretation
+     // exists: an unconfirmed earlier room — the
+     // chain-end predecessor or one tracked in
+     // earlierUnconfirmed — whose span this report
+     // could correct. With no such room awaiting
+     // it, a poll requested after this room's first
+     // snapshot is this room's held poll by
+     // elimination: the room ran past its starting
+     // reference and stopped, and this report is
+     // its sole ending evidence, so excluding it
+     // would leave a stopped room Live. Plain
+     // termination reports are ending reports,
+     // attributed by tick order, and stay eligible
+     // at any generation: a room held behind an
+     // unconfirmed predecessor never advanced the
+     // generation its termination poll was issued
+     // in.
      if(s.tick!==null&&s.is503&&s.gen!==undefined
       &&roomGen!==undefined&&s.gen<roomGen){
       if(!nextFinalCache.has('own:'+s.seq)){
@@ -1637,7 +1668,13 @@ function adjudicate(ep){
           .map(t=>t.seq))).ref);
       }
       if(s.tick>Math.max(nextFinalCache.get('own:'+s.seq),
-       candidateStartR))continue;
+       candidateStartR)){
+       const competitorRooms=[...earlierUnconfirmed,
+        ...(RConfirmSeq===Infinity
+         ?[{boundary:RBoundary,tick:R}]:[])];
+       if(!(s.seq>c.seq
+        &&!correctionCompetitor(s,competitorRooms)))continue;
+      }
      }
      // A loss stop is bound at receipt to the room whose poll
      // failed (roomStart): it ends only that room, or joins that
@@ -1749,14 +1786,25 @@ function adjudicate(ep){
    // candidate end search: an earlier room's
    // corrected final above the live room's
    // independently established final tick does
-   // not end the live room in the sweep either.
+   // not end the live room in the sweep either —
+   // unless no unconfirmed earlier room (the
+   // live room's predecessor or one tracked in
+   // earlierUnconfirmed) awaits the report as
+   // its correction, in which case a poll
+   // requested after the live room's first
+   // snapshot is its held poll by elimination
+   // and ends it here too.
    &&!(s.tick!==null&&s.is503&&s.gen!==undefined
     &&live.gen!==undefined&&s.gen<live.gen
     &&s.tick>Math.max(eventualCandidateFinal(live.startSeq,
      live.startTick,new Set([...used,s.seq]),
      new Set(stops.filter(t=>!used.has(t.seq)
       &&t.seq!==s.seq&&t.seq<=live.startSeq)
-      .map(t=>t.seq))).ref,live.startR0??liveStartR)))
+      .map(t=>t.seq))).ref,live.startR0??liveStartR)
+    &&!(s.seq>live.startSeq
+     &&!correctionCompetitor(s,[...earlierUnconfirmed,
+      ...(live.confirmSeq===Infinity
+       ?[{boundary:live.predBoundary,tick:liveStartR}]:[])]))))
    endRoom(s,s.tick??live.latestTick,live.startSeq,live.confirmSeq,live.predBoundary,live.predKey,live.predStopSet,lossLatestSeq);
   else if(live){
    // Same predecessor scoping as in advanceBefore: only a receipt

@@ -5793,6 +5793,69 @@ async function assertLatchRaces(script) {
     assert.equal(out.confirmSeq, 25); // tickless confirms D, not I
   }
 
+  // Sol r35 defect (fix39 residual (a) adjudicated
+  // blocking): the earlier-generation span guard
+  // leaves a stopped replacement room Live. A is
+  // confirmed at tick 10; B's snapshot is requested,
+  // then a poll is issued while the snapshot is
+  // pending (generation 0 tag); the snapshot arrives
+  // at tick 5 and B goes Live in generation 1; B
+  // runs to tick 12 and stops, and the held poll
+  // returns B's tick-12 503 as the sole ending
+  // report. The guard rejected tick 12 for exceeding
+  // both B's independent estimate (5) and its
+  // starting reference (10), leaving B Live. No
+  // unconfirmed earlier room awaits this report —
+  // A is confirmed — so by elimination the held
+  // poll is B's own evidence and ends B at 12.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10)); // A confirmed at 10
+    const b = r.world(); // B's snapshot issued
+    const held = r.issue('B-held'); // poll issued while B pending
+    await b.answer(5); // B recovers Live, generation 1
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await held.answer(s503(12)); // B stopped at 12: sole report
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    assert.equal(vm.runInContext('endedLastTick', r.ctx), 12);
+  }
+
+  // Sol r35 elimination variant: an unconfirmed
+  // earlier room exists, but its span cannot reach
+  // the report's tick, so it is not a competing
+  // correction interpretation. Synthetic episode:
+  // C ends unconfirmed at tick 9; D ends confirmed
+  // at tick 6; E starts at tick 2 and a held poll
+  // requested after E's snapshot returns a tick-8
+  // 503. Tick 8 is below C's final tick, so it
+  // cannot be C's corrected final, and D is
+  // confirmed: no competitor exists, and the 503
+  // ends E at tick 8. Pre-fix the span guard
+  // excluded it (8 above E's independent final 2
+  // and starting reference 6) and E stayed Live.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, is503: true, gen: 1, receiptSeq: 22},
+          {seq: 26, tick: 8, is503: true, gen: 2, receiptSeq: 26}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.liveStart, null); // E ended, not Live
+    assert.equal(out.R, 8); // at the held poll's tick
+    assert.equal(out.roomStart, 24); // E is the ended room
+  }
+
   // Sol r30 defect 2: a late first snapshot must not
   // invalidate an in-flight poll for the same recovered
   // room. Snapshots at ticks 3 and 5 are issued in that
