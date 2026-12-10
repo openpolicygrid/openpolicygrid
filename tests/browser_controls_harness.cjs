@@ -5713,6 +5713,86 @@ async function assertLatchRaces(script) {
     assert.ok(rolesEnabled(r.roomElements));
   }
 
+  // Sol r34 defect: a stop report supplies the
+  // evidence used to assign itself to the next room.
+  // Same evidence as the r33 case, but D's snapshot
+  // is requested before C's corrected-final poll.
+  // The end-search guard estimated D's eventual
+  // final including C's tick-8 503, raising it to
+  // 8, then excluded that same report from C: D
+  // stayed Ended. Attribution to the next room now
+  // requires independent evidence — the estimate
+  // excludes the report being attributed — so C's
+  // 503 confirms C at tick 8 and D recovers Live
+  // in generation 2.
+  {
+    const r = await probeRoom();
+    await r.issue('A-end').answer(s503(10));
+    const c5 = r.world(); // C's tick-5 snapshot issued
+    const c6 = r.world(); // C's tick-6 snapshot issued
+    const cTerm = r.issue('C-term'); // A's generation
+    const d = r.world(); // D's snapshot issued before C's corrected poll
+    const c503 = r.issue('C-corrected'); // A's generation
+    await c6.answer(6); // later-requested first: C Live, generation 1
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    await cTerm.answer(term(6)); // C ends, unconfirmed
+    await c5.answer(5); // delayed first snapshot: boundary revises
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await c503.answer(s503(8)); // C's corrected final tick 8
+    await d.answer(3); // D recovers Live, generation 2
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+    const dTerm = r.issue('D-term'); // D's generation
+    const d503 = r.issue('D-corrected'); // D's generation
+    const e = r.world(); // E issued before the receipt arrives
+    await dTerm.answer(term(3)); // D ends, unconfirmed
+    await d503.answer(s503(5)); // D's corrected final tick 5
+    await e.answer(2); // E predates the confirmation: holds Ended
+    assert.match(r.roomElements.status.textContent, /^Ended/);
+    assert.ok(rolesDisabled(r.roomElements));
+    await r.world().answer(2); // issued after the receipt: recovers
+    assert.match(r.roomElements.status.textContent, /^Live/);
+    assert.ok(rolesEnabled(r.roomElements));
+  }
+
+  // Sol r34 residual (a): the eventual-final
+  // correction scan skipped reports requested
+  // before the room started, understating the
+  // final tick when the ending report and its
+  // correction both predate the first snapshot.
+  // Synthetic episode: implied room I ends at
+  // tick 4; D's tick-3 ending report and tick-5
+  // correction are both requested before D's
+  // tick-3 snapshot, so D eventually ran past
+  // I's final tick and I's interval closes at
+  // D's start. A tickless 503 requested after D
+  // started therefore confirms D, and E
+  // recovers. Pre-fix D's final read 3, I's
+  // interval stayed open, the tickless receipt
+  // was spent on I, and D stayed unconfirmed.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 20, tick: 3, gen: 0},
+          {seq: 30, tick: 2, gen: 1}],
+        stops: [{seq: 6, tick: 4, gen: 0},
+          {seq: 15, tick: 3, gen: 1},
+          {seq: 16, tick: 5, is503: true, gen: 1, receiptSeq: 16},
+          {seq: 25, tick: null, is503: true, gen: 1, receiptSeq: 25}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        key: o.RKey};
+    })()`, r.ctx);
+    assert.equal(out.liveStart, 30); // E recovers past D
+    assert.equal(out.confirmSeq, 25); // tickless confirms D, not I
+  }
+
   // Sol r30 defect 2: a late first snapshot must not
   // invalidate an in-flight poll for the same recovered
   // room. Snapshots at ticks 3 and 5 are issued in that
