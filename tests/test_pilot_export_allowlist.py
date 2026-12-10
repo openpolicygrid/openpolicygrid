@@ -6570,24 +6570,31 @@ class ConsentFixture:
         # before every slash spelling the
         # decoder recognizes, so an escaped
         # traversal joins the tail and the
-        # whole spelling normalizes. A chunk
-        # starting with an escaped slash
-        # joins like the explicit \/ form;
-        # a raw slash still starts a
-        # separate path.
-        _slash_esc_pat = (
-            r"(?:\\/|\\[xX]" + _hex_pat("2f")
-            + r"|\\[uU]" + _hex_pat("002f")
-            + r"|\\[uU]" + _hex_pat("0000002f") + r")")
+        # whole spelling normalizes.
+        # Round 48 (Sol r46A defect 2): a
+        # chunk beginning with an escaped
+        # slash is a separate path start
+        # exactly like a raw slash, in the
+        # segment tail as in the token
+        # continuation (round 47) — with a
+        # space-bearing root the segment
+        # pass decides, and joining the
+        # escaped chunk there vetoed a
+        # rewrite the raw-slash analogue
+        # performs. The chunk pattern
+        # therefore refuses a leading slash
+        # spelling, and the lookahead joins
+        # only a chunk bearing its slash
+        # past its first character.
         _chunk = (
-            r"(?:\\\\|(?!" + _slash_pat
+            r"(?!" + _slash_pat
+            + r")(?:\\\\|(?!" + _slash_pat
             + r")[^\s'\"`)\]}>/])+")
         _tail = (
             r"(?P<tail>" + _slash_pat
             + r"(?:[^\s'\"`)\]}>]| +(?=(?>(?:"
-            + _chunk + r" +)*(?:"
-            + _slash_esc_pat + r"|" + _chunk
-            + _slash_pat + r"))))*)")
+            + _chunk + r" +)*" + _chunk
+            + _slash_pat + r")))*)")
 
         def _tail_relative(old_segments, tail):
             # Normalize a matched child tail
@@ -7325,33 +7332,65 @@ class ConsentFixture:
             if any(char.isspace() and char != " "
                    for char in core):
                 return False
-            if core == backup_text:
-                return True
-            start = 0
-            if core.startswith(backup_text + "/"):
-                start = len(backup_text)
-            for index in range(start, len(core)):
-                if core[index] == " " and not \
-                        _space_continuation(core, index):
-                    return False
-            if "/" not in core and "\\" not in core:
-                return False
-            # Round 47 (Sol r45A): a whole
-            # spelling must begin as a path
-            # under its decoded readings —
-            # an absolute start, a dot or
-            # dotdot segment, or the first
-            # segment of the quarantine or
-            # restored tree. Prose whose
-            # first segment is none of those
-            # is longer text carrying a
-            # spelling, not one spelling.
+            # Round 48 (Sol r46A defect 1):
+            # the whole-spelling verdict —
+            # restored-root prefix, space
+            # joins, path start — is taken
+            # on each decoded reading, not
+            # only on the raw denoted text.
+            # An escaped spelling of the
+            # restored tree ('/b46
+            # \x2fq46/file/x') failed the
+            # raw prefix check, so the
+            # space scan split it at the
+            # escaped slash before the
+            # decoded path was checked as a
+            # whole, and the recursive token
+            # pass rewrote its suffix as a
+            # separate quarantine path. A
+            # reading that is one whole
+            # spelling adjudicates the
+            # content as that path; prose
+            # readings fail the space scan
+            # on every reading, as before.
             backup_segments = _segments(
                 backup_text)[1]
-            for variant in _decode_variants(core):
-                if variant.startswith("/"):
+
+            def _whole_reading(text):
+                if not text or text[0].isspace():
+                    return False
+                if any(char.isspace()
+                       and char != " "
+                       for char in text):
+                    return False
+                if text == backup_text:
                     return True
-                first = variant.split("/", 1)[0]
+                start = 0
+                if text.startswith(
+                        backup_text + "/"):
+                    start = len(backup_text)
+                for index in range(start, len(text)):
+                    if text[index] == " " and not \
+                            _space_continuation(
+                                text, index):
+                        return False
+                if "/" not in text \
+                        and "\\" not in text:
+                    return False
+                # Round 47 (Sol r45A): a
+                # whole spelling must begin
+                # as a path — an absolute
+                # start, a dot or dotdot
+                # segment, or the first
+                # segment of the quarantine
+                # or restored tree. Prose
+                # whose first segment is
+                # none of those is longer
+                # text carrying a spelling,
+                # not one spelling.
+                if text.startswith("/"):
+                    return True
+                first = text.split("/", 1)[0]
                 if first in (".", ".."):
                     return True
                 if trash_segments \
@@ -7360,7 +7399,11 @@ class ConsentFixture:
                 if backup_segments \
                         and first == backup_segments[0]:
                     return True
-            return False
+                return False
+
+            return any(
+                _whole_reading(variant)
+                for variant in _decode_variants(core))
 
         def _quoted_pass(text, depth):
             pieces = []
@@ -25449,6 +25492,124 @@ class ConsentDryRunTest(unittest.TestCase):
             str(corrected),
             "restored tree not named")
 
+    def test_escaped_restored_spelling_stands_protected(
+            self):
+        # Round 48 (Sol r46A defect 1): an
+        # escaped spelling of the restored
+        # tree failed the raw restored-
+        # prefix check, so the space scan
+        # split it at the escaped slash
+        # before the decoded path was
+        # checked as a whole, and the
+        # recursive token pass rewrote its
+        # suffix as a separate quarantine
+        # path. The whole-spelling verdict
+        # is taken on the decoded readings,
+        # so the escaped spelling stands
+        # protected exactly as its raw
+        # spelling does.
+        trash = Path("/q48/file")
+        backup = Path("/b48 /q48")
+        for spelling in (
+                r"failed at '/b48 \\x2fq48/file/x'",
+                r"failed at '/b48 \\/q48/file/x'",
+                r"failed at '/b48 \\u002fq48/file/x'",
+                r"failed at '/b48 \\U0000002fq48/file/x'",
+                r"failed at '/b48 \x2fq48/file/x'",
+                "failed at '/b48 /q48/file/x'"):
+            error = OSError(spelling)
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIs(
+                corrected, error,
+                "escaped spelling of the "
+                "restored tree was corrected")
+        error = OSError(
+            r"failed at 'see \\x2fq48/file/x'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "prose escaped path escaped "
+            "correction")
+        self.assertIn(
+            "'see /b48 /q48/x'", str(corrected),
+            "prose escaped path was not "
+            "rewritten at the denoted level")
+        self.assertNotIn(
+            "/b48 /b48", str(corrected),
+            "prose literal was rewritten "
+            "twice")
+
+    def test_space_root_tail_separates_escaped_slash(
+            self):
+        # Round 48 (Sol r46A defect 2):
+        # with a space-bearing quarantine
+        # root the segment pass decides,
+        # and its tail still joined a
+        # chunk beginning with an escaped
+        # slash, so the joined traversal
+        # vetoed a rewrite the raw-slash
+        # analogue performs. The tail
+        # separates at an escaped-slash
+        # chunk exactly as at a raw one;
+        # a chunk bearing its escaped
+        # slash past its first character
+        # still joins, so an escaped
+        # traversal through a space-
+        # bearing segment still vetoes.
+        trash = Path("/q48 dir")
+        backup = Path("/b48")
+        for spelling in (
+                r"failed at /q48 dir/sub "
+                r"\x2f..\x2f..\x2foutside",
+                r"failed at /q48 dir/sub "
+                r"\/..\/..\/outside",
+                r"failed at /q48 dir/sub "
+                r"\u002f..\u002f..\u002foutside",
+                "failed at /q48 dir/sub "
+                "/../../outside"):
+            error = OSError(spelling)
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIsNot(
+                corrected, error,
+                "space-bearing root prefix "
+                "escaped correction")
+            self.assertIn(
+                "/b48/sub", str(corrected),
+                "space-bearing root prefix "
+                "was not rewritten")
+        error = OSError(
+            r"failed at /q48 dir/sub "
+            r"dir\x2f..\x2f..\x2foutside")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "escaped traversal through a "
+            "space-bearing segment was "
+            "corrected")
+        error = OSError(
+            r"failed at /q48 dir/sub dir\x2fchild")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            "/b48/sub dir/child", str(corrected),
+            "escaped child through a "
+            "space-bearing segment was "
+            "not rewritten")
+        error = OSError(
+            r"failed at /q/sub \x2f..\x2foutside")
+        corrected = ConsentFixture._restored_discard_error(
+            error, Path("/q"), Path("/b"))
+        self.assertIn(
+            "/b/sub", str(corrected),
+            "space-free root escaped-slash "
+            "separation regressed")
+
     def test_quoted_str_spelling_escapes_control_root(
             self):
         # Round 46 (Sol r44A2 defect 3): a
@@ -25997,6 +26158,8 @@ class DocumentTieInTest(unittest.TestCase):
                        "escaped slash is a separate\npath start",
                        "whole spelling must begin as a path",
                        "denoting the restored tree stays protected",
+                       "escaped spelling of the\nrestored tree is recognized",
+                       "space-bearing root rewrites its\nprefix",
                        "any character a\nliteral must escape",
                        "exhausts its\npull budget is inconclusive",
                        "valid literal under the quote",

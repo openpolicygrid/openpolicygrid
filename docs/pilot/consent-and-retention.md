@@ -536,7 +536,17 @@ being read as one space-bearing spelling; a
 whole spelling must begin as a path, and one
 denoting the quarantine tree takes its
 restored counterpart at that level while one
-denoting the restored tree stays protected.
+denoting the restored tree stays protected. The
+whole-spelling verdict is taken on the decoded
+readings, so an escaped spelling of the
+restored tree is recognized as that tree
+before any space scan can split it at the
+escaped slash, and stands protected exactly
+as its raw spelling does. The segment tail
+separates at an escaped-slash chunk the same
+way, so a space-bearing root rewrites its
+prefix and leaves the separate spelling
+alone, matching the raw-slash analogue.
 Surrogate-pair escapes combine
 into the astral character they denote, and a
 bytes spelling decodes as bytes so a restored
