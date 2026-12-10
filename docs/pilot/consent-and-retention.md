@@ -489,15 +489,33 @@ before any rewrite, so an excursion that pops a
 prefix segment denotes a different path and never
 rewrites; quoted and relative spellings normalize
 the same way, spaces and multi-level excursions
-included. The representation is an exposure like
-the rendering, and malformed notes never trigger
-a correction on their own. A shared location leaf
-keeps a single snapshot at every reference, a
-cyclic location keeps its sibling paths, an
-endless location iterator is read only within a
-bound, and budget exhaustion is inconclusive —
-it counts toward correction, never as proof that
-no quarantine reference exists. A failure that names
+included. A path match starts at a true left
+boundary and normalizes the whole spelling —
+leading excursions and space-bearing segments
+included — so an unrelated longer path never
+rewrites while an unquoted alias denoting the
+tree always does. Surrogate-pair escapes combine
+into the astral character they denote, and a
+bytes spelling decodes as bytes so a restored
+child keeps its real name. The representation is an exposure
+like the rendering, formatting is an exposure
+too, and malformed notes never trigger
+a correction on their own; notes keep their
+exact sequence, order and multiplicity included,
+and every rendering of a note is checked. A
+shared location leaf keeps a
+single snapshot at every reference across the
+trigger, the scan, and the rewrite, a location
+shared with the error's arguments stays exposed
+in both at its restored counterpart, a cyclic
+location keeps its sibling
+paths, an endless location iterator or dict-items
+source is read only within a bound, generated
+members are charged once with partial chunks
+inspected, location rebuilding is linear, and
+budget exhaustion is inconclusive — it counts
+toward correction, never as proof that no
+quarantine reference exists. A failure that names
 only a sibling staging location, which the restore
 does not rename, propagates as the original exception with
 its traceback and cause intact. The correction is
@@ -532,13 +550,16 @@ and must name the restored tree
 and no quarantine form, or a plain error reports
 the restore instead. A corrected candidate whose
 type overrides an audited exposure, or whose
-instance state names the quarantine tree under a
-novel attribute, is rejected for a plain error
-and its traceback is cleared, so no planted
-attribute or frame resurrects the stale path;
-location rebuilding is linear at any depth, and a
-rewritten location key colliding with another key
-fails closed rather than losing an entry. A
+instance state — slot state included — names the
+quarantine tree under a novel attribute, is
+rejected for a plain error and its traceback is
+cleared, so no planted attribute or frame
+resurrects the stale path; a constructor result
+that is not an exception is rejected the same
+way. Location rebuilding is linear at any depth,
+and a rewritten location key colliding with
+another key fails closed rather than losing an
+entry. A
 backup substituted during abort cleanup itself is
 therefore preserved, never deleted by pathname on an
 earlier token read. A crash during quarantine removal

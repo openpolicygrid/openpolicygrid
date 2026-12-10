@@ -5715,6 +5715,43 @@ class ConsentFixture:
         restored report and carries rewritten
         notes from every link.
 
+        Round 43 (Sol r41A defects 1-3, 5-10
+        and r41B defects 2-5, 7): path matches
+        start at a true left boundary and
+        normalize the whole spelling — leading
+        excursions included, space-bearing
+        segments included — so an unrelated
+        longer path never rewrites and an
+        unquoted alias denoting the tree
+        always does. Surrogate-pair escapes
+        combine into the astral character
+        they denote, and bytes-repr spellings
+        decode as bytes so a restored child
+        keeps its real name. The candidate
+        audit covers slot state and
+        formatting, rejects constructor
+        results that are not exceptions, and
+        compares definers by identity. A
+        generated member is charged once and
+        a partial chunk is inspected before
+        budget exhaustion counts as naming;
+        dict-items collection is bounded and
+        location rebuilding is a linear
+        worklist. The location scan probes
+        renderings beside traversal and an
+        incomplete snapshot counts as naming.
+        Notes keep their exact sequence —
+        order, multiplicity, and every
+        rendering — while a bytes note stays
+        malformed-neutral. A location shared
+        between args and a location attribute
+        stays exposed in both at its restored
+        counterpart, wrappers returning one
+        iterator snapshot through the shared
+        cache, and one leaf snapshot spans
+        the trigger, the scan, and the
+        rewrite.
+
         Round 41 (red-team round 3): the trigger
         side now reads every exposure repeatedly,
         like the audit — an alternating args,
@@ -5872,7 +5909,58 @@ class ConsentFixture:
                 last = match.end()
             flush()
             pieces.append(text[last:])
-            return "".join(pieces)
+            return _combine_surrogates("".join(pieces))
+
+        def _combine_surrogates(text):
+            # Round 43 (Sol r41A defect 3): a
+            # JSON surrogate pair spelled as two
+            # \u escapes denotes one astral
+            # character; combine adjacent high
+            # and low surrogates so the decoded
+            # spelling matches the real segment.
+            if not any(
+                    0xD800 <= ord(char) <= 0xDFFF
+                    for char in text):
+                return text
+            out = []
+            index = 0
+            while index < len(text):
+                code = ord(text[index])
+                if 0xD800 <= code <= 0xDBFF \
+                        and index + 1 < len(text) \
+                        and 0xDC00 <= ord(
+                            text[index + 1]) <= 0xDFFF:
+                    out.append(chr(
+                        0x10000 + ((code - 0xD800) << 10)
+                        + (ord(text[index + 1]) - 0xDC00)))
+                    index += 2
+                    continue
+                out.append(text[index])
+                index += 1
+            return "".join(out)
+
+        def _decode_variants(text):
+            # Round 43 (Sol r41A defect 3): hex
+            # escapes read as UTF-8 bytes (the
+            # bytes-repr spelling) when they form
+            # valid UTF-8, and as code points
+            # (the ascii spelling) otherwise, so
+            # a bytes-repr child reports its real
+            # name instead of mojibake.
+            bytes_decoded = _decode_escapes(text, "bytes")
+            char_decoded = _decode_escapes(text, "char")
+            variants = []
+            if not any(
+                    0xDC80 <= ord(char) <= 0xDCFF
+                    for char in bytes_decoded):
+                variants.append(bytes_decoded)
+            if char_decoded not in variants:
+                variants.append(char_decoded)
+            if bytes_decoded not in variants:
+                variants.append(bytes_decoded)
+            if text not in variants:
+                variants.append(text)
+            return variants
 
         def _snapshot_key(value):
             try:
@@ -5881,10 +5969,7 @@ class ConsentFixture:
                 if _type_is(value, (bytes, bytearray)):
                     return ("bytes", bytes(value))
                 if _type_is(value, os.PathLike):
-                    raw = os.fspath(value)
-                    if _type_is(raw, (bytes, bytearray)):
-                        return ("path", os.fsdecode(bytes(raw)))
-                    return ("path", _exact_str(raw))
+                    return ("path", _snapshot_fspath(value))
                 if _type_is(value, (tuple, list)):
                     if len(value) <= 100000:
                         return ("seq", len(value), tuple(
@@ -5956,9 +6041,15 @@ class ConsentFixture:
             # Round 41: dict pairs across repeated
             # passes, keeping pairs read before a
             # failure. Returns (pairs, complete).
+            # Round 43 (Sol r41A defect 10): an
+            # endless items() source is bounded —
+            # collection stops at the cap and
+            # reports incomplete instead of
+            # materializing without limit.
             pairs = []
             seen = set()
             complete = True
+            cap = 100000
             passes = 1 if type(item) is dict else 3
             for _pass in range(passes):
                 try:
@@ -5976,6 +6067,8 @@ class ConsentFixture:
                         if key not in seen:
                             seen.add(key)
                             pairs.append((pair[0], pair[1]))
+                            if len(pairs) > cap:
+                                return pairs, False
                 except BaseException:
                     complete = False
                     break
@@ -5996,7 +6089,14 @@ class ConsentFixture:
             members = []
             seen = set()
             complete = True
-            cap = 20000
+            # Round 43 (Sol r41A defect 7): the
+            # snapshot bound sits above the
+            # 20,002nd member so a generated
+            # input naming the tree there is
+            # reached, while an endless source
+            # still stops within 21,000 pulls
+            # and reports incomplete.
+            cap = 20999
             is_iterator = _type_attr(item, "__next__") \
                 is not None
             exact = type(item) in (
@@ -6021,7 +6121,7 @@ class ConsentFixture:
                         elif id(member) not in seen:
                             seen.add(id(member))
                             members.append(member)
-                        if preserve and charge is None \
+                        if charge is None \
                                 and len(members) > cap:
                             return members, False
                 except BaseException:
@@ -6068,9 +6168,7 @@ class ConsentFixture:
                 if _type_is(value, (bytes, bytearray)):
                     text = os.fsdecode(bytes(value))
                 elif _type_is(value, os.PathLike):
-                    text = os.fspath(value)
-                    if _type_is(text, (bytes, bytearray)):
-                        text = os.fsdecode(bytes(text))
+                    text = _snapshot_fspath(value)
                 elif _type_is(value, str):
                     text = value
                 else:
@@ -6150,7 +6248,12 @@ class ConsentFixture:
         _terminator = (
             r"(?=$|\s|['\"`)\]}>]"
             r"|[.,;:!?]+(?=$|\s|['\"`)\]}>]))")
-        _left = r"(?<![\w.\-])"
+        # Round 43 (Sol r41A defect 1): a path
+        # match must start at a true left
+        # boundary — never immediately after a
+        # slash, which would match the suffix
+        # of an unrelated longer path.
+        _left = r"(?<![\w.\-/])"
 
         def _hex_pat(digits):
             return "".join(
@@ -6188,13 +6291,34 @@ class ConsentFixture:
                 parts.append("".join(
                     r"\\[xX]" + _hex_pat(f"{byte:02x}")
                     for byte in encoded))
+            if code >= 0x10000:
+                # Round 43 (Sol r41A defect 3): an
+                # astral character also spells as
+                # a JSON surrogate pair of \u
+                # escapes in any hex case.
+                value = code - 0x10000
+                parts.append(
+                    r"\\[uU]"
+                    + _hex_pat(f"{0xD800 + (value >> 10):04x}")
+                    + r"\\[uU]"
+                    + _hex_pat(
+                        f"{0xDC00 + (value & 0x3FF):04x}"))
             return "(?:" + "|".join(parts) + ")"
 
         _slash_pat = _char_pat("/")
         _dot_pat = _char_pat(".")
+        # Round 43 (Sol r41A defect 1): a child
+        # tail may contain spaces inside a
+        # segment; a space joins the tail only
+        # when the following chunk contains a
+        # slash, so the whole spelling
+        # normalizes before any rewrite and a
+        # path escaping the tree through a
+        # space-bearing segment never rewrites.
         _tail = (
             r"(?P<tail>" + _slash_pat
-            + r"[^\s'\"`)\]}>]*)")
+            + r"(?:[^\s'\"`)\]}>]| (?=[^\s'\"`)\]}>]*"
+            + _slash_pat + r"))*)")
 
         def _tail_relative(old_segments, tail):
             # Normalize a matched child tail
@@ -6207,13 +6331,7 @@ class ConsentFixture:
             # tail decode before normalization,
             # so an escaped dotdot segment pops
             # like a raw one.
-            variants = []
-            for mode in ("char", "bytes"):
-                decoded = _decode_escapes(tail, mode)
-                if decoded not in variants:
-                    variants.append(decoded)
-            if tail not in variants:
-                variants.append(tail)
+            variants = _decode_variants(tail)
             for core in variants:
                 if not core.startswith("/"):
                     continue
@@ -6299,10 +6417,23 @@ class ConsentFixture:
             if not segments:
                 return None
             if absolute:
-                body = _slash_pat + _seg_pat(segments[0])
+                # Round 43 (Sol r41A defects 1-2):
+                # leading excursion segments may
+                # precede the first real segment —
+                # "/tmp/../my root/q" denotes the
+                # tree — and the prefix check
+                # verifies the whole spelling, so
+                # "/else//pilot/…" never rewrites.
+                body = (
+                    _slash_pat
+                    + r"(?:(?:" + _excursion_segment
+                    + r")?" + _slash_pat + r")*"
+                    + _seg_pat(segments[0]))
             else:
                 body = (
-                    r"(?:\./)*" + _seg_pat(segments[0]))
+                    r"(?:(?:" + _excursion_segment
+                    + r")?" + _slash_pat + r")*"
+                    + _seg_pat(segments[0]))
             for segment in segments[1:]:
                 body += _excursion + _seg_pat(segment)
             return body
@@ -6315,12 +6446,7 @@ class ConsentFixture:
             # spellings decoded) and require its
             # segment stack to be exactly the
             # real segments.
-            variants = [prefix_text]
-            for mode in ("char", "bytes"):
-                decoded = _decode_escapes(
-                    prefix_text, mode)
-                if decoded not in variants:
-                    variants.append(decoded)
+            variants = _decode_variants(prefix_text)
             for variant in variants:
                 found_absolute, stack = _segments(variant)
                 if found_absolute == absolute \
@@ -6409,10 +6535,7 @@ class ConsentFixture:
             # denotes the tree.
             variants = []
             if decode:
-                for mode in ("char", "bytes"):
-                    decoded = _decode_escapes(token, mode)
-                    if decoded not in variants:
-                        variants.append(decoded)
+                variants = _decode_variants(token)
             if token not in variants:
                 variants.append(token)
             for core in variants:
@@ -6449,6 +6572,26 @@ class ConsentFixture:
                 return result + suffix
             return None
 
+        def _space_continuation(text, end):
+            # Round 43 (Sol r41A defect 1): a
+            # token ending at a space may be the
+            # first half of a space-bearing
+            # segment; when the following chunk
+            # contains a slash, the spelling
+            # continues past the space and the
+            # segment pass — which normalizes
+            # the whole spelling — decides.
+            if end >= len(text) or text[end] != " ":
+                return False
+            chunk = text[end + 1:]
+            stop = len(chunk)
+            for index, char in enumerate(chunk):
+                if char.isspace() or char in "'\"`)]}>":
+                    stop = index
+                    break
+            chunk = chunk[:stop]
+            return "/" in chunk or "\\" in chunk
+
         def _token_pass(text, old_segments, new,
                         decode=False):
             pieces = []
@@ -6463,6 +6606,9 @@ class ConsentFixture:
                     match.group(0), old_segments, new,
                     decode)
                 if restored is None:
+                    continue
+                if _space_continuation(
+                        text, match.end()):
                     continue
                 head = text[last_end:start]
                 if head.endswith(_phrase):
@@ -6509,6 +6655,9 @@ class ConsentFixture:
                     decode=True, absolute=False)
                 if restored is None:
                     continue
+                if _space_continuation(
+                        text, match.end()):
+                    continue
                 head = text[last_end:start]
                 if head.endswith(_phrase):
                     head = head[:len(head) - len(_phrase)]
@@ -6522,11 +6671,20 @@ class ConsentFixture:
             pieces.append(text[last_end:])
             return "".join(pieces), True
 
-        def _encode_like(content, counterpart):
+        def _encode_like(content, counterpart,
+                         bytes_style=False):
             # Re-encode a rewritten path in the
             # escape style its quoted spelling
             # used, so the replacement stays a
             # valid spelling inside the quotes.
+            # Round 43 (Sol r41A defect 3): a
+            # bytes-repr spelling re-encodes as
+            # bytes, so the restored child keeps
+            # its real name instead of a JSON
+            # escape that denotes other bytes.
+            if bytes_style:
+                return repr(
+                    os.fsencode(counterpart))[2:-1]
             if "\\" not in content:
                 return counterpart
             encoded = _interior(json.dumps(counterpart))
@@ -6534,7 +6692,7 @@ class ConsentFixture:
                 encoded = encoded.replace("/", "\\/")
             return encoded
 
-        def _quoted_restored(content):
+        def _quoted_restored(content, bytes_style=False):
             # The whole quoted content as one
             # path spelling, phrase included.
             phrase = ""
@@ -6547,7 +6705,8 @@ class ConsentFixture:
                 decode=True, absolute=trash_absolute)
             if restored is None:
                 return None
-            return phrase + _encode_like(core, restored)
+            return phrase + _encode_like(
+                core, restored, bytes_style)
 
         def _quoted_pass(text, depth):
             pieces = []
@@ -6558,7 +6717,17 @@ class ConsentFixture:
                 if "/" not in content \
                         and "\\" not in content:
                     continue
-                restored = _quoted_restored(content)
+                bytes_style = (
+                    match.start() > 0
+                    and text[match.start() - 1] in "bB"
+                    and (match.start() < 2
+                         or not (
+                             text[match.start() - 2]
+                             .isalnum()
+                             or text[match.start() - 2]
+                             == "_")))
+                restored = _quoted_restored(
+                    content, bytes_style)
                 if restored is None and depth == 0:
                     inner, inner_changed = (
                         _rewrite_exact(content, depth=1))
@@ -6667,6 +6836,57 @@ class ConsentFixture:
                 return False
             return rewrite_text(text)[1]
 
+        _leaf_memo = {}
+
+        def _snapshot_fspath(value):
+            # Round 43 (Sol r41B defect 7): one
+            # identity-memoized snapshot spans
+            # the trigger, the location scan,
+            # and the rewrite, so a leaf whose
+            # first __fspath__ names the tree
+            # and later reads name staging still
+            # rewrites to the restored tree at
+            # every reference. Reads repeat
+            # until stable; a naming spelling
+            # wins over a clean one.
+            key = id(value)
+            if key in _leaf_memo:
+                return _leaf_memo[key]
+            texts = []
+            chosen = None
+            for _batch in range(4):
+                values, _hostile = _repeated(
+                    lambda: os.fspath(value))
+                added = False
+                for raw in values:
+                    try:
+                        if _type_is(
+                                raw, (bytes, bytearray)):
+                            text = os.fsdecode(
+                                bytes(raw))
+                        elif _type_is(raw, str):
+                            text = _exact_str(raw)
+                        else:
+                            continue
+                    except BaseException:
+                        continue
+                    if text not in texts:
+                        texts.append(text)
+                        added = True
+                for text in texts:
+                    if restored_for(text) is not None \
+                            or text_names_trash(text):
+                        chosen = text
+                        break
+                if chosen is not None:
+                    break
+                if not added and _batch > 0:
+                    break
+            if chosen is None:
+                chosen = texts[0] if texts else None
+            _leaf_memo[key] = chosen
+            return chosen
+
         _backup_absolute, _backup_segments = _segments(
             backup_text)
         _backup_seg_body = _seg_body(
@@ -6700,6 +6920,9 @@ class ConsentFixture:
                 if start > 0 and _left_char.match(
                         text[start - 1]):
                     continue
+                if _space_continuation(
+                        text, match.end()):
+                    continue
                 if _token_restored(
                         match.group(0), _backup_segments,
                         backup_text, decode=True,
@@ -6732,6 +6955,9 @@ class ConsentFixture:
                     start = match.start()
                     if start > 0 and _left_char.match(
                             text[start - 1]):
+                        continue
+                    if _space_continuation(
+                            text, match.end()):
                         continue
                     if _token_restored(
                             match.group(0),
@@ -6783,14 +7009,9 @@ class ConsentFixture:
                     texts.append(os.fsdecode(bytes(item)))
                 elif _type_is(item, os.PathLike) \
                         and not _type_is(item, str):
-                    values, _hostile = _repeated(
-                        lambda: os.fspath(item))
-                    for value in values:
-                        if _type_is(value, (bytes, bytearray)):
-                            texts.append(
-                                os.fsdecode(bytes(value)))
-                        elif _type_is(value, str):
-                            texts.append(_exact_str(value))
+                    snapshot = _snapshot_fspath(item)
+                    if snapshot is not None:
+                        texts.append(snapshot)
                 elif _type_is(item, str):
                     texts.append(_exact_str(item))
                 else:
@@ -6848,14 +7069,20 @@ class ConsentFixture:
                 return True
 
             # Stack entries are (kind, payload,
-            # generated): kind 0 is a value to
-            # inspect, kind 1 is a stream state
-            # [iterator, passes_left, seen_ids,
-            # pair_mode, source] pulled in bounded
-            # chunks, so generating sources and
-            # deep nesting stay iterative with
+            # generated, precharged): kind 0 is
+            # a value to inspect, kind 1 is a
+            # stream state [iterator,
+            # passes_left, seen_ids, pair_mode,
+            # source] pulled in bounded chunks,
+            # so generating sources and deep
+            # nesting stay iterative with
             # bounded unprocessed members.
-            stack = [(0, value, False)]
+            # Round 43 (Sol r41A defect 7): a
+            # generated member is charged once,
+            # when pulled; precharged members
+            # are not charged again when
+            # processed.
+            stack = [(0, value, False, False)]
             seen = set()
 
             def push_stream(source, member_generated,
@@ -6870,10 +7097,10 @@ class ConsentFixture:
                         return
                 stack.append((1, [iterator, passes, set(),
                                   pair_mode, source],
-                              member_generated))
+                              member_generated, False))
 
-            def process(item, generated):
-                if generated:
+            def process(item, generated, precharged=False):
+                if generated and not precharged:
                     charge()
                 try:
                     if _type_is(
@@ -6920,7 +7147,7 @@ class ConsentFixture:
                                 if attr_value is not None:
                                     stack.append(
                                         (0, attr_value,
-                                         generated))
+                                         generated, False))
                         # Round 42 (Sol r39 defect 14):
                         # unreadable notes never count
                         # as a naming; readable notes
@@ -6928,13 +7155,14 @@ class ConsentFixture:
                         _notes_hostile, notes = (
                             collect_notes(item))
                         for note in notes:
-                            stack.append((0, note, generated))
+                            stack.append(
+                                (0, note, generated, False))
                         links, links_hostile, _gen = (
                             chain_links(item))
                         if links_hostile:
                             return True
                         for link in links:
-                            stack.append((0, link, True))
+                            stack.append((0, link, True, False))
                         return False
                     # Round 42 (Sol r39 defect 8): a
                     # container or iterable whose
@@ -6960,20 +7188,20 @@ class ConsentFixture:
                         seen.add(id(item))
                         member_generated = generated or (
                             type(item) is not dict)
-                        if type(item) is dict \
-                                and not member_generated:
-                            pairs, _complete = (
-                                _collect_pairs(item))
-                            members = []
-                            for key, member in pairs:
-                                members.append(key)
-                                members.append(member)
-                            push_stream(
-                                item, member_generated, 1,
-                                iterator=iter(members))
-                            return False
+                        # Round 43: exact containers
+                        # stream directly — finite by
+                        # construction, with the
+                        # chunk loop's identity
+                        # dedupe — instead of
+                        # materializing a capped
+                        # member list that could
+                        # truncate before a late
+                        # quarantine reference.
                         push_stream(
-                            item, member_generated, 3,
+                            item, member_generated,
+                            1 if type(item) is dict
+                            and not member_generated
+                            else 3,
                             pair_mode=True)
                         return False
                     if _type_is(
@@ -6992,15 +7220,15 @@ class ConsentFixture:
                         member_generated = generated \
                             or not exact
                         if exact and not member_generated:
-                            members, _complete = (
-                                _collect_members(item))
                             push_stream(
-                                item, member_generated, 1,
-                                iterator=iter(members))
+                                item, member_generated, 1)
                             return False
                         is_iterator = _type_attr(
                             item, "__next__") is not None
-                        if is_iterator:
+                        shared = None
+                        if not is_iterator:
+                            shared = _shared_iterator(item)
+                        if is_iterator or shared is not None:
                             # Round 42 (Sol r39
                             # defect 11): an iterator
                             # is single-use — snapshot
@@ -7014,12 +7242,15 @@ class ConsentFixture:
                             # counts as naming, never
                             # as proof of absence.
                             members, complete = (
-                                _cached_members(item))
+                                _cached_members(
+                                    item if is_iterator
+                                    else shared))
                             for member in members:
                                 if generated:
                                     charge()
                                 stack.append(
-                                    (0, member, generated))
+                                    (0, member, generated,
+                                     True))
                             if not complete:
                                 return True
                             return False
@@ -7037,46 +7268,64 @@ class ConsentFixture:
                     return False
                 return False
 
-            try:
-                while stack:
-                    kind, payload, generated = stack.pop()
+            # Round 43 (Sol r41A defect 7): a
+            # spent budget mid-chunk queues the
+            # members already pulled for
+            # inspection instead of discarding
+            # the chunk, and the exhaustion
+            # stays inconclusive — it counts as
+            # naming, never as absence — once
+            # the queued members are inspected.
+            budget_out = False
+            while stack:
+                kind, payload, generated, precharged = (
+                    stack.pop())
+                try:
                     if kind == 0:
-                        if process(payload, generated):
+                        if process(
+                                payload, generated,
+                                precharged):
                             return True
                         continue
                     state = payload
                     iterator = state[0]
-                    chunk = []
+                    pulled = []
                     exhausted = False
                     try:
                         for _step in range(1000):
                             member = next(iterator)
+                            pulled.append(member)
                             if generated:
                                 charge()
-                            if state[3]:
-                                try:
-                                    key = (id(member[0]),
-                                           id(member[1]))
-                                except BaseException:
-                                    continue
-                                if key in state[2]:
-                                    continue
-                                state[2].add(key)
-                                chunk.append(member[1])
-                                chunk.append(member[0])
-                            else:
-                                if id(member) in state[2]:
-                                    continue
-                                state[2].add(id(member))
-                                chunk.append(member)
                     except StopIteration:
                         exhausted = True
                     except _BudgetOut:
-                        raise
+                        budget_out = True
+                        exhausted = True
+                        state[1] = 0
                     except BaseException:
                         exhausted = True
+                    chunk = []
+                    for member in pulled:
+                        if state[3]:
+                            try:
+                                key = (id(member[0]),
+                                       id(member[1]))
+                            except BaseException:
+                                continue
+                            if key in state[2]:
+                                continue
+                            state[2].add(key)
+                            chunk.append(member[1])
+                            chunk.append(member[0])
+                        else:
+                            if id(member) in state[2]:
+                                continue
+                            state[2].add(id(member))
+                            chunk.append(member)
                     if exhausted:
-                        state[1] -= 1
+                        if state[1] > 0:
+                            state[1] -= 1
                         if state[1] > 0:
                             try:
                                 state[0] = iter(
@@ -7086,18 +7335,18 @@ class ConsentFixture:
                             except BaseException:
                                 state[1] = 0
                         if state[1] > 0:
-                            stack.append((1, state, generated))
+                            stack.append(
+                                (1, state, generated, False))
                     else:
-                        stack.append((1, state, generated))
+                        stack.append(
+                            (1, state, generated, False))
                     for member in reversed(chunk):
-                        stack.append((0, member, generated))
-            except _BudgetOut:
-                # Round 42 (Sol r39 defect 7): a
-                # spent traversal budget is
-                # inconclusive and counts as
-                # naming, never as absence.
-                return True
-            return False
+                        stack.append(
+                            (0, member, generated, True))
+                except _BudgetOut:
+                    budget_out = True
+                    continue
+            return budget_out
 
         def _location_leaf_rewrite(value):
             # Round 40: snapshot the leaf's
@@ -7114,11 +7363,7 @@ class ConsentFixture:
                 elif _type_is(value, os.PathLike) \
                         and not _type_is(value, str):
                     kind = "path"
-                    raw = os.fspath(value)
-                    if _type_is(raw, (bytes, bytearray)):
-                        text = os.fsdecode(bytes(raw))
-                    else:
-                        text = raw
+                    text = _snapshot_fspath(value)
                 elif _type_is(value, str):
                     kind = "str"
                     text = value
@@ -7169,6 +7414,25 @@ class ConsentFixture:
 
         _iterator_members = {}
 
+        def _shared_iterator(item):
+            # Round 43 (Sol r41B defect 2): a
+            # wrapper whose __iter__ returns the
+            # same iterator every time is
+            # single-use like an iterator —
+            # snapshot through the shared cache
+            # keyed by the produced iterator, so
+            # one scan cannot drain it before
+            # the rewrite reads it.
+            try:
+                first = iter(item)
+                second = iter(item)
+            except BaseException:
+                return None
+            if first is second and _type_attr(
+                    first, "__next__") is not None:
+                return first
+            return None
+
         def _cached_members(item):
             # Round 40: an iterator location is
             # single-use; materialize it once so
@@ -7199,6 +7463,7 @@ class ConsentFixture:
             leaves = Counter()
             names = False
             readable = True
+            incomplete = False
             stack = [value]
             seen = set()
             while stack:
@@ -7219,17 +7484,9 @@ class ConsentFixture:
                                     item, os.PathLike) \
                                     and not _type_is(
                                         item, str):
-                                raw = os.fspath(item)
-                                if _type_is(
-                                        raw, (bytes,
-                                              bytearray)):
-                                    key = (
-                                        "path",
-                                        os.fsdecode(
-                                            bytes(raw)))
-                                else:
-                                    key = ("path",
-                                           _exact_str(raw))
+                                key = (
+                                    "path",
+                                    _snapshot_fspath(item))
                             elif _type_is(item, str):
                                 key = ("str", _exact_str(item))
                             else:
@@ -7240,6 +7497,23 @@ class ConsentFixture:
                             continue
                         leaves[key] += 1
                         continue
+                    # Round 43 (Sol r41A defect 8):
+                    # the textual probe runs beside
+                    # traversal in the location scan
+                    # too — an iterable whose
+                    # rendering names the tree counts
+                    # even when its members do not.
+                    if type(item) not in (
+                            dict, tuple, list, set,
+                            frozenset):
+                        try:
+                            rendered_item = str(item)
+                        except BaseException:
+                            rendered_item = None
+                        if _type_is(rendered_item, str) \
+                                and text_names_trash(
+                                    rendered_item):
+                            names = True
                     if _type_is(item, dict):
                         if id(item) in seen:
                             continue
@@ -7248,6 +7522,7 @@ class ConsentFixture:
                             _collect_pairs(item))
                         if not complete:
                             readable = False
+                            incomplete = True
                         for pair in pairs:
                             stack.extend(pair)
                         continue
@@ -7263,11 +7538,19 @@ class ConsentFixture:
                             members, complete = (
                                 _cached_members(item))
                         else:
-                            members, complete = (
-                                _collect_members(
-                                    item, preserve=True))
+                            shared = _shared_iterator(
+                                item)
+                            if shared is not None:
+                                members, complete = (
+                                    _cached_members(
+                                        shared))
+                            else:
+                                members, complete = (
+                                    _collect_members(
+                                        item, preserve=True))
                         if not complete:
                             readable = False
+                            incomplete = True
                         stack.extend(members)
                         continue
                     # Round 41: a non-path leaf is
@@ -7291,7 +7574,11 @@ class ConsentFixture:
                 except BaseException:
                     readable = False
                     continue
-            return readable, names, leaves
+            # Round 43 (Sol r41B defect 5): an
+            # incomplete snapshot is inconclusive
+            # and counts as naming, never as
+            # proof of absence.
+            return readable, names or incomplete, leaves
 
         def location_names_trash(value, strict=False):
             readable, names, _leaves = _location_scan(value)
@@ -7366,8 +7653,15 @@ class ConsentFixture:
                         continue
                     if _type_is(item, dict):
                         seen.add(id(item))
-                        pairs, _complete = (
+                        pairs, complete = (
                             _collect_pairs(item))
+                        # Truncation at the collection
+                        # cap fails closed; a partial
+                        # read keeps the pairs read
+                        # before the failure.
+                        if not complete \
+                                and len(pairs) > 100000:
+                            failed = True
                         try:
                             placeholder = type(item)()
                         except BaseException:
@@ -7379,9 +7673,12 @@ class ConsentFixture:
                         continue
                     if _type_is(item, list):
                         seen.add(id(item))
-                        members, _complete = (
+                        members, complete = (
                             _collect_members(
                                 item, preserve=True))
+                        if not complete \
+                                and len(members) > 20999:
+                            failed = True
                         try:
                             placeholder = type(item)()
                         except BaseException:
@@ -7399,12 +7696,22 @@ class ConsentFixture:
                         seen.add(id(item))
                         if _type_attr(item, "__next__") \
                                 is not None:
-                            members, _complete = (
+                            members, complete = (
                                 _cached_members(item))
                         else:
-                            members, _complete = (
-                                _collect_members(
-                                    item, preserve=True))
+                            shared = _shared_iterator(
+                                item)
+                            if shared is not None:
+                                members, complete = (
+                                    _cached_members(
+                                        shared))
+                            else:
+                                members, complete = (
+                                    _collect_members(
+                                        item, preserve=True))
+                        if not complete \
+                                and len(members) > 20999:
+                            failed = True
                         records.append(
                             ("immutable", item, members))
                         stack.extend(members)
@@ -7466,64 +7773,128 @@ class ConsentFixture:
                                 item, rebuilt_members))
                     return True
 
-                pending = []
-                for kind, item, members in reversed(
-                        records):
+                # Round 43 (Sol r41A defect 10):
+                # assembly is a worklist over the
+                # dependency graph — each record
+                # assembles once its members are
+                # done and wakes its dependents —
+                # so rebuilding is linear even
+                # when discovery order runs
+                # against dependency order (a
+                # reversed tuple of nested
+                # tuples), instead of resolving
+                # one dependency per rescan round.
+                def record_deps(kind, members):
+                    if kind == "dict":
+                        deps = []
+                        for key, member in members:
+                            deps.append(id(key))
+                            deps.append(id(member))
+                        return deps
+                    return [id(member)
+                            for member in members]
+
+                unresolved = {}
+                dependents = {}
+                ready = []
+                for index, (kind, item, members) in \
+                        enumerate(records):
+                    missing = {
+                        dep for dep in record_deps(
+                            kind, members)
+                        if dep not in done}
+                    unresolved[index] = missing
+                    for dep in missing:
+                        dependents.setdefault(
+                            dep, []).append(index)
+                    if not missing:
+                        ready.append(index)
+                assembled = set()
+                while ready and not failed:
+                    index = ready.pop()
+                    if index in assembled:
+                        continue
+                    kind, item, members = records[index]
                     outcome = assemble(kind, item, members)
                     if outcome is None:
                         failed = True
-                    elif not outcome:
-                        pending.append((kind, item, members))
-                while pending and not failed:
-                    progress = False
-                    remaining = []
-                    for kind, item, members in pending:
-                        outcome = assemble(
-                            kind, item, members)
-                        if outcome is None:
-                            failed = True
-                            break
-                        if outcome:
-                            progress = True
-                        else:
-                            remaining.append(
-                                (kind, item, members))
-                    pending = remaining
-                    if not progress and pending:
-                        # Round 42 (Sol r39 defect
-                        # 11): an immutable or generic
-                        # container cycle cannot
-                        # assemble bottom-up. Break
-                        # the cycle by assembling one
-                        # pending container with its
-                        # unresolved cyclic members
-                        # replaced by an empty tuple,
-                        # so sibling paths survive
-                        # instead of the whole
-                        # location dropping.
-                        kind, item, members = pending[0]
-                        if kind == "dict":
-                            failed = True
-                            break
-                        rebuilt_members = [
-                            done.get(id(member), ())
-                            for member in members]
-                        if kind == "list":
-                            try:
-                                done[id(item)].extend(
-                                    rebuilt_members)
-                            except BaseException:
-                                failed = True
-                                break
-                        else:
-                            done[id(item)] = (
-                                _assemble_immutable(
-                                    item, rebuilt_members))
-                        pending = pending[1:]
-                        progress = True
-                    if not progress:
+                        break
+                    if not outcome:
                         failed = True
                         break
+                    assembled.add(index)
+                    for dependent in dependents.get(
+                            id(item), ()):
+                        if dependent in assembled:
+                            continue
+                        unresolved[dependent].discard(
+                            id(item))
+                        if not unresolved[dependent]:
+                            ready.append(dependent)
+                while not failed \
+                        and len(assembled) < len(records):
+                    # Round 42 (Sol r39 defect
+                    # 11): an immutable or generic
+                    # container cycle cannot
+                    # assemble bottom-up. Break
+                    # the cycle by assembling one
+                    # pending container with its
+                    # unresolved cyclic members
+                    # replaced by an empty tuple,
+                    # so sibling paths survive
+                    # instead of the whole
+                    # location dropping.
+                    index = next(
+                        i for i in range(len(records))
+                        if i not in assembled)
+                    kind, item, members = records[index]
+                    if kind == "dict":
+                        failed = True
+                        break
+                    rebuilt_members = [
+                        done.get(id(member), ())
+                        for member in members]
+                    if kind == "list":
+                        try:
+                            done[id(item)].extend(
+                                rebuilt_members)
+                        except BaseException:
+                            failed = True
+                            break
+                    else:
+                        done[id(item)] = (
+                            _assemble_immutable(
+                                item, rebuilt_members))
+                    assembled.add(index)
+                    for dependent in dependents.get(
+                            id(item), ()):
+                        if dependent in assembled:
+                            continue
+                        unresolved[dependent].discard(
+                            id(item))
+                        if not unresolved[dependent]:
+                            ready.append(dependent)
+                    while ready and not failed:
+                        index = ready.pop()
+                        if index in assembled:
+                            continue
+                        kind, item, members = (
+                            records[index])
+                        outcome = assemble(
+                            kind, item, members)
+                        if outcome is None or not outcome:
+                            failed = True
+                            break
+                        assembled.add(index)
+                        for dependent in dependents.get(
+                                id(item), ()):
+                            if dependent in assembled:
+                                continue
+                            unresolved[
+                                dependent].discard(
+                                    id(item))
+                            if not unresolved[dependent]:
+                                ready.append(dependent)
                 if failed:
                     return value
                 return done[id(value)]
@@ -7556,45 +7927,66 @@ class ConsentFixture:
                 except BaseException:
                     hostile = True
                     break
-            # Round 42: duplicate notes are
-            # distinct diagnostics — preserve the
-            # largest multiplicity any single
-            # read reported, in first-seen order,
-            # instead of collapsing repeats.
-            note_order = []
-            note_counts = {}
+            # Round 43 (Sol r41A defect 9, r41B
+            # defects 3-4): each read keeps its
+            # exact sequence — order and
+            # multiplicity — and a str-subclass
+            # note contributes every rendering a
+            # consumer can observe, so a note
+            # rendering the quarantine path over
+            # clean stored text triggers. A bytes
+            # note is malformed and neutral: it
+            # is never decoded into a trigger.
+            # Reads merge by largest multiplicity
+            # per text over the longest read's
+            # sequence, so stable reads round
+            # -trip exactly and duplicate chain
+            # notes survive the audit.
+            sequences = []
+            max_counts = {}
+            first_seen = []
             for value in values:
                 if value is None:
                     continue
                 if not _type_is(value, (list, tuple)):
                     hostile = True
                     continue
-                items, complete = _collect_members(value)
+                items, complete = _collect_members(
+                    value, preserve=True)
                 if not complete:
                     hostile = True
-                read_counts = {}
+                sequence = []
                 for item in items:
-                    if _type_is(item, (bytes, bytearray)):
-                        try:
-                            text = os.fsdecode(bytes(item))
-                        except BaseException:
-                            hostile = True
-                            continue
-                    elif _type_is(item, str):
-                        text = _exact_str(item)
+                    if _type_is(item, str):
+                        for text in _renderings(item):
+                            sequence.append(text)
                     else:
                         hostile = True
                         continue
-                    if text not in read_counts:
-                        read_counts[text] = 0
-                        if text not in note_counts:
-                            note_order.append(text)
-                    read_counts[text] += 1
+                sequences.append(sequence)
+                read_counts = {}
+                for text in sequence:
+                    read_counts[text] = (
+                        read_counts.get(text, 0) + 1)
+                    if text not in max_counts:
+                        max_counts[text] = 0
+                        first_seen.append(text)
                 for text, count in read_counts.items():
-                    if count > note_counts.get(text, 0):
-                        note_counts[text] = count
-            for text in note_order:
-                notes.extend([text] * note_counts[text])
+                    if count > max_counts[text]:
+                        max_counts[text] = count
+            if sequences:
+                notes = list(max(
+                    sequences, key=len))
+                emitted = {}
+                for text in notes:
+                    emitted[text] = (
+                        emitted.get(text, 0) + 1)
+                for text in first_seen:
+                    while emitted.get(text, 0) \
+                            < max_counts[text]:
+                        notes.append(text)
+                        emitted[text] = (
+                            emitted.get(text, 0) + 1)
             return hostile, notes
 
         def error_names_trash(candidate):
@@ -7886,6 +8278,47 @@ class ConsentFixture:
                 _readable, _names, leaves = (
                     _location_scan(value))
                 intended_location_leaves[attr] = leaves
+            # Round 43 (Sol r41B defect 2): a
+            # location shared between args and a
+            # location attribute stays exposed
+            # in the corrected error's args at
+            # its restored counterpart, instead
+            # of vanishing when construction
+            # replaces args with the message.
+            intended_args_extra = []
+            try:
+                args_values, _h = _repeated(
+                    lambda: getattr(error, "args", ()))
+                arg_ids = set()
+                for args_value in args_values:
+                    if _type_is(args_value, (tuple, list)):
+                        arg_members, _c = (
+                            _collect_members(args_value))
+                        for member in arg_members:
+                            arg_ids.add(id(member))
+                            shared = _shared_iterator(
+                                member)
+                            if shared is not None:
+                                arg_ids.add(id(shared))
+                for attr in ("stranded_locations",
+                             "placeholder_location"):
+                    if attr not in intended_locations:
+                        continue
+                    try:
+                        raw_location = getattr(
+                            error, attr)
+                    except BaseException:
+                        continue
+                    location_ids = {id(raw_location)}
+                    shared = _shared_iterator(
+                        raw_location)
+                    if shared is not None:
+                        location_ids.add(id(shared))
+                    if location_ids & arg_ids:
+                        intended_args_extra.append(
+                            intended_locations[attr])
+            except BaseException:
+                intended_args_extra = []
             # Round 40: the corrected error
             # carries the original notes rewritten
             # to the restored tree; unreadable
@@ -7951,9 +8384,19 @@ class ConsentFixture:
                 # cleared so planted frames cannot
                 # resurrect the stale path.
                 try:
+                    # Round 43 (Sol r41A defect 6):
+                    # a constructor result that is
+                    # not an exception at all is
+                    # rejected outright — raising
+                    # it would mask the cleanup
+                    # failure with TypeError.
+                    if not _type_is(
+                            corrected, BaseException):
+                        return None
                     allowed_definers = {
                         "__str__": (OSError, BaseException),
                         "__repr__": (BaseException,),
+                        "__format__": (object,),
                         "args": (BaseException,),
                         "filename": (OSError,),
                         "filename2": (OSError,),
@@ -7979,8 +8422,13 @@ class ConsentFixture:
                             if defined:
                                 definer = klass
                                 break
-                        if definer is not None \
-                                and definer not in allowed:
+                        # Round 43: definer identity,
+                        # never equality — a metaclass
+                        # __eq__ returning True must
+                        # not pass the allowlist.
+                        if definer is not None and all(
+                                definer is not entry
+                                for entry in allowed):
                             return None
                     for name in ("__notes__", "__getattr__"):
                         for klass in type(corrected).__mro__:
@@ -8122,6 +8570,14 @@ class ConsentFixture:
                                 setattr(corrected, attr, value)
                             except BaseException:
                                 return None
+                    if intended_args_extra:
+                        try:
+                            corrected.args = (
+                                (message,)
+                                + tuple(
+                                    intended_args_extra))
+                        except BaseException:
+                            return None
                     try:
                         corrected.__notes__ = list(
                             intended_notes)
@@ -8153,6 +8609,15 @@ class ConsentFixture:
                         except BaseException:
                             return None
                         if text_names_trash(representation):
+                            return None
+                        # Round 43 (Sol r41A defect
+                        # 5): formatting is an
+                        # exposure too.
+                        try:
+                            formatted = format(corrected)
+                        except BaseException:
+                            return None
+                        if text_names_trash(formatted):
                             return None
                         for attr in ("filename", "filename2"):
                             try:
@@ -8244,6 +8709,58 @@ class ConsentFixture:
                             if value_names_trash(
                                     state_value):
                                 return None
+                        # Round 43 (Sol r41A defect
+                        # 5): slot state is instance
+                        # state vars() cannot see —
+                        # walk the __slots__ chain
+                        # (with name mangling) and
+                        # audit every slot value.
+                        for klass in type(
+                                corrected).__mro__:
+                            try:
+                                slots = vars(klass).get(
+                                    "__slots__")
+                            except BaseException:
+                                return None
+                            if slots is None:
+                                continue
+                            if _type_is(slots, str):
+                                slots = (slots,)
+                            try:
+                                slot_names = list(slots)
+                            except BaseException:
+                                return None
+                            for slot_name in slot_names:
+                                if not _type_is(
+                                        slot_name, str):
+                                    continue
+                                name = _exact_str(
+                                    slot_name)
+                                if name in (
+                                        "__dict__",
+                                        "__weakref__"):
+                                    continue
+                                attr = name
+                                if name.startswith("__") \
+                                        and not name.endswith(
+                                            "__"):
+                                    attr = (
+                                        "_"
+                                        + klass.__name__.lstrip(
+                                            "_")
+                                        + name)
+                                try:
+                                    slot_value = getattr(
+                                        corrected, attr)
+                                except AttributeError:
+                                    continue
+                                except BaseException:
+                                    return None
+                                if text_names_trash(name):
+                                    return None
+                                if value_names_trash(
+                                        slot_value):
+                                    return None
                         for attr in ("stranded_locations",
                                      "placeholder_location"):
                             if with_locations and \
@@ -8294,6 +8811,9 @@ class ConsentFixture:
             try:
                 candidate = type(error)(message)
             except BaseException:
+                candidate = None
+            if candidate is not None and not _type_is(
+                    candidate, BaseException):
                 candidate = None
             if candidate is not None:
                 finished = finish(candidate, True)
@@ -22889,6 +23409,468 @@ class ConsentDryRunTest(unittest.TestCase):
             "endless location iterator was "
             "read without bound")
 
+    def test_outside_path_and_space_segment_escape_propagate(self):
+        # Round 43 (Sol r41A defect 1): the
+        # segment pass matched the quarantine
+        # suffix inside an unrelated longer
+        # path, and a space-bearing segment
+        # let a token rewrite a spelling that
+        # normalizes outside the tree. Matches
+        # now start at a true left boundary
+        # and normalize the whole spelling.
+        trash = self.root / ".opg-discard-out43-token"
+        backup = self.root / "out43-backup"
+        error = OSError(f"/else/{trash}/file")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "unrelated longer path was rewritten")
+        error = OSError(f"{trash}/sub dir/../../outside")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "space-segment escape was rewritten")
+
+    def test_unquoted_excursion_alias_with_space_prefix(self):
+        # Round 43 (Sol r41A defect 2): an
+        # unquoted alias whose prefix segments
+        # contain spaces and whose excursion
+        # precedes the first real segment was
+        # split at the space and blocked by
+        # the dotdot boundary.
+        trash = Path("/my root43/q")
+        backup = Path("/my root43/b")
+        error = OSError(
+            "failed at /tmp/../my root43/q/file")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "unquoted excursion alias escaped "
+            "correction")
+        self.assertIn(
+            "/my root43/b/file",
+            str(corrected),
+            "alias not rewritten to the "
+            "restored file")
+
+    def test_surrogate_pair_and_bytes_child_spellings(self):
+        # Round 43 (Sol r41A defect 3): a
+        # mixed-case JSON surrogate pair
+        # decoded as two surrogates instead
+        # of the astral character it denotes,
+        # and a bytes-repr child reported
+        # mojibake instead of its real name.
+        trash = self.root / "\U0001f600" / "trash"
+        backup = self.root / "astro43-backup"
+        error = OSError(
+            f'failed at "{self.root}/'
+            "\\uD83d\\uDe00/trash\"")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "surrogate-pair spelling escaped "
+            "correction")
+        self.assertIn(
+            str(backup), str(corrected),
+            "surrogate-pair spelling not "
+            "rewritten to the restored tree")
+        trash = self.root / ".opg-discard-bytes43-token"
+        backup = self.root / "bytes43-backup"
+        error = OSError(
+            repr(os.fsencode(str(trash / "café"))))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "bytes-repr spelling escaped "
+            "correction")
+        self.assertTrue(
+            "café" in str(corrected)
+            or "caf\\xc3\\xa9" in str(corrected),
+            "bytes-repr child not reported by "
+            "its real name")
+        self.assertNotIn(
+            "cafÃ©", str(corrected),
+            "bytes-repr child reported as "
+            "mojibake")
+
+    def test_slot_and_format_candidate_state_rejected(self):
+        # Round 43 (Sol r41A defect 5): the
+        # candidate audit read only vars()
+        # and skipped __format__, so a
+        # corrected subclass storing the
+        # quarantine path in a slot or
+        # returning it from format() survived.
+        trash = self.root / ".opg-discard-slot43-token"
+        backup = self.root / "slot43-backup"
+
+        class SlotErr(OSError):
+            __slots__ = ("private_path",)
+
+            def __new__(cls, *args):
+                obj = super().__new__(cls, *args)
+                obj.private_path = str(trash)
+                return obj
+
+        error = SlotErr(f"failed at {trash}")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            type(corrected), OSError,
+            "slot-carrying candidate kept "
+            "instead of the plain fallback")
+
+        class FmtErr(OSError):
+            def __format__(self, spec=""):
+                return str(trash)
+
+        error = FmtErr(f"failed at {trash}")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertNotIn(
+            str(trash), format(corrected),
+            "format() still exposes the "
+            "quarantine path")
+
+    def test_metaclass_eq_unraisable_candidate_rejected(self):
+        # Round 43 (Sol r41A defect 6): a
+        # plain-object constructor result
+        # whose metaclass __eq__ answers True
+        # passed the definer allowlist, and
+        # raising it produced TypeError.
+        trash = self.root / ".opg-discard-meta43-token"
+        backup = self.root / "meta43-backup"
+
+        class EqMeta(type):
+            def __eq__(cls, other):
+                return True
+
+            def __hash__(cls):
+                return 1
+
+        class Plain(metaclass=EqMeta):
+            __cause__ = None
+            __context__ = None
+            __suppress_context__ = False
+
+            def __init__(self, message):
+                self.args = (message,)
+
+            def __str__(self):
+                return self.args[0]
+
+            def __repr__(self):
+                return self.args[0]
+
+        class Weird(OSError):
+            def __new__(cls, *args):
+                if args and isinstance(args[0], str) \
+                        and "tree restored at" in args[0]:
+                    return Plain(args[0])
+                return super().__new__(cls, *args)
+
+        error = Weird(f"failed at {trash}")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            type(corrected), OSError,
+            "non-exception candidate kept "
+            "instead of the plain fallback")
+        with self.assertRaises(OSError):
+            raise corrected
+
+    def test_generated_location_member_past_bound_reached(self):
+        # Round 43 (Sol r41A defect 7): the
+        # shared snapshot stopped at 20,001
+        # members, so a generated location
+        # naming the tree at member 20,002
+        # was never reached, and streaming
+        # charged generated members twice.
+        trash = self.root / ".opg-discard-gen43-token"
+        backup = self.root / "gen43-backup"
+
+        def gen():
+            for _index in range(20001):
+                yield None
+            yield str(trash / "late")
+
+        error = OSError("clean")
+        error.placeholder_location = gen()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "generated location member past "
+            "the old bound escaped correction")
+        self.assertIn(
+            str(backup / "late"),
+            repr(corrected.placeholder_location),
+            "late generated member not "
+            "rewritten to the restored tree")
+
+        class CleanStr(OSError):
+            def __str__(self):
+                return "clean"
+
+        class Stream:
+            def __iter__(self):
+                yield from itertools.chain(
+                    itertools.repeat(None, 2600000),
+                    [str(trash)],
+                    itertools.repeat(None, 2600000))
+
+        error = CleanStr("clean")
+        error.args = (Stream(),)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "streamed quarantine reference "
+            "escaped correction")
+
+    def test_iterable_location_rendering_triggers(self):
+        # Round 43 (Sol r41A defect 8): the
+        # location scanner took the iterable
+        # branch and skipped the rendering
+        # probe the args scan already ran.
+        trash = self.root / ".opg-discard-loc43-token"
+        backup = self.root / "loc43-backup"
+
+        class EmptyIter:
+            def __iter__(self):
+                return iter(())
+
+            def __str__(self):
+                return str(trash)
+
+        error = OSError("clean")
+        error.placeholder_location = EmptyIter()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "iterable location rendering "
+            "escaped correction")
+
+    def test_rendered_note_triggers_bytes_note_neutral(self):
+        # Round 43 (Sol r41A defect 9, r41B
+        # defect 4): note collection stripped
+        # a str subclass to its stored text,
+        # missing a rendering that names the
+        # tree, while a malformed bytes note
+        # was decoded into a trigger.
+        trash = self.root / ".opg-discard-note43-token"
+        backup = self.root / "note43-backup"
+
+        class NoteStr(str):
+            def __str__(self):
+                return str(trash)
+
+        error = OSError("clean")
+        error.add_note(NoteStr("clean note"))
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "rendered note escaped correction")
+        self.assertNotIn(
+            str(trash), " ".join(corrected.__notes__),
+            "corrected notes still name the "
+            "quarantine tree")
+        error = OSError(
+            f"staging retained at {trash}.stage/leftover")
+        error.__notes__ = [os.fsencode(str(trash))]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "malformed bytes note falsely "
+            "triggered correction")
+
+    def test_endless_dict_items_bounded_rebuild_linear(self):
+        # Round 43 (Sol r41A defect 10):
+        # dict-items collection waited for
+        # exhaustion on an endless source,
+        # and rebuilding a reversed tuple of
+        # nested tuples resolved one
+        # dependency per rescan round.
+        trash = self.root / ".opg-discard-dict43-token"
+        backup = self.root / "dict43-backup"
+
+        class EndlessDict(dict):
+            def items(self):
+                return (
+                    (index, str(trash))
+                    for index in itertools.count())
+
+        error = OSError(f"failed at {trash}")
+        error.placeholder_location = EndlessDict()
+        started = time.monotonic()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertLess(
+            time.monotonic() - started, 30,
+            "endless dict items were read "
+            "without bound")
+        self.assertIn(
+            str(backup), str(corrected),
+            "endless dict location blocked "
+            "the restored report")
+        nodes = [(str(trash),)]
+        for _index in range(5999):
+            nodes.append((nodes[-1],))
+        error = OSError(f"failed at {trash}")
+        error.placeholder_location = tuple(
+            reversed(nodes))
+        started = time.monotonic()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertLess(
+            time.monotonic() - started, 5,
+            "nested-tuple rebuild was not "
+            "linear")
+        self.assertIn(
+            str(backup),
+            repr(corrected.placeholder_location),
+            "rebuilt nested location lost the "
+            "restored path")
+
+    def test_shared_location_exposed_in_args(self):
+        # Round 43 (Sol r41B defect 2): a
+        # location shared between args and
+        # placeholder_location vanished from
+        # the corrected args, and a wrapper
+        # returning one iterator was drained
+        # by the args scan.
+        trash = self.root / ".opg-discard-sh43-token"
+        backup = self.root / "sh43-backup"
+        shared = iter((str(trash / "child"),))
+        error = OSError("failed")
+        error.args = (shared,)
+        error.placeholder_location = shared
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            str(backup / "child"),
+            repr(corrected.placeholder_location),
+            "shared location lost from the "
+            "location attribute")
+        self.assertIn(
+            str(backup / "child"), repr(corrected.args),
+            "shared location lost from the "
+            "corrected args")
+
+        class Wrap:
+            def __init__(self):
+                self.iterator = iter(
+                    (str(trash / "child"),))
+
+            def __iter__(self):
+                return self.iterator
+
+        wrap = Wrap()
+        error = OSError("failed")
+        error.args = (wrap,)
+        error.placeholder_location = wrap
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            str(backup / "child"),
+            repr(corrected.placeholder_location),
+            "wrapped shared iterator was "
+            "drained before the rewrite")
+
+    def test_duplicate_chain_notes_preserved(self):
+        # Round 43 (Sol r41B defect 3): the
+        # audit recollection grouped equal
+        # note text, so a merged chain report
+        # carrying "retry" twice mismatched
+        # the intended notes and the bare
+        # fallback dropped the staging
+        # location and every note.
+        trash = self.root / ".opg-discard-dup43-token"
+        backup = self.root / "dup43-backup"
+        staging = f"{trash}.stage"
+        error = OSError(f"staging retained at {staging}")
+        error.add_note("retry")
+        cause = OSError(f"failed at {trash}")
+        cause.add_note(f"inspect {trash}/child")
+        cause.add_note("retry")
+        error.__cause__ = cause
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            staging, str(corrected),
+            "duplicate notes dropped the "
+            "staging location")
+        self.assertEqual(
+            corrected.__notes__.count("retry"), 2,
+            "duplicate chain notes not "
+            "preserved with multiplicity")
+        self.assertIn(
+            f"inspect {backup}/child",
+            corrected.__notes__,
+            "chain note not rewritten and "
+            "preserved")
+
+    def test_location_snapshot_exhaustion_triggers(self):
+        # Round 43 (Sol r41B defect 5): the
+        # location scan recorded an
+        # incomplete snapshot at its cap but
+        # the trigger discarded that status,
+        # returning the original error.
+        trash = self.root / ".opg-discard-exh43-token"
+        backup = self.root / "exh43-backup"
+        error = OSError("clean")
+        error.placeholder_location = iter(
+            ["x"] * 20001 + [str(trash / "late")])
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "exhausted location snapshot "
+            "silently passed")
+        self.assertIn(
+            str(backup / "late"),
+            repr(corrected.placeholder_location),
+            "late location member not "
+            "rewritten to the restored tree")
+
+    def test_leaf_snapshot_spans_trigger_and_rewrite(self):
+        # Round 43 (Sol r41B defect 7): the
+        # trigger consumed a shared leaf's
+        # first __fspath__ snapshot, and the
+        # rewrite memo started later on the
+        # staging spelling.
+        trash = self.root / ".opg-discard-flip43-token"
+        backup = self.root / "flip43-backup"
+
+        class FlipLeaf(os.PathLike):
+            calls = 0
+
+            def __fspath__(self):
+                FlipLeaf.calls += 1
+                if FlipLeaf.calls == 1:
+                    return str(trash / "child")
+                return f"{trash}.stage/other"
+
+        leaf = FlipLeaf()
+        error = OSError("clean")
+        error.placeholder_location = (leaf, leaf)
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            tuple(map(
+                str, corrected.placeholder_location)),
+            (str(backup / "child"),) * 2,
+            "shared leaf did not keep its "
+            "first snapshot across trigger "
+            "and rewrite")
+
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
         # substituted for the verified file after
@@ -23307,6 +24289,16 @@ class DocumentTieInTest(unittest.TestCase):
                        "every stranded location is\nrecorded and named",
                        "path\nwithin the restored tree",
                        "verified against the real prefix",
+                       "true left\nboundary",
+                       "whole spelling",
+                       "Surrogate-pair escapes combine",
+                       "keeps its real name",
+                       "formatting is an exposure\ntoo",
+                       "exact sequence, order and multiplicity",
+                       "stays exposed\nin both at its restored",
+                       "charged once with partial chunks",
+                       "slot state included",
+                       "not an exception is rejected",
                        "quoted and relative spellings",
                        "representation is an exposure",
                        "keeps the outer\nstaging location",
