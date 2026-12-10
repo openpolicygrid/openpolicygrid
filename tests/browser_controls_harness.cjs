@@ -6399,6 +6399,159 @@ async function assertLatchRaces(script) {
     assert.equal(out.confirmSeq, 31); // at the held poll's receipt
   }
 
+  // Sol r38 defect: correction ownership treats
+  // the latest snapshot as a room start. The
+  // r37 confirmFor chain with E's continuation
+  // {seq 28, tick 3, gen 3} between E's first
+  // snapshot (request 24) and its
+  // generation-3 poll (request 29, final tick
+  // 12 at receipt 31; tickless receipt 33):
+  // the continuation is E's own snapshot, so
+  // E keeps its generation-3 ownership and
+  // request-24 start, and 503:29 ends E at
+  // tick 12 confirming it at receipt 31.
+  // Pre-fix the ownership check took request
+  // 28 as a room start, computed generation 4,
+  // and admitted the generation-3 poll as C's
+  // correction, ending E at tick 3 with
+  // 503:30.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3},
+          {seq: 36, tick: 1, gen: 4}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, is503: true, gen: 1, receiptSeq: 23},
+          {seq: 29, tick: 12, is503: true, gen: 3, receiptSeq: 31},
+          {seq: 30, tick: null, is503: true, gen: 3, receiptSeq: 33}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.R, 12); // E ended at its reported final tick
+    assert.equal(out.roomStart, 24); // E is the ended room
+    assert.equal(out.liveStart, 36); // next candidate recovers
+    assert.equal(out.confirmSeq, 31); // at E's own ticked receipt
+  }
+
+  // Sol r38 defect, bind path: the same
+  // continuation at bindTicklessReceipt. D
+  // ends by plain termination, so the tickless
+  // receipt spends through the bind; pre-fix
+  // the bind consumed E's generation-3 poll
+  // as D's corrected final under the inflated
+  // generation and E regressed unconfirmed.
+  // Post-fix the tickless receipt confirms D
+  // and E ends at tick 12 on its own poll.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3},
+          {seq: 36, tick: 1, gen: 4}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, gen: 1},
+          {seq: 29, tick: 12, is503: true, gen: 3, receiptSeq: 31},
+          {seq: 30, tick: null, is503: true, gen: 3, receiptSeq: 33}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.R, 12); // E ended at its reported final tick
+    assert.equal(out.roomStart, 24);
+    assert.equal(out.liveStart, 36); // next candidate recovers
+    assert.equal(out.confirmSeq, 31); // at E's own ticked receipt
+  }
+
+  // Sol r38 span variant: the r37 span chain
+  // with E's continuation added. D ends by
+  // plain termination at tick 13, so E starts
+  // under reference 13 and its generation-2
+  // tick-12 poll is held ending evidence at
+  // or below that start reference. Pre-fix
+  // the spend check simulated the reference
+  // before request 28, got E's latest tick 3,
+  // and let C consume the poll, ending E at
+  // tick 3 with snap:24 and leaving the
+  // successor unconfirmed. Post-fix the span
+  // test uses E's true start reference 13.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3},
+          {seq: 36, tick: 1, gen: 4}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 13, gen: 1},
+          {seq: 29, tick: 12, is503: true, gen: 2, receiptSeq: 31},
+          {seq: 30, tick: null, is503: true, gen: 3, receiptSeq: 33}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.R, 12); // E ended at the held poll's tick
+    assert.equal(out.roomStart, 24);
+    assert.equal(out.liveStart, 36); // next candidate recovers
+    assert.equal(out.confirmSeq, 31); // at the held poll's receipt
+  }
+
+  // Sol r38 untagged control: the blocker
+  // chain with no generation tag on the
+  // tick-12 poll. An untagged report carries
+  // no generation evidence, so it is judged
+  // by the competitor and span tests alone —
+  // C still awaits it as a corrected final
+  // (tick 12 reaches C's final 9, above E's
+  // start reference 6) — exactly as the live
+  // span guard requires defined generations
+  // before applying its exclusion. It
+  // confirms C before the tickless receipt
+  // spends, and E ends at its latest tick 3.
+  {
+    const r = await probeRoom();
+    const out = vm.runInContext(`(() => {
+      const ep = {baseRef: 10, startSeq: 2, baseConfirm503Seq: 2,
+        confirmed503AtStart: true, baseGen: 0,
+        candidates: [{seq: 10, tick: 5, gen: 0},
+          {seq: 20, tick: 3, gen: 1},
+          {seq: 24, tick: 2, gen: 2},
+          {seq: 28, tick: 3, gen: 3},
+          {seq: 36, tick: 1, gen: 4}],
+        stops: [{seq: 12, tick: 9, gen: 0},
+          {seq: 22, tick: 6, is503: true, gen: 1, receiptSeq: 23},
+          {seq: 29, tick: 12, is503: true, receiptSeq: 31},
+          {seq: 30, tick: null, is503: true, gen: 3, receiptSeq: 33}],
+        lossByRoom: new Map()};
+      const o = adjudicate(ep);
+      return {liveStart: o.live ? o.live.startSeq : null,
+        confirmSeq: o.live ? o.live.confirmSeq : null,
+        R: o.R, roomStart: o.RRoomStart};
+    })()`, r.ctx);
+    assert.equal(out.R, 3); // E ended at its latest tick, not 12
+    assert.equal(out.roomStart, 24);
+    assert.equal(out.liveStart, 36); // next candidate recovers
+    assert.equal(out.confirmSeq, 33); // at E's tickless receipt
+  }
+
   // Sol r30 defect 2: a late first snapshot must not
   // invalidate an in-flight poll for the same recovered
   // room. Snapshots at ticks 3 and 5 are issued in that
