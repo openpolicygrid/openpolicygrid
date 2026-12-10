@@ -58,7 +58,7 @@ record a new tuple; the digests below then no longer apply.
 | T01 source inventory | 347 files, SHA-256 `97d9b01b86cf7a02aa98dee834836d2af98cacdad02c280cf6cc9db8df129fa4` (see `docs/release/source-receipt.md`) |
 | Python requirement | `>=3.10` (pyproject `requires-python`, METADATA `Requires-Python`, and the bootstrap guard all agree) |
 | Archive SHA-256 (recorded build) | `d0b045306e3b3d15cf14b0d520ab60648b6f7d06ac292614043385878c143c3b` |
-| Current receipt (post-T11, 2026-12-09) | source `92cd3f6`; inventory `2560e684323d2d541297c6151c476e6230a11763eb262ab86bf49422d1b26957`; archive `6b4719092b9d83729ff367b6421e4355032bd8a88e2f9a7cd9e969ac2d0013b6` (539169 bytes); member-inventory `bdef738c6021ff00dc89fd5a73a3647dbaabfea6cf0f50df807cd8b4fe0c2ed3`; changed pinned paths `opg/index.html`, `tests/browser_controls_harness.cjs` (see `docs/release/source-receipt.md`) |
+| Current receipt (post-T11, 2026-12-09) | source `9ba92d0`; inventory `d0778799bd5dc273f33a3ca9577e909e3ca02d6378aab541e59b92ec5f481d9c`; archive `648b9009ba3eab98cf606dd3bc4f10a6cb1a7d5f3eb47fb4d26d5b25c6fd38bc` (545572 bytes); member-inventory `6316db1dba63c5a328daa9e139134dc088c83efba4113ae5fab01dc78fdc9277`; changed pinned paths `opg/index.html`, `tests/browser_controls_harness.cjs` (see `docs/release/source-receipt.md`) |
 | Archive size | 411430 bytes |
 | Member-inventory SHA-256 | `4f4dd08b24c740782ce35e47b6818d8e5215caaeb90e7c44bb5be491a5fdc607` (SHA-256 of sorted `<member-sha256>  <member>` lines) |
 | Build environment (recorded) | Linux x86_64, Python 3.12.3, 2026-12-09T06:10Z |
@@ -195,7 +195,7 @@ python3 -m unittest discover -s tests -p test_release_inventory.py -v
 
 The current receipt's test constants live in the receipt commit
 (the commit that last renewed the constants below); the source
-commit `92cd3f6` alone still carries the previous constants, so
+commit `9ba92d0` alone still carries the previous constants, so
 check out the receipt commit to run tests.
 The archive bytes are identical at both (the receipt commit changes
 only tests/docs outside the inventory selector and archive).
@@ -203,7 +203,7 @@ only tests/docs outside the inventory selector and archive).
 ```sh
 git checkout a60f7ee
 git rev-parse HEAD
-# expect the receipt commit (source commit 92cd3f6)
+# expect the receipt commit (source commit 9ba92d0)
 git cat-file -e 729c849361b89388fab8581ec97c3824b7505e4f^{commit}
 
 WORK=$(mktemp -d)
@@ -212,8 +212,8 @@ python3 tools/build_portable.py "$WORK/first/openpolicygrid.pyz"
 python3 tools/build_portable.py "$WORK/second/openpolicygrid.pyz"
 cmp "$WORK/first/openpolicygrid.pyz" "$WORK/second/openpolicygrid.pyz"
 sha256sum "$WORK/first/openpolicygrid.pyz" "$WORK/second/openpolicygrid.pyz"
-# expect 6b4719092b9d83729ff367b6421e4355032bd8a88e2f9a7cd9e969ac2d0013b6
-# (539169 bytes, member-inventory bdef738c6021ff00dc89fd5a73a3647dbaabfea6cf0f50df807cd8b4fe0c2ed3)
+# expect 648b9009ba3eab98cf606dd3bc4f10a6cb1a7d5f3eb47fb4d26d5b25c6fd38bc
+# (545572 bytes, member-inventory 6316db1dba63c5a328daa9e139134dc088c83efba4113ae5fab01dc78fdc9277)
 python3 -m unittest discover -s tests -p test_release_inventory.py -v
 # expect 13 tests OK (both receipts: historical blob inventory +
 # pin-export archive rebuild, current inventory/archive/member)
