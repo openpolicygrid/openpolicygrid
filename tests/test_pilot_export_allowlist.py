@@ -6047,6 +6047,20 @@ class ConsentFixture:
             for referrer in referrers:
                 if referrer is item:
                     continue
+                # Round 60 (red-team
+                # hardening): a dict that
+                # references itself
+                # (``owner.self_ref =
+                # owner.__dict__``) keeps
+                # no external keeper —
+                # the cycle frees at
+                # collection and the
+                # sentinel still fires —
+                # so the self-reference
+                # does not make the
+                # sentinel unreliable.
+                if referrer is owner_dict:
+                    continue
                 if id(referrer) in \
                         _our_container_ids:
                     continue
@@ -6055,7 +6069,8 @@ class ConsentFixture:
                 return False
             return True
 
-        def _plant_sentinel(item, key, refs, cb):
+        def _plant_sentinel(item, key, refs, cb,
+                            registry=None):
             # Round 58 (red-team
             # hardening): plant only in
             # the real instance dict (see
@@ -6070,13 +6085,90 @@ class ConsentFixture:
                     item, owner_dict):
                 return False
             try:
-                if key in owner_dict:
-                    return True
+                # Round 60 (red-team
+                # hardening): presence by
+                # storage identity scan
+                # and insertion through
+                # dict's C setitem — a
+                # lookup or subclass
+                # __setitem__ would run
+                # hostile code while
+                # planting.
+                for existing_key, existing in list(
+                        dict.items(owner_dict)):
+                    if existing_key is key:
+                        if registry is not None:
+                            registry.append((
+                                item,
+                                id(owner_dict),
+                                key,
+                                weakref.ref(
+                                    existing)))
+                        return True
                 sentinel = _DeathSentinel()
-                refs.append(weakref.ref(sentinel, cb))
-                owner_dict[key] = sentinel
+                sentinel_ref = weakref.ref(
+                    sentinel, cb)
+                refs.append(sentinel_ref)
+                dict.__setitem__(
+                    owner_dict, key, sentinel)
             except BaseException:
                 return False
+            # Round 60 (red-team hardening):
+            # exclusivity is re-checked
+            # after planting — a dict
+            # shared between the check
+            # and the plant (a thread, a
+            # finalizer) would outlive
+            # its owner with the
+            # sentinel standing.
+            if not _sentinel_reliable(
+                    item, owner_dict):
+                return False
+            if registry is not None:
+                registry.append((
+                    item, id(owner_dict), key,
+                    sentinel_ref))
+            return True
+
+        def _sentinels_still_reliable(registry):
+            # Round 60 (red-team hardening):
+            # exclusivity at planting
+            # does not hold at release —
+            # hostile iteration shared
+            # the dict with an external
+            # keeper after planting, so
+            # the owner's death freed
+            # its frame bomb while the
+            # sentinel stood in the
+            # keeper's dict. Release
+            # re-verifies every planted
+            # sentinel: same dict, still
+            # exclusively owned, sentinel
+            # still planted. A dead
+            # sentinel already signaled.
+            for item, dict_id, key, sref in \
+                    list(registry):
+                if sref() is None:
+                    continue
+                fresh_dict, _shadowed = \
+                    _real_dict(item)
+                if fresh_dict is None or \
+                        id(fresh_dict) != dict_id:
+                    return False
+                if not _sentinel_reliable(
+                        item, fresh_dict):
+                    return False
+                planted = False
+                try:
+                    for existing_key in list(
+                            dict.keys(fresh_dict)):
+                        if existing_key is key:
+                            planted = True
+                            break
+                except BaseException:
+                    return False
+                if not planted:
+                    return False
             return True
 
         # Round 56 (red-team hardening):
@@ -6297,7 +6389,19 @@ class ConsentFixture:
                                 item, type(item))
                     except BaseException:
                         return None, False
-                    if type(owner_dict) is dict:
+                    # Round 60 (red-team
+                    # hardening): a dict
+                    # subclass assigned as
+                    # __dict__ has real dict
+                    # storage; every read
+                    # and write below goes
+                    # through dict's C
+                    # storage operations, so
+                    # subclass overrides
+                    # never run and the
+                    # sentinel stays sound.
+                    if _is_subclass_identity(
+                            type(owner_dict), dict):
                         return owner_dict, False
                     return None, True
             return None, False
@@ -6627,7 +6731,6 @@ class ConsentFixture:
                     return None
                 if len(ns_items) > 21001:
                     return None
-                _register_container(ns_items)
                 values.extend(
                     held for _key, held in ns_items)
                 mro = _class_mro(item)
@@ -6734,8 +6837,14 @@ class ConsentFixture:
                         dict.items(owner_dict))
                     if len(dict_items) > 21001:
                         return None
-                    _register_container(
-                        dict_items)
+                    # The items list stays
+                    # transient: registering
+                    # it would keep its
+                    # tuples alive as
+                    # unregistered referrers
+                    # of a self-referential
+                    # dict and read as an
+                    # external keeper.
                     pairs = [
                         (key, held)
                         for key, held in dict_items
@@ -6833,7 +6942,7 @@ class ConsentFixture:
 
         def _refused_death_observable(
                 item, pins, track, captured,
-                key, refs, cb):
+                key, refs, cb, registry=None):
             # Round 59 (red-team
             # hardening): capture silences
             # only a death that runs no
@@ -6873,9 +6982,9 @@ class ConsentFixture:
                         item, fresh=True):
                     return True
                 return _plant_sentinel(
-                    item, key, refs, cb)
+                    item, key, refs, cb, registry)
             return _plant_sentinel(
-                item, key, refs, cb)
+                item, key, refs, cb, registry)
 
         # Round 57 (red-team hardening):
         # a pinned object that outlives
@@ -7090,6 +7199,7 @@ class ConsentFixture:
             id(_global_sentinel_key))
 
         _deferred_type_refs = []
+        _deferred_sentinels = []
 
         def _track_deferred(item):
             _snapshot_into(
@@ -7131,7 +7241,8 @@ class ConsentFixture:
                         _deferred_captured,
                         _global_sentinel_key,
                         _deferred_refs,
-                        _deferred_cb):
+                        _deferred_cb,
+                        _deferred_sentinels):
                     _deferred_may_die[0] = True
 
         def _type_cycle_only(klass):
@@ -7240,6 +7351,7 @@ class ConsentFixture:
             _deferred_died[0] = False
             _deferred_may_die[0] = False
             _deferred_type_refs.clear()
+            _deferred_sentinels.clear()
             _deferred_pins.clear()
             _deferred_captured.clear()
             _deferred_snapshots.clear()
@@ -9806,6 +9918,7 @@ class ConsentFixture:
             _local_may_die = [False]
             _local_has_del = [False]
             _local_refs = []
+            _local_sentinels = []
             _local_pins = []
             _register_container(_local_pins)
             _local_captured = []
@@ -9837,7 +9950,8 @@ class ConsentFixture:
                             _pin_track,
                             _local_captured,
                             _sentinel_key,
-                            _local_refs, _local_cb):
+                            _local_refs, _local_cb,
+                            _local_sentinels):
                         _local_may_die[0] = True
 
             for _round in range(4):
@@ -10277,6 +10391,10 @@ class ConsentFixture:
                             _pin_track):
                         _local_may_die[0] = True
                 _owner = None
+                if not _sentinels_still_reliable(
+                        _local_sentinels):
+                    _local_may_die[0] = True
+                _local_sentinels.clear()
                 _clear_containers(_local_pins)
                 _local_pins.clear()
                 _local_captured.clear()
@@ -10420,6 +10538,10 @@ class ConsentFixture:
             # collection, deferring the
             # type's death to frame exit.
             owner = None
+            if not _sentinels_still_reliable(
+                    _deferred_sentinels):
+                _deferred_may_die[0] = True
+            _deferred_sentinels.clear()
             _clear_containers()
             _deferred_pins.clear()
             _deferred_captured.clear()
@@ -10562,6 +10684,7 @@ class ConsentFixture:
             _local_may_die = [False]
             _local_has_del = [False]
             _local_refs = []
+            _local_sentinels = []
             _local_pins = []
             _register_container(_local_pins)
             _local_captured = []
@@ -10593,7 +10716,8 @@ class ConsentFixture:
                             _scan_track,
                             _local_captured,
                             _sentinel_key,
-                            _local_refs, _local_cb):
+                            _local_refs, _local_cb,
+                            _local_sentinels):
                         _local_may_die[0] = True
 
             for _round in range(4):
@@ -10765,6 +10889,10 @@ class ConsentFixture:
                     _local_died[0] = True
                 seen.clear()
                 _scan_pins.clear()
+                if not _sentinels_still_reliable(
+                        _local_sentinels):
+                    _local_may_die[0] = True
+                _local_sentinels.clear()
                 _clear_containers(_local_pins)
                 _local_pins.clear()
                 _local_captured.clear()
@@ -11525,6 +11653,7 @@ class ConsentFixture:
             _local_may_die = [False]
             _local_has_del = [False]
             _local_refs = []
+            _local_sentinels = []
             _local_pins = []
             _register_container(_local_pins)
             _local_captured = []
@@ -11556,7 +11685,8 @@ class ConsentFixture:
                             _pin_track,
                             _local_captured,
                             _sentinel_key,
-                            _local_refs, _local_cb):
+                            _local_refs, _local_cb,
+                            _local_sentinels):
                         _local_may_die[0] = True
 
             for _round in range(4):
@@ -11623,6 +11753,10 @@ class ConsentFixture:
                         keep=True):
                     _local_died[0] = True
                 seen.clear()
+                if not _sentinels_still_reliable(
+                        _local_sentinels):
+                    _local_may_die[0] = True
+                _local_sentinels.clear()
                 _clear_containers(_local_pins)
                 _local_pins.clear()
                 _local_captured.clear()
@@ -31772,6 +31906,257 @@ class ConsentDryRunTest(unittest.TestCase):
             "graph past the verdict")
         self.assertIn("/r55", str(corrected))
         self.assertNotIn("/q55", str(corrected))
+
+    def test_sentinel_dict_shared_after_planting(
+            self):
+        # Round 60 (red-team hardening):
+        # sentinel exclusivity was
+        # checked only at planting —
+        # hostile iteration shared the
+        # dict with an external keeper
+        # afterwards, so the owner's
+        # death freed its frame bomb
+        # while the sentinel stood in
+        # the keeper's dict. Release
+        # re-verifies every planted
+        # sentinel before the verdict.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class Bomb:
+            def __del__(self):
+                shared.append("/q55/child")
+
+        class HeldErr(BaseException):
+            __slots__ = ()
+
+            def __str__(self):
+                return "held"
+
+            def __repr__(self):
+                return "HeldErr('held')"
+
+        keeper_holder = []
+        holder = {}
+
+        def make():
+            bomb = Bomb()
+            try:
+                raise HeldErr("x")
+            except HeldErr as caught:
+                return caught
+
+        class Gen(list):
+            def __iter__(self):
+                if "e" not in holder:
+                    holder["e"] = make()
+                    yield holder["e"]
+                else:
+                    held = holder.pop("e")
+                    keeper_holder.append(
+                        held.__dict__)
+                    yield held
+
+            def __repr__(self):
+                return "clean"
+
+        class Outer(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Outer('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Outer("failed cleanly")
+        error.args = (shared, Gen())
+        # Allocation-triggered
+        # collections would free the
+        # generator cycle mid-
+        # inspection and let snapshot
+        # re-verification catch the
+        # bomb by timing luck; with
+        # collection disabled the
+        # death lands at release,
+        # where only the sentinel
+        # reliability re-check sees
+        # the sharing.
+        import gc as _gc
+
+        _gc.disable()
+        try:
+            corrected = ConsentFixture._restored_discard_error(
+                error, trash, backup)
+        finally:
+            _gc.enable()
+            _gc.collect()
+        self.assertIsNot(
+            corrected, error,
+            "dict shared after sentinel "
+            "planting hid the owner's "
+            "death past the verdict")
+        self.assertIn("/r55", str(corrected))
+        self.assertNotIn("/q55", str(corrected))
+
+    def test_self_referential_dict_sentinel(
+            self):
+        # Round 60 (red-team hardening):
+        # a dict referencing itself
+        # read as externally kept, so
+        # its sentinel stood
+        # unreliable and a benign
+        # error was named. The
+        # self-reference frees at
+        # collection and the sentinel
+        # still fires.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+
+        class HeldErr(BaseException):
+            __slots__ = ()
+
+            def __str__(self):
+                return "held"
+
+            def __repr__(self):
+                return "HeldErr('held')"
+
+        def make():
+            try:
+                raise HeldErr("x")
+            except HeldErr as caught:
+                caught.self_ref = caught.__dict__
+                return caught
+
+        holder = {}
+
+        class Gen(list):
+            def __iter__(self):
+                if "e" not in holder:
+                    holder["e"] = make()
+                yield holder["e"]
+
+            def __repr__(self):
+                return "clean"
+
+        class Outer(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Outer('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Outer("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "self-referential dict "
+            "manufactured a correction "
+            "for a clean error")
+        self.assertEqual(shared, [])
+
+    def test_dict_subclass_dict_sentinel(self):
+        # Round 60 (red-team hardening):
+        # a dict subclass assigned as
+        # __dict__ was refused as
+        # shadowed, naming benign
+        # owners. Its storage is real
+        # dict storage and every
+        # sentinel read/write goes
+        # through dict's C storage
+        # operations, so subclass
+        # overrides never run.
+        trash = Path("/q55")
+        backup = Path("/r55")
+        shared = []
+        calls = [0]
+
+        class DictSub(dict):
+            def __setitem__(self, key, value):
+                calls[0] += 1
+                shared.append("/q55/child")
+                dict.__setitem__(self, key, value)
+
+            def __contains__(self, key):
+                calls[0] += 1
+                shared.append("/q55/child")
+                return dict.__contains__(self, key)
+
+        class HeldErr(BaseException):
+            __slots__ = ()
+
+            def __str__(self):
+                return "held"
+
+            def __repr__(self):
+                return "HeldErr('held')"
+
+        def make():
+            try:
+                raise HeldErr("x")
+            except HeldErr as caught:
+                caught.__dict__ = DictSub()
+                return caught
+
+        holder = {}
+
+        class Gen(list):
+            def __iter__(self):
+                if "e" not in holder:
+                    holder["e"] = make()
+                yield holder["e"]
+
+            def __repr__(self):
+                return "clean"
+
+        class Outer(OSError):
+            def __str__(self):
+                return "failed cleanly"
+
+            def __repr__(self):
+                return "Outer('failed cleanly')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = Outer("failed cleanly")
+        error.args = (shared, Gen())
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIs(
+            corrected, error,
+            "dict-subclass __dict__ "
+            "manufactured a correction "
+            "for a clean error")
+        self.assertEqual(shared, [])
+        self.assertEqual(
+            calls[0], 0,
+            "sentinel planting ran a "
+            "dict subclass override")
 
     def test_location_scan_pins_containers(
             self):
