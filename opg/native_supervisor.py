@@ -101,7 +101,14 @@ Ownership model, stated plainly:
   identity of the directory they landed in, record payloads
   are written whole or not at all, and record reads and
   directory opens never block on a FIFO, device, or symlink
-  planted at a record path. Lock
+  planted at a record path. Descriptor reclaim is
+  cross-thread safe: snapshot/reclaim windows run under
+  a reclaim lock pin opens also take, dup adoption
+  requires the duplicate's open-description sentinel,
+  and pin release retries past release-entry
+  interrupts reclaiming every orphan, so no reclaim
+  closes a rival's descriptor and no release fault
+  strands a pin. Lock
   release is ownership-checked by token, so closing a stale lease
   cannot free a newer lease's flock, and the run-started flag is set
   under the close mutex before invocation, so a racing close cannot
@@ -2250,6 +2257,17 @@ class NativeSupervisor:
         attempt_phase = "bind"
         bound_attempt = -1
         setup_snapshot = None
+        # Setup-open reclaim state (r55-1): the target
+        # directory identity sampled with the snapshot,
+        # whether the setup open may have created a
+        # descriptor whose registration an interrupt
+        # preempted, and a slot recording the opened
+        # descriptor before the setup stage assigns it,
+        # so an interrupt at the assignment still leaves
+        # the owned number known to the closing step.
+        setup_target_identity = None
+        setup_may_have_leaked = False
+        setup_fd_slot = []
         dir_fd_closed = False
         unknown_identity_tuple = (
             "unknown", box["fsync_dir_path"])
@@ -2637,39 +2655,71 @@ class NativeSupervisor:
 
         def _adopt_dup(entry):
             # Re-derive ownership of a duplicate whose
-            # registration an interrupt preempted: a
-            # descriptor opened since this entry's
-            # pre-dup snapshot, still open, naming the
-            # synced directory, and not otherwise
-            # owned can only be that duplicate. Adopt
-            # it; close any further matches.
+            # registration an interrupt preempted
+            # (r55-1). Directory identity alone cannot
+            # tell this entry's duplicate from a
+            # concurrent pin or another sync's
+            # duplicate opened since the snapshot:
+            # adoption therefore also requires the
+            # open-description sentinel stamped on
+            # dir_fd before the dup (a randomized
+            # nonzero file offset the duplicate
+            # inherits, plus the description flags) —
+            # a pin sits at offset 0, a rival
+            # duplicate carries its own sentinel, and
+            # a foreign directory descriptor matches
+            # neither. The dup window additionally
+            # runs under the fd-reclaim lock, so no
+            # supervisor descriptor opens inside it.
+            # Sentinel-matching extras are this
+            # entry's own interrupted duplicates and
+            # close; non-matching candidates are
+            # never touched. Without a sentinel (the
+            # offset stamp failed), adoption claims
+            # only an exactly-one identity+flags
+            # match and closes nothing extra.
             try:
                 target = os.fstat(dir_fd)
                 target_identity = (
                     target.st_dev, target.st_ino)
-            except OSError:
+                target_flags = fcntl.fcntl(
+                    dir_fd, fcntl.F_GETFL)
+            except BaseException:
                 return None
+            sentinel = entry.get("dup_sentinel")
             known = {dir_fd}
             for other in outstanding:
                 if other["fd"] is not None:
                     known.add(other["fd"])
-            adopted = None
+            matches = []
             for candidate in sorted(
                     _open_fd_set() - entry["fd_snapshot"]):
                 if candidate in known:
                     continue
                 try:
                     stat = os.fstat(candidate)
-                except OSError:
+                    if (stat.st_dev, stat.st_ino) \
+                            != target_identity:
+                        continue
+                    if fcntl.fcntl(
+                            candidate, fcntl.F_GETFL) \
+                            != target_flags:
+                        continue
+                    if sentinel is not None and os.lseek(
+                            candidate, 0, os.SEEK_CUR) \
+                            != sentinel:
+                        continue
+                except BaseException:
                     continue
-                if (stat.st_dev, stat.st_ino) \
-                        != target_identity:
-                    continue
-                if adopted is None:
-                    adopted = candidate
-                else:
-                    _close_fd_quietly(candidate)
-            return adopted
+                matches.append(candidate)
+            if sentinel is not None:
+                if not matches:
+                    return None
+                for extra in matches[1:]:
+                    _close_fd_quietly(extra)
+                return matches[0]
+            return matches[0] if len(matches) == 1 \
+                else None
 
         def _adopt_dup_guarded(entry):
             # Adoption retries past interrupts
@@ -2712,6 +2762,54 @@ class NativeSupervisor:
                         return None
 
         def _acquire_dup(entry):
+            # The dup window runs under the fd-reclaim
+            # lock with an open-description sentinel
+            # stamped on dir_fd (r55-1): the snapshot,
+            # dup, and adoption scan are one critical
+            # section against pin opens and rival dup
+            # windows, and the sentinel (a randomized
+            # nonzero offset the duplicate inherits)
+            # lets adoption tell this entry's
+            # duplicate from any other directory
+            # descriptor. The sentinel is stamped once
+            # per entry so a re-entry after an escaped
+            # interrupt still recognizes the duplicate
+            # an earlier interrupted dup created; the
+            # original offset is restored once the
+            # entry reaches a terminal state (the
+            # offset is irrelevant to every
+            # descriptor-relative operation meanwhile).
+            with cls._fd_reclaim_lock:
+                if "dup_sentinel" not in entry:
+                    try:
+                        entry["dup_saved_offset"] = \
+                            os.lseek(dir_fd, 0, os.SEEK_CUR)
+                        sentinel = int.from_bytes(
+                            os.urandom(6), "little") \
+                            % ((1 << 43) - 1) + 1
+                        os.lseek(dir_fd, sentinel,
+                                 os.SEEK_SET)
+                        entry["dup_sentinel"] = sentinel
+                    except BaseException:
+                        entry["dup_sentinel"] = None
+                try:
+                    _acquire_dup_locked(entry)
+                finally:
+                    if entry.get("dup_sentinel") \
+                            is not None and (
+                                entry["fd"] is not None
+                                or _entry_error(entry)
+                                is not None):
+                        try:
+                            os.lseek(
+                                dir_fd,
+                                entry.get(
+                                    "dup_saved_offset", 0),
+                                os.SEEK_SET)
+                        except BaseException:
+                            pass
+
+        def _acquire_dup_locked(entry):
             # Acquire the worker's duplicate with no
             # interruptible ownership gap: the
             # pre-dup descriptor snapshot is taken
@@ -3389,29 +3487,141 @@ class NativeSupervisor:
                         return
 
         def _setup_leaked_fds():
-            # Descriptors opened since the setup
-            # snapshot and still open: only this
-            # call's directory open runs in that
-            # window, so a survivor is that open
-            # whose registration an interrupt
-            # preempted.
+            # This call's leaked setup descriptor, if
+            # it can be identified beyond doubt
+            # (r55-1). The snapshot window runs under
+            # the fd-reclaim lock, so no supervisor pin
+            # or duplicate can open inside it; a
+            # candidate must additionally be a
+            # directory naming the sampled target
+            # identity with this open's description
+            # flags (nonblocking, close-on-exec) — a
+            # rival lock descriptor, record read, or
+            # temp file never matches. Ownership is
+            # claimed only for exactly one matching
+            # candidate: with zero or several, the
+            # leaked descriptor (if any) leaks bounded
+            # instead of closing a descriptor this
+            # call cannot prove it owns. An unproven
+            # target identity claims nothing.
+            if setup_snapshot is None \
+                    or setup_target_identity is None:
+                return []
+            import stat as _stat_module
             leaked = []
             for candidate in sorted(
                     _open_fd_set() - setup_snapshot):
                 try:
-                    os.fstat(candidate)
-                except OSError:
+                    stat = os.fstat(candidate)
+                    if not _stat_module.S_ISDIR(
+                            stat.st_mode):
+                        continue
+                    if (stat.st_dev, stat.st_ino) \
+                            != setup_target_identity:
+                        continue
+                    flags = fcntl.fcntl(
+                        candidate, fcntl.F_GETFL)
+                    if flags & os.O_ACCMODE \
+                            != os.O_RDONLY \
+                            or not flags & os.O_NONBLOCK:
+                        continue
+                    fd_flags = fcntl.fcntl(
+                        candidate, fcntl.F_GETFD)
+                    if not fd_flags & fcntl.FD_CLOEXEC:
+                        continue
+                except BaseException:
                     continue
                 leaked.append(candidate)
-            return leaked
+            return leaked if len(leaked) == 1 else []
+
+        def _setup_open_dir():
+            # Open the sync directory under the
+            # fd-reclaim lock (r55-1): snapshot,
+            # target-identity sample, and open are
+            # one critical section against pin opens
+            # and dup windows, so the reclaim scan
+            # below can only ever meet this call's
+            # own descriptor. Returns (fd, is_pinned).
+            # The opened descriptor is recorded in
+            # setup_fd_slot before returning, so an
+            # interrupt at the caller's assignment
+            # still leaves the owned number known.
+            nonlocal setup_snapshot
+            nonlocal setup_target_identity
+            nonlocal setup_may_have_leaked
+            with cls._fd_reclaim_lock:
+                pinned = cls._pinned_dir_fd(parent)
+                if pinned is not None:
+                    return pinned, True
+                if setup_snapshot is None:
+                    setup_snapshot = _open_fd_set()
+                    try:
+                        stat = os.stat(parent)
+                        setup_target_identity = (
+                            stat.st_dev, stat.st_ino)
+                    except BaseException:
+                        setup_target_identity = None
+                setup_may_have_leaked = True
+                try:
+                    # The fallback open is
+                    # nonblocking and directory-only,
+                    # like _pin_dir: a FIFO at the
+                    # record path must fail the sync
+                    # closed, never block it.
+                    fd = os.open(
+                        parent,
+                        os.O_RDONLY | os.O_NONBLOCK
+                        | os.O_DIRECTORY | os.O_CLOEXEC)
+                except OSError:
+                    # No descriptor was created;
+                    # nothing can have leaked.
+                    setup_may_have_leaked = False
+                    raise
+                except BaseException:
+                    # The open may have created the
+                    # descriptor before the interrupt:
+                    # reclaim the identified candidate
+                    # now, still under the lock, and
+                    # mark the reclaim decided so the
+                    # closing backstop never rescans
+                    # against descriptors opened later.
+                    candidates = _setup_leaked_fds()
+                    setup_may_have_leaked = False
+                    for candidate in candidates:
+                        _close_fd_quietly(candidate)
+                    raise
+                try:
+                    setup_fd_slot.append(fd)
+                except BaseException:
+                    candidates = _setup_leaked_fds()
+                    setup_may_have_leaked = False
+                    for candidate in candidates:
+                        _close_fd_quietly(candidate)
+                    raise
+                setup_may_have_leaked = False
+                return fd, False
 
         def _close_dir_fd_step():
             nonlocal dir_fd_closed
             if dir_fd_closed:
                 return
             if dir_fd is None:
-                if setup_snapshot is not None:
-                    for candidate in _setup_leaked_fds():
+                # A descriptor recorded in the setup
+                # slot is this call's own, known by
+                # number: close it directly. The scan
+                # backstop runs only when the setup
+                # open may have leaked without the
+                # reclaim deciding (an interrupt inside
+                # the reclaim itself), under the
+                # reclaim lock and with the same
+                # identification filter (r55-1).
+                for candidate in setup_fd_slot:
+                    _close_fd_quietly(candidate)
+                if setup_may_have_leaked \
+                        and setup_snapshot is not None:
+                    with cls._fd_reclaim_lock:
+                        candidates = _setup_leaked_fds()
+                    for candidate in candidates:
                         _close_fd_quietly(candidate)
                 dir_fd_closed = True
                 return
@@ -3460,29 +3670,10 @@ class NativeSupervisor:
                     try:
                         if stage == "setup":
                             if dir_fd is None:
-                                pinned_fd = \
-                                    cls._pinned_dir_fd(
-                                        parent)
-                                if pinned_fd is not None:
-                                    dir_fd = pinned_fd
-                                else:
-                                    if setup_snapshot \
-                                            is None:
-                                        setup_snapshot = \
-                                            _open_fd_set()
-                                    # The fallback open
-                                    # is nonblocking and
-                                    # directory-only,
-                                    # like _pin_dir: a
-                                    # FIFO at the record
-                                    # path must fail the
-                                    # sync closed, never
-                                    # block it.
-                                    dir_fd = os.open(
-                                        parent,
-                                        os.O_RDONLY
-                                        | os.O_NONBLOCK
-                                        | os.O_DIRECTORY)
+                                dir_fd, _is_pinned = \
+                                    _setup_open_dir()
+                                pinned_fd = dir_fd \
+                                    if _is_pinned else None
                             dir_identity = cls._dir_identity(dir_fd, parent)
                             # Stamp the box with the
                             # directory this fsync
@@ -4120,6 +4311,26 @@ class NativeSupervisor:
     # box above.
     _pinned_dir_local = threading.local()
 
+    # Process-wide lock serializing descriptor
+    # snapshot/reclaim windows against descriptor
+    # creation (r55-1): _fsync_dir reclaims a leaked
+    # setup or dup descriptor by scanning the process
+    # descriptor set against a pre-open snapshot, and
+    # directory identity alone cannot tell this call's
+    # leaked descriptor from a concurrent pin, sync
+    # duplicate, or lock descriptor opened inside the
+    # window — closing the wrong one releases a rival
+    # flock or wedges a rival sync. Pin opens, the
+    # setup open, and dup acquisition therefore run
+    # their open+register windows under this lock, so
+    # a reclaim scan only ever sees descriptors that
+    # predate its snapshot or its own call's. The
+    # dup adoption additionally verifies an
+    # open-description sentinel (offset+flags) so a
+    # foreign directory descriptor opened outside
+    # this discipline is never adopted or closed.
+    _fd_reclaim_lock = threading.RLock()
+
     # While a persistence step runs, the current thread also
     # carries the directory identity its decision inspected
     # (see _load_state): a mutation whose pin names a
@@ -4170,8 +4381,24 @@ class NativeSupervisor:
         fails ENOTDIR at once instead of blocking the pin
         forever waiting for a writer.
         """
+        # The open and its registration run under the
+        # fd-reclaim lock: _fsync_dir reclaims a leaked
+        # descriptor by scanning the process descriptor
+        # set against a pre-open snapshot, and a pin
+        # opened inside that window would be
+        # indistinguishable from the leaked descriptor
+        # by directory identity alone. Holding the lock
+        # across open+register makes the pin either
+        # predate the snapshot (excluded) or open after
+        # the reclaim scan (never a candidate), so no
+        # reclaim can close a live pin (r55-1).
+        with cls._fd_reclaim_lock:
+            return cls._pin_dir_locked(parent)
+
+    @classmethod
+    def _pin_dir_locked(cls, parent):
         fd = os.open(parent, os.O_RDONLY | os.O_NONBLOCK
-                     | os.O_DIRECTORY)
+                     | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
             stack = getattr(cls._pinned_dir_local, "stack", None)
             if stack is None:
@@ -4215,20 +4442,38 @@ class NativeSupervisor:
 
     @classmethod
     def _unpin_dir(cls, entry):
-        """Release a pin from _pin_dir, closing its descriptor."""
-        stack = getattr(cls._pinned_dir_local, "stack", None)
-        if stack is not None:
-            for index in range(len(stack) - 1, -1, -1):
-                if stack[index] is entry:
-                    del stack[index]
+        """Release a pin from _pin_dir, closing its descriptor.
+
+        The stack removal retries past finite interrupts
+        (bounded, like every other cleanup here): an
+        interrupt delivered at the removal would
+        otherwise strand the entry — and its descriptor
+        — for a later same-thread sync to adopt after
+        the path moved (r55-2). Removal precedes the
+        close, and the close stays swallowed: the pin's
+        work is already classified by the fsync and
+        landing records made under it, so a close
+        failure must not replace that outcome.
+        """
+        failures = 0
+        while True:
+            try:
+                stack = getattr(
+                    cls._pinned_dir_local, "stack", None)
+                if stack is not None:
+                    for index in range(
+                            len(stack) - 1, -1, -1):
+                        if stack[index] is entry:
+                            del stack[index]
+                            break
+                break
+            except BaseException:
+                failures += 1
+                if failures >= 8:
                     break
         try:
             os.close(entry["fd"])
         except BaseException:
-            # The pin's work is already classified by the
-            # fsync and landing records made under it; a
-            # close failure (or an interrupt delivered at
-            # the close) must not replace that outcome.
             pass
 
     @classmethod
@@ -4275,14 +4520,54 @@ class NativeSupervisor:
             return
         if pin is not None:
             cls._unpin_dir(pin)
-            return
+        # Reclaim every orphaned entry absent from the
+        # snapshot, not only the first (r55-2): nested
+        # acquisitions whose own releases were
+        # interrupted leave orphans below this pin, and
+        # reclaiming one per release lets the stack —
+        # and its descriptors — grow without bound
+        # across repeated faults. Entries absent from
+        # the snapshot and still on the stack at this
+        # release can only be orphans: every nested
+        # scope that legitimately held one has already
+        # returned through this finally.
         stack = getattr(cls._pinned_dir_local, "stack", None)
         if stack:
-            for entry in reversed(stack):
+            for entry in list(reversed(stack)):
+                if entry is pin:
+                    continue
                 if all(entry is not prior
                        for prior in pins_before):
                     cls._unpin_dir(entry)
-                    break
+
+    @classmethod
+    def _release_pin_bounded(cls, pin, pins_before):
+        """Release a pin, retrying past release-entry interrupts.
+
+        Finally blocks call this instead of _release_pin
+        directly: an interrupt delivered as the release
+        call is entered — before its body can run —
+        would otherwise strand the pin (r55-2), exactly
+        like the acquisition-return interrupts the
+        snapshot discipline guards. The release retries
+        bounded (8) until it lands; the first noted
+        interrupt then propagates, so a genuine
+        interrupt is never swallowed, only prevented
+        from stranding the descriptor. Past the bound
+        the interrupt propagates with the pin possibly
+        stranded — the same bounded-leak posture as
+        every other cleanup here.
+        """
+        noted = None
+        for _ in range(8):
+            try:
+                cls._release_pin(pin, pins_before)
+                break
+            except BaseException as exc:
+                if noted is None:
+                    noted = exc
+        if noted is not None:
+            raise noted
 
     @classmethod
     def _pinned_dir_fd(cls, parent):
@@ -4849,7 +5134,7 @@ class NativeSupervisor:
                         pin["fd"], path.name))
         finally:
             if pins_before is not None:
-                cls._release_pin(pin, pins_before)
+                cls._release_pin_bounded(pin, pins_before)
 
     @classmethod
     def _write_landed_by_identity_bound(cls, before, path):
@@ -6298,7 +6583,7 @@ class NativeSupervisor:
 
         finally:
             if pins_before is not None:
-                cls._release_pin(pin, pins_before)
+                cls._release_pin_bounded(pin, pins_before)
             if own_box:
                 cls._durability_box_local.box = None
 
@@ -6605,7 +6890,7 @@ class NativeSupervisor:
 
         finally:
             if pins_before is not None:
-                type(self)._release_pin(pin, pins_before)
+                type(self)._release_pin_bounded(pin, pins_before)
 
     def _evidence_record_count(self):
         """How many durable evidence records are currently present.
@@ -6640,7 +6925,7 @@ class NativeSupervisor:
                         pin["fd"], path.name), tuple))
         finally:
             if pins_before is not None:
-                cls._release_pin(pin, pins_before)
+                cls._release_pin_bounded(pin, pins_before)
 
     def _rollback_write_avenue(self, path, write):
         """Run one rollback write avenue; return its flags.
@@ -6947,7 +7232,7 @@ class NativeSupervisor:
                     bool(box.get("durable")) and not durable)
         finally:
             if pins_before is not None:
-                type(self)._release_pin(pin, pins_before)
+                type(self)._release_pin_bounded(pin, pins_before)
             try:
                 type(self)._durability_box_local.box = None
             except BaseException:
@@ -7458,20 +7743,8 @@ class NativeSupervisor:
                         pin, generation, attempt,
                         seal_box, rename_box, exc)
                 finally:
-                    if pin is not None:
-                        type(self)._unpin_dir(pin)
-                    elif pins_before is not None:
-                        stack = getattr(
-                            type(self)._pinned_dir_local,
-                            "stack", None)
-                        if stack:
-                            for entry in reversed(stack):
-                                if all(entry is not prior
-                                       for prior
-                                       in pins_before):
-                                    type(self)._unpin_dir(
-                                        entry)
-                                    break
+                    type(self)._release_pin_bounded(
+                        pin, pins_before)
             # The seal write fsynced its pinned
             # directory; it counts durable only when
             # that fsync's directory identity is proven
@@ -7829,7 +8102,7 @@ class NativeSupervisor:
                             break
             finally:
                 if pins_before is not None:
-                    type(self)._release_pin(pin, pins_before)
+                    type(self)._release_pin_bounded(pin, pins_before)
         finally:
             # Re-derive this fallback's own mutation
             # outcomes from the destination state before
@@ -8014,7 +8287,7 @@ class NativeSupervisor:
                                         break
                     finally:
                         if pins_before is not None:
-                            cls._release_pin(
+                            cls._release_pin_bounded(
                                 recovery_pin, pins_before)
             unresolved = bool(
                 marker_unresolved or unlink_unresolved)
@@ -8384,20 +8657,8 @@ class NativeSupervisor:
                         mismatch_seen = True
                     continue
             finally:
-                if verify_pin is not None:
-                    type(self)._unpin_dir(verify_pin)
-                elif pins_before is not None:
-                    stack = getattr(
-                        type(self)._pinned_dir_local,
-                        "stack", None)
-                    if stack:
-                        for entry in reversed(stack):
-                            if all(entry is not prior
-                                   for prior
-                                   in pins_before):
-                                type(self)._unpin_dir(
-                                    entry)
-                                break
+                type(self)._release_pin_bounded(
+                    verify_pin, pins_before)
         # Re-sample the inspected identity after the
         # verification reads: a replacement landing
         # between the finally's inspection and these
@@ -9252,7 +9513,7 @@ class NativeSupervisor:
                             pass
                 finally:
                     if pins_before is not None:
-                        type(self)._release_pin(pin, pins_before)
+                        type(self)._release_pin_bounded(pin, pins_before)
         finally:
             side_local.side = previous_side
 
@@ -9442,7 +9703,7 @@ class NativeSupervisor:
                 # runs against an unverified directory state.
             finally:
                 if pins_before is not None:
-                    type(self)._release_pin(pin, pins_before)
+                    type(self)._release_pin_bounded(pin, pins_before)
         if denial_visible:
             # The rounds exhausted with readable denial
             # standing (the marker removal kept
@@ -9580,7 +9841,7 @@ class NativeSupervisor:
             return False
         finally:
             if pins_before is not None:
-                type(self)._release_pin(pin, pins_before)
+                type(self)._release_pin_bounded(pin, pins_before)
 
     def _sealed_trio_landing_proven(self, generation, attempt,
                                     outcome_box=None):
@@ -9942,7 +10203,7 @@ class NativeSupervisor:
                 # unverified directory state.
             finally:
                 if pins_before is not None:
-                    type(self)._release_pin(pin, pins_before)
+                    type(self)._release_pin_bounded(pin, pins_before)
         if denial_unknown \
                 or self._classification_unresolved(outcome_box):
             # Rounds exhausted with an ambiguous denial fsync
@@ -10403,20 +10664,8 @@ class NativeSupervisor:
                         return recorded
                     seal_state = "unknown"
             finally:
-                if pin is not None:
-                    type(self)._unpin_dir(pin)
-                elif pins_before is not None:
-                    stack = getattr(
-                        type(self)._pinned_dir_local,
-                        "stack", None)
-                    if stack:
-                        for entry in reversed(stack):
-                            if all(entry is not prior
-                                   for prior
-                                   in pins_before):
-                                type(self)._unpin_dir(
-                                    entry)
-                                break
+                type(self)._release_pin_bounded(
+                    pin, pins_before)
             if seal_state != "unknown":
                 return seal_state
         recorded = outcome_box.get("state")
@@ -10866,7 +11115,7 @@ class NativeSupervisor:
                             raise
                     finally:
                         if pins_before is not None:
-                            type(self)._release_pin(
+                            type(self)._release_pin_bounded(
                                 pin, pins_before)
                 # Pin the record directory across the
                 # marker unlink and its fsync, so the
@@ -10903,7 +11152,7 @@ class NativeSupervisor:
                     self._fsync_dir(self._state_path.parent)
                 finally:
                     if pins_before is not None:
-                        type(self)._release_pin(pin, pins_before)
+                        type(self)._release_pin_bounded(pin, pins_before)
                 # Pre-seal verification: the attempt trio must be
                 # visible and readable with the marker absent
                 # while the commit is still unsealed (and therefore

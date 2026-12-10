@@ -498,7 +498,24 @@ Transitions to quarantine:
   unidentified — closing a candidate whose
   directory identity cannot be proven could close
   a rival's descriptor, so the bounded leak is the
-  fail-closed choice. The caller harvests the
+  fail-closed choice. Reclaim scans are also
+  cross-thread safe (r55-1): the snapshot, dup, and
+  adoption windows — and the setup open that
+  precedes them — run under a process-wide reclaim
+  lock that pin opens also take, so no supervisor
+  descriptor opens inside a reclaim window, and
+  adoption additionally requires the duplicate's
+  open-description sentinel (a randomized nonzero
+  offset stamped on the directory descriptor before
+  the dup, plus its flags), so a concurrent pin, a
+  rival sync's duplicate, a lock descriptor, or a
+  foreign directory descriptor is never adopted or
+  closed by another call's reclaim; the setup
+  reclaim likewise claims only an exactly-one
+  candidate matching the sampled directory identity
+  and the setup open's description flags, leaking
+  bounded rather than closing a descriptor it
+  cannot prove it owns. The caller harvests the
   worker through its terminal flags, absorbing
   interrupts while it waits: the outcome is
   classified and the minimal evidence published
@@ -764,7 +781,14 @@ Transitions to quarantine:
   verification rounds all snapshot the pin stack before
   acquiring and reclaim the orphaned entry an interrupted
   acquisition registered, so no acquisition return
-  boundary anywhere strands a descriptor. Reset outcome
+  boundary anywhere strands a descriptor. Pin release
+  is bounded-retry the same way (r55-2): an interrupt
+  delivered as the release call is entered retries
+  until the release lands (then propagates), and a
+  release reclaims every orphaned entry absent from
+  its snapshot, so repeated release-entry faults
+  cannot grow the pin stack or strand a stale pin
+  for a later sync to adopt. Reset outcome
   decisions classify the seal before any rollback mutation
   runs — rollback unlinks the commit record, and a durable
   seal classified only afterwards would read as missing — and

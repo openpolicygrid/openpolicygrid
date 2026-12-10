@@ -16706,6 +16706,195 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertFalse(result["denial_unknown"])
         self.assertTrue(result["proven"])
 
+    def test_r55_1_setup_reclaim_closes_no_rival_fd(
+            self):
+        # r55-1 (red-team round 11): the setup open
+        # succeeds but an interrupt preempts its
+        # registration, while a concurrent holder
+        # opens the same directory and a flock
+        # descriptor inside the snapshot window.
+        # The reclaim must close only this call's
+        # leaked descriptor: closing the rival
+        # directory descriptor wedges its sync, and
+        # closing the flock descriptor silently
+        # releases a flock its holder believes held.
+        body = (
+            "import fcntl\n"
+            "real_open = os.open\n"
+            "rival = {}\n"
+            "state = {'fired': False}\n"
+            "def open_mock(path, flags, mode=0o777, "
+            "*, dir_fd=None):\n"
+            "    if not state['fired'] "
+            "and dir_fd is None "
+            "and str(path) == parent "
+            "and flags & os.O_DIRECTORY:\n"
+            "        state['fired'] = True\n"
+            "        rival['dir_fd'] = real_open("
+            "parent, os.O_RDONLY "
+            "| os.O_DIRECTORY)\n"
+            "        rival['lock_fd'] = real_open("
+            "os.path.join(parent, 'native.lock'), "
+            "os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "        fcntl.flock(rival['lock_fd'], "
+            "fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "        own = real_open(path, flags, "
+            "mode)\n"
+            "        rival['own'] = own\n"
+            "        raise KeyboardInterrupt("
+            "'setup open return preempted "
+            "(injected)')\n"
+            "    if dir_fd is not None:\n"
+            "        return real_open(path, flags, "
+            "mode, dir_fd=dir_fd)\n"
+            "    return real_open(path, flags, mode)\n"
+            "def alive(fd):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "        return True\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "fds_before = len(os.listdir("
+            "'/proc/self/fd'))\n"
+            "with mock.patch.object(os, 'open', "
+            "open_mock):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['rival_dir_alive'] = alive("
+            "rival['dir_fd'])\n"
+            "result['rival_lock_alive'] = alive("
+            "rival['lock_fd'])\n"
+            "result['own_alive'] = alive("
+            "rival['own'])\n"
+            "probe_fd = real_open(os.path.join("
+            "parent, 'native.lock'), os.O_RDWR)\n"
+            "try:\n"
+            "    fcntl.flock(probe_fd, "
+            "fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "    result['flock_held'] = False\n"
+            "except BlockingIOError:\n"
+            "    result['flock_held'] = True\n"
+            "os.close(probe_fd)\n"
+            "result['fds_before'] = fds_before\n"
+            "result['fds_after'] = len(os.listdir("
+            "'/proc/self/fd'))\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["rival_dir_alive"])
+        self.assertTrue(result["rival_lock_alive"])
+        self.assertTrue(result["flock_held"])
+        self.assertFalse(result["own_alive"])
+        # The two rival descriptors are the only
+        # additions: this call's leaked descriptor
+        # was reclaimed, nothing else leaked.
+        self.assertEqual(
+            result["fds_after"],
+            result["fds_before"] + 2)
+
+    def test_r55_1_dup_adoption_closes_no_rival_fd(
+            self):
+        # r55-1 (red-team round 11): the dup
+        # succeeds but an interrupt preempts its
+        # registration, while a concurrent pin
+        # opens the same directory inside the
+        # snapshot window. Adoption must re-derive
+        # this entry's duplicate by its
+        # open-description sentinel, never adopt
+        # or close the rival pin descriptor: the
+        # sync still proves durable and the rival
+        # descriptor survives.
+        body = (
+            "real_dup = os.dup\n"
+            "real_open = os.open\n"
+            "rival = {}\n"
+            "state = {'fired': False}\n"
+            "def dup(fd):\n"
+            "    if not state['fired']:\n"
+            "        state['fired'] = True\n"
+            "        own = real_dup(fd)\n"
+            "        rival['own'] = own\n"
+            "        rival['dir_fd'] = real_open("
+            "parent, os.O_RDONLY "
+            "| os.O_DIRECTORY)\n"
+            "        raise KeyboardInterrupt("
+            "'dup return preempted (injected)')\n"
+            "    return real_dup(fd)\n"
+            "def alive(fd):\n"
+            "    try:\n"
+            "        os.fstat(fd)\n"
+            "        return True\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "fds_before = len(os.listdir("
+            "'/proc/self/fd'))\n"
+            "with mock.patch.object(os, 'dup', dup):\n"
+            "    run()\n"
+            "result['fired'] = state['fired']\n"
+            "result['rival_dir_alive'] = alive("
+            "rival['dir_fd'])\n"
+            "result['fds_before'] = fds_before\n"
+            "result['fds_after'] = len(os.listdir("
+            "'/proc/self/fd'))\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertTrue(result["fired"])
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+        self.assertTrue(result["rival_dir_alive"])
+        # The rival descriptor is the only
+        # addition: the adopted duplicate was
+        # closed by its worker exactly once.
+        self.assertEqual(
+            result["fds_after"],
+            result["fds_before"] + 1)
+
+    def test_r55_2_pin_release_entry_interrupt_leaks_no_pin(
+            self):
+        # r55-2 (red-team round 11): an interrupt
+        # delivered as a pin release is entered —
+        # before its body can run — must not strand
+        # the pin: the bounded release retries
+        # until the release lands, then propagates
+        # the interrupt. Repeated release-entry
+        # faults leave the pin stack empty and the
+        # descriptor count unchanged, so no stale
+        # pin governs a later sync and no
+        # descriptor leaks accumulate.
+        from pathlib import Path
+
+        path = Path(self.state_path)
+        real_release = NativeSupervisor._release_pin
+        fds_before = len(os.listdir("/proc/self/fd"))
+        for _round in range(3):
+            fired = {"count": 0}
+
+            def release(pin, pins_before):
+                fired["count"] += 1
+                if fired["count"] == 1:
+                    raise KeyboardInterrupt(
+                        "release entry preempted "
+                        "(injected)")
+                return real_release(pin, pins_before)
+
+            with mock.patch.object(
+                    NativeSupervisor, "_release_pin",
+                    classmethod(
+                        lambda cls, p, b: release(p, b))):
+                with self.assertRaises(KeyboardInterrupt):
+                    NativeSupervisor._write_json_atomic(
+                        path, {"schema": "x",
+                               "attempt": "a"})
+            self.assertGreaterEqual(fired["count"], 2)
+            stack = getattr(
+                NativeSupervisor._pinned_dir_local,
+                "stack", [])
+            self.assertEqual(stack, [])
+        self.assertEqual(
+            len(os.listdir("/proc/self/fd")), fds_before)
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside
