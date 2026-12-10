@@ -218,8 +218,12 @@ merge, or authorization to push, publish, or deploy.
   docs, none of which are in the inventory selector or the archive,
   so these digests are stable across it.
 - Changed pinned paths (complete list, verified by byte comparison
-  against pin blobs): `opg/index.html`,
-  `tests/browser_controls_harness.cjs`. All other 345 pinned paths
+  against pin blobs): `opg/carla_compare.py`,
+  `opg/carla_episode_check.py`, `opg/carla_plan.py`,
+  `opg/carla_preflight.py`, `opg/index.html`,
+  `tests/browser_controls_harness.cjs`, `tests/test_carla_compare.py`,
+  `tests/test_carla_episode_check.py`, `tests/test_carla_plan.py`,
+  `tests/test_carla_preflight.py`. All other 337 pinned paths
   are byte-identical to the pin.
 - Current source inventory: 347 files, SHA-256
   `855c7ea9878ca7d042a6693eb9b5950ff2e3efad4f6898843d840bea1b2172db`.

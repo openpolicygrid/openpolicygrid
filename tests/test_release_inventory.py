@@ -48,8 +48,16 @@ CURRENT_MEMBER_SHA256 = (
     "c70593422e615a29a97aea52b7673a22fb5d0aef0c868ff9640e9821902c86df"
 )
 CURRENT_CHANGED_PINNED_PATHS = (
+    "opg/carla_compare.py",
+    "opg/carla_episode_check.py",
+    "opg/carla_plan.py",
+    "opg/carla_preflight.py",
     "opg/index.html",
     "tests/browser_controls_harness.cjs",
+    "tests/test_carla_compare.py",
+    "tests/test_carla_episode_check.py",
+    "tests/test_carla_plan.py",
+    "tests/test_carla_preflight.py",
 )
 SELF_PATH = "tests/test_release_inventory.py"
 RECEIPT_PATH = ROOT / "docs" / "release" / "source-receipt.md"
