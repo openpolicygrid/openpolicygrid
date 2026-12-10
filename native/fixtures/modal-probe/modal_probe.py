@@ -1213,21 +1213,29 @@ def _launcher_ok(path, tree_root):
         # 1): `|`/`&` inside `$((...))` are arithmetic
         # operators, never segment separators, and the
         # frame closes only on `))` at inner-paren depth
-        # zero. A `}` closes only a `${` opened inside
-        # the innermost frame, mirroring _scan_line. A
-        # `${...}` span opened inside the arithmetic
-        # frame is balanced span text (fix round 19, Sol
-        # r19 defect 1): quotes inside it are live and
-        # its parens never move the arithmetic depth,
-        # mirroring _scan_line.
+        # zero. A `${...}` span is its own frame kind
+        # (fix round 20, Sol r20 defect 1), mirroring
+        # _scan_line and _scan_balanced's recursion:
+        # entering `${` saves the active quote and the
+        # span's word starts with fresh quoting, so a
+        # `}` inside quotes within the span is span
+        # text and only an unquoted `}` in the span's
+        # own quoting context closes it. Counting a
+        # double-quoted `}` against a bare brace level
+        # closed `$(( ${X:-"}"'('} + 1 ))` early and
+        # then counted the single-quoted `(` as
+        # arithmetic depth, although dash and bash
+        # assign 2. While a brace frame is innermost,
+        # parens and operators are span text: they
+        # never move a $()/arithmetic paren depth and
+        # never split a segment.
         segments = []
         operators = []
         start = 0
         index = 0
         quote = None
-        # [paren level, quote to restore, brace level, kind]
+        # [paren level, quote to restore, kind]
         stack = []
-        brace_level = 0
         while index < len(code):
             char = code[index]
             if quote == "'":
@@ -1254,32 +1262,35 @@ def _launcher_ok(path, tree_root):
                         and code[index + 1] == "(":
                     if index + 2 < len(code) \
                             and code[index + 2] == "(":
-                        stack.append(
-                            [0, '"', brace_level, "arith"])
+                        stack.append([0, '"', "arith"])
                         index += 3
                     else:
-                        stack.append(
-                            [1, '"', brace_level, "cmd"])
+                        stack.append([1, '"', "cmd"])
                         index += 2
                     quote = None
                     continue
                 if char == "$" and index + 1 < len(code) \
                         and code[index + 1] == "{":
-                    brace_level += 1
+                    # The span's word re-quotes from
+                    # scratch (fix round 20, Sol r20
+                    # defect 1): a `}` inside quotes in
+                    # the word is text, so the brace
+                    # frame saves this quote and starts
+                    # unquoted, as _scan_balanced does
+                    # when it recurses into the span.
+                    stack.append([0, '"', "brace"])
+                    quote = None
                     index += 2
                     continue
-                if char == "}" and brace_level > (
-                        stack[-1][2] if stack else 0):
-                    brace_level -= 1
                 index += 1
                 continue
-            # Inside a ${...} span opened within the
-            # arithmetic frame (brace level above the
-            # frame's recorded level) quotes are live
-            # again (fix round 19, Sol r19 defect 1).
+            # Quotes do not open inside arithmetic
+            # itself; inside a ${...} span opened
+            # within it the brace frame is innermost
+            # and quotes are live again (fix round 19,
+            # Sol r19 defect 1).
             in_arith = bool(stack) \
-                and stack[-1][3] == "arith" \
-                and brace_level <= stack[-1][2]
+                and stack[-1][2] == "arith"
             if char == "'" and not in_arith:
                 quote = "'"
                 index += 1
@@ -1299,33 +1310,37 @@ def _launcher_ok(path, tree_root):
                     and code[index + 1] == "(":
                 if index + 2 < len(code) \
                         and code[index + 2] == "(":
-                    stack.append(
-                        [0, None, brace_level, "arith"])
+                    stack.append([0, None, "arith"])
                     index += 3
                 else:
-                    stack.append(
-                        [1, None, brace_level, "cmd"])
+                    stack.append([1, None, "cmd"])
                     index += 2
                 continue
             if char == "$" and index + 1 < len(code) \
                     and code[index + 1] == "{":
-                brace_level += 1
+                stack.append([0, None, "brace"])
                 index += 2
                 continue
-            if char == "}" and brace_level > (
-                    stack[-1][2] if stack else 0):
-                brace_level -= 1
+            if char == "}" and stack \
+                    and stack[-1][2] == "brace":
+                # Only an unquoted `}` in the span's
+                # own quoting context reaches here:
+                # quoted `}` characters were consumed
+                # by the quote branches above (fix
+                # round 20, Sol r20 defect 1).
+                quote = stack.pop()[1]
                 index += 1
                 continue
             if stack:
-                if stack[-1][3] == "arith":
-                    # Parens inside a ${...} span opened
-                    # within this frame are span text,
-                    # never arithmetic depth (fix round
-                    # 19, Sol r19 defect 1).
-                    if brace_level > stack[-1][2]:
-                        index += 1
-                        continue
+                if stack[-1][2] == "brace":
+                    # Span text: parens and operators
+                    # inside ${...} never move an
+                    # outer paren depth and never
+                    # split a segment (fix rounds
+                    # 19-20, Sol r19-r20 defect 1).
+                    index += 1
+                    continue
+                if stack[-1][2] == "arith":
                     if char == "(":
                         stack[-1][0] += 1
                     elif char == ")":
@@ -1344,9 +1359,6 @@ def _launcher_ok(path, tree_root):
                     stack[-1][0] -= 1
                     if stack[-1][0] == 0:
                         quote = stack.pop()[1]
-                index += 1
-                continue
-            if brace_level:
                 index += 1
                 continue
             if char == "\n":
@@ -1786,16 +1798,14 @@ def _launcher_ok(path, tree_root):
         #
         # Heredoc and comment detection follow the
         # innermost open context (fix round 17, Sol r17
-        # defect 1): each command-substitution frame
-        # records the brace level at which it opened, and
-        # `<<` / `#` are operators whenever the brace
-        # level has not risen above that frame's level —
-        # a `${...}` enclosing a `$(...)` does not
-        # suppress them, while a `${...}` opened inside
-        # the substitution (where `<<` is word text)
-        # does. Suppressing on any open brace let
-        # `${X:-$(cat <<'EOF' ...` certify its heredoc
-        # body as commands.
+        # defect 1): `<<` / `#` are operators only at
+        # top level or when the innermost frame is a
+        # command substitution — a `${...}` enclosing a
+        # `$(...)` does not suppress them, while a
+        # `${...}` opened inside the substitution (where
+        # `<<` is word text) does. Suppressing on any
+        # open brace let `${X:-$(cat <<'EOF' ...`
+        # certify its heredoc body as commands.
         #
         # An arithmetic expansion is its own frame kind
         # (fix round 18, Sol r18 defect 1): `$((` pushes
@@ -1811,31 +1821,36 @@ def _launcher_ok(path, tree_root):
         # a `$(...)` there is a command context again,
         # so a heredoc inside it still fails closed,
         # while a `${...}` there keeps `<<` as word
-        # text. Quotes do not open inside arithmetic.
-        # A `}` closes only a `${` opened inside the
-        # innermost frame.
+        # text. Quotes do not open inside arithmetic
+        # itself.
         #
-        # A `${...}` opened inside an arithmetic frame
-        # is scanned as its own balanced span (fix round
-        # 19, Sol r19 defect 1), mirroring _scan_arith's
-        # delegation to _scan_balanced: while the brace
-        # level stands above the arithmetic frame's
-        # recorded level, the span's word text is not
-        # arithmetic — quotes inside it are live and its
-        # parens never move the arithmetic depth or
-        # close the frame. Counting them rejected
+        # A `${...}` span is its own frame kind (fix
+        # rounds 19-20, Sol r19-r20 defect 1), mirroring
+        # _scan_balanced's recursion: entering `${`
+        # saves the active quote and the span's word
+        # starts with fresh quoting, so quotes inside
+        # the word are live, a `}` inside them is span
+        # text, and only an unquoted `}` in the span's
+        # own quoting context closes it. While a brace
+        # frame is innermost, parens are span text and
+        # never move an outer $()/arithmetic depth.
+        # Counting span parens rejected
         # `$(( ${X:-"("} + 1 ))` (dash and bash assign
         # 2) and let `)) }` inside a quoted default word
         # close both contexts and expose the next line
-        # as a command. Nested expansions inside the
-        # span still push their own frames, so a heredoc
-        # inside a $() there still fails closed, and an
-        # unterminated span leaves the brace level open
-        # and fails closed at EOF.
+        # as a command; counting a double-quoted `}`
+        # against a bare brace level closed
+        # `$(( ${X:-"}"'('} + 1 ))` early and then
+        # counted the single-quoted `(` as arithmetic
+        # depth, although dash and bash assign 2.
+        # Nested expansions inside the span still push
+        # their own frames, so a heredoc inside a $()
+        # there still fails closed, and an unterminated
+        # span leaves its frame open and fails closed
+        # at EOF.
         quote = None
-        # [paren level, quote to restore, brace level, kind]
+        # [paren level, quote to restore, kind]
         stack = []
-        brace_level = 0
         word_start = True
         index = 0
         while index < len(text):
@@ -1867,36 +1882,38 @@ def _launcher_ok(path, tree_root):
                         and text[index + 1] == "(":
                     if index + 2 < len(text) \
                             and text[index + 2] == "(":
-                        stack.append(
-                            [0, '"', brace_level, "arith"])
+                        stack.append([0, '"', "arith"])
                         word_start = False
                         index += 3
                     else:
-                        stack.append(
-                            [1, '"', brace_level, "cmd"])
+                        stack.append([1, '"', "cmd"])
                         word_start = True
                         index += 2
                     quote = None
                     continue
                 if char == "$" and index + 1 < len(text) \
                         and text[index + 1] == "{":
-                    brace_level += 1
+                    # The span's word re-quotes from
+                    # scratch (fix round 20, Sol r20
+                    # defect 1): a `}` inside quotes in
+                    # the word is text, so the brace
+                    # frame saves this quote and starts
+                    # unquoted, as _scan_balanced does
+                    # when it recurses into the span.
+                    stack.append([0, '"', "brace"])
+                    quote = None
                     word_start = False
                     index += 2
                     continue
-                if char == "}" and brace_level > (
-                        stack[-1][2] if stack else 0):
-                    brace_level -= 1
-                    word_start = False
                 index += 1
                 continue
-            # Inside a ${...} span opened within the
-            # arithmetic frame (brace level above the
-            # frame's recorded level) quotes are live
-            # again (fix round 19, Sol r19 defect 1).
+            # Quotes do not open inside arithmetic
+            # itself; inside a ${...} span opened
+            # within it the brace frame is innermost
+            # and quotes are live again (fix round 19,
+            # Sol r19 defect 1).
             in_arith = bool(stack) \
-                and stack[-1][3] == "arith" \
-                and brace_level <= stack[-1][2]
+                and stack[-1][2] == "arith"
             if char == "'" and not in_arith:
                 quote = "'"
                 word_start = False
@@ -1918,50 +1935,51 @@ def _launcher_ok(path, tree_root):
                     and text[index + 1] == "(":
                 if index + 2 < len(text) \
                         and text[index + 2] == "(":
-                    stack.append(
-                        [0, None, brace_level, "arith"])
+                    stack.append([0, None, "arith"])
                     word_start = False
                     index += 3
                 else:
-                    stack.append(
-                        [1, None, brace_level, "cmd"])
+                    stack.append([1, None, "cmd"])
                     word_start = True
                     index += 2
                 continue
             if char == "$" and index + 1 < len(text) \
                     and text[index + 1] == "{":
-                brace_level += 1
+                stack.append([0, None, "brace"])
                 word_start = False
                 index += 2
                 continue
-            if char == "}" and brace_level > (
-                    stack[-1][2] if stack else 0):
-                brace_level -= 1
+            if char == "}" and stack \
+                    and stack[-1][2] == "brace":
+                # Only an unquoted `}` in the span's
+                # own quoting context reaches here:
+                # quoted `}` characters were consumed
+                # by the quote branches above (fix
+                # round 20, Sol r20 defect 1).
+                quote = stack.pop()[1]
                 word_start = False
                 index += 1
                 continue
-            operators_live = (
-                not stack and brace_level == 0) or (
-                bool(stack) and stack[-1][3] == "cmd"
-                and brace_level <= stack[-1][2])
+            operators_live = not stack \
+                or stack[-1][2] == "cmd"
             if char == "<" and index + 1 < len(text) \
                     and text[index + 1] == "<" \
                     and operators_live:
                 return text, True, quote, False, True
             if char == "#" and word_start and operators_live:
                 return (text[:index],
-                        bool(stack) or brace_level > 0,
+                        bool(stack),
                         None, False, False)
             if stack:
-                if stack[-1][3] == "arith":
-                    # Parens inside a ${...} span opened
-                    # within this frame are span text,
-                    # never arithmetic depth (fix round
-                    # 19, Sol r19 defect 1).
-                    if brace_level > stack[-1][2]:
-                        word_start = False
-                        index += 1
-                        continue
+                if stack[-1][2] == "brace":
+                    # Span text: parens inside ${...}
+                    # never move an outer $()/arithmetic
+                    # depth (fix rounds 19-20, Sol
+                    # r19-r20 defect 1).
+                    word_start = False
+                    index += 1
+                    continue
+                if stack[-1][2] == "arith":
                     if char == "(":
                         stack[-1][0] += 1
                     elif char == ")":
@@ -1998,8 +2016,7 @@ def _launcher_ok(path, tree_root):
                 word_start = False
             index += 1
         return (text,
-                quote is not None or bool(stack)
-                or brace_level > 0,
+                quote is not None or bool(stack),
                 quote, False, False)
 
     resolved = {}
@@ -7532,6 +7549,222 @@ def _offline_checks():
                   "arith-braced-unterm-launcher-tree",
                   b"#!/bin/sh\n"
                   b"NOTE=$(( ${X:-1 + 2 ))\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+
+        # Fix round 20 (Sol r20 defect 1): a ${...} span
+        # is its own frame in _scan_line and _split_ops,
+        # sharing _scan_balanced's span boundary: the
+        # span's word re-quotes from scratch, so a `}`
+        # inside quotes in the word is text and only an
+        # unquoted `}` in the span's own quoting context
+        # closes it. Counting a double-quoted `}`
+        # against a bare brace level closed
+        # `NOTE=$(( ${X:-"}"'('} + 1 ))` early and then
+        # counted the single-quoted `(` as arithmetic
+        # depth (dash and bash assign 2), and _split_ops
+        # swallowed a separator after the span. The same
+        # frame rule covers braced spans outside
+        # arithmetic: parens, `<<`, and `#` inside a
+        # span are word text in $() interiors and at top
+        # level too, while a heredoc inside a $() nested
+        # in the span still fails closed. Bash assigns
+        # the single-quoted-brace arithmetic case; dash's
+        # arithmetic parser rejects that operand, which
+        # stays inside the frame-balance-only arithmetic
+        # scope (residual k).
+        check("inventory: braced dq brace in arithmetic passes",
+              _arith_ok_tree(
+                  "arith-braced-dq-brace-launcher-tree",
+                  b"X=1\n"
+                  b"NOTE=$(( ${X:-\"}\"'('} + 1 ))\n"))
+        check("inventory: braced dq brace semicolon passes",
+              mutate_tree(
+                  "arith-braced-dq-brace-semi-launcher-tree",
+                  lambda r: (
+                      _replace(os.path.join(r, "CarlaUE4.sh"),
+                               _write_bytes(
+                                   b"#!/bin/sh\n"
+                                   b"X=1\n"
+                                   b"NOTE=$(( ${X:-\"}\"'('} "
+                                   b"+ 1 )); exec ./CarlaUE4/"
+                                   b"Binaries/Linux/"
+                                   b"CarlaUE4-Linux-Shipping "
+                                   b"\"$@\"\n" + b"#" * 64)),
+                      _chmod(os.path.join(r, "CarlaUE4.sh"),
+                             0o755))))
+        check("inventory: braced sq brace in arithmetic passes",
+              _arith_ok_tree(
+                  "arith-braced-sq-brace-launcher-tree",
+                  b"X=1\n"
+                  b"NOTE=$(( ${X:-'}'} + 1 ))\n"))
+        check("inventory: nested dq braced in arithmetic passes",
+              _arith_ok_tree(
+                  "arith-nested-dq-braced-launcher-tree",
+                  b"X=1; Y=9\n"
+                  b"NOTE=$(( ${X:-\"${Y}\"} + 1 ))\n"))
+        check("inventory: toplevel dq brace passes",
+              mutate_tree(
+                  "toplevel-dq-brace-launcher-tree",
+                  lambda r: (
+                      _replace(os.path.join(r, "CarlaUE4.sh"),
+                               _write_bytes(
+                                   b"#!/bin/sh\n"
+                                   b"X=1\n"
+                                   b"NOTE=${X:-\"}\"}\n"
+                                   b"exec ./CarlaUE4/Binaries/"
+                                   b"Linux/"
+                                   b"CarlaUE4-Linux-Shipping "
+                                   b"\"$@\"\n" + b"#" * 64)),
+                      _chmod(os.path.join(r, "CarlaUE4.sh"),
+                             0o755))))
+        check("inventory: toplevel dq brace semicolon passes",
+              mutate_tree(
+                  "toplevel-dq-brace-semi-launcher-tree",
+                  lambda r: (
+                      _replace(os.path.join(r, "CarlaUE4.sh"),
+                               _write_bytes(
+                                   b"#!/bin/sh\n"
+                                   b"X=1\n"
+                                   b"NOTE=${X:-\"}\"}; exec "
+                                   b"./CarlaUE4/Binaries/Linux/"
+                                   b"CarlaUE4-Linux-Shipping "
+                                   b"\"$@\"\n" + b"#" * 64)),
+                      _chmod(os.path.join(r, "CarlaUE4.sh"),
+                             0o755))))
+        check("inventory: quoted dollarbrace in braced span passes",
+              mutate_tree(
+                  "quoted-dollarbrace-launcher-tree",
+                  lambda r: (
+                      _replace(os.path.join(r, "CarlaUE4.sh"),
+                               _write_bytes(
+                                   b"#!/bin/sh\n"
+                                   b"X=1\n"
+                                   b"NOTE=${X:-'${'}\n"
+                                   b"exec ./CarlaUE4/Binaries/"
+                                   b"Linux/"
+                                   b"CarlaUE4-Linux-Shipping "
+                                   b"\"$@\"\n" + b"#" * 64)),
+                      _chmod(os.path.join(r, "CarlaUE4.sh"),
+                             0o755))))
+        check("inventory: cmdsub bare parens in braced span passes",
+              mutate_tree(
+                  "cmdsub-braced-parens-launcher-tree",
+                  lambda r: (
+                      _replace(os.path.join(r, "CarlaUE4.sh"),
+                               _write_bytes(
+                                   b"#!/bin/sh\n"
+                                   b"X=1\n"
+                                   b"NOTE=$(echo ${X:-((})\n"
+                                   b"exec ./CarlaUE4/Binaries/"
+                                   b"Linux/"
+                                   b"CarlaUE4-Linux-Shipping "
+                                   b"\"$@\"\n" + b"#" * 64)),
+                      _chmod(os.path.join(r, "CarlaUE4.sh"),
+                             0o755))))
+        check("inventory: cmdsub dq brace passes",
+              mutate_tree(
+                  "cmdsub-dq-brace-launcher-tree",
+                  lambda r: (
+                      _replace(os.path.join(r, "CarlaUE4.sh"),
+                               _write_bytes(
+                                   b"#!/bin/sh\n"
+                                   b"X=1\n"
+                                   b"NOTE=$(echo ${X:-\"}\"})\n"
+                                   b"exec ./CarlaUE4/Binaries/"
+                                   b"Linux/"
+                                   b"CarlaUE4-Linux-Shipping "
+                                   b"\"$@\"\n" + b"#" * 64)),
+                      _chmod(os.path.join(r, "CarlaUE4.sh"),
+                             0o755))))
+        check("inventory: cmdsub sq brace passes",
+              mutate_tree(
+                  "cmdsub-sq-brace-launcher-tree",
+                  lambda r: (
+                      _replace(os.path.join(r, "CarlaUE4.sh"),
+                               _write_bytes(
+                                   b"#!/bin/sh\n"
+                                   b"X=1\n"
+                                   b"NOTE=$(echo ${X:-'}'})\n"
+                                   b"exec ./CarlaUE4/Binaries/"
+                                   b"Linux/"
+                                   b"CarlaUE4-Linux-Shipping "
+                                   b"\"$@\"\n" + b"#" * 64)),
+                      _chmod(os.path.join(r, "CarlaUE4.sh"),
+                             0o755))))
+        check("inventory: cmdsub hash in braced span passes",
+              mutate_tree(
+                  "cmdsub-braced-hash-launcher-tree",
+                  lambda r: (
+                      _replace(os.path.join(r, "CarlaUE4.sh"),
+                               _write_bytes(
+                                   b"#!/bin/sh\n"
+                                   b"X=1\n"
+                                   b"NOTE=$(echo ${X:-#})\n"
+                                   b"exec ./CarlaUE4/Binaries/"
+                                   b"Linux/"
+                                   b"CarlaUE4-Linux-Shipping "
+                                   b"\"$@\"\n" + b"#" * 64)),
+                      _chmod(os.path.join(r, "CarlaUE4.sh"),
+                             0o755))))
+        check("inventory: toplevel dq parens in braced span passes",
+              mutate_tree(
+                  "toplevel-dq-parens-launcher-tree",
+                  lambda r: (
+                      _replace(os.path.join(r, "CarlaUE4.sh"),
+                               _write_bytes(
+                                   b"#!/bin/sh\n"
+                                   b"X=1\n"
+                                   b"NOTE=${X:-\"))\"}\n"
+                                   b"exec ./CarlaUE4/Binaries/"
+                                   b"Linux/"
+                                   b"CarlaUE4-Linux-Shipping "
+                                   b"\"$@\"\n" + b"#" * 64)),
+                      _chmod(os.path.join(r, "CarlaUE4.sh"),
+                             0o755))))
+        check("inventory: outer dq sq brace passes",
+              mutate_tree(
+                  "outer-dq-sq-brace-launcher-tree",
+                  lambda r: (
+                      _replace(os.path.join(r, "CarlaUE4.sh"),
+                               _write_bytes(
+                                   b"#!/bin/sh\n"
+                                   b"NOTE=\"${X:-'}'}\"\n"
+                                   b"exec ./CarlaUE4/Binaries/"
+                                   b"Linux/"
+                                   b"CarlaUE4-Linux-Shipping "
+                                   b"\"$@\"\n" + b"#" * 64)),
+                      _chmod(os.path.join(r, "CarlaUE4.sh"),
+                             0o755))))
+        check("inventory: braced dq body in arithmetic fails",
+              _launcher_tree(
+                  "arith-braced-dq-body-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"X=1\n"
+                  b"NOTE=$(( ${X:-\" )) }\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  b"\" } + 1 ))\n"
+                  + b"#" * 64))
+        check("inventory: braced dq body toplevel fails",
+              _launcher_tree(
+                  "toplevel-dq-body-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"X=1\n"
+                  b"NOTE=${X:-\" }\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  b"\"}\n"
+                  + b"#" * 64))
+        check("inventory: heredoc after dq brace in braced span fails",
+              _launcher_tree(
+                  "braced-dq-heredoc-launcher-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=${X:-\"}\"$(cat <<'EOF'\n"
+                  b"5\n"
+                  b"EOF\n"
+                  b")}\n"
                   b"exec ./CarlaUE4/Binaries/Linux/"
                   b"CarlaUE4-Linux-Shipping\n"
                   + b"#" * 64))
