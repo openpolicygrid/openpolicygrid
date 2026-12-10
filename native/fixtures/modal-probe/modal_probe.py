@@ -1064,7 +1064,14 @@ def _launcher_ok(path, tree_root):
         # first such double quote permanently
         # unclosable (fix round 22) rejected
         # `"${X:-${Y/'""'/y}}"`, which both shells
-        # skip past to the launch command.
+        # skip past to the launch command. Only an
+        # unescaped double quote toggles (fix round
+        # 24, Sol r24 defect 1): `\"` inside the
+        # single quotes is an escaped quote in the
+        # double-quote layer the phantom comes
+        # from, so `"${X/'\"'/y}"` closes normally
+        # and `"${X/'"'/'\"'}"` keeps the phantom
+        # open at its `}`; see _phantom_toggles.
         #
         # An unknown or invalid operator, and a
         # span with no valid parameter name, scan
@@ -1230,6 +1237,43 @@ def _launcher_ok(path, tree_root):
             index += 1
         return None
 
+    def _phantom_toggles(text, index):
+        # Whether the double quote at text[index],
+        # inside single quotes in a substitution
+        # pattern or replacement, toggles the
+        # phantom double-quote parity (fix round
+        # 24, Sol r24 defect 1). Only an unescaped
+        # quote toggles: the parity flips when the
+        # run of backslashes immediately before
+        # the quote is even (zero, two, four, ...),
+        # matching the double-quote layer the
+        # phantom comes from, where `\"` is an
+        # escaped quote, `\\"` is an escaped
+        # backslash plus a live quote, and `\\\"`
+        # is escaped again, in dash and bash
+        # alike. An odd run leaves the parity
+        # unchanged, so `"${X/'\"'/y}"` closes
+        # normally while `"${X/'"'/'\"'}"` keeps
+        # the phantom open at its `}`. Counting
+        # every double quote (fix round 23)
+        # accepted the second form and rejected
+        # the first. The run is raw and local: a
+        # single-quote boundary or any other
+        # character resets it, so the quote in
+        # `'\''"'` still toggles and the one in
+        # `'\''\"'` does not. A double quote
+        # outside single quotes needs no such
+        # test: the scanners already skip an
+        # escaped quote there, so an even-run
+        # quote still closes an open phantom and
+        # an odd-run quote never reaches it.
+        run = 0
+        cursor = index - 1
+        while cursor >= 0 and text[cursor] == "\\":
+            run += 1
+            cursor -= 1
+        return run % 2 == 0
+
     def _scan_balanced(text, start, open_char, close_char,
                        depth=0, dq_context=False):
         # Index just past the close_char matching the
@@ -1290,18 +1334,22 @@ def _launcher_ok(path, tree_root):
         while index < len(text):
             char = text[index]
             if quote == "'":
-                if char == '"' and subst_poison:
-                    # A double quote inside single
-                    # quotes in a substitution pattern
-                    # toggles a phantom double-quote
-                    # state (fix round 23, Sol r23
-                    # defect 1): while it is open the
-                    # closing `}` is quoted text, so
+                if char == '"' and subst_poison \
+                        and _phantom_toggles(text, index):
+                    # An unescaped double quote inside
+                    # single quotes in a substitution
+                    # pattern toggles a phantom
+                    # double-quote state (fix rounds
+                    # 23-24, Sol r23-r24 defect 1):
+                    # while it is open the closing
+                    # `}` is quoted text, so
                     # `"${X/'"'/y}"` has no shell
                     # boundary, but a second such
                     # double quote restores the
                     # balance and `"${X/'""'/y}"`
-                    # closes normally.
+                    # closes normally. An escaped
+                    # quote (`'\"'`, odd backslash
+                    # run) leaves the parity unchanged.
                     subst_dq_odd = not subst_dq_odd
                 if char == "'":
                     quote = None
@@ -1598,18 +1646,21 @@ def _launcher_ok(path, tree_root):
         # at the semicolon and `"${X%'}"; exec ...`
         # never leaves the assignment segment. Until
         # the head ends, the span scans with fresh
-        # quoting and a `}` is head text. A double
-        # quote inside single quotes in a substitution
-        # pattern of a double-quote-entered span
-        # toggles a phantom double-quote state (fix
-        # round 23, Sol r23 defect 1): while it is
+        # quoting and a `}` is head text. An
+        # unescaped double quote inside single
+        # quotes in a substitution pattern of a
+        # double-quote-entered span toggles a
+        # phantom double-quote state (fix rounds
+        # 23-24, Sol r23-r24 defect 1): while it is
         # open a `}` is quoted text and the frame
         # does not close, but a second such double
         # quote restores the balance, so
         # `"${X/'""'/y}"; exec ...` splits at the
         # semicolon while `"${X/'"'/y}"; exec ...`
-        # never leaves the assignment segment. The
-        # head's fourth field tracks that parity.
+        # never leaves the assignment segment. An
+        # escaped quote (`'\"'`) does not toggle.
+        # The head's fourth field tracks that
+        # parity.
         segments = []
         operators = []
         start = 0
@@ -1624,7 +1675,8 @@ def _launcher_ok(path, tree_root):
                 if char == '"' and stack \
                         and stack[-1][2] == "brace" \
                         and stack[-1][4][2] \
-                        and index >= stack[-1][4][0]:
+                        and index >= stack[-1][4][0] \
+                        and _phantom_toggles(code, index):
                     stack[-1][4][3] = \
                         not stack[-1][4][3]
                 if char == "'":
@@ -2325,17 +2377,20 @@ def _launcher_ok(path, tree_root):
         # scans complete and `NOTE="${X%'}"; exec ...`
         # stays incomplete at EOF. Until the head
         # ends, the span scans with fresh quoting and
-        # a `}` is head text. A double quote inside
-        # single quotes in a substitution pattern of
-        # a double-quote-entered span toggles a
-        # phantom double-quote state (fix round 23,
-        # Sol r23 defect 1): while it is open a `}`
-        # is quoted text and the frame does not
-        # close, but a second such double quote
-        # restores the balance, so
+        # a `}` is head text. An unescaped double
+        # quote inside single quotes in a
+        # substitution pattern of a
+        # double-quote-entered span toggles a
+        # phantom double-quote state (fix rounds
+        # 23-24, Sol r23-r24 defect 1): while it is
+        # open a `}` is quoted text and the frame
+        # does not close, but a second such double
+        # quote restores the balance, so
         # `NOTE="${X/'""'/y}"` scans complete while
-        # `NOTE="${X/'"'/y}"` stays incomplete. The
-        # head's fourth field tracks that parity.
+        # `NOTE="${X/'"'/y}"` stays incomplete. An
+        # escaped quote (`'\"'`) does not toggle.
+        # The head's fourth field tracks that
+        # parity.
         quote = None
         # [paren level, quote to restore, kind,
         #  double-quote context, brace head]
@@ -2348,7 +2403,8 @@ def _launcher_ok(path, tree_root):
                 if char == '"' and stack \
                         and stack[-1][2] == "brace" \
                         and stack[-1][4][2] \
-                        and index >= stack[-1][4][0]:
+                        and index >= stack[-1][4][0] \
+                        and _phantom_toggles(text, index):
                     stack[-1][4][3] = \
                         not stack[-1][4][3]
                 if char == "'":
@@ -8819,6 +8875,176 @@ def _offline_checks():
                   b"exec ./CarlaUE4/Binaries/Linux/"
                   b"CarlaUE4-Linux-Shipping\n"
                   b"']}\"\n"
+                  + b"#" * 64))
+
+        # Fix round 24 (Sol r24 defect 1): an escaped
+        # double quote inside single quotes does not
+        # toggle the substitution phantom parity.
+        # The parity toggles only on a double quote
+        # preceded by an even-length backslash run
+        # (zero, two, four, ...), matching the
+        # double-quote layer the phantom comes from:
+        # `\"` is an escaped quote, `\\"` is an
+        # escaped backslash plus a live quote, and
+        # `\\\"` is escaped again, in dash and bash
+        # alike. Counting every double quote (fix
+        # round 23) accepted
+        # `NOTE="${X:-${Y/'"'/'\"'}}"`, whose
+        # unescaped pattern quote opens the phantom
+        # and whose escaped replacement quote leaves
+        # it open, and rejected the inverse
+        # `NOTE="${X:-${Y/'\"'/y}}"`, which both
+        # shells skip past to the exec. The run is
+        # the raw backslashes immediately before
+        # the quote, so a single-quote boundary
+        # resets it: `'\''"'` still toggles, while
+        # `'\''\"'` does not.
+        check("inventory: dq nested subst sq esc-dq passes",
+              _dq_braced_tree(
+                  "dq-nested-subst-sq-esc-dq-tree",
+                  b"NOTE=\"${X:-${Y/\'\\\"\'/y}}\""))
+        check("inventory: dq nested subst sq esc-dq semi passes",
+              _dq_braced_tree(
+                  "dq-nested-subst-sq-esc-dq-semi-tree",
+                  b"NOTE=\"${X:-${Y/\'\\\"\'/y}}\"",
+                  semi=True))
+        check("inventory: dq subst sq esc-dq passes",
+              _dq_braced_tree(
+                  "dq-subst-sq-esc-dq-tree",
+                  b"NOTE=\"${X/\'\\\"\'/y}\""))
+        check("inventory: dq subst repl sq esc-dq passes",
+              _dq_braced_tree(
+                  "dq-subst-repl-sq-esc-dq-tree",
+                  b"NOTE=\"${X/a/\'\\\"\'}\""))
+        check("inventory: dq subst sq 3bs dq passes",
+              _dq_braced_tree(
+                  "dq-subst-sq-3bs-dq-tree",
+                  b"NOTE=\"${X/'" + b"\\" * 3
+                  + b"\"'/y}\""))
+        check("inventory: dq subst sq esc-dq esc-dq passes",
+              _dq_braced_tree(
+                  "dq-subst-sq-esc-dq-esc-dq-tree",
+                  b"NOTE=\"${X/\'\\\"\\\"\'/y}\""))
+        check("inventory: dq subst sq esc-dq dq-dq passes",
+              _dq_braced_tree(
+                  "dq-subst-sq-esc-dq-dq-dq-tree",
+                  b"NOTE=\"${X/\'\\\"\"\"\'/y}\""))
+        check("inventory: dq nested subst dq 2bs-dq passes",
+              _dq_braced_tree(
+                  "dq-nested-subst-dq-2bs-dq-tree",
+                  b"NOTE=\"${X:-${Y/\'\"\'/'" + b"\\" * 2
+                  + b"\"'}}\""))
+        check("inventory: dq subst bs-seg esc-dq passes",
+              _dq_braced_tree(
+                  "dq-subst-bs-seg-esc-dq-tree",
+                  b"NOTE=\"${X/\'\\\'\'\\\"\'/y}\""))
+        check("inventory: dq trim sq esc-dq passes",
+              _dq_braced_tree(
+                  "dq-trim-sq-esc-dq-tree",
+                  b"NOTE=\"${X%\'\\\"\'}\""))
+        check("inventory: unquoted subst sq esc-dq passes",
+              _dq_braced_tree(
+                  "unquoted-subst-sq-esc-dq-tree",
+                  b"NOTE=${X/\'\\\"\'/y}"))
+        check("inventory: dq subst sq cmdsub esc-dq passes",
+              _dq_braced_tree(
+                  "dq-subst-sq-cmdsub-esc-dq-tree",
+                  b"NOTE=\"${X/\'$(a\\\"b)\'/y}\""))
+        check("inventory: dq subst cmdsub sq esc-dq passes",
+              _dq_braced_tree(
+                  "dq-subst-cmdsub-sq-esc-dq-tree",
+                  b"NOTE=\"${X:-${Y/$(printf "
+                  b"\'\\\"\')/y}}\""))
+        check("inventory: dq nested subst dq esc-dq fails",
+              _launcher_tree(
+                  "dq-nested-subst-dq-esc-dq-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X:-${Y/\'\"\'/\'\\\"\'}}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq nested subst dq esc-dq semi fails",
+              _launcher_tree(
+                  "dq-nested-subst-dq-esc-dq-semi-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X:-${Y/\'\"\'/\'\\\"\'}}\"; "
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq subst sq 2bs dq fails",
+              _launcher_tree(
+                  "dq-subst-sq-2bs-dq-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X/'" + b"\\" * 2
+                  + b"\"'/y}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq subst sq 4bs dq fails",
+              _launcher_tree(
+                  "dq-subst-sq-4bs-dq-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X/'" + b"\\" * 4
+                  + b"\"'/y}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq subst sq esc-dq dq fails",
+              _launcher_tree(
+                  "dq-subst-sq-esc-dq-dq-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X/\'\\\"\"\'/y}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq subst sq dq esc-dq fails",
+              _launcher_tree(
+                  "dq-subst-sq-dq-esc-dq-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X/\'\"\\\"\'/y}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq subst repl sq 2bs dq fails",
+              _launcher_tree(
+                  "dq-subst-repl-sq-2bs-dq-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X/\'a\'/'" + b"\\" * 2
+                  + b"\"'}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq subst esc-dq dq repl fails",
+              _launcher_tree(
+                  "dq-subst-esc-dq-dq-repl-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X/\'\\\"\'/\'\"\'}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq subst bs-seg dq fails",
+              _launcher_tree(
+                  "dq-subst-bs-seg-dq-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X/\'\\\'\'\"\'/y}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq subst phantom esc-close fails",
+              _launcher_tree(
+                  "dq-subst-phantom-esc-close-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X/\'\"\'\\\"/y}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
+                  + b"#" * 64))
+        check("inventory: dq subst sq cmdsub dq fails",
+              _launcher_tree(
+                  "dq-subst-sq-cmdsub-dq-tree",
+                  b"#!/bin/sh\n"
+                  b"NOTE=\"${X/\'$(a\"b)\'/y}\"\n"
+                  b"exec ./CarlaUE4/Binaries/Linux/"
+                  b"CarlaUE4-Linux-Shipping\n"
                   + b"#" * 64))
 
         def _pwdp_tree(root, data):
