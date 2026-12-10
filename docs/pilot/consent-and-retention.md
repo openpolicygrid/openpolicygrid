@@ -547,6 +547,26 @@ separates at an escaped-slash chunk the same
 way, so a space-bearing root rewrites its
 prefix and leaves the separate spelling
 alone, matching the raw-slash analogue.
+Separation is classified before the quoted
+fast path is accepted — the whole-spelling
+verdict on the denoted content decides
+first — so a quoted span carrying a
+separate path after a space is handled by
+the separating passes and the unrelated
+spelling is never normalized into the
+child. The root prefix is checked on the
+decoded readings before any whitespace
+rejection, so a restored root whose own
+spelling bears a newline or tab stands
+protected as the restored tree it denotes.
+A snapshot of a sequence subclass retains
+the members it pulled, so a one-shot
+source the snapshot spent still scans,
+collects, and discovers from the retained
+members instead of reading as empty. Tail
+and excursion matching consume atomic
+escape units, so a long backslash run
+matches in linear time.
 Surrogate-pair escapes combine
 into the astral character they denote, and a
 bytes spelling decodes as bytes so a restored

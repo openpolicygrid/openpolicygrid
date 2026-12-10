@@ -5991,6 +5991,18 @@ class ConsentFixture:
                 variants.append(text)
             return variants
 
+        # Round 49 (Sol r44B-loop defect 3):
+        # a snapshot that pulls members from
+        # a sequence subclass retains them —
+        # keyed by the container and by the
+        # iterator it pulled from — so the
+        # scan, the collection, and the
+        # shared-location discovery reuse
+        # the retained members instead of
+        # re-iterating a one-shot source
+        # the snapshot already spent.
+        _snapshot_cache = {}
+
         def _snapshot_key(value):
             try:
                 if _type_is(value, str):
@@ -6019,15 +6031,68 @@ class ConsentFixture:
                     # and completeness is judged
                     # by the bounded collection
                     # downstream.
-                    ids = []
+                    # Round 49 (Sol r44B-loop
+                    # defect 3): the pulled
+                    # members are retained, not
+                    # reduced to identities — a
+                    # one-shot source (a shared
+                    # iterator behind __iter__)
+                    # is spent by the snapshot,
+                    # so the retained members
+                    # are the only copy the
+                    # scan can still read. The
+                    # member that crosses the
+                    # bound is retained too, and
+                    # a repeat snapshot returns
+                    # the retained key without
+                    # pulling again.
+                    cached = _snapshot_cache.get(
+                        id(value))
+                    if cached is not None:
+                        # A repeat snapshot still
+                        # advances the source's
+                        # iteration accounting —
+                        # a pass-varying source
+                        # counts iterations, and
+                        # its later passes are
+                        # the evidence the merge
+                        # reads — without pulling
+                        # members from a spent
+                        # one-shot iterator.
+                        try:
+                            iter(value)
+                        except BaseException:
+                            pass
+                        return cached[2]
+                    members = []
                     pulls = 0
-                    for member in value:
-                        pulls += 1
-                        if pulls > 21001:
-                            return ("seq", "overflow",
-                                    id(value))
-                        ids.append(id(member))
-                    return ("seq", len(ids), tuple(ids))
+                    complete = True
+                    overflow = False
+                    iterator = iter(value)
+                    try:
+                        for member in iterator:
+                            pulls += 1
+                            members.append(member)
+                            if pulls > 21001:
+                                overflow = True
+                                complete = False
+                                break
+                    except BaseException:
+                        complete = False
+                    if overflow:
+                        key = ("seq", "overflow",
+                               id(value))
+                    else:
+                        key = ("seq", len(members),
+                               tuple(
+                                   id(member)
+                                   for member in members))
+                    _snapshot_cache[id(value)] = (
+                        members, complete, key, value,
+                        iterator)
+                    _iterator_members[id(iterator)] = (
+                        members, complete)
+                    return key
                 if value is None or _type_is(
                         value, (bool, int)):
                     return ("scalar", type(value).__name__,
@@ -6282,6 +6347,44 @@ class ConsentFixture:
             if charge is None \
                     and not (uncapped and exact):
                 pull_cap = cap + 1
+            # Round 49 (Sol r44B-loop defect 3):
+            # a one-shot source the snapshot
+            # already spent — its __iter__
+            # returns the very iterator the
+            # snapshot pulled from — collects
+            # from the retained members
+            # instead of finding the source
+            # exhausted. A source whose
+            # __iter__ mints a fresh iterator
+            # collects normally across its
+            # passes, so pass-varying sources
+            # keep their multiplicity merge.
+            if id(item) in _snapshot_cache:
+                try:
+                    probe = iter(item)
+                except BaseException:
+                    probe = None
+                if probe is not None and probe is \
+                        _snapshot_cache[id(item)][4]:
+                    retained, retained_complete = (
+                        _snapshot_cache[id(item)][:2])
+                    if pull_cap is not None \
+                            and len(retained) \
+                            >= pull_cap:
+                        return list(
+                            retained[:pull_cap]), False
+                    if preserve:
+                        return list(retained), \
+                            retained_complete
+                    deduped = []
+                    deduped_seen = set()
+                    for member in retained:
+                        if id(member) \
+                                not in deduped_seen:
+                            deduped_seen.add(
+                                id(member))
+                            deduped.append(member)
+                    return deduped, retained_complete
             for pass_index in range(passes):
                 try:
                     iterator = iter(item)
@@ -6586,10 +6689,28 @@ class ConsentFixture:
         # spelling, and the lookahead joins
         # only a chunk bearing its slash
         # past its first character.
+        # Round 49 (Sol r44B-loop defect 4):
+        # chunk units are atomic escape
+        # spellings, mirroring the decoder's
+        # single-pass parsing — a backslash
+        # is consumed as one escape unit
+        # (or, when it forms no escape, as
+        # one literal backslash), never as
+        # a one-or-two-character choice, so
+        # a long backslash run matches in
+        # linear time instead of exploring
+        # both partitions of every pair.
+        _escape_unit = (
+            r"(?>(?:\\(?:[\\/abfnrtv]"
+            + r"|[xX][0-9a-fA-F]{2}"
+            + r"|[uU](?:[0-9a-fA-F]{8}"
+            + r"|[0-9a-fA-F]{4}))))")
         _chunk = (
-            r"(?!" + _slash_pat
-            + r")(?:\\\\|(?!" + _slash_pat
-            + r")[^\s'\"`)\]}>/])+")
+            r"(?!" + _slash_pat + r")"
+            + r"(?>(?:(?!" + _slash_pat + r")"
+            + _escape_unit
+            + r"|(?!" + _slash_pat + r")\\"
+            + r"|[^\s'\"`)\]}>/\\]))+")
         _tail = (
             r"(?P<tail>" + _slash_pat
             + r"(?:[^\s'\"`)\]}>]| +(?=(?>(?:"
@@ -6698,8 +6819,23 @@ class ConsentFixture:
         # never rewrites. Relative spellings
         # match without a leading slash, with
         # leading dot segments allowed.
+        # Round 49 (Sol r44B-loop defect 4):
+        # excursion segments consume atomic
+        # escape units too, and stop before
+        # every slash spelling, so segment
+        # and separator boundaries are
+        # deterministic — a backslash run
+        # or a run of escaped slashes
+        # cannot partition exponentially
+        # between segment and separator.
         _excursion_segment = (
-            r"(?:\\.|[^/'\"`)\]}>])+")
+            r"(?>(?:(?!" + _slash_pat + r")"
+            + r"(?:\\(?:[\\/'\"abfnrtv]"
+            + r"|[xX][0-9a-fA-F]{2}"
+            + r"|[uU](?:[0-9a-fA-F]{8}"
+            + r"|[0-9a-fA-F]{4})))"
+            + r"|(?!" + _slash_pat + r")\\"
+            + r"|[^/'\"`)\]}>\\]))+")
         _excursion = (
             _slash_pat + r"(?:"
             + _excursion_segment + _slash_pat + r")*")
@@ -7327,11 +7463,25 @@ class ConsentFixture:
             # tree must not be rewritten a
             # second time by the token
             # reading of its tail.
-            if not core or core[0].isspace():
+            if not core:
                 return False
-            if any(char.isspace() and char != " "
-                   for char in core):
-                return False
+            # Round 49 (Sol r47B defect 2):
+            # whitespace rejection no longer
+            # precedes the root checks — a
+            # restored or quarantine root
+            # whose own spelling bears a
+            # newline or tab (an escaped
+            # control spelling denotes it)
+            # is one whole spelling, and
+            # rejecting the decoded control
+            # first let the recursive pass
+            # re-tokenize its tail as a
+            # separate quarantine path. The
+            # verdict below checks the root
+            # prefix on each decoded reading
+            # first; whitespace outside the
+            # root spelling still defeats
+            # the whole-spelling verdict.
             # Round 48 (Sol r46A defect 1):
             # the whole-spelling verdict —
             # restored-root prefix, space
@@ -7359,16 +7509,20 @@ class ConsentFixture:
             def _whole_reading(text):
                 if not text or text[0].isspace():
                     return False
-                if any(char.isspace()
-                       and char != " "
-                       for char in text):
-                    return False
-                if text == backup_text:
+                if text == backup_text \
+                        or text == trash_text:
                     return True
                 start = 0
                 if text.startswith(
                         backup_text + "/"):
                     start = len(backup_text)
+                elif text.startswith(
+                        trash_text + "/"):
+                    start = len(trash_text)
+                if any(char.isspace()
+                       and char != " "
+                       for char in text[start:]):
+                    return False
                 for index in range(start, len(text)):
                     if text[index] == " " and not \
                             _space_continuation(
@@ -7425,9 +7579,38 @@ class ConsentFixture:
                              .isalnum()
                              or text[match.start() - 2]
                              == "_")))
-                restored = _quoted_restored(
-                    content, bytes_style,
-                    match.group(1))
+                # Round 49 (Sol r47B defect 1):
+                # separation classification
+                # precedes the fast path — the
+                # whole-spelling verdict on the
+                # denoted content decides
+                # first, so a span carrying a
+                # separate path after a space
+                # (a raw slash start, or an
+                # escape decoding to one, that
+                # does not join the spelling)
+                # declines the fast path and
+                # the separating passes below
+                # handle it, instead of the
+                # whole span normalizing as
+                # one path and the protected
+                # replacement hiding the
+                # separation. The fast path
+                # stands only for single-
+                # spelling denoted content.
+                denoted_gate = _decode_escapes(
+                    content,
+                    "bytes" if bytes_style
+                    else "char")
+                gate_core = denoted_gate
+                if gate_core.startswith(_phrase):
+                    gate_core = gate_core[
+                        len(_phrase):]
+                restored = None
+                if _whole_spelling(gate_core):
+                    restored = _quoted_restored(
+                        content, bytes_style,
+                        match.group(1))
                 if restored is not None:
                     # Round 46 (Sol r44A2 defect
                     # 1): the whole-spelling fast
@@ -9220,9 +9403,37 @@ class ConsentFixture:
                     arg_passes = (
                         1 if exact_args else 3)
                     for _arg_pass in range(arg_passes):
+                        # Round 49 (Sol r44B-loop
+                        # defect 3): a one-shot
+                        # generated args source
+                        # the snapshot already
+                        # spent is discovered
+                        # from its retained
+                        # members — re-iterating
+                        # it would find nothing
+                        # and lose the shared
+                        # location past the
+                        # snapshot bound.
+                        retained_args = None
+                        if id(args_value) \
+                                in _snapshot_cache:
+                            try:
+                                probe = iter(args_value)
+                            except BaseException:
+                                probe = None
+                            if probe is not None \
+                                    and probe is \
+                                    _snapshot_cache[
+                                        id(args_value)][4]:
+                                retained_args = (
+                                    _snapshot_cache[
+                                        id(args_value)][0])
                         try:
                             arg_iterator = iter(
-                                args_value)
+                                retained_args
+                                if retained_args
+                                is not None
+                                else args_value)
                         except BaseException:
                             break
                         try:
@@ -9255,6 +9466,8 @@ class ConsentFixture:
                         except BaseException:
                             break
                         if pull_budget < 0:
+                            break
+                        if retained_args is not None:
                             break
                 if discovery_incomplete:
                     # Round 46 (Sol r44A2 defect
@@ -25610,6 +25823,242 @@ class ConsentDryRunTest(unittest.TestCase):
             "space-free root escaped-slash "
             "separation regressed")
 
+    def test_quoted_fast_path_separates_second_path(
+            self):
+        # Round 49 (Sol r47B defect 1): the
+        # quoted fast path accepted a span
+        # carrying a separate path after a
+        # space as one quarantine child and
+        # normalized the unrelated spelling
+        # away. Separation classification
+        # precedes the fast path: the
+        # whole-spelling verdict on the
+        # denoted content decides first,
+        # and only single-spelling content
+        # takes the fast path.
+        trash = Path("/q49")
+        backup = Path("/b49")
+        for spelling in (
+                "failed at '/q49/sub "
+                "/outside/../kept'",
+                r"failed at '/q49/sub "
+                r"\x2foutside/../kept'",
+                r"failed at '/q49/sub "
+                r"\/outside/../kept'",
+                r"failed at '/q49/sub "
+                r"\u002foutside/../kept'"):
+            error = OSError(spelling)
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIn(
+                "'/b49/sub /outside/../kept'",
+                str(corrected),
+                "separate path was normalized "
+                "into the quarantine child")
+        error = OSError(
+            r"failed at '/q49/sub "
+            r"\\x2foutside/../kept'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            r"'/b49/sub \\x2foutside/../kept'",
+            str(corrected),
+            "escaped separate path was "
+            "normalized into the child")
+        error = OSError(
+            "failed at '/q49/my dir/file'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            "'/b49/my dir/file'", str(corrected),
+            "single space-bearing child was "
+            "not rewritten intact")
+        error = OSError("failed at 'see /q49/file'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            "'see /b49/file'", str(corrected),
+            "quoted prose path was not "
+            "rewritten")
+
+    def test_restored_path_escaped_whitespace_stands(
+            self):
+        # Round 49 (Sol r47B defect 2): a
+        # restored root bearing a newline
+        # denoted through an escaped
+        # spelling was rejected as a whole
+        # spelling before the restored-root
+        # prefix check, so the recursive
+        # pass re-tokenized its tail as a
+        # separate quarantine path. The
+        # root prefix is checked on the
+        # decoded readings first;
+        # whitespace inside the root
+        # spelling does not defeat the
+        # verdict.
+        trash = Path("/q49/file")
+        for backup in (Path("/b49\nx /q49"),
+                       Path("/b49\tx /q49")):
+            spelling = (
+                "failed at '"
+                + repr(str(backup))[1:-1]
+                + "/file/x'")
+            error = OSError(spelling)
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, trash, backup))
+            self.assertIs(
+                corrected, error,
+                "restored path with escaped "
+                "whitespace was corrected")
+        error = OSError(
+            r"failed at '/q49\nx/file'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, Path("/q49\nx"), Path("/b49"))
+        self.assertIn(
+            "'/b49/file'", str(corrected),
+            "newline-root quarantine child "
+            "was not rewritten")
+        error = OSError(
+            "failed at 'see\n/q49/file'")
+        corrected = ConsentFixture._restored_discard_error(
+            error, Path("/q49"), Path("/b49"))
+        self.assertIn(
+            "/b49/file", str(corrected),
+            "prose path after a newline was "
+            "not rewritten")
+
+    def test_one_shot_sequence_snapshot_retained(
+            self):
+        # Round 49 (Sol r44B-loop defect 3):
+        # the snapshot pulled the only
+        # member from a one-shot sequence
+        # subclass and retained only its
+        # identity, so the scan found the
+        # source spent and the original
+        # propagated. The snapshot retains
+        # the pulled members, and the
+        # scan, the collection, and the
+        # shared-location discovery reuse
+        # them.
+        trash = Path("/q49")
+        backup = Path("/r49")
+
+        class OneShot(list):
+            def __init__(self):
+                super().__init__([None] * 100001)
+                self._iterator = iter(["/q49/child"])
+
+            def __iter__(self):
+                return self._iterator
+
+            def __repr__(self):
+                return "clean"
+
+        class ArgsErr(OSError):
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        error = OSError("clean")
+        error.__notes__ = OneShot()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "one-shot notes escaped "
+            "correction")
+        error = OSError("clean")
+        error.placeholder_location = OneShot()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "one-shot location escaped "
+            "correction")
+        error = ArgsErr("clean")
+        error.args = OneShot()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIsNot(
+            corrected, error,
+            "one-shot args escaped "
+            "correction")
+        shared = iter(["/q49/child"])
+
+        class GenArgs(list):
+            def __init__(self):
+                super().__init__()
+                self._generator = self._make()
+
+            def _make(self):
+                for _pad in range(21001):
+                    yield None
+                yield shared
+
+            def __iter__(self):
+                return self._generator
+
+            def __repr__(self):
+                return "clean"
+
+        error = ArgsErr("failed /q49")
+        error.args = GenArgs()
+        error.placeholder_location = shared
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            ("/r49/child",), corrected.args,
+            "shared location past the "
+            "snapshot bound lost from "
+            "corrected args")
+
+    def test_tail_backslash_run_matches_promptly(
+            self):
+        # Round 49 (Sol r44B-loop defect 4):
+        # the tail chunk consumed
+        # backslashes one or two at a
+        # time, so a failed lookahead over
+        # a long backslash run explored
+        # both partitions of every pair.
+        # Chunk and excursion units are
+        # atomic escape spellings, so the
+        # match is linear and the child
+        # still recognizes.
+        import time
+        for count in (40, 80):
+            tail = "/child " + "\\" * count + " end"
+            error = OSError("failed at /q49" + tail)
+            started = time.monotonic()
+            corrected = (
+                ConsentFixture._restored_discard_error(
+                    error, Path("/q49"),
+                    Path("/b49")))
+            elapsed = time.monotonic() - started
+            self.assertLess(
+                elapsed, 5.0,
+                "backslash run matching "
+                "stalled")
+            self.assertIn(
+                "/b49/child", str(corrected),
+                "child before a backslash "
+                "run was not recognized")
+        error = OSError(
+            r"failed at /q49/sub "
+            r"dir\x2f..\x2f..\x2foutside")
+        corrected = ConsentFixture._restored_discard_error(
+            error, Path("/q49"), Path("/b49"))
+        self.assertIs(
+            corrected, error,
+            "escaped traversal after the "
+            "atomic-unit change was "
+            "corrected")
+
     def test_quoted_str_spelling_escapes_control_root(
             self):
         # Round 46 (Sol r44A2 defect 3): a
@@ -26160,6 +26609,10 @@ class DocumentTieInTest(unittest.TestCase):
                        "denoting the restored tree stays protected",
                        "escaped spelling of the\nrestored tree is recognized",
                        "space-bearing root rewrites its\nprefix",
+                       "Separation is classified before the quoted\nfast path",
+                       "root prefix is checked on the\ndecoded readings",
+                       "retains\nthe members it pulled",
+                       "atomic\nescape units",
                        "any character a\nliteral must escape",
                        "exhausts its\npull budget is inconclusive",
                        "valid literal under the quote",
