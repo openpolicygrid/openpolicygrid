@@ -1220,8 +1220,36 @@ class _FsyncWorker:
                 failures += 1
                 if failures >= 8:
                     break
-        if self._outcome_error is None:
-            self._outcome_error = exc
+        # The fallback record itself retries past
+        # finite interrupts (r48-1): a single
+        # interrupt at the plain-attribute store
+        # must not lose the outcome the bounded
+        # store just failed to land.
+        for _ in range(8):
+            try:
+                if self._outcome_error is None:
+                    self._outcome_error = exc
+                return
+            except BaseException:
+                continue
+
+    def _set_terminal_flags(self, owner=False):
+        # Stamp the terminal flags the harvest
+        # settles on, retrying past finite
+        # interrupts (r48-1): an interrupt at a
+        # flag store must not kill the bootstrap
+        # before the harvest can settle. A
+        # persistent flag-store fault exhausts
+        # the bound and the harvest's bounded
+        # witness fallback settles fail-closed.
+        for _ in range(8):
+            try:
+                if owner:
+                    self._owner_terminal = True
+                self._terminal_outcome = True
+                return
+            except BaseException:
+                continue
 
     def _signal_done(self):
         # Set done, retrying past finite interrupts.
@@ -1268,9 +1296,24 @@ class _FsyncWorker:
             self._cancelled = True
             if self._claimed:
                 return
+            self._store_outcome(exc)
+            if self._claimed:
+                # A concurrent bootstrap claimed
+                # while this failure was being
+                # recorded: it owns the terminal
+                # outcome and signals, so this
+                # bootstrap exits silently instead
+                # of signaling done under the owner
+                # (r48-2). The harvest re-checks
+                # the claim under the lock before
+                # settling in any case.
+                return
+            self._signal_done()
+            self._set_terminal_flags()
+            return
         self._store_outcome(exc)
         self._signal_done()
-        self._terminal_outcome = True
+        self._set_terminal_flags()
 
     def _bootstrap(self):
         # The claim decision retries until it lands:
@@ -1348,8 +1391,7 @@ class _FsyncWorker:
             if owner:
                 self._store_outcome(claim_error)
                 self._signal_done()
-                self._owner_terminal = True
-                self._terminal_outcome = True
+                self._set_terminal_flags(owner=True)
             else:
                 self._fail_claim(claim_error)
             return
@@ -1362,11 +1404,10 @@ class _FsyncWorker:
         finally:
             if owner:
                 self._signal_done()
-                self._owner_terminal = True
-                self._terminal_outcome = True
+                self._set_terminal_flags(owner=True)
             elif self._cancelled:
                 self._signal_done()
-                self._terminal_outcome = True
+                self._set_terminal_flags()
 
     def _refuse(self, entry_state):
         # Resolve a native-launch RuntimeError. A
@@ -2428,6 +2469,76 @@ class NativeSupervisor:
             except BaseException:
                 pass
 
+        def _record_entry_error(entry, exc):
+            # Record an attempt error from the main
+            # thread with the same bounded discipline
+            # as the worker's outcome store (r48-3):
+            # the shared outcome dict is tried first,
+            # and a persistent fault in it falls back
+            # to the entry's plain field, which every
+            # outcome reader consults through
+            # _entry_error. An unguarded assignment
+            # here would escape to the stage handler
+            # and re-enter the same substate forever
+            # under a persistent store fault.
+            outcome = entry["outcome"]
+            failures = 0
+            while True:
+                try:
+                    outcome.setdefault("error", exc)
+                    return
+                except OSError:
+                    try:
+                        if "error" not in outcome:
+                            outcome["error"] = exc
+                        return
+                    except BaseException:
+                        break
+                except BaseException:
+                    failures += 1
+                    if failures >= 8:
+                        break
+            if entry.get("outcome_error") is None:
+                entry["outcome_error"] = exc
+
+        def _entry_error(entry):
+            # Resolve an attempt's recorded error
+            # from every record a bounded store may
+            # have landed in: the shared outcome
+            # dict, the worker's plain-attribute
+            # fallback, and the entry's plain field.
+            # The dict read retries past finite
+            # interrupts; a persistent read fault
+            # with no fallback record fails the
+            # attempt closed as a synthetic OSError
+            # instead of spinning its readers
+            # (r48-3).
+            outcome = entry["outcome"]
+            failures = 0
+            error = None
+            while True:
+                try:
+                    error = outcome.get("error")
+                    break
+                except BaseException:
+                    failures += 1
+                    if failures >= 8:
+                        break
+            if error is not None:
+                return error
+            worker = entry.get("worker")
+            if worker is not None \
+                    and worker._outcome_error is not None:
+                return worker._outcome_error
+            if entry.get("outcome_error") is not None:
+                return entry["outcome_error"]
+            if failures >= 8:
+                return OSError(
+                    errno.EIO,
+                    "fsync outcome unreadable; "
+                    "failing closed")
+            return None
+
         def _open_fd_set():
             # Snapshot the open descriptors, verified
             # still open after the listing returns:
@@ -2588,13 +2699,14 @@ class NativeSupervisor:
                         entry["interrupted"] = True
                         snapshot_failures += 1
                         if snapshot_failures >= 8:
-                            entry["outcome"]["error"] = \
+                            _record_entry_error(
+                                entry,
                                 OSError(
                                     errno.EIO,
                                     "descriptor snapshot "
                                     "repeatedly "
                                     "interrupted; "
-                                    "failing closed")
+                                    "failing closed"))
                             return
             # Interrupted dup attempts are bounded
             # (r47-2): a dup interrupted past the
@@ -2612,7 +2724,7 @@ class NativeSupervisor:
             # the fail-closed choice.
             failures = 0
             while entry["fd"] is None \
-                    and "error" not in entry["outcome"]:
+                    and _entry_error(entry) is None:
                 if entry["dup_attempted"]:
                     adopted = _adopt_dup_guarded(entry)
                     if adopted is not None:
@@ -2622,7 +2734,7 @@ class NativeSupervisor:
                 try:
                     entry["fd"] = os.dup(dir_fd)
                 except OSError as exc:
-                    entry["outcome"]["error"] = exc
+                    _record_entry_error(entry, exc)
                     return
                 except BaseException as exc:
                     _note_attempt_interrupt(exc)
@@ -2633,12 +2745,13 @@ class NativeSupervisor:
                 if entry["fd"] is None:
                     failures += 1
                     if failures >= 4:
-                        entry["outcome"]["error"] = \
+                        _record_entry_error(
+                            entry,
                             OSError(
                                 errno.EIO,
                                 "dup repeatedly "
                                 "interrupted; failing "
-                                "closed")
+                                "closed"))
                         return
 
         def _close_entry_fd(entry):
@@ -2686,14 +2799,31 @@ class NativeSupervisor:
             if entry["classified"]:
                 _publish_minimal()
                 return
-            error = entry["outcome"].get("error")
+            # Every record a bounded store may have
+            # landed in (r48-3): the outcome dict,
+            # the worker's fallback, the entry's
+            # plain field.
+            error = _entry_error(entry)
             if error is None and entry["worker"] \
-                    is not None:
-                # The bootstrap's plain-attribute
-                # fallback carries the target error
-                # when the outcome store itself
-                # persistently failed (r47-1).
-                error = entry["worker"]._outcome_error
+                    is not None and not completion_holder:
+                # A responsible bootstrap settled with
+                # no completion and no recorded error:
+                # its outcome record was lost to a
+                # persistent store fault. A claimed
+                # worker ran the syscall, so its
+                # outcome is unproven and classifies
+                # ambiguity; an unclaimed worker never
+                # ran it, so the attempt fails as a
+                # plain OSError (r48-3).
+                if entry["worker"]._claimed:
+                    error = KeyboardInterrupt(
+                        "fsync worker outcome "
+                        "unrecorded; failing closed")
+                else:
+                    error = OSError(
+                        errno.EIO,
+                        "fsync worker outcome "
+                        "unrecorded; failing closed")
             if error is not None \
                     and not isinstance(error, OSError):
                 # A worker interrupt is an attempt
@@ -2705,6 +2835,7 @@ class NativeSupervisor:
                 # propagation-only.
                 phase = "attempts"
                 _note_attempt_interrupt(error)
+                entry["interrupted"] = True
             else:
                 if error is not None:
                     _note_propagation_interrupt(error)
@@ -2730,23 +2861,42 @@ class NativeSupervisor:
             entry["classified"] = True
 
         def _harvest_entry(entry, settled=False):
-            # Wait for the worker's own done signal,
-            # which its bootstrap wrapper sets in a
-            # finally on every path — target success,
-            # target failure, bootstrap failure — so
-            # the wait can never strand on a signal
-            # no thread can set (r44-2). Launch is
-            # re-driven through the worker's
-            # idempotent start(): an interrupted
-            # launch re-drives safely under the atomic
-            # claim (r44-1), and a confirmed refusal
-            # resolves the attempt as EAGAIN in the
-            # worker's single state field (r44-3).
+            # Wait for a responsible bootstrap's
+            # terminal flags, which its wrapper sets
+            # in a finally on every path — target
+            # success, target failure, bootstrap
+            # failure — so the wait can never strand
+            # on a signal no thread can set (r44-2).
+            # Done alone never settles a worker
+            # entry (r48-2): a failed claim signals
+            # done before a concurrent bootstrap's
+            # claim lands, and settling on done
+            # would close the duplicate under the
+            # claiming owner. The flags are the
+            # settle witness, with the no-claim case
+            # re-checked under the claim lock.
+            # Launch is re-driven through the
+            # worker's idempotent start(): an
+            # interrupted launch re-drives safely
+            # under the atomic claim (r44-1), and a
+            # confirmed refusal resolves the attempt
+            # as EAGAIN in the worker's single state
+            # field (r44-3). Every operation in the
+            # wait is bounded (r48-4): a persistent
+            # fault in start, the done read or wait,
+            # or the lock re-check fails the attempt
+            # closed instead of spinning the harvest.
             # Interrupts delivered while waiting are
             # absorbed and noted; the loop re-enters
             # until the outcome is classified, the
-            # duplicate closed, and only then the
-            # entry resolved.
+            # duplicate closed (or leaked past a
+            # possibly live owner), and only then
+            # the entry resolved.
+            recheck_failures = 0
+            done_read_failures = 0
+            wait_failures = 0
+            start_failures = 0
+
             def _worker_terminal(worker):
                 # A responsible bootstrap reached a
                 # terminal outcome (r47-1): the owner
@@ -2757,54 +2907,135 @@ class NativeSupervisor:
                 # claiming concurrently is observed
                 # and the harvest keeps waiting for
                 # its owner instead of settling
-                # under it.
+                # under it. Lock-entry faults retry
+                # across harvest cycles and fall back
+                # to plain reads only past the bound,
+                # when no claim section can still be
+                # completing (r48-4).
+                nonlocal recheck_failures
                 if worker._owner_terminal:
                     return True
                 if not worker._terminal_outcome:
                     return False
                 try:
                     with worker._claim_lock:
+                        recheck_failures = 0
                         return not worker._claimed
-                except OSError:
-                    return not worker._claimed \
-                        and worker._cancelled
+                except BaseException:
+                    recheck_failures += 1
+                    if recheck_failures >= 8:
+                        return not worker._claimed \
+                            and worker._cancelled
+                    return False
+
+            def _done_is_set():
+                nonlocal done_read_failures
+                if done_read_failures >= 8:
+                    return False
+                try:
+                    return entry["done"].is_set()
+                except BaseException:
+                    done_read_failures += 1
+                    return False
 
             resolve_failures = 0
+            witness_cycles = 0
+            outer_failures = 0
             while True:
                 try:
                     if entry["resolved"]:
                         return
                     worker = entry["worker"]
-                    settle = entry["done"].is_set() \
-                        or worker is None \
-                        or _worker_terminal(worker)
-                    if not settle:
+                    settle = False
+                    forced = False
+                    if worker is None:
+                        settle = True
+                    elif _worker_terminal(worker):
+                        settle = True
+                    else:
                         try:
                             worker.start()
                         except RuntimeError:
                             pass
-                        if worker.state == "refused":
-                            try:
-                                entry["outcome"].setdefault(
-                                    "error",
+                        except BaseException as exc:
+                            if settled \
+                                    or phase == "settled":
+                                _note_propagation_interrupt(
+                                    exc)
+                            else:
+                                _note_attempt_interrupt(
+                                    exc)
+                                entry["interrupted"] = True
+                            start_failures += 1
+                            if start_failures >= 8:
+                                _record_entry_error(
+                                    entry,
                                     OSError(
                                         errno.EAGAIN,
                                         "cannot start fsync "
                                         "worker thread"))
-                            except BaseException:
-                                if worker._outcome_error \
-                                        is None:
-                                    worker._outcome_error = \
-                                        OSError(
-                                            errno.EAGAIN,
-                                            "cannot start "
-                                            "fsync worker "
-                                            "thread")
+                                settle = True
+                        if not settle and worker.state \
+                                == "refused":
+                            _record_entry_error(
+                                entry,
+                                OSError(
+                                    errno.EAGAIN,
+                                    "cannot start fsync "
+                                    "worker thread"))
                             settle = True
+                        if not settle:
+                            # Flags-lost fallback
+                            # (r48-4): a responsible
+                            # bootstrap records its
+                            # outcome before signaling,
+                            # so a recorded outcome, a
+                            # completion, or a set done
+                            # witnesses a finished
+                            # bootstrap whose flag
+                            # stores persistently
+                            # faulted. Past the bound
+                            # the harvest settles
+                            # fail-closed with ambiguity
+                            # noted and the duplicate
+                            # leaked, never closing it
+                            # under a possibly live
+                            # owner.
+                            witness = bool(
+                                completion_holder) \
+                                or _entry_error(entry) \
+                                is not None \
+                                or _done_is_set()
+                            if witness:
+                                witness_cycles += 1
+                            else:
+                                witness_cycles = 0
+                            if witness_cycles >= 200:
+                                settle = True
+                                forced = True
                     if settle:
                         try:
+                            if forced:
+                                _note_attempt_interrupt(
+                                    KeyboardInterrupt(
+                                        "fsync worker "
+                                        "terminal flags "
+                                        "unrecorded; "
+                                        "failing closed"))
+                                entry["interrupted"] = True
                             _classify_entry_outcome(entry)
-                            _close_entry_fd(entry)
+                            if forced and worker is not None \
+                                    and worker._claimed \
+                                    and not worker._owner_terminal:
+                                # Leak the duplicate:
+                                # its owner closes it
+                                # in its own finally,
+                                # and closing it here
+                                # could close it under
+                                # a live fsync (r48-4).
+                                entry["fd_closed"] = True
+                            else:
+                                _close_entry_fd(entry)
                             entry["resolved"] = True
                             return
                         except BaseException as exc:
@@ -2830,13 +3061,35 @@ class NativeSupervisor:
                             if resolve_failures >= 8:
                                 return
                             continue
-                    entry["done"].wait(0.05)
+                    try:
+                        entry["done"].wait(0.05)
+                    except BaseException as exc:
+                        if settled or phase == "settled":
+                            _note_propagation_interrupt(
+                                exc)
+                        else:
+                            _note_attempt_interrupt(exc)
+                            entry["interrupted"] = True
+                        wait_failures += 1
+                        if wait_failures >= 8:
+                            threading.Event().wait(0.05)
                 except BaseException as exc:
                     if settled or phase == "settled":
                         _note_propagation_interrupt(exc)
                     else:
                         _note_attempt_interrupt(exc)
                         entry["interrupted"] = True
+                    outer_failures += 1
+                    if outer_failures >= 200:
+                        # The settle computation itself
+                        # persistently faulted past
+                        # every bounded helper: return
+                        # unresolved to the stage
+                        # machine, whose bounded
+                        # attempts, settling, and
+                        # closing fail the sync closed
+                        # (r48-4).
+                        return
 
         def _harvest_outstanding(settled=False):
             for entry in outstanding:
@@ -2993,7 +3246,20 @@ class NativeSupervisor:
         def _closing_step():
             nonlocal stage
             for entry in outstanding:
-                _close_entry_fd(entry)
+                worker = entry["worker"]
+                if not entry["resolved"] \
+                        and worker is not None \
+                        and worker._claimed \
+                        and not worker._owner_terminal:
+                    # An unresolved entry whose owner
+                    # may still be running leaks its
+                    # duplicate (r48-4): the owner
+                    # closes it in its own finally,
+                    # and closing it here could close
+                    # it under a live fsync.
+                    entry["fd_closed"] = True
+                else:
+                    _close_entry_fd(entry)
             _close_dir_fd_step()
             stage = "done"
 
@@ -3087,6 +3353,8 @@ class NativeSupervisor:
                                         "dup_attempted": False,
                                         "done": done_event,
                                         "outcome": outcome,
+                                        "outcome_error": None,
+                                        "worker_create_failures": 0,
                                         "interrupted": False,
                                         "resolved": False,
                                         "classified": False,
@@ -3098,11 +3366,11 @@ class NativeSupervisor:
                                         attempt_index
                                 entry = current_entry
                                 if entry["fd"] is None \
-                                        and "error" not in \
-                                        entry["outcome"]:
+                                        and _entry_error(entry) \
+                                        is None:
                                     _acquire_dup(entry)
-                                if "error" not in \
-                                        entry["outcome"] \
+                                if _entry_error(entry) \
+                                        is None \
                                         and entry["worker"] \
                                         is None:
                                     def _run_fsync(
@@ -3122,8 +3390,26 @@ class NativeSupervisor:
                                                     _entry["fd"])))
                                         except BaseException \
                                                 as exc:
-                                            _entry["outcome"][
-                                                "error"] = exc
+                                            try:
+                                                _entry["outcome"][
+                                                    "error"] = exc
+                                            except BaseException:
+                                                # The store
+                                                # itself was
+                                                # interrupted:
+                                                # re-raise the
+                                                # syscall's own
+                                                # outcome so
+                                                # the bootstrap
+                                                # records it
+                                                # through its
+                                                # bounded store
+                                                # instead of
+                                                # replacing it
+                                                # with the
+                                                # store fault
+                                                # (r48-3).
+                                                raise exc
                                         finally:
                                             # Bounded close
                                             # (r47-4): a
@@ -3170,51 +3456,99 @@ class NativeSupervisor:
                                                 # (r47-1).
                                                 pass
 
-                                    worker = _FsyncWorker(
-                                        target=_run_fsync,
-                                        done=entry["done"],
-                                        outcome=
-                                        entry["outcome"])
-                                    entry["worker"] = worker
                                     try:
-                                        worker.start()
-                                    except RuntimeError:
-                                        # Confirmed
-                                        # creation
-                                        # refusal,
-                                        # recorded in
-                                        # the worker's
-                                        # state: the
-                                        # harvest
-                                        # resolves the
-                                        # attempt as
-                                        # EAGAIN.
-                                        pass
+                                        worker = _FsyncWorker(
+                                            target=_run_fsync,
+                                            done=entry["done"],
+                                            outcome=
+                                            entry["outcome"])
                                     except BaseException \
                                             as exc:
-                                        # Interrupted
-                                        # inside start():
-                                        # the worker may
-                                        # already be
-                                        # launched; the
-                                        # harvest keeps
-                                        # its descriptor
-                                        # valid and
-                                        # collects its
-                                        # result.
-                                        _note_attempt_interrupt(exc)
+                                        # Worker creation
+                                        # retries past
+                                        # finite interrupts
+                                        # but is bounded
+                                        # (r48-4): a
+                                        # persistently
+                                        # faulted
+                                        # construction
+                                        # fails the attempt
+                                        # closed instead of
+                                        # re-entering this
+                                        # substate forever.
+                                        _note_attempt_interrupt(
+                                            exc)
                                         entry["interrupted"] = True
-                                attempt_phase = "harvest"
+                                        entry["worker_create_failures"] += 1
+                                        if entry["worker_create_failures"] >= 8:
+                                            _record_entry_error(
+                                                entry,
+                                                OSError(
+                                                    errno.EIO,
+                                                    "fsync worker "
+                                                    "creation "
+                                                    "repeatedly "
+                                                    "interrupted; "
+                                                    "failing "
+                                                    "closed"))
+                                            attempt_phase = "harvest"
+                                        else:
+                                            attempt_phase = "run"
+                                    else:
+                                        entry["worker"] = worker
+                                        try:
+                                            worker.start()
+                                        except RuntimeError:
+                                            # Confirmed
+                                            # creation
+                                            # refusal,
+                                            # recorded in
+                                            # the worker's
+                                            # state: the
+                                            # harvest
+                                            # resolves the
+                                            # attempt as
+                                            # EAGAIN.
+                                            pass
+                                        except BaseException \
+                                                as exc:
+                                            # Interrupted
+                                            # inside start():
+                                            # the worker may
+                                            # already be
+                                            # launched; the
+                                            # harvest keeps
+                                            # its descriptor
+                                            # valid and
+                                            # collects its
+                                            # result.
+                                            _note_attempt_interrupt(exc)
+                                            entry["interrupted"] = True
+                                        attempt_phase = "harvest"
+                                else:
+                                    attempt_phase = "harvest"
                             elif attempt_phase == "harvest":
                                 entry = current_entry
                                 _harvest_entry(entry)
                                 attempt_phase = "classify"
                             elif attempt_phase == "classify":
                                 entry = current_entry
-                                if "error" not in \
-                                        entry["outcome"] \
+                                # Inline publication
+                                # requires a proven
+                                # completion (r48-3): an
+                                # attempt with no recorded
+                                # error but also no
+                                # completion — its outcome
+                                # record lost, or its
+                                # harvest unresolved —
+                                # fails and retries instead
+                                # of indexing an empty
+                                # completion holder.
+                                if _entry_error(entry) \
+                                        is None \
                                         and not entry[
-                                            "interrupted"]:
+                                            "interrupted"] \
+                                        and completion_holder:
                                     attempt_phase = "inline"
                                 else:
                                     attempt_phase = "bind"

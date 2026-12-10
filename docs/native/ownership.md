@@ -426,7 +426,28 @@ Transitions to quarantine:
   land is replaced by the owner's terminal flag,
   which the harvest settles on (re-checking a
   failed claim under the claim lock, so a bootstrap
-  claiming concurrently is never settled under). No started-wait, limbo entry,
+  claiming concurrently is never settled under).
+  Done alone never settles a worker entry: a failed
+  claim signals done before a concurrent bootstrap's
+  claim lands, so the terminal flags are the settle
+  witness and the re-check observes the claim. The
+  fallback record and the flag stores themselves
+  retry past finite interrupts, and a failed claim
+  re-checks for a landed claim before signaling, so
+  no single interrupt at a plain store loses the
+  outcome or the witness. Main-thread outcome
+  records follow the same discipline: every reader
+  resolves the error from the outcome dict, the
+  worker's fallback, or the entry's plain field, an
+  interrupted store in the worker re-raises the
+  syscall's own outcome for the bounded store to
+  record instead of replacing it with the store
+  fault, and a settled worker with neither a
+  completion nor a recorded error classifies its
+  lost outcome — ambiguity for a claimed worker,
+  a plain failure for an unclaimed one — instead
+  of publishing inline over an empty completion
+  holder. No started-wait, limbo entry,
   ident, or thread-state query is ever consulted to
   infer whether a thread exists. Launch state is a
   single field: an interrupt before launch is
@@ -465,12 +486,23 @@ Transitions to quarantine:
   directory identity cannot be proven could close
   a rival's descriptor, so the bounded leak is the
   fail-closed choice. The caller harvests the
-  worker through its completion event, absorbing
+  worker through its terminal flags, absorbing
   interrupts while it waits: the outcome is
   classified and the minimal evidence published
   before the entry is marked resolved, and the
   duplicate is marked closed only after its close
-  returns, an interrupted close retrying. The whole
+  returns, an interrupted close retrying. Every
+  operation in the harvest wait is bounded — a
+  persistently faulted worker construction, thread
+  start, done read or wait, or claim-lock re-check
+  fails the attempt closed instead of spinning —
+  and a bootstrap whose flag stores persistently
+  faulted settles through a bounded witness
+  fallback: a recorded outcome, a completion, or a
+  set done witnesses the finished bootstrap, and
+  past the bound the harvest settles with ambiguity
+  noted and the duplicate leaked, never closing it
+  under a possibly live owner. The whole
   sync runs as an explicit stage machine — setup,
   attempts, settling, closing — inside one
   iterative loop whose substates re-enter on any

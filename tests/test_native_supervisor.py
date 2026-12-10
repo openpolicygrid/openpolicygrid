@@ -15076,6 +15076,469 @@ class NativeSupervisorTest(unittest.TestCase):
         self.assertTrue(result["proven"])
         self.assertFalse(result["unknown"])
 
+    def test_r48_1_worker_creation_persistent_fault(
+            self):
+        # r48-4 (red-team): worker construction
+        # interrupted on every call must fail the
+        # attempt closed instead of re-entering
+        # the run substate forever (the entry
+        # exists, so no stage-handler branch
+        # advanced the attempt).
+        body = (
+            "from opg.native_supervisor import "
+            "_FsyncWorker\n"
+            "def bad_init(self, target, done, "
+            "outcome):\n"
+            "    raise KeyboardInterrupt("
+            "'worker init KI always (injected)')\n"
+            "fds_before = len("
+            "os.listdir('/proc/self/fd'))\n"
+            "with mock.patch.object("
+            "_FsyncWorker, '__init__', bad_init):\n"
+            "    run()\n"
+            "result['fds_before'] = fds_before\n"
+            "result['fds_after'] = len("
+            "os.listdir('/proc/self/fd'))\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertFalse(result["durable"])
+        self.assertFalse(result["proven"])
+        self.assertTrue(result["unknown"])
+        self.assertEqual(result["fds_before"],
+                         result["fds_after"])
+
+    def test_r48_2_start_persistent_interrupt(self):
+        # r48-4 (red-team): thread creation
+        # interrupted on every call must fail the
+        # attempt closed instead of spinning the
+        # harvest's start re-drive forever.
+        body = (
+            "def bad_start(fn, args):\n"
+            "    raise KeyboardInterrupt("
+            "'start_new_thread KI always "
+            "(injected)')\n"
+            "fds_before = len("
+            "os.listdir('/proc/self/fd'))\n"
+            "with mock.patch.object("
+            "_thread, 'start_new_thread', "
+            "bad_start):\n"
+            "    run()\n"
+            "result['fds_before'] = fds_before\n"
+            "result['fds_after'] = len("
+            "os.listdir('/proc/self/fd'))\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertEqual(
+            result["raised"], "KeyboardInterrupt")
+        self.assertFalse(result["durable"])
+        self.assertFalse(result["proven"])
+        self.assertTrue(result["unknown"])
+        self.assertEqual(result["fds_before"],
+                         result["fds_after"])
+
+    def test_r48_3_done_is_set_persistent_fault(self):
+        # r48-4 (red-team): a done event whose
+        # is_set interrupts on every call must
+        # not spin the harvest: the terminal
+        # flags settle it, and the completed
+        # fsync's proof stands cleanly.
+        body = (
+            "class KIIsSetEvent(threading.Event):\n"
+            "    def is_set(self):\n"
+            "        raise KeyboardInterrupt("
+            "'is_set KI always (injected)')\n"
+            "def event_factory(*args, **kwargs):\n"
+            "    return KIIsSetEvent()\n"
+            "fds_before = len("
+            "os.listdir('/proc/self/fd'))\n"
+            "with mock.patch.object("
+            "threading, 'Event', event_factory):\n"
+            "    run()\n"
+            "result['fds_before'] = fds_before\n"
+            "result['fds_after'] = len("
+            "os.listdir('/proc/self/fd'))\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertIsNone(result["raised"])
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+        self.assertFalse(result["unknown"])
+        self.assertEqual(result["fds_before"],
+                         result["fds_after"])
+
+    def test_r48_4_no_settle_under_concurrent_claim(
+            self):
+        # r48-2 (red-team): a failed claim signals
+        # done while a concurrent bootstrap is
+        # paused between its claim decision and
+        # its claim store. The harvest must not
+        # settle on done and close the duplicate
+        # under the claiming owner (its fsync
+        # then fails EBADF on the closed
+        # descriptor): it re-checks the claim
+        # under the lock, waits for the owner,
+        # and the owner's fsync completes first.
+        body = (
+            "from opg.native_supervisor import "
+            "_FsyncWorker\n"
+            "order = []\n"
+            "order_lock = threading.Lock()\n"
+            "def log(ev):\n"
+            "    with order_lock:\n"
+            "        order.append(ev)\n"
+            "real_fsync = os.fsync\n"
+            "real_close = os.close\n"
+            "def fsync_log(fd):\n"
+            "    log(('fsync-enter', "
+            "threading.current_thread().name, fd))\n"
+            "    try:\n"
+            "        r = real_fsync(fd)\n"
+            "    except OSError as e:\n"
+            "        log(('fsync-ebadf', "
+            "threading.current_thread().name, fd))\n"
+            "        raise\n"
+            "    log(('fsync-ok', "
+            "threading.current_thread().name, fd))\n"
+            "    return r\n"
+            "def close_log(fd):\n"
+            "    log(('close', "
+            "threading.current_thread().name, fd))\n"
+            "    return real_close(fd)\n"
+            "release_t1 = threading.Event()\n"
+            "t1_paused = threading.Event()\n"
+            "class SelectiveLock:\n"
+            "    def __init__(self):\n"
+            "        self._real = threading.Lock()\n"
+            "        self.first_ident = None\n"
+            "    def __enter__(self):\n"
+            "        ident = threading.get_ident()\n"
+            "        if ident == "
+            "threading.main_thread().ident:\n"
+            "            return "
+            "self._real.__enter__()\n"
+            "        if self.first_ident is None:\n"
+            "            self.first_ident = ident\n"
+            "            return "
+            "self._real.__enter__()\n"
+            "        if ident == self.first_ident:\n"
+            "            return "
+            "self._real.__enter__()\n"
+            "        raise OSError(5, "
+            "'lock EIO selective (injected)')\n"
+            "    def __exit__(self, *args):\n"
+            "        return self._real.__exit__(*args)\n"
+            "class PausingWorker(_FsyncWorker):\n"
+            "    def __getattribute__(self, name):\n"
+            "        val = "
+            "super().__getattribute__(name)\n"
+            "        if name == '_claimed' "
+            "and val is False:\n"
+            "            ident = "
+            "threading.get_ident()\n"
+            "            lock = "
+            "super().__getattribute__"
+            "('_claim_lock')\n"
+            "            if ident != "
+            "threading.main_thread().ident "
+            "and getattr(lock, 'first_ident', "
+            "None) == ident "
+            "and not t1_paused.is_set():\n"
+            "                import traceback\n"
+            "                stack = "
+            "traceback.extract_stack()\n"
+            "                if any(f.name == "
+            "'_bootstrap' for f in stack):\n"
+            "                    t1_paused.set()\n"
+            "                    log(('t1-paused', "
+            "threading.current_thread().name))\n"
+            "                    "
+            "release_t1.wait(10)\n"
+            "                    log(('t1-released', "
+            "threading.current_thread().name))\n"
+            "        return val\n"
+            "orig_init = _FsyncWorker.__init__\n"
+            "def patched_init(self, target, done, "
+            "outcome):\n"
+            "    orig_init(self, target, done, "
+            "outcome)\n"
+            "    self._claim_lock = SelectiveLock()\n"
+            "    self.__class__ = PausingWorker\n"
+            "src = open('opg/native_supervisor.py')"
+            ".readlines()\n"
+            "launched_line = None\n"
+            "for i, line in enumerate(src, 1):\n"
+            "    if 'self._ident = ident' in line:\n"
+            "        launched_line = i + 1\n"
+            "        break\n"
+            "def main_tracer(frame, event, arg):\n"
+            "    if frame.f_code.co_filename"
+            ".endswith('native_supervisor.py') "
+            "and event == 'line' "
+            "and frame.f_lineno == launched_line:\n"
+            "        raise KeyboardInterrupt("
+            "'start interrupted after thread "
+            "create (injected)')\n"
+            "    return main_tracer\n"
+            "threading.Timer(1.5, "
+            "release_t1.set).start()\n"
+            "with mock.patch.object("
+            "_FsyncWorker, '__init__', "
+            "patched_init):\n"
+            "    with mock.patch.object("
+            "os, 'fsync', fsync_log):\n"
+            "        with mock.patch.object("
+            "os, 'close', close_log):\n"
+            "            sys.settrace(main_tracer)\n"
+            "            try:\n"
+            "                run()\n"
+            "            finally:\n"
+            "                sys.settrace(None)\n"
+            "result['order'] = [list(ev) "
+            "for ev in order]\n")
+        result = self._run_fsync_probe_subprocess(
+            body, timeout=30)
+        order = result["order"]
+        self.assertTrue(
+            any(ev[0] == "t1-paused" for ev in order),
+            "claim interleaving never staged: %r"
+            % (order,))
+        self.assertFalse(
+            any(ev[0] == "fsync-ebadf" for ev in order),
+            "fsync ran on a descriptor closed "
+            "under its owner: %r" % (order,))
+        first_main_close = next(
+            (i for i, ev in enumerate(order)
+             if ev[0] == "close"
+             and ev[1] == "MainThread"), None)
+        first_fsync = next(
+            (i for i, ev in enumerate(order)
+             if ev[0] == "fsync-enter"), None)
+        self.assertIsNotNone(first_fsync)
+        self.assertTrue(
+            first_main_close is None
+            or first_fsync < first_main_close,
+            "harvest closed the duplicate before "
+            "the claiming owner's fsync ran: %r"
+            % (order,))
+        self.assertTrue(result["durable"])
+        self.assertTrue(result["proven"])
+
+    def test_r48_5_outcome_record_fallbacks(self):
+        # r48-1/r48-3 (red-team): the fallback
+        # outcome record and the terminal flag
+        # stores retry past finite interrupts, so
+        # one interrupt at a plain-attribute
+        # store loses neither the outcome nor
+        # the harvest's settle witness; the
+        # outcome store's bound (8th interrupt)
+        # falls back, the 7th still lands.
+        import time
+
+        from opg.native_supervisor import _FsyncWorker
+
+        class SetdefaultKI(dict):
+            def setdefault(self, key, value=None):
+                raise KeyboardInterrupt(
+                    "setdefault KI always (injected)")
+
+        class FlakySetdefault(dict):
+            def __init__(self, count):
+                super().__init__()
+                self.count = count
+
+            def setdefault(self, key, value=None):
+                if self.count > 0:
+                    self.count -= 1
+                    raise KeyboardInterrupt(
+                        "setdefault KI (injected)")
+                return super().setdefault(key, value)
+
+        class AttrFaultWorker(_FsyncWorker):
+            fault_attr = None
+            fault_count = 0
+
+            def __setattr__(self, name, value):
+                if name == type(self).fault_attr \
+                        and type(self).fault_count > 0 \
+                        and value not in (None, False):
+                    type(self).fault_count -= 1
+                    raise KeyboardInterrupt(
+                        "attr store KI (injected)")
+                return super().__setattr__(name, value)
+
+        class AlwaysOSErrorLock:
+            def __enter__(self):
+                raise OSError(
+                    5, "EIO lock entry (injected)")
+
+            def __exit__(self, *args):
+                return False
+
+        def wait_terminal(worker, timeout=5):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if worker._owner_terminal \
+                        or worker._terminal_outcome:
+                    return True
+                time.sleep(0.01)
+            return False
+
+        def make_worker(target, done, outcome):
+            worker = AttrFaultWorker.__new__(
+                AttrFaultWorker)
+            _FsyncWorker.__init__(
+                worker, target=target, done=done,
+                outcome=outcome)
+            return worker
+
+        # Bound boundary: 7 setdefault interrupts
+        # land in the dict; the 8th falls back.
+        for count, in_dict in ((7, True), (8, False)):
+            done = threading.Event()
+            outcome = FlakySetdefault(count)
+
+            def boom():
+                raise RuntimeError("target boom")
+
+            worker = make_worker(boom, done, outcome)
+            self.assertEqual(worker.start(), "launched")
+            self.assertTrue(done.wait(5))
+            if in_dict:
+                self.assertIsInstance(
+                    outcome.get("error"), RuntimeError)
+            else:
+                self.assertIsInstance(
+                    worker._outcome_error, RuntimeError)
+
+        # One interrupt at the fallback store:
+        # the outcome still lands.
+        AttrFaultWorker.fault_attr = "_outcome_error"
+        AttrFaultWorker.fault_count = 1
+        done = threading.Event()
+        worker = make_worker(
+            boom, done, SetdefaultKI())
+        self.assertEqual(worker.start(), "launched")
+        self.assertTrue(wait_terminal(worker))
+        self.assertIsInstance(
+            worker._outcome_error, RuntimeError)
+
+        # One interrupt at the owner flag store:
+        # both flags still land.
+        AttrFaultWorker.fault_attr = "_owner_terminal"
+        AttrFaultWorker.fault_count = 1
+        ran = []
+        done = threading.Event()
+        worker = make_worker(
+            lambda: ran.append(1), done, {})
+        self.assertEqual(worker.start(), "launched")
+        self.assertTrue(wait_terminal(worker))
+        self.assertTrue(worker._owner_terminal)
+        self.assertTrue(worker._terminal_outcome)
+        self.assertEqual(ran, [1])
+
+        # One interrupt at the failed-claim flag
+        # store: the terminal flag still lands.
+        AttrFaultWorker.fault_attr = "_terminal_outcome"
+        AttrFaultWorker.fault_count = 1
+        ran = []
+        done = threading.Event()
+        outcome = {}
+        worker = make_worker(
+            lambda: ran.append(1), done, outcome)
+        worker._claim_lock = AlwaysOSErrorLock()
+        self.assertEqual(worker.start(), "launched")
+        self.assertTrue(wait_terminal(worker))
+        self.assertTrue(worker._terminal_outcome)
+        self.assertEqual(ran, [])
+        self.assertIsInstance(
+            outcome.get("error"), OSError)
+
+    def test_r48_6_store_fault_plain_oserror(self):
+        # r48-3 (red-team): with the outcome
+        # store persistently faulted, a plain
+        # fsync OSError still classifies as a
+        # plain failure — the store fault must
+        # not replace the syscall's outcome with
+        # manufactured ambiguity, and the stage
+        # classifier must consult the fallback
+        # record instead of detouring through an
+        # empty completion holder.
+        body = (
+            "from opg.native_supervisor import "
+            "_FsyncWorker\n"
+            "class FaultDict(dict):\n"
+            "    def setdefault(self, k, v=None):\n"
+            "        raise KeyboardInterrupt("
+            "'setdefault KI always (injected)')\n"
+            "    def __setitem__(self, k, v):\n"
+            "        raise KeyboardInterrupt("
+            "'setitem KI always (injected)')\n"
+            "orig_init = _FsyncWorker.__init__\n"
+            "def patched_init(self, target, done, "
+            "outcome):\n"
+            "    entry = target.__defaults__[0]\n"
+            "    faulted = FaultDict()\n"
+            "    entry['outcome'] = faulted\n"
+            "    orig_init(self, target, done, "
+            "faulted)\n"
+            "def fsync(fd):\n"
+            "    raise OSError(5, "
+            "'fsync EIO always (injected)')\n"
+            "with mock.patch.object("
+            "_FsyncWorker, '__init__', "
+            "patched_init):\n"
+            "    with mock.patch.object("
+            "os, 'fsync', fsync):\n"
+            "        run()\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertEqual(
+            result["raised"], "SupervisorError")
+        self.assertFalse(result["durable"])
+        self.assertFalse(result["proven"])
+        self.assertFalse(result["unknown"])
+        self.assertFalse(result["denial_unknown"])
+
+    def test_r48_7_lock_recheck_persistent_fault(
+            self):
+        # r48-4 (red-team): a claim lock whose
+        # entry interrupts on every call must
+        # still let the harvest settle: the
+        # claim fails closed through the plain
+        # fallback, and the harvest's lock
+        # re-check falls back to plain reads
+        # past its bound.
+        body = (
+            "from opg.native_supervisor import "
+            "_FsyncWorker\n"
+            "class KILock:\n"
+            "    def __enter__(self):\n"
+            "        raise KeyboardInterrupt("
+            "'lock KI always (injected)')\n"
+            "    def __exit__(self, *args):\n"
+            "        return False\n"
+            "orig_init = _FsyncWorker.__init__\n"
+            "def patched_init(self, target, done, "
+            "outcome):\n"
+            "    orig_init(self, target, done, "
+            "outcome)\n"
+            "    self._claim_lock = KILock()\n"
+            "fds_before = len("
+            "os.listdir('/proc/self/fd'))\n"
+            "with mock.patch.object("
+            "_FsyncWorker, '__init__', "
+            "patched_init):\n"
+            "    run()\n"
+            "result['fds_before'] = fds_before\n"
+            "result['fds_after'] = len("
+            "os.listdir('/proc/self/fd'))\n")
+        result = self._run_fsync_probe_subprocess(body)
+        self.assertEqual(
+            result["raised"], "SupervisorError")
+        self.assertFalse(result["durable"])
+        self.assertFalse(result["proven"])
+        self.assertFalse(result["unknown"])
+        self.assertEqual(result["fds_before"],
+                         result["fds_after"])
+
     def test_r44_4_finite_harvest_interrupts_keep_proof(
             self):
         # Sol r44-4: the first worker blocks inside
