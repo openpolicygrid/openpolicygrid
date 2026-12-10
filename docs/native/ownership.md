@@ -335,7 +335,17 @@ Transitions to quarantine:
   escape release, so no started run exits holding
   its flock, and a normal run whose release is
   incomplete surfaces ReleaseIncompleteError
-  instead of reporting success (r62-15).
+  instead of reporting success (r62-15). The
+  escape release is scoped to the run invocation
+  that stamped the lease (r63-1): a second
+  `run()` rejected while the first is active
+  shares the lease token but not the invocation,
+  so its escape guard cannot release the active
+  runner's flock. Incomplete-release marking is
+  likewise token-scoped (r63-2): an old run's
+  cleanup marks only the registration its own
+  token still owns, never a newer lease
+  registered under the same number.
 - **Verification failure.** Snapshotted settings subset not restored,
   handles changed, foreign tick owners reported, tick/snapshot
   mismatch, a frame advance or guard record that does not match the
@@ -473,13 +483,32 @@ Transitions to quarantine:
   launch-refusal path takes the same bounded
   lock (r62-12) and leaves an ambiguous
   launch for the next re-drive instead of
-  blocking the harvest cycle. Every boundary
-  after the claim loop runs inside a terminal
-  guarantee (r62-13): the finally re-derives
-  ownership from the token and stamps the
-  terminal outcome, so a claimed bootstrap
-  cannot exit with the token published and
-  no responsible owner. The
+  blocking the harvest cycle. Claim-lock
+  release drains until ownership is proven gone
+  (r63-11): the hold record clears only after
+  release succeeds or reports not-owned, and the
+  bootstrap arms its release finally before
+  acquiring, so a handoff interrupt cannot strand
+  the RLock. A timed-acquire interrupt the
+  bounded acquire retries past is recorded as a
+  claim-lock fault and folded into the outcome
+  after the target runs (r63-12), so a cancelled
+  fsync never reports clean evidence. The claim
+  loop and dispatch run inside one terminal
+  guarantee (r63-13) whose locals are
+  pre-initialized, with a thread-entry backstop
+  that stamps the terminal outcome from the
+  recorded token if the body's finally itself
+  faults, so a claimed bootstrap cannot exit
+  with the token published and no terminal
+  flags. A failed duplicate bootstrap publishes
+  its terminal outcome under the claim lock when
+  reachable, and its plain-store fallback
+  re-checks for a landed claim after every store
+  and rolls back its cancellation and stored
+  error if an owner landed (r63-14), so a
+  duplicate never signals done while the real
+  owner is still running. The
   claim store itself re-checks the cancellation: a
   plain-store cancellation (the failed-claim
   fallback whose lock entry faulted) that completes
@@ -531,49 +560,53 @@ Transitions to quarantine:
   returned fsync's proof; a descriptor that cannot
   be dup'd fails the attempt the same way, and a
   dup whose registration an interrupt preempts is
-  re-derived from the pre-dup descriptor snapshot
-  instead of leaking: adoption retries past
-  interrupts inside its own scan, and a dup attempt
-  is recorded before the dup runs, so a re-entry
-  after any escaped interrupt re-derives ownership
-  from the snapshot before dup'ing again rather
-  than stranding the first duplicate beside a
-  second. The snapshot, adoption, and dup retries
-  are likewise bounded: a scan or dup interrupted
-  past its bound fails the attempt closed as a
-  plain OSError outcome, and duplicates a
-  persistently faulted scan cannot identify leak
-  within that bound rather than being closed
-  unidentified — closing a candidate whose
-  directory identity cannot be proven could close
-  a rival's descriptor, so the bounded leak is the
-  fail-closed choice. Reclaim scans are also
-  cross-thread safe (r55-1): the snapshot, dup, and
-  adoption windows — and the setup open that
-  precedes them — run under a process-wide reclaim
-  lock that pin opens also take, so no supervisor
-  descriptor opens inside a reclaim window, and
-  adoption additionally requires the duplicate's
-  open-description sentinel (a randomized nonzero
-  offset stamped on the directory descriptor before
-  the dup, plus its flags), so a concurrent pin, a
-  rival sync's duplicate, a lock descriptor, or a
-  foreign directory descriptor is never adopted or
-  closed by another call's reclaim; the setup
-  reclaim claims nothing from its snapshot diff
-  (r62-5): the lock serializes supervisor opens,
-  but an ordinary same-process open outside the
-  lock can match the sampled identity and flags
-  inside the window, and no generation evidence
-  distinguishes it from this call's descriptor,
-  so a setup descriptor whose registration an
-  interrupt preempted leaks bounded instead of
-  closing a descriptor it cannot prove it owns.
-  Unstamped adoption claims nothing for the same
-  reason, and a snapshot whose validation faulted
-  on a live descriptor is partial (r62-6):
+  recovered from its reserved slot instead of
+  leaking (r63-6): the duplicate number is
+  reserved before the dup runs — a `/dev/null`
+  placeholder occupies the slot, the slot is
+  recorded in the entry, and `dup2` replaces the
+  placeholder atomically — so ownership is
+  proven by construction rather than by a
+  snapshot scan, which could only prove a shared
+  description that a foreign alias dup'ed after
+  the snapshot also has. Adoption probes the
+  recorded slot (identity, flags, and the
+  sentinel when stamped) and claims only that
+  slot; an unstamped slot is therefore
+  adoptable, while a foreign pin or alias opened
+  in the window is never claimed. The guard
+  duplicate and the fallback restore handle use
+  the same reserved-slot `dup2`, and a boxed
+  guard slot is consulted before any new
+  reservation and recovered or closed as a
+  placeholder instead of being overwritten
+  (r63-8). Slot reservation, `dup2`, and
+  adoption retries are bounded: a persistently
+  faulted `dup2` fails the attempt closed as a
+  plain OSError outcome, and an unproven slot
+  is closed as a placeholder rather than
+  claimed. Reclaim windows remain cross-thread
+  safe (r55-1): the slot reservation, `dup2`,
+  and adoption windows — and the setup open that
+  precedes them — run under a process-wide
+  reclaim lock that pin opens also take, so no
+  supervisor descriptor opens inside a reclaim
+  window. The setup reclaim claims nothing from
+  its snapshot diff (r62-5): the lock serializes
+  supervisor opens, but an ordinary same-process
+  open outside the lock can match the sampled
+  identity and flags inside the window, and no
+  generation evidence distinguishes it from this
+  call's descriptor, so a setup descriptor whose
+  registration an interrupt preempted leaks
+  bounded instead of closing a descriptor it
+  cannot prove it owns. A snapshot whose
+  validation faulted on a live descriptor —
+  including EINTR exhaustion, which used to omit
+  the live descriptor and report a complete
+  snapshot (r63-7) — is partial (r62-6):
   adoption requires completeness on both sides,
-  while the direct dup path still proceeds. Close retries are
+  while the direct slot path still proceeds. Close retries are
   description-verified (r56-1/3/5, strengthened
   r57-1): every bounded close retry — reclaim
   closes, the worker's and harvest's duplicate
@@ -596,28 +629,46 @@ Transitions to quarantine:
   retries; a verification that itself faults
   proves nothing and the retry leaks instead of
   closing blind (r57-2/3). The fallback tuple
-  is generation-bearing (r61-11): before
+  is generation-bearing (r61-11): identity
+  capture, stamp, close, and restore all run
+  inside the reclaim lock (r63-3), so the
+  resting offset is never sampled before the
+  lock from another operation's temporary
+  sentinel and restored as the original. Before
   closing, the fallback stamps a randomized
   nonzero offset sentinel on the description
   and verifies the stamp landed, so a retry
-  proves this description by its sentinel —
-  an independent reopen of the same directory
-  at the freed number sits at offset 0 and
+  proves this description by its sentinel — an
+  independent reopen of the same directory at
+  the freed number sits at offset 0 and
   mismatches, where the bare tuple matched it
-  exactly and the retry closed the rival.
-  When the stamp cannot be proven (an
-  unseekable descriptor, a persistent stamp
-  fault), a faulted attempt leaks instead of
-  retrying on the bare tuple. The stamp is
-  offset-safe on shared descriptions (r62-1):
-  stamp, close, and restore run under the
-  reclaim lock the adoption window holds, and
-  the stamp is proven only with a restore
-  handle held — a dup whose offset follows
-  the stamp — through which the original
-  offset is restored on every outcome, so a
-  worker's dup of a borrowed pin never leaves
-  the pin at the sentinel. The kcmp probe
+  exactly and the retry closed the rival. The
+  stamp proof — identity, original offset,
+  sentinel, and stamped identity — is recorded
+  in the caller's receipt before the stamp
+  lseek (r63-4), so a re-entry after an
+  interrupt at any boundary past the stamp can
+  prove the descriptor is still its own and
+  reclaim it instead of leaking behind a started
+  receipt, while an unproven stamp restores the
+  offset and clears the recorded proof. When
+  the stamp cannot be proven (an unseekable
+  descriptor, a persistent stamp fault, or
+  receipt-store exhaustion), a faulted attempt
+  leaks instead of retrying on the bare tuple.
+  The stamp is offset-safe on shared
+  descriptions (r62-1): it is proven only with
+  a restore handle held — reserved by slot
+  `dup2` and recorded in the receipt before the
+  `dup2` runs (r63-5/6) — through which the
+  original offset is restored on every outcome.
+  The handle closes verified through its own
+  receipt in the fallback's finally, and a
+  re-entry reclaims the recorded handle instead
+  of discarding its known number after a
+  one-shot close fault, so a worker's dup of a
+  borrowed pin never leaves the pin at the
+  sentinel. The kcmp probe
   self-tests on the caller's witness
   descriptor (r62-8/9) and allocates no pipe
   pair for a scan to misclaim or a boundary
@@ -747,21 +798,26 @@ Transitions to quarantine:
   keeps its entry and a fresh entry registered
   for a reused number is never removed by an
   older close. Pin release closes are
-  verified on the same terms (r57-5): an unpin
-  close preempted before landing retries instead
-  of leaking the pin descriptor with its entry
-  already off the stack, and the pin-acquisition
-  failure close likewise — gated on proven
-  removal (r61-15): the acquisition rollback
-  retries its stack removal bounded and closes
-  only when removal is proven, because a
-  swallowed removal fault followed by an
-  unconditional close left a closed descriptor
-  on the pin stack whose orphan release could
-  close a rival that reused the number; an
-  unproven removal leaves the descriptor open
-  under its entry for the removal-gated orphan
-  release. The worker's duplicate close records
+  verified on the same terms (r57-5) and
+  tombstone before removal (r63-15/16): the pin
+  entry pre-installs its close receipt and
+  closing flag, unpin obtains the receipt and
+  descriptor bounded — failing closed with the
+  entry untouched — tombstones the entry in
+  place, closes verified through the receipt
+  while still stacked, and removes the entry
+  only after the receipt is terminal (landed or
+  started). Lookup skips tombstoned entries, so
+  a closed number is never handed out as a live
+  pin; an interrupt after the tombstone leaves
+  descriptor and receipt reachable for the
+  bounded retry or orphan release, and
+  receipt-install exhaustion cannot strand a
+  close on `None`. The pin-acquisition rollback
+  routes through the same tombstone unpin: an
+  unproven removal leaves a non-adoptable
+  tombstone whose receipt is terminal, and the
+  orphan release only removes it. The worker's duplicate close records
   the helper's noted interrupt as its outcome
   (r61-18): discarding it let the bootstrap
   record no error and the harvest publish a
@@ -771,21 +827,30 @@ Transitions to quarantine:
   every descriptor look new and adoption could
   claim a pre-existing independent open, so an
   unknown snapshot retries bounded and fails
-  the attempt closed. The setup reclaim decides
-  inside its lock window (r61-13): the leak
-  marker is set inside the guarded region, the
-  decision retries bounded under the lock and
-  records its candidate in the setup slot, the
-  snapshot refreshes at every attempt window so
-  a pin opened between windows predates the
-  decision diff, and closing never rescans a
-  stale snapshot — an undecided reclaim leaks
-  bounded instead of claiming a later
-  supervisor's pin. The borrowed-pin marker is
-  recorded inside the setup open before it
-  returns (r61-14), so no split assignment can
-  enter closing with a pin number and no
-  borrowed marker. The kcmp probe's pipe pair
+  the attempt closed. The setup open and its
+  registration share one guarded region
+  (r63-9/10): the descriptor and append state
+  are initialized before the try, so an interrupt
+  after `os.open` assigned the number but before
+  the append still reaches cleanup owning that
+  number. An escape with the descriptor assigned
+  registers it bounded or closes it through the
+  drain receipt installed in the setup slot, and
+  append exhaustion uses the same receipt path,
+  so one descriptor never sits on two independent
+  close paths and the drain cannot close a rival
+  that reused the number. The setup reclaim still
+  decides inside its lock window (r61-13): the
+  decision retries bounded under the lock, the
+  snapshot refreshes at every attempt window so a
+  pin opened between windows predates the decision
+  diff, and closing never rescans a stale snapshot
+  — an undecided reclaim leaks bounded instead of
+  claiming a later supervisor's pin. The
+  borrowed-pin marker is recorded inside the setup
+  open before it returns (r61-14), so no split
+  assignment can enter closing with a pin number
+  and no borrowed marker. The kcmp probe's pipe pair
   is acquired under the reclaim lock against a
   pre-pipe snapshot (r61-17): an interrupt
   after the syscall allocated both ends but
