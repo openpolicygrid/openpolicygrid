@@ -1175,7 +1175,7 @@ class _FsyncWorker:
         self._outcome = outcome
         self._state = "new"
         self._ident = None
-        self._claim_lock = threading.Lock()
+        self._claim_lock = threading.RLock()
         self._claimed = False
         self._cancelled = False
         self._launched_marker = threading.Event()
@@ -1197,6 +1197,23 @@ class _FsyncWorker:
         self._outcome_error = None
         self._owner_terminal = False
         self._terminal_outcome = False
+        # Claim-lock hold record (r62-11): a
+        # timed acquisition that lands and is
+        # then interrupted before its caller
+        # can enter a release finally used to
+        # strand the lock held forever — the
+        # retry acquired against its own hold
+        # until it returned False. The hold
+        # list records the acquisition the
+        # moment it lands (an append either
+        # landed or did not, so a faulted
+        # append still distinguishes held
+        # from not held), and every bounded
+        # acquisition consults it first, so a
+        # stranded hold is adopted by the
+        # next caller instead of blocking it.
+        self._claim_lock_hold = []
+        self._grace_waited = False
 
     @property
     def state(self):
@@ -1276,6 +1293,37 @@ class _FsyncWorker:
                 if failures >= 8:
                     return
 
+    def _claim_lock_held(self):
+        # Whether the hold record shows this
+        # thread's claim-lock acquisition
+        # landed (r62-11), bounded and never
+        # raising: callers whose acquisition
+        # call faulted use it to tell a
+        # landed acquisition (whose release
+        # they now owe) from one that never
+        # landed. The record is keyed by
+        # thread identity: another thread's
+        # hold is never adopted, so mutual
+        # exclusion across the bootstrap and
+        # harvest threads is preserved.
+        ident = threading.get_ident()
+        for _ in range(8):
+            try:
+                return ident in self._claim_lock_hold
+            except BaseException:
+                continue
+        return False
+
+    def _record_claim_lock_hold(self):
+        ident = threading.get_ident()
+        for _ in range(8):
+            try:
+                if ident not in self._claim_lock_hold:
+                    self._claim_lock_hold.append(ident)
+                return
+            except BaseException:
+                continue
+
     def _acquire_claim_lock_bounded(self):
         # Bounded claim-lock acquisition for
         # harvest-side callers (r61-19): a
@@ -1290,6 +1338,24 @@ class _FsyncWorker:
         # count toward the bound like faults;
         # False leaves the caller on its
         # plain-read fallback or leak posture.
+        # The acquisition is recorded in the
+        # hold list the moment it lands
+        # (r62-11): an interrupt between the
+        # successful acquire and the return
+        # used to retry against its own hold
+        # and return False with the lock
+        # stranded, blocking a pending
+        # bootstrap forever. A recorded hold
+        # is adopted instead — this call
+        # returns True for it, and the
+        # caller's release finally frees it.
+        if self._claim_lock_held():
+            for _ in range(8):
+                try:
+                    return True
+                except BaseException:
+                    continue
+            return True
         acquire = getattr(
             self._claim_lock, "acquire", None)
         if acquire is None:
@@ -1299,32 +1365,81 @@ class _FsyncWorker:
             # blocking semantics the re-check
             # relied on before timed attempts
             # existed. The production lock is
-            # a threading.Lock and always takes
-            # the timed path.
+            # a threading.RLock and always
+            # takes the timed path.
             try:
                 self._claim_lock.__enter__()
+                self._record_claim_lock_hold()
                 return True
             except BaseException:
-                return False
+                return self._claim_lock_held()
         for _ in range(8):
             try:
                 if acquire(timeout=0.05):
+                    self._record_claim_lock_hold()
+                    for _ in range(8):
+                        try:
+                            return True
+                        except BaseException:
+                            continue
                     return True
             except BaseException:
+                # The acquisition may have
+                # landed before the fault (the
+                # lock is re-entrant, so a
+                # retry by this thread succeeds
+                # either way and the hold
+                # record adopts it); a recorded
+                # hold returns at once.
+                if self._claim_lock_held():
+                    return True
                 continue
-        return False
+        return self._claim_lock_held()
 
     def _release_claim_lock(self):
+        # Release this thread's hold fully
+        # (r62-11): a faulted acquisition
+        # retry can stack a second
+        # re-entrant count on the same
+        # hold, so the release drains until
+        # this thread no longer owns the
+        # lock. No caller nests claim-lock
+        # sections, so draining never
+        # releases a section still in use.
+        # The hold record clears after the
+        # drain: a faulted clear leaves a
+        # stale record the next acquisition
+        # adopts and re-releases, never a
+        # stranded hold.
         release = getattr(
             self._claim_lock, "release", None)
-        try:
-            if release is not None:
-                release()
-            else:
-                self._claim_lock.__exit__(
-                    None, None, None)
-        except BaseException:
-            pass
+        is_owned = getattr(
+            self._claim_lock, "_is_owned", None)
+        for _ in range(16):
+            try:
+                if release is not None:
+                    release()
+                else:
+                    self._claim_lock.__exit__(
+                        None, None, None)
+            except BaseException:
+                break
+            if is_owned is None:
+                break
+            try:
+                if not is_owned():
+                    break
+            except BaseException:
+                break
+        ident = threading.get_ident()
+        for _ in range(8):
+            try:
+                while ident in self._claim_lock_hold:
+                    self._claim_lock_hold.remove(
+                        ident)
+                return
+            except BaseException:
+                continue
 
     def _fail_claim(self, exc):
         # Fail a claim that cannot land closed: the
@@ -1342,11 +1457,48 @@ class _FsyncWorker:
         # cancellation fall back to plain stores,
         # which the harvest re-checks under the
         # lock before settling (see _harvest_entry).
+        # Bounded acquisition with the hold
+        # record (r62-11): a raw ``with`` entry
+        # interrupted after its acquire landed
+        # strands the lock with no release
+        # finally armed; the bounded acquire
+        # records the hold, so the fallback
+        # below and later callers adopt and
+        # release it instead of blocking.
+        acquired = False
         try:
-            with self._claim_lock:
+            acquired = \
+                self._acquire_claim_lock_bounded()
+        except BaseException:
+            acquired = self._claim_lock_held()
+        if acquired:
+            try:
                 if self._claimed:
                     return
                 self._cancelled = True
+            except BaseException:
+                self._release_claim_lock()
+                if self._claimed:
+                    return
+                self._cancelled = True
+                if self._claimed:
+                    return
+                self._store_outcome(exc)
+                if self._claimed:
+                    return
+                self._signal_done()
+                self._set_terminal_flags()
+                return
+            self._release_claim_lock()
+            self._store_outcome(exc)
+            self._signal_done()
+            self._set_terminal_flags()
+            return
+        try:
+            raise OSError(
+                errno.EAGAIN,
+                "claim lock unavailable; "
+                "failing claim closed")
         except BaseException:
             if self._claimed:
                 return
@@ -1414,7 +1566,29 @@ class _FsyncWorker:
         claim_token = object()
         while True:
             try:
-                with self._claim_lock:
+                # Bounded acquisition with the
+                # hold record (r62-11): a raw
+                # ``with`` entry interrupted
+                # after its acquire landed
+                # strands the lock held by this
+                # thread, and the retry then
+                # blocks on its own hold
+                # forever. The bounded acquire
+                # records the hold, so a
+                # faulted entry is adopted on
+                # the next pass and the claim
+                # section still runs; an
+                # unavailable lock counts as a
+                # claim fault and the bounded
+                # loop fails the claim closed.
+                acquired = \
+                    self._acquire_claim_lock_bounded()
+                if not acquired:
+                    raise OSError(
+                        errno.EAGAIN,
+                        "claim lock unavailable; "
+                        "failing claim closed")
+                try:
                     if not self._cancelled \
                             and not self._claimed:
                         self._claimed = claim_token
@@ -1452,6 +1626,8 @@ class _FsyncWorker:
                         owner = False
                     if owner:
                         self._launched_marker.set()
+                finally:
+                    self._release_claim_lock()
                 break
             except OSError as exc:
                 # Derive ownership from the
@@ -1495,34 +1671,118 @@ class _FsyncWorker:
                         "bootstrap claim repeatedly "
                         "interrupted; failing closed")
                     break
-        # Final ownership derivation (r61-20):
-        # whichever boundary the loop exited
-        # through, the token decides whether
-        # this bootstrap is responsible for the
-        # terminal outcome.
-        owner = self._claimed is claim_token
-        if claim_error is not None:
-            if owner:
-                self._store_outcome(claim_error)
-                self._signal_done()
-                self._set_terminal_flags(owner=True)
-            else:
-                self._fail_claim(claim_error)
-            return
+        # Terminal guarantee (r62-13): every
+        # boundary after the claim loop — the
+        # final ownership derivation, the
+        # claim-error dispatch, the target
+        # call — runs inside one try whose
+        # finally stamps the terminal outcome
+        # from the token. An interrupt at the
+        # derivation or at a dispatch boundary
+        # used to exit the bootstrap with the
+        # token published and no terminal
+        # flags: competitors yielded to the
+        # dead owner and forced settlement
+        # abandoned the duplicate. Ownership
+        # is re-derived bounded in the
+        # finally, and each terminal call is
+        # itself bounded, so no single fault
+        # between the claim and the flags can
+        # strand the outcome. A claimed owner
+        # whose target never ran leaves no
+        # outcome record; the harvest
+        # classifies that absence as
+        # ambiguity and fails closed.
         try:
-            if owner:
-                self._target()
-        except BaseException as exc:
-            if owner:
-                self._store_outcome(exc)
-        finally:
             owner = self._claimed is claim_token
-            if owner:
-                self._signal_done()
-                self._set_terminal_flags(owner=True)
-            elif self._cancelled:
-                self._signal_done()
-                self._set_terminal_flags()
+            if claim_error is not None:
+                if owner:
+                    self._store_outcome(claim_error)
+                else:
+                    self._fail_claim(claim_error)
+                return
+            try:
+                if owner:
+                    self._target()
+            except BaseException as exc:
+                if owner:
+                    self._store_outcome(exc)
+        finally:
+            is_owner = owner
+            for _ in range(8):
+                try:
+                    is_owner = self._claimed \
+                        is claim_token
+                    break
+                except BaseException:
+                    continue
+            cancelled = False
+            for _ in range(8):
+                try:
+                    cancelled = bool(self._cancelled)
+                    break
+                except BaseException:
+                    continue
+            if is_owner:
+                for _ in range(8):
+                    try:
+                        self._signal_done()
+                        break
+                    except BaseException:
+                        continue
+                for _ in range(8):
+                    try:
+                        self._set_terminal_flags(
+                            owner=True)
+                        break
+                    except BaseException:
+                        continue
+            elif cancelled:
+                for _ in range(8):
+                    try:
+                        self._signal_done()
+                        break
+                    except BaseException:
+                        continue
+                for _ in range(8):
+                    try:
+                        self._set_terminal_flags()
+                        break
+                    except BaseException:
+                        continue
+            elif claim_error is not None:
+                # The claim-error dispatch
+                # faulted before _fail_claim
+                # could cancel: fail the claim
+                # here, bounded, so the attempt
+                # still reaches a terminal
+                # outcome instead of a published
+                # token with no responsible
+                # bootstrap.
+                for _ in range(8):
+                    try:
+                        self._fail_claim(claim_error)
+                        break
+                    except BaseException:
+                        continue
+                terminal = False
+                for _ in range(8):
+                    try:
+                        terminal = bool(
+                            self._terminal_outcome)
+                        break
+                    except BaseException:
+                        continue
+                if not terminal:
+                    for _ in range(8):
+                        try:
+                            self._cancelled = True
+                            break
+                        except BaseException:
+                            continue
+                    self._store_outcome(claim_error)
+                    self._signal_done()
+                    self._set_terminal_flags()
 
     def _refuse(self, entry_state):
         # Resolve a native-launch RuntimeError. A
@@ -1533,13 +1793,37 @@ class _FsyncWorker:
         # the two stores leaves ``launching`` with the
         # claim already cancelled, which the next
         # start() re-drive resolves to ``refused``
-        # without another native call.
-        with self._claim_lock:
+        # without another native call. The lock
+        # acquisition is bounded (r62-12): a
+        # bootstrap paused inside its claim section
+        # holds the lock, and a blocking acquire here
+        # stranded the harvest's re-drive past every
+        # cycle bound — the cycle counter cannot
+        # advance while start() blocks. An
+        # unavailable lock leaves the launch
+        # ambiguous (``launching``) for the next
+        # re-drive instead of cancelling a claim it
+        # cannot atomically cancel; the harvest's
+        # total bound still settles fail-closed.
+        acquired = False
+        try:
+            acquired = \
+                self._acquire_claim_lock_bounded()
+        except BaseException:
+            acquired = self._claim_lock_held()
+        if not acquired:
+            if self._claimed:
+                self._state = "launched"
+                return self._state
+            return "launching"
+        try:
             if self._claimed:
                 self._state = "launched"
                 return self._state
             self._cancelled = True
             self._state = "refused"
+        finally:
+            self._release_claim_lock()
         raise RuntimeError("can't start new thread")
 
     def start(self):
@@ -1563,11 +1847,21 @@ class _FsyncWorker:
                 # A prior attempt ended ambiguously: a
                 # bootstrap may still be pending. Give
                 # it the grace window to claim before
-                # the refusal cancels the claim.
-                if self._launched_marker.wait(
-                        self._MARKER_GRACE_SECONDS):
-                    self._state = "launched"
-                    return self._state
+                # the refusal cancels the claim. The
+                # window is spent once (r62-12):
+                # re-waiting it on every harvest
+                # re-drive would stretch the cycle
+                # bound by the grace length per
+                # cycle, and a marker arriving after
+                # the window is still honored — the
+                # refusal re-checks the claim under
+                # the lock before cancelling.
+                if not self._grace_waited:
+                    self._grace_waited = True
+                    if self._launched_marker.wait(
+                            self._MARKER_GRACE_SECONDS):
+                        self._state = "launched"
+                        return self._state
             return self._refuse(entry_state)
         self._ident = ident
         self._state = "launched"
@@ -2346,6 +2640,7 @@ class NativeSupervisor:
         setup_target_identity = None
         setup_may_have_leaked = False
         setup_fd_slot = []
+        setup_close_receipts = {}
         dir_close_receipt = {}
         dir_fd_closed = False
         unknown_identity_tuple = (
@@ -2687,7 +2982,7 @@ class NativeSupervisor:
                     "failing closed")
             return None
 
-        def _open_fd_set():
+        def _open_fd_set_ex():
             # Snapshot the open descriptors, verified
             # still open after the listing returns:
             # the listing's own transient descriptor
@@ -2696,7 +2991,21 @@ class NativeSupervisor:
             # created next would reuse its number —
             # an unverified snapshot would then hide
             # exactly the duplicate adoption must
-            # find.
+            # find. Returns (snapshot, complete):
+            # a descriptor that closed since the
+            # listing (EBADF) is legitimately
+            # absent, but any other validation
+            # fault makes the snapshot partial
+            # (r62-6) — silently omitting a live
+            # descriptor lets a later successful
+            # validation present it as new, and
+            # adoption can claim a pre-existing
+            # open. A partial snapshot still
+            # serves the direct dup path (which
+            # needs no baseline), but adoption
+            # requires completeness on both
+            # sides. EINTR retries the validation
+            # bounded.
             try:
                 names = os.listdir("/proc/self/fd")
             except OSError:
@@ -2709,19 +3018,34 @@ class NativeSupervisor:
                 # pre-existing independent open.
                 # None marks the snapshot unknown;
                 # callers fail closed on it.
-                return None
+                return None, False
             result = set()
+            complete = True
             for name in names:
                 try:
                     fd = int(name)
                 except ValueError:
                     continue
-                try:
-                    os.fstat(fd)
-                except OSError:
-                    continue
-                result.add(fd)
-            return result
+                validated = False
+                for _ in range(8):
+                    try:
+                        os.fstat(fd)
+                        validated = True
+                        break
+                    except OSError as exc:
+                        if exc.errno == errno.EBADF:
+                            break
+                        if exc.errno == errno.EINTR:
+                            continue
+                        complete = False
+                        break
+                if validated:
+                    result.add(fd)
+            return result, complete
+
+        def _open_fd_set():
+            snapshot, _complete = _open_fd_set_ex()
+            return snapshot
 
         def _close_fd_quietly(fd):
             # Bounded (r47-4): a persistently
@@ -2771,8 +3095,10 @@ class NativeSupervisor:
             # close; non-matching candidates are
             # never touched. Without a sentinel (the
             # offset stamp failed), adoption claims
-            # only an exactly-one identity+flags
-            # match and closes nothing extra.
+            # nothing (r62-5): identity+flags alone
+            # cannot prove ownership against a
+            # cooperating supervisor's pin or an
+            # ordinary open.
             try:
                 target = os.fstat(dir_fd)
                 target_identity = (
@@ -2786,11 +3112,34 @@ class NativeSupervisor:
             for other in outstanding:
                 if other["fd"] is not None:
                     known.add(other["fd"])
-            current = _open_fd_set()
+            current, current_complete = \
+                _open_fd_set_ex()
             if current is None \
-                    or entry["fd_snapshot"] is None:
-                # An unknown snapshot on either
-                # side claims nothing (r61-16).
+                    or entry["fd_snapshot"] is None \
+                    or not current_complete \
+                    or not entry.get(
+                        "fd_snapshot_complete"):
+                # An unknown or partial snapshot
+                # on either side claims nothing
+                # (r61-16, r62-6): a partial
+                # baseline presents pre-existing
+                # descriptors as new.
+                return None
+            if sentinel is None:
+                # No generation proof (r62-5):
+                # identity+flags matching cannot
+                # tell this entry's duplicate
+                # from a pin another supervisor
+                # opened between lock windows or
+                # an ordinary same-process open,
+                # so an unstamped adoption
+                # claims nothing. The duplicate
+                # (if the interrupted dup
+                # allocated one) leaks bounded
+                # and the attempt fails closed
+                # at the dup bound, instead of
+                # syncing and closing a foreign
+                # descriptor.
                 return None
             matches = []
             for candidate in sorted(
@@ -2806,21 +3155,27 @@ class NativeSupervisor:
                             candidate, fcntl.F_GETFL) \
                             != target_flags:
                         continue
-                    if sentinel is not None and os.lseek(
+                    if os.lseek(
                             candidate, 0, os.SEEK_CUR) \
                             != sentinel:
                         continue
                 except BaseException:
-                    continue
-                matches.append(candidate)
-            if sentinel is not None:
-                if not matches:
+                    # A faulted candidate
+                    # validation makes the scan
+                    # inconclusive (r62-6):
+                    # claiming another candidate
+                    # while this one is
+                    # unverifiable could claim
+                    # past the entry's own
+                    # duplicate. The guarded
+                    # retry re-scans.
                     return None
-                for extra in matches[1:]:
-                    _close_fd_quietly(extra)
-                return matches[0]
-            return matches[0] if len(matches) == 1 \
-                else None
+                matches.append(candidate)
+            if not matches:
+                return None
+            for extra in matches[1:]:
+                _close_fd_quietly(extra)
+            return matches[0]
 
         def _adopt_dup_guarded(entry):
             # Adoption retries past interrupts
@@ -3315,11 +3670,12 @@ class NativeSupervisor:
                 snapshot_failures = 0
                 while entry["fd_snapshot"] is None:
                     try:
-                        snapshot = _open_fd_set()
+                        snapshot, complete = \
+                            _open_fd_set_ex()
                     except BaseException as exc:
                         _note_attempt_interrupt(exc)
                         entry["interrupted"] = True
-                        snapshot = None
+                        snapshot, complete = None, False
                     if snapshot is None:
                         # A failed listing is not an
                         # empty snapshot (r61-16):
@@ -3341,6 +3697,8 @@ class NativeSupervisor:
                             return
                     else:
                         entry["fd_snapshot"] = snapshot
+                        entry["fd_snapshot_complete"] = \
+                            complete
             # Interrupted dup attempts are bounded
             # (r47-2): a dup interrupted past the
             # bound with no adoption fails the
@@ -3477,9 +3835,22 @@ class NativeSupervisor:
                 # close past the harvest bound;
                 # timed-out attempts count like
                 # faults and the fallback below
-                # decides on plain reads.
-                if not worker \
-                        ._acquire_claim_lock_bounded():
+                # decides on plain reads. The
+                # acquisition call itself is
+                # fault-guarded (r62-11): an
+                # interrupt between the landed
+                # acquisition and the release
+                # finally below adopts the
+                # recorded hold instead of
+                # stranding the lock.
+                acquired = False
+                try:
+                    acquired = worker \
+                        ._acquire_claim_lock_bounded()
+                except BaseException:
+                    acquired = \
+                        worker._claim_lock_held()
+                if not acquired:
                     break
                 try:
                     if worker._claimed \
@@ -3648,7 +4019,18 @@ class NativeSupervisor:
                 # counts as a recheck failure
                 # and the plain-read fallback
                 # past the bound still applies.
-                if worker._acquire_claim_lock_bounded():
+                acquired = False
+                try:
+                    acquired = worker \
+                        ._acquire_claim_lock_bounded()
+                except BaseException:
+                    # Adopt a landed acquisition
+                    # whose return faulted
+                    # (r62-11) instead of
+                    # stranding the lock.
+                    acquired = \
+                        worker._claim_lock_held()
+                if acquired:
                     try:
                         recheck_failures = 0
                         return not worker._claimed
@@ -4011,57 +4393,25 @@ class NativeSupervisor:
                         return
 
         def _setup_leaked_fds():
-            # This call's leaked setup descriptor, if
-            # it can be identified beyond doubt
-            # (r55-1). The snapshot window runs under
-            # the fd-reclaim lock, so no supervisor pin
-            # or duplicate can open inside it; a
-            # candidate must additionally be a
-            # directory naming the sampled target
-            # identity with this open's description
-            # flags (nonblocking, close-on-exec) — a
-            # rival lock descriptor, record read, or
-            # temp file never matches. Ownership is
-            # claimed only for exactly one matching
-            # candidate: with zero or several, the
-            # leaked descriptor (if any) leaks bounded
-            # instead of closing a descriptor this
-            # call cannot prove it owns. An unproven
-            # target identity claims nothing.
-            if setup_snapshot is None \
-                    or setup_target_identity is None:
-                return []
-            import stat as _stat_module
-            current = _open_fd_set()
-            if current is None:
-                # An unknown current set claims
-                # nothing (r61-16).
-                return []
-            leaked = []
-            for candidate in sorted(
-                    current - setup_snapshot):
-                try:
-                    stat = os.fstat(candidate)
-                    if not _stat_module.S_ISDIR(
-                            stat.st_mode):
-                        continue
-                    if (stat.st_dev, stat.st_ino) \
-                            != setup_target_identity:
-                        continue
-                    flags = fcntl.fcntl(
-                        candidate, fcntl.F_GETFL)
-                    if flags & os.O_ACCMODE \
-                            != os.O_RDONLY \
-                            or not flags & os.O_NONBLOCK:
-                        continue
-                    fd_flags = fcntl.fcntl(
-                        candidate, fcntl.F_GETFD)
-                    if not fd_flags & fcntl.FD_CLOEXEC:
-                        continue
-                except BaseException:
-                    continue
-                leaked.append(candidate)
-            return leaked if len(leaked) == 1 else []
+            # No scan claim (r62-5): a snapshot
+            # diff cannot prove a candidate is
+            # this call's setup descriptor. The
+            # reclaim lock serializes supervisor
+            # opens, but an ordinary
+            # same-process caller outside the
+            # lock can open the same directory
+            # with matching flags inside the
+            # window, and an interrupt delivered
+            # before os.open allocated anything
+            # leaves that foreign descriptor as
+            # the single matching addition. No
+            # generation evidence distinguishes
+            # the two, so the leaked descriptor
+            # (if the open allocated one) leaks
+            # bounded instead of closing a
+            # descriptor this call cannot prove
+            # it owns.
+            return []
 
         def _setup_open_dir():
             # Open the sync directory under the
@@ -4082,41 +4432,20 @@ class NativeSupervisor:
 
             def _setup_decide_reclaim():
                 # Decide the reclaim now, still
-                # under the lock (r61-13): the
-                # identified candidate (if any)
-                # is recorded in the setup slot
-                # for the closing drain, and the
-                # marker clears, so no later
-                # rescan ever runs against a
-                # stale snapshot — a rescan
-                # could claim a pin another
-                # supervisor opened after this
-                # call's window, indistinguishable
-                # from this call's leaked
-                # descriptor by identity and
-                # flags. The decision retries
-                # bounded past interrupts inside
-                # the scan or the slot store;
-                # past the bound the marker still
-                # clears and the candidate (if
-                # any) leaks bounded instead of
-                # being rescanned for.
-                candidates = []
-                for _ in range(8):
-                    try:
-                        candidates = \
-                            _setup_leaked_fds()
-                        break
-                    except BaseException:
-                        continue
-                for candidate in candidates:
-                    for _ in range(8):
-                        try:
-                            setup_fd_slot.append(
-                                candidate)
-                            break
-                        except BaseException:
-                            continue
+                # under the lock (r61-13): no
+                # candidate is claimed (r62-5 —
+                # a snapshot diff cannot prove
+                # ownership against an ordinary
+                # open outside the lock), the
+                # marker clears, and the leaked
+                # descriptor (if the open
+                # allocated one) leaks bounded
+                # instead of being rescanned
+                # for. The clear retries bounded
+                # past interrupts; past the
+                # bound the marker may stay set,
+                # but no rescan ever runs
+                # against the stale snapshot.
                 for _ in range(8):
                     try:
                         setup_may_have_leaked = False
@@ -4200,7 +4529,24 @@ class NativeSupervisor:
                 append_fault = None
                 for _ in range(8):
                     try:
-                        setup_fd_slot.append(fd)
+                        # Deduplicate the slot
+                        # (r62-3): an append that
+                        # landed before its
+                        # interrupt registered
+                        # used to append the
+                        # number a second time on
+                        # retry, and the drain
+                        # then closed both entries
+                        # — the second close
+                        # obtaining fresh evidence
+                        # for a rival that reused
+                        # the number between the
+                        # closes. Membership is
+                        # re-derived each pass, so
+                        # a landed append is
+                        # adopted, never repeated.
+                        if fd not in setup_fd_slot:
+                            setup_fd_slot.append(fd)
                         appended = True
                         break
                     except BaseException as exc:
@@ -4214,6 +4560,19 @@ class NativeSupervisor:
                     _close_fd_quietly(fd)
                     raise append_fault
                 setup_may_have_leaked = False
+                if append_fault is not None:
+                    # A recovered append still
+                    # surfaces its interrupt
+                    # (r62-4): consulting the
+                    # fault only when every retry
+                    # failed let an otherwise
+                    # clean fsync report success
+                    # for a cancelled call. The
+                    # descriptor stays registered
+                    # in the slot for the closing
+                    # drain, and the setup stage
+                    # fails with the interrupt.
+                    raise append_fault
                 return fd, False
 
         def _close_dir_fd_step():
@@ -4236,13 +4595,32 @@ class NativeSupervisor:
             # another supervisor opened later,
             # so an undecided reclaim leaks
             # bounded instead of rescanning.
-            drained = list(setup_fd_slot)
+            # Move slot numbers into the drain
+            # receipts first (r62-3): a drain
+            # re-entry after an interrupt
+            # between the closes and
+            # dir_fd_closed marking replays
+            # each candidate's recorded close
+            # outcome instead of closing the
+            # number again against a possible
+            # rival reuse, and a candidate
+            # recorded twice closes once.
+            for candidate in list(setup_fd_slot):
+                if candidate not in \
+                        setup_close_receipts:
+                    setup_close_receipts[candidate] = {}
             setup_fd_slot.clear()
-            for candidate in drained:
+            for candidate, receipt in list(
+                    setup_close_receipts.items()):
                 if candidate == dir_fd \
                         or candidate == pinned_fd:
                     continue
-                _close_fd_quietly(candidate)
+                _landed, noted = \
+                    cls._close_descriptor_verified(
+                        candidate, _receipt=receipt)
+                if noted is not None:
+                    _note_propagation_interrupt(
+                        noted)
             if dir_fd is None:
                 dir_fd_closed = True
                 return
@@ -5246,6 +5624,42 @@ class NativeSupervisor:
         return captured
 
     @classmethod
+    def _take_close_noted_with_fault(cls):
+        # The take, surfacing its own first
+        # fault distinctly (r62-10): with a
+        # stale note in the store, an
+        # interrupt inside the take drops
+        # against the stale note first-wins,
+        # and the entry clear then discards
+        # the taken stale note as predating
+        # the close — losing the take's own
+        # interrupt with it. Returning the
+        # fault beside the captured note
+        # lets the entry clear re-note it
+        # into the emptied store. The fault
+        # is also noted into the store like
+        # the plain take's, so an empty-store
+        # fault is captured and returned as
+        # the note itself.
+        captured = None
+        first_fault = None
+        for _ in range(8):
+            try:
+                current = getattr(
+                    cls._close_noted_local,
+                    "noted", None)
+                if captured is None:
+                    captured = current
+                cls._close_noted_local.noted = None
+                return captured, first_fault
+            except BaseException as exc:
+                if first_fault is None:
+                    first_fault = exc
+                cls._note_close_interrupt(exc)
+                continue
+        return captured, first_fault
+
+    @classmethod
     def _peek_close_noted(cls):
         # Faults inside the peek are noted like
         # the take's (r61-1): a peek whose read
@@ -5287,7 +5701,7 @@ class NativeSupervisor:
             return exc, False
 
     @classmethod
-    def _kcmp_probe(cls):
+    def _kcmp_probe(cls, witness_fd=None):
         state = cls._kcmp_state
         if state is not None:
             return state
@@ -5328,121 +5742,54 @@ class NativeSupervisor:
             # forever.
             cls._note_close_interrupt(exc)
             return None
-        # Pipe acquisition under the reclaim
-        # lock against a pre-pipe snapshot
-        # (r61-17): an interrupt after the
-        # syscall allocated both ends but
-        # before the assignment received them
-        # lost both numbers and leaked the
-        # pair on every reprobe. The snapshot
-        # diff re-derives the pair — claimed
-        # only when exactly two new FIFO
-        # descriptors appeared in the window,
-        # so a rival's unrelated open is
-        # never closed; anything else leaks
-        # bounded instead.
-        read_fd = None
-        write_fd = None
-        with cls._fd_reclaim_lock:
-            pipe_snapshot = \
-                cls._open_fd_set_snapshot()
-            try:
-                read_fd, write_fd = os.pipe()
-            except OSError as exc:
-                if exc.errno in (errno.EMFILE,
-                                 errno.ENFILE,
-                                 errno.EAGAIN,
-                                 errno.EINTR,
-                                 errno.ENOMEM):
-                    # Transient descriptor
-                    # exhaustion (r58-2; EINTR
-                    # added r60-2, matching the
-                    # load and syscall branches;
-                    # ENOMEM added r61-2):
-                    # reprobe once descriptors
-                    # or memory free up; only a
-                    # definitive answer (unknown
-                    # platform, missing libc, a
-                    # syscall that answered with
-                    # an error) caches
-                    # unavailable.
-                    return None
-                cls._kcmp_state = False
-                return False
-            except BaseException as exc:
-                cls._note_close_interrupt(exc)
-                if pipe_snapshot is not None:
-                    current = \
-                        cls._open_fd_set_snapshot()
-                    if current is not None:
-                        import stat as _stat_module
-                        new_fifos = []
-                        for candidate in sorted(
-                                current
-                                - pipe_snapshot):
-                            try:
-                                mode = os.fstat(
-                                    candidate).st_mode
-                            except BaseException:
-                                continue
-                            if _stat_module.S_ISFIFO(
-                                    mode):
-                                new_fifos.append(
-                                    candidate)
-                        if len(new_fifos) == 2:
-                            for pipe_fd in new_fifos:
-                                try:
-                                    os.close(pipe_fd)
-                                except BaseException \
-                                        as close_exc:
-                                    cls._note_close_interrupt(
-                                        close_exc)
-                return None
+        # The self-test compares a witness
+        # descriptor with itself (r62-8/9):
+        # the caller already holds the
+        # descriptor being verified, so the
+        # probe needs no pipe pair of its
+        # own. The pipe acquisition it
+        # replaces recovered a lost pair by
+        # snapshot diff — exactly-two-new-
+        # FIFOs matching a foreign thread's
+        # ordinary pipe as readily as its
+        # own, closing both foreign ends —
+        # and a successfully assigned pair
+        # still leaked when an interrupt
+        # landed before its cleanup finally
+        # was installed. A witness that
+        # proves gone (EBADF) is transient,
+        # never a definitive answer.
+        if witness_fd is None:
+            return None
         try:
-            try:
-                ctypes.set_errno(0)
-                rc = libc.syscall(
-                    sysno, os.getpid(), os.getpid(),
-                    0, read_fd, read_fd)
-            except BaseException as exc:
-                cls._note_close_interrupt(exc)
-                rc = None
-        finally:
-            # Single-attempt pipe closes in a
-            # finally (r61-17): a retry could
-            # close a reused number, and the
-            # verified close would recurse into
-            # this probe, but an escape between
-            # the assignment and the closes
-            # must not leak the pair. An
-            # interrupt here leaks at most the
-            # two probe descriptors once; the
-            # cache decision below still
-            # follows the syscall's own answer.
-            for pipe_fd in (read_fd, write_fd):
-                if pipe_fd is None:
-                    continue
-                try:
-                    os.close(pipe_fd)
-                except BaseException as exc:
-                    cls._note_close_interrupt(exc)
+            ctypes.set_errno(0)
+            rc = libc.syscall(
+                sysno, os.getpid(), os.getpid(),
+                0, witness_fd, witness_fd)
+        except BaseException as exc:
+            cls._note_close_interrupt(exc)
+            rc = None
         if rc is None:
             return None
         if rc != 0:
             if rc < 0 and ctypes.get_errno() in (
-                    errno.EINTR, errno.EAGAIN):
-                # Transient syscall answer (r59-2):
-                # an interrupted or would-block kcmp
-                # proves nothing about availability,
-                # so it reprobes like the transient
-                # pipe failures above instead of
-                # demoting every later close to
-                # tuple verification forever. A
-                # definitive answer (ENOSYS, EINVAL,
-                # EPERM under a seccomp/ptrace
-                # policy, or an impossible positive
-                # comparison of a descriptor with
-                # itself) still caches unavailable.
+                    errno.EINTR, errno.EAGAIN,
+                    errno.EBADF):
+                # Transient syscall answer (r59-2;
+                # EBADF added r62-8 for a witness
+                # descriptor that closed before
+                # the self-test): an interrupted,
+                # would-block, or witness-less
+                # kcmp proves nothing about
+                # availability, so it reprobes
+                # instead of demoting every later
+                # close to tuple verification
+                # forever. A definitive answer
+                # (ENOSYS, EINVAL, EPERM under a
+                # seccomp/ptrace policy, or an
+                # impossible positive comparison
+                # of a descriptor with itself)
+                # still caches unavailable.
                 return None
             cls._kcmp_state = False
             return False
@@ -5475,7 +5822,7 @@ class NativeSupervisor:
 
     @classmethod
     def _fd_same_description_once(cls, fd, guard):
-        state = cls._kcmp_probe()
+        state = cls._kcmp_probe(fd)
         if not state:
             return None
         libc, sysno = state
@@ -5557,14 +5904,35 @@ class NativeSupervisor:
                 fd = int(name)
             except ValueError:
                 continue
-            try:
-                os.fstat(fd)
-            except OSError:
-                continue
-            except BaseException as exc:
-                cls._note_close_interrupt(exc)
-                return None
-            result.add(fd)
+            # EBADF is a descriptor that closed
+            # since the listing — legitimately
+            # absent. Any other validation
+            # fault makes the snapshot partial
+            # (r62-6): omitting a live
+            # descriptor lets a later scan
+            # present it as new, and guard
+            # recovery could claim a
+            # pre-existing open. A partial
+            # snapshot is unknown (None),
+            # never evidence; EINTR retries
+            # the validation bounded.
+            validated = False
+            for _ in range(8):
+                try:
+                    os.fstat(fd)
+                    validated = True
+                    break
+                except OSError as exc:
+                    if exc.errno == errno.EBADF:
+                        break
+                    if exc.errno == errno.EINTR:
+                        continue
+                    return None
+                except BaseException as exc:
+                    cls._note_close_interrupt(exc)
+                    return None
+            if validated:
+                result.add(fd)
         return result
 
     @classmethod
@@ -5736,7 +6104,7 @@ class NativeSupervisor:
         # still falls back at once.
         probe_state = None
         for _ in range(3):
-            probe_state = cls._kcmp_probe()
+            probe_state = cls._kcmp_probe(fd)
             if probe_state:
                 break
             if probe_state is False:
@@ -5748,6 +6116,32 @@ class NativeSupervisor:
             if snapshot is None:
                 return None
             for _ in range(4):
+                # Consult the box before dup'ing
+                # again (r62-7): a dup that
+                # landed and was boxed before
+                # its return faulted is a proven
+                # live guard; retrying the dup
+                # without consulting the box
+                # overwrote its number with a
+                # second guard and leaked the
+                # first despite having recorded
+                # it. The boxed guard is adopted
+                # (or closed as cleanup when it
+                # no longer names fd's
+                # description) instead.
+                boxed = None
+                if _guard_box is not None:
+                    for _ in range(8):
+                        try:
+                            boxed = _guard_box.get(
+                                "guard")
+                            break
+                        except BaseException as exc:
+                            cls._note_close_interrupt(
+                                exc)
+                if boxed is not None:
+                    return cls._recover_boxed_guard(
+                        fd, _guard_depth, _guard_box)
                 try:
                     guard = os.dup(fd)
                     # Box the guard before the
@@ -5944,12 +6338,24 @@ class NativeSupervisor:
             # it dropped against.
             pre_noted, pre_clean = \
                 cls._peek_close_noted_strict()
-            taken_entry = cls._take_close_noted()
+            taken_entry, take_fault = \
+                cls._take_close_noted_with_fault()
             if not pre_clean:
                 if pre_noted is not None:
                     cls._note_close_interrupt(
                         pre_noted)
-            elif taken_entry is not None \
+            # The take's own fault is this
+            # close's interrupt even when it
+            # dropped against the stale note
+            # inside the take (r62-10): re-note
+            # it into the emptied store, where
+            # _finish merges it. An earlier
+            # pre-read fault noted above wins
+            # first-wins, preserving order.
+            if take_fault is not None:
+                cls._note_close_interrupt(
+                    take_fault)
+            elif pre_clean and taken_entry is not None \
                     and taken_entry is not pre_noted:
                 cls._note_close_interrupt(
                     taken_entry)
@@ -5988,7 +6394,14 @@ class NativeSupervisor:
                 # caller's closed-marking then
                 # replays this outcome instead of
                 # re-closing a possibly reused
-                # number.
+                # number. A fault inside the
+                # stamp is itself an interrupt of
+                # this close (r62-10): noting it
+                # after final_noted was computed
+                # used to persist None and return
+                # clean, so the stamp loop merges
+                # post-stamp notes back into both
+                # the receipt and the return.
                 for _ in range(8):
                     try:
                         _receipt["landed"] = landed
@@ -6000,6 +6413,27 @@ class NativeSupervisor:
                     except BaseException as exc:
                         cls._note_close_interrupt(
                             exc)
+                        if _guard_depth == 0:
+                            extra = \
+                                cls._take_close_noted()
+                            if final_noted is None:
+                                final_noted = extra
+            if _guard_depth == 0:
+                extra = cls._take_close_noted()
+                if extra is not None \
+                        and final_noted is None:
+                    final_noted = extra
+                    if _receipt is not None:
+                        for _ in range(8):
+                            try:
+                                if _receipt.get(
+                                        "noted") is None:
+                                    _receipt["noted"] = \
+                                        final_noted
+                                break
+                            except BaseException as exc:
+                                cls._note_close_interrupt(
+                                    exc)
             return landed, final_noted
 
         if _receipt is not None:
@@ -6019,6 +6453,7 @@ class NativeSupervisor:
             receipt_started = False
             receipt_landed = False
             receipt_noted = None
+            receipt_read = False
             for _ in range(8):
                 try:
                     receipt_started = bool(
@@ -6027,9 +6462,36 @@ class NativeSupervisor:
                         _receipt.get("landed"))
                     receipt_noted = _receipt.get(
                         "noted")
+                    receipt_read = True
                     break
                 except BaseException as exc:
                     cls._note_close_interrupt(exc)
+            if not receipt_read:
+                # Read exhaustion fails closed
+                # (r62-2): defaulting started to
+                # False drove the fresh-close
+                # branch against a receipt whose
+                # earlier close may already have
+                # landed and whose number a rival
+                # may have reused. An unreadable
+                # receipt never closes; only a
+                # provably gone number (EBADF)
+                # reports landed.
+                gone = False
+                for _ in range(8):
+                    try:
+                        os.fstat(fd)
+                        break
+                    except OSError as exc:
+                        gone = exc.errno == \
+                            errno.EBADF
+                        break
+                    except BaseException as exc:
+                        cls._note_close_interrupt(
+                            exc)
+                        if receipt_noted is None:
+                            receipt_noted = exc
+                return _finish(gone, receipt_noted)
             if receipt_started:
                 if receipt_landed:
                     return _finish(
@@ -6049,12 +6511,24 @@ class NativeSupervisor:
                         if receipt_noted is None:
                             receipt_noted = exc
                 return _finish(gone, receipt_noted)
+            started_stamped = False
             for _ in range(8):
                 try:
                     _receipt["started"] = True
+                    started_stamped = True
                     break
                 except BaseException as exc:
                     cls._note_close_interrupt(exc)
+            if not started_stamped:
+                # Write exhaustion fails closed
+                # (r62-2): closing without a
+                # durable started marker lets a
+                # re-entry after a landed close
+                # capture a rival's reused
+                # number as fresh. Leak bounded
+                # instead; a re-entry whose stamp
+                # lands closes safely.
+                return _finish(False, receipt_noted)
 
         if _guard_depth >= 2:
             try:
@@ -6167,71 +6641,206 @@ class NativeSupervisor:
         # before closing and verify the stamp
         # landed: the retry then proves this
         # description by its sentinel, which no
-        # independent open carries. The stamp
-        # moves the description's file position,
-        # which is safe here — the descriptor is
-        # being closed, and every caller treats
-        # a leaked close as terminal for the
-        # number. When the stamp cannot be
-        # proven (an unseekable descriptor, a
-        # persistent stamp fault), a faulted
-        # attempt leaks instead of retrying on
-        # the bare tuple.
+        # independent open carries. When the
+        # stamp cannot be proven (an unseekable
+        # descriptor, a persistent stamp fault),
+        # a faulted attempt leaks instead of
+        # retrying on the bare tuple.
+        #
+        # The stamp moves the description's file
+        # position, and the description may be
+        # shared with a live pin (a worker's dup
+        # of a borrowed pin): stamping without
+        # restoring corrupts the pin's offset
+        # even when the close succeeds, and a
+        # late stamp landing inside a later
+        # sync's adoption window makes its scan
+        # miss its own duplicate (r62-1). The
+        # stamp, close, and restore therefore
+        # run under the reclaim lock — the same
+        # lock the adoption stamp/scan window
+        # holds — and the stamp is proven only
+        # with a restore handle held: a dup
+        # whose offset follows the stamp proves
+        # it names this description, and the
+        # original offset is restored through
+        # it on every outcome before the lock
+        # releases. Without a restore handle
+        # the stamp is undone at once and the
+        # close proceeds unproven (a faulted
+        # attempt leaks, as before).
+        original_offset = identity[3]
         sentinel_proven = False
-        for _ in range(8):
-            try:
-                sentinel = int.from_bytes(
-                    os.urandom(6), "little") \
-                    % ((1 << 43) - 1) + 1
-                if sentinel == identity[3]:
-                    continue
-                os.lseek(fd, sentinel, os.SEEK_SET)
-                stamped = \
-                    cls._fd_description_identity(fd)
-                if stamped is not None \
-                        and stamped[:3] \
-                        == identity[:3] \
-                        and stamped[3] == sentinel:
-                    identity = stamped
-                    sentinel_proven = True
-                    break
-            except BaseException as exc:
-                cls._note_close_interrupt(exc)
-                if noted is None:
-                    noted = exc
-        failures = 0
-        while True:
-            try:
-                os.close(fd)
-                return _finish(True, noted)
-            except OSError:
-                return _finish(True, noted)
-            except BaseException as exc:
-                cls._note_close_interrupt(exc)
-                if noted is None:
-                    noted = exc
-                failures += 1
-                if failures >= 8:
-                    return _finish(False, noted)
-                verdict = None
-                for _ in range(3):
-                    verdict = \
-                        cls._fd_description_matches(
-                            fd, identity)
-                    if verdict is not None:
+        restore_fd = None
+        landed = False
+        with cls._fd_reclaim_lock:
+            sentinel = None
+            stamp_may_have_landed = False
+            for _ in range(8):
+                try:
+                    sentinel = int.from_bytes(
+                        os.urandom(6), "little") \
+                        % ((1 << 43) - 1) + 1
+                    if sentinel == original_offset:
+                        continue
+                    stamp_may_have_landed = True
+                    os.lseek(fd, sentinel, os.SEEK_SET)
+                    stamped = \
+                        cls._fd_description_identity(fd)
+                    if stamped is not None \
+                            and stamped[:3] \
+                            == identity[:3] \
+                            and stamped[3] == sentinel:
+                        identity = stamped
                         break
-                if verdict is False:
-                    return _finish(True, noted)
-                if verdict is None:
-                    return _finish(False, noted)
-                if not sentinel_proven:
-                    # The tuple matches but carries
-                    # no generation proof (r61-11):
-                    # the number may name a rival
-                    # reopen, so the retry leaks
-                    # instead of closing on the
-                    # bare tuple.
-                    return _finish(False, noted)
+                    sentinel = None
+                except BaseException as exc:
+                    cls._note_close_interrupt(exc)
+                    if noted is None:
+                        noted = exc
+                    sentinel = None
+            if sentinel is not None:
+                snapshot = \
+                    cls._open_fd_set_snapshot()
+                for _ in range(4):
+                    try:
+                        restore_fd = os.dup(fd)
+                        break
+                    except OSError:
+                        break
+                    except BaseException as exc:
+                        cls._note_close_interrupt(exc)
+                        if noted is None:
+                            noted = exc
+                        if snapshot is None:
+                            break
+                        current = \
+                            cls._open_fd_set_snapshot()
+                        if current is None:
+                            break
+                        for candidate in sorted(
+                                current - snapshot):
+                            probe = \
+                                cls._fd_description_identity(
+                                    candidate)
+                            if probe is not None \
+                                    and probe[:3] \
+                                    == identity[:3] \
+                                    and probe[3] \
+                                    == sentinel:
+                                restore_fd = candidate
+                                break
+                        if restore_fd is not None:
+                            break
+                if restore_fd is not None:
+                    sentinel_proven = True
+                else:
+                    # No restore handle: undo the
+                    # stamp now so the shared
+                    # description keeps its
+                    # original offset, and close
+                    # unproven.
+                    for _ in range(8):
+                        try:
+                            os.lseek(
+                                fd, original_offset,
+                                os.SEEK_SET)
+                            break
+                        except BaseException as exc:
+                            cls._note_close_interrupt(
+                                exc)
+                            if noted is None:
+                                noted = exc
+                    identity = (
+                        identity[0], identity[1],
+                        identity[2], original_offset)
+            elif stamp_may_have_landed:
+                # A stamp may have landed
+                # without its verification
+                # proving it: restore the
+                # original offset before the
+                # unproven close, so the shared
+                # description is never left at
+                # a sentinel this close could
+                # not account for.
+                for _ in range(8):
+                    try:
+                        os.lseek(
+                            fd, original_offset,
+                            os.SEEK_SET)
+                        break
+                    except BaseException as exc:
+                        cls._note_close_interrupt(exc)
+                        if noted is None:
+                            noted = exc
+            failures = 0
+            while True:
+                try:
+                    os.close(fd)
+                    landed = True
+                    break
+                except OSError:
+                    landed = True
+                    break
+                except BaseException as exc:
+                    cls._note_close_interrupt(exc)
+                    if noted is None:
+                        noted = exc
+                    failures += 1
+                    if failures >= 8:
+                        break
+                    verdict = None
+                    for _ in range(3):
+                        verdict = \
+                            cls._fd_description_matches(
+                                fd, identity)
+                        if verdict is not None:
+                            break
+                    if verdict is False:
+                        landed = True
+                        break
+                    if verdict is None:
+                        break
+                    if not sentinel_proven:
+                        # The tuple matches but
+                        # carries no generation
+                        # proof (r61-11): the
+                        # number may name a rival
+                        # reopen, so the retry
+                        # leaks instead of closing
+                        # on the bare tuple.
+                        break
+            if sentinel_proven:
+                # Restore the shared
+                # description's original offset
+                # through the handle (r62-1):
+                # the description outlives this
+                # close whenever a pin shares
+                # it, on the landed outcome and
+                # the leaked outcome alike. The
+                # handle then closes
+                # single-attempt: a retry could
+                # close a reused number, and a
+                # faulted attempt leaks it
+                # bounded.
+                for _ in range(8):
+                    try:
+                        os.lseek(
+                            restore_fd,
+                            original_offset,
+                            os.SEEK_SET)
+                        break
+                    except BaseException as exc:
+                        cls._note_close_interrupt(exc)
+                        if noted is None:
+                            noted = exc
+                try:
+                    os.close(restore_fd)
+                except BaseException as exc:
+                    cls._note_close_interrupt(exc)
+                    if noted is None:
+                        noted = exc
+        return _finish(landed, noted)
 
     # While a persistence step runs, the current thread also
     # carries the directory identity its decision inspected
@@ -6299,10 +6908,27 @@ class NativeSupervisor:
 
     @classmethod
     def _pin_dir_locked(cls, parent):
-        fd = os.open(parent, os.O_RDONLY | os.O_NONBLOCK
-                     | os.O_DIRECTORY | os.O_CLOEXEC)
-        entry = None
+        # The entry and its rollback exist
+        # before the open runs (r62-16): the
+        # open used to run before the try,
+        # so an interrupt after the syscall
+        # allocated the descriptor — or at
+        # the entry initialization before
+        # the try was entered — lost the
+        # number with no rollback owning it,
+        # leaking one pin descriptor per
+        # faulted acquisition. The entry is
+        # created first, the try wraps the
+        # open, and the rollback below owns
+        # every descriptor whose number the
+        # open returned.
+        entry = {"key": os.path.abspath(str(parent)),
+                 "fd": None}
+        fd = None
         try:
+            fd = os.open(parent, os.O_RDONLY | os.O_NONBLOCK
+                         | os.O_DIRECTORY | os.O_CLOEXEC)
+            entry["fd"] = fd
             stack = getattr(cls._pinned_dir_local, "stack", None)
             if stack is None:
                 stack = []
@@ -6314,8 +6940,6 @@ class NativeSupervisor:
             # symlink resolves elsewhere), because syncing
             # the pinned descriptor is exactly what makes
             # the replacement irrelevant.
-            entry = {"key": os.path.abspath(str(parent)),
-                     "fd": fd}
             stack.append(entry)
         except BaseException:
             # An interrupt between the open and the
@@ -6355,7 +6979,7 @@ class NativeSupervisor:
                     break
                 except BaseException:
                     continue
-            if removal_proven:
+            if removal_proven and fd is not None:
                 # Verified close (r57-5): a
                 # single-shot close preempted
                 # before landing would leak the
@@ -6406,8 +7030,23 @@ class NativeSupervisor:
                             len(stack) - 1, -1, -1):
                         if stack[index] is entry:
                             del stack[index]
-                            removed = True
                             break
+                # Removal is derived from the
+                # stack state, never from a
+                # store after the deletion
+                # (r62-17): an interrupt after
+                # the deletion landed but
+                # before a removed flag stored
+                # used to retry into an absent
+                # entry, leave the flag false,
+                # and skip the close — deleting
+                # the ownership record and
+                # losing the descriptor. An
+                # absent entry is a removed
+                # entry, however the deletion
+                # landed.
+                removed = stack is None or all(
+                    held is not entry for held in stack)
                 break
             except BaseException:
                 failures += 1
@@ -6427,8 +7066,25 @@ class NativeSupervisor:
             # the reason above — the pin's work
             # is already classified, and a close
             # fault must not replace that outcome.
+            # The close runs through a receipt
+            # recorded on the entry (r62-17): a
+            # release retry re-entering this
+            # unpin after a completed removal
+            # derives removed from the absent
+            # entry, and the receipt replays the
+            # landed close instead of closing
+            # the number again against a rival
+            # that reused it.
+            receipt = None
+            for _ in range(8):
+                try:
+                    receipt = entry.setdefault(
+                        "_close_receipt", {})
+                    break
+                except BaseException:
+                    continue
             cls._close_descriptor_verified(
-                entry["fd"])
+                entry["fd"], _receipt=receipt)
 
     @classmethod
     def _pin_stack_snapshot(cls):
@@ -14128,6 +14784,48 @@ class NativeSupervisor:
 
     def _execute(self, lease, run_episode, *, timeout_seconds, expected_ticks,
                  expected_frame_advance, extra_args=(), extra_kwargs=None):
+        # Escape guard (r62-14): every boundary
+        # of the run — the initial mutex exit,
+        # the locals between the mutex and the
+        # runner guard, the post-run clock
+        # locals — sits inside this wrapper. An
+        # interrupt at any of them used to exit
+        # with the flock held: the lease is
+        # consumed and started, so close()
+        # returns without releasing and a
+        # cooperating contender cannot recover
+        # the persisted running record. Any
+        # escape releases the flock
+        # ownership-checked and boundary-retried
+        # before re-raising; the inner paths
+        # that already released make it a
+        # no-op.
+        try:
+            return self._execute_inner(
+                lease, run_episode,
+                timeout_seconds=timeout_seconds,
+                expected_ticks=expected_ticks,
+                expected_frame_advance=
+                expected_frame_advance,
+                extra_args=extra_args,
+                extra_kwargs=extra_kwargs)
+        except BaseException:
+            for _ in range(8):
+                try:
+                    if not self._lock.owns(
+                            lease._lock_token):
+                        break
+                    if self._release_lock_retry(
+                            lease._lock_token):
+                        break
+                    self._lock.mark_release_incomplete()
+                    break
+                except BaseException:
+                    continue
+            raise
+
+    def _execute_inner(self, lease, run_episode, *, timeout_seconds, expected_ticks,
+                 expected_frame_advance, extra_args=(), extra_kwargs=None):
         with self._mutex:
             if lease._consumed:
                 raise SupervisorError("this lease has already been used")
@@ -14301,6 +14999,7 @@ class NativeSupervisor:
                 if failure is None:
                     failure = TimeoutError(
                         "gated run exceeded its deadline; world restoration unproven")
+        released = False
         try:
             with self._mutex:
                 try:
@@ -14333,10 +15032,26 @@ class NativeSupervisor:
                     # The lock is released even when a persistence step
                     # fails; the persisted state then still shows an
                     # interrupted lease, which the next claim quarantines.
-                    self._release_lock(lease._lock_token)
+                    # The result is recorded (r62-15):
+                    # an incomplete release on the
+                    # success path must surface
+                    # distinctly instead of reporting
+                    # success with the flock held.
+                    released = self._release_lock(
+                        lease._lock_token)
                 if failure is not None:
                     raise failure
-                return result
+                outcome = result
+            if not released:
+                self._lock.mark_release_incomplete()
+                raise ReleaseIncompleteError(
+                    "run completed but the flock "
+                    "could not be released "
+                    "(descriptor identity "
+                    "verification failing); hold "
+                    "registration retained for "
+                    "reap") from None
+            return outcome
         except BaseException:
             # An interrupt at the mutex boundary
             # itself — before the release finally

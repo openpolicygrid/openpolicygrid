@@ -329,7 +329,13 @@ Transitions to quarantine:
   an escape at that boundary now releases through
   the ownership-checked, boundary-retried release
   and records an incomplete release for reaping
-  instead of stranding the hold.
+  instead of stranding the hold. The guard wraps
+  the whole run (r62-14): the initial mutex exit
+  and the post-run locals sit inside the same
+  escape release, so no started run exits holding
+  its flock, and a normal run whose release is
+  incomplete surfaces ReleaseIncompleteError
+  instead of reporting success (r62-15).
 - **Verification failure.** Snapshotted settings subset not restored,
   handles changed, foreign tick owners reported, tick/snapshot
   mismatch, a frame advance or guard record that does not match the
@@ -457,7 +463,23 @@ Transitions to quarantine:
   the retry count advanced only on exceptions,
   never on a blocked acquisition — so timed-out
   attempts count toward the bound and the
-  plain-read fallback or leak posture decides. The
+  plain-read fallback or leak posture decides.
+  Acquisitions are recorded per thread the
+  moment they land (r62-11): a timed acquire
+  interrupted before returning used to retry
+  against its own hold and strand the lock,
+  so the hold record adopts the landed
+  acquisition and the release drains it; the
+  launch-refusal path takes the same bounded
+  lock (r62-12) and leaves an ambiguous
+  launch for the next re-drive instead of
+  blocking the harvest cycle. Every boundary
+  after the claim loop runs inside a terminal
+  guarantee (r62-13): the finally re-derives
+  ownership from the token and stamps the
+  terminal outcome, so a claimed bootstrap
+  cannot exit with the token published and
+  no responsible owner. The
   claim store itself re-checks the cancellation: a
   plain-store cancellation (the failed-claim
   fallback whose lock entry faulted) that completes
@@ -538,11 +560,20 @@ Transitions to quarantine:
   rival sync's duplicate, a lock descriptor, or a
   foreign directory descriptor is never adopted or
   closed by another call's reclaim; the setup
-  reclaim likewise claims only an exactly-one
-  candidate matching the sampled directory identity
-  and the setup open's description flags, leaking
-  bounded rather than closing a descriptor it
-  cannot prove it owns. Close retries are
+  reclaim claims nothing from its snapshot diff
+  (r62-5): the lock serializes supervisor opens,
+  but an ordinary same-process open outside the
+  lock can match the sampled identity and flags
+  inside the window, and no generation evidence
+  distinguishes it from this call's descriptor,
+  so a setup descriptor whose registration an
+  interrupt preempted leaks bounded instead of
+  closing a descriptor it cannot prove it owns.
+  Unstamped adoption claims nothing for the same
+  reason, and a snapshot whose validation faulted
+  on a live descriptor is partial (r62-6):
+  adoption requires completeness on both sides,
+  while the direct dup path still proceeds. Close retries are
   description-verified (r56-1/3/5, strengthened
   r57-1): every bounded close retry — reclaim
   closes, the worker's and harvest's duplicate
@@ -577,7 +608,20 @@ Transitions to quarantine:
   When the stamp cannot be proven (an
   unseekable descriptor, a persistent stamp
   fault), a faulted attempt leaks instead of
-  retrying on the bare tuple. Caller
+  retrying on the bare tuple. The stamp is
+  offset-safe on shared descriptions (r62-1):
+  stamp, close, and restore run under the
+  reclaim lock the adoption window holds, and
+  the stamp is proven only with a restore
+  handle held — a dup whose offset follows
+  the stamp — through which the original
+  offset is restored on every outcome, so a
+  worker's dup of a borrowed pin never leaves
+  the pin at the sentinel. The kcmp probe
+  self-tests on the caller's witness
+  descriptor (r62-8/9) and allocates no pipe
+  pair for a scan to misclaim or a boundary
+  interrupt to leak. Caller
   re-entries replay a close receipt (r61-12):
   the verified close stamps the caller's
   receipt started before its first attempt
@@ -589,7 +633,10 @@ Transitions to quarantine:
   number proves the rival's description and
   would close it. A re-entry with no landed
   proof leaks unless the number is provably
-  gone. Interrupts the
+  gone, and receipt read or started-stamp
+  exhaustion fails closed the same way
+  (r62-2): no close proceeds without a
+  durable started marker. Interrupts the
   capture, guard-scan, guard-dup, verification,
   and probe helpers absorb are noted into the
   close's recorded interrupt (r58-1) — a faulted
