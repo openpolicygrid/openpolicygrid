@@ -6434,33 +6434,40 @@ class ConsentFixture:
                 except BaseException:
                     return members, False
 
-            def retained_result(retained,
-                                retained_complete):
-                if pull_cap is not None \
-                        and len(retained) \
-                        >= pull_cap:
-                    return list(
-                        retained[:pull_cap]), False
-                if preserve:
-                    return list(retained), \
-                        retained_complete
-                deduped = []
-                deduped_seen = set()
-                for member in retained:
-                    if id(member) \
-                            not in deduped_seen:
-                        deduped_seen.add(
-                            id(member))
-                        deduped.append(member)
-                return deduped, retained_complete
+            # Round 52 (Sol r50 defect 1):
+            # a retained pass is pass
+            # evidence, not the whole
+            # collection — the remaining
+            # queued passes still collect
+            # and merge by multiplicity, so
+            # a wrapper alternating between
+            # a cached iterator and a fresh
+            # one rebuilds with both
+            # passes' members. Collection
+            # consults the retained
+            # evidence keyed by the
+            # iterator each pass obtains
+            # before reading that iterator
+            # live (Round 51, Sol r49
+            # defect 1), and the retained
+            # result stands alone only
+            # when no further pass remains.
+            def retained_pass(iterator):
+                if id(item) in _snapshot_cache \
+                        and iterator is \
+                        _snapshot_cache[id(item)][4]:
+                    return _snapshot_cache[
+                        id(item)][:2]
+                if _iterator_refs.get(
+                        id(iterator)) \
+                        is iterator \
+                        and id(iterator) \
+                        in _iterator_members \
+                        and iterator is not item:
+                    return _iterator_members[
+                        id(iterator)]
+                return None
 
-            if queue \
-                    and id(item) in _snapshot_cache \
-                    and queue[0] is \
-                    _snapshot_cache[id(item)][4]:
-                _one_shot_items.add(id(item))
-                return retained_result(
-                    *_snapshot_cache[id(item)][:2])
             for pass_index in range(passes):
                 if pass_index < len(queue):
                     iterator = queue[pass_index]
@@ -6472,50 +6479,75 @@ class ConsentFixture:
                         break
                 if pass_index == 0:
                     first_pass_iterator = iterator
-                    # Round 51 (Sol r49 defect
-                    # 1): collection consults
-                    # the retained evidence
-                    # keyed by the iterator it
-                    # obtained before reading
-                    # the live iterator — a
-                    # nested one-shot wrapper
-                    # the scan already drained
-                    # (its iterator cached, the
-                    # wrapper itself never
-                    # snapshotted) collects
-                    # from the retained
-                    # members instead of
-                    # finding the iterator
-                    # spent.
-                    if _iterator_refs.get(
-                            id(iterator)) \
-                            is iterator \
-                            and id(iterator) \
-                            in _iterator_members \
-                            and iterator is not item:
-                        _one_shot_items.add(id(item))
-                        return retained_result(
-                            *_iterator_members[
-                                id(iterator)])
                 elif iterator is first_pass_iterator:
                     _one_shot_items.add(id(item))
                 pass_members = []
                 pulls = 0
                 exhausted = False
-                try:
-                    for member in iterator:
-                        if charge is not None \
-                                and not charge():
-                            exhausted = True
-                            break
-                        pulls += 1
-                        pass_members.append(member)
-                        if pull_cap is not None \
-                                and pulls >= pull_cap:
-                            exhausted = True
-                            break
-                except BaseException:
-                    complete = False
+                pass_failed = False
+                retained = retained_pass(iterator)
+                if retained is not None:
+                    _one_shot_items.add(id(item))
+                    retained_members, \
+                        retained_complete = retained
+                    if not retained_complete:
+                        complete = False
+                    if pull_cap is not None \
+                            and len(retained_members) \
+                            >= pull_cap:
+                        pass_members = list(
+                            retained_members[:pull_cap])
+                        exhausted = True
+                    else:
+                        pass_members = list(
+                            retained_members)
+                else:
+                    try:
+                        for member in iterator:
+                            if charge is not None \
+                                    and not charge():
+                                exhausted = True
+                                break
+                            pulls += 1
+                            pass_members.append(member)
+                            if pull_cap is not None \
+                                    and pulls >= pull_cap:
+                                exhausted = True
+                                break
+                    except BaseException:
+                        complete = False
+                        pass_failed = True
+                    # Round 52 (Sol r50 defect
+                    # 1): a live pass that
+                    # drains an iterator retains
+                    # its members under that
+                    # iterator's identity, so a
+                    # later collection meeting
+                    # the spent iterator — the
+                    # rebuild after the scan
+                    # drained an alternating
+                    # wrapper's first pass —
+                    # reads the retained
+                    # evidence instead of an
+                    # empty drain. Exact
+                    # containers mint fresh
+                    # iterators and re-iterate
+                    # freely, so they retain
+                    # nothing.
+                    if not exact \
+                            and iterator is not item \
+                            and (_iterator_refs.get(
+                                id(iterator))
+                                is not iterator
+                                or id(iterator) not in
+                                _iterator_members):
+                        _iterator_members[
+                            id(iterator)] = (
+                                list(pass_members),
+                                not exhausted
+                                and not pass_failed)
+                        _iterator_refs[
+                            id(iterator)] = iterator
                 if preserve:
                     pass_sequences.append(pass_members)
                     members = merge_sequences(
@@ -6531,7 +6563,7 @@ class ConsentFixture:
                         and not (uncapped and exact) \
                         and len(members) > cap:
                     return members, False
-                if not complete:
+                if pass_failed:
                     break
             return members, complete
 
@@ -9562,15 +9594,37 @@ class ConsentFixture:
                             rewritten if changed
                             else text)
                 if kind == "path":
+                    # Round 52 (Sol r50 defect
+                    # 2): the expected key
+                    # takes the same Path
+                    # conversion the leaf
+                    # rebuild applies, so a
+                    # stable spelling Path
+                    # normalizes — redundant
+                    # separators collapsed —
+                    # satisfies its own
+                    # expectation instead of
+                    # requiring both spellings
+                    # and dropping the location
+                    # to the plain-error
+                    # fallback. Genuine
+                    # pass-varying disagreement
+                    # still fails closed: the
+                    # rebuilt scan contributes
+                    # its own leaves to the
+                    # union either way.
                     text = key[1]
+                    if not _type_is(text, str):
+                        return key
                     restored = restored_for(text)
                     if restored is not None:
-                        return ("path", str(restored))
+                        return ("path",
+                                str(Path(restored)))
                     rewritten, changed = (
                         rewrite_text(text))
-                    return ("path",
-                            rewritten if changed
-                            else text)
+                    return ("path", str(Path(
+                        rewritten if changed
+                        else text)))
                 if kind == "bytes":
                     raw = key[1]
                     text = os.fsdecode(raw)
@@ -9645,6 +9699,29 @@ class ConsentFixture:
             # leaves sharing unknown, which
             # the caller treats as an
             # incomplete scan.
+            # Round 52 (Sol r50 defect 3):
+            # the per-iterator retained
+            # bound does not bound the
+            # aggregate — exact args
+            # repeating one large list
+            # minted and pinned a fresh
+            # materialization per
+            # occurrence. Exact containers
+            # are probed once per identity
+            # and the result reused, and
+            # retained members across
+            # discovery charge one
+            # aggregate budget (exact args
+            # included); exhausting it
+            # raises into the caller's
+            # incomplete handling, so
+            # discovery takes the
+            # conservative fallback instead
+            # of retaining without limit.
+            _discovery_probe_cache = {}
+            _discovery_retained = [0]
+            _discovery_retained_cap = 210000
+
             def _discovery_iterator_id(item):
                 if _type_is(
                         item, (str, bytes, bytearray,
@@ -9657,11 +9734,45 @@ class ConsentFixture:
                         and _type_attr(
                             item, "__next__") is None:
                     return None
+                exact_container = type(item) in (
+                    tuple, list, set, frozenset) or (
+                    type(item).__name__ == "deque"
+                    and type(item).__module__
+                    == "collections")
+                if exact_container \
+                        and id(item) in \
+                        _discovery_probe_cache:
+                    return _discovery_probe_cache[
+                        id(item)]
                 iterator = iter(item)
                 if _type_attr(iterator, "__next__") \
                         is None:
+                    if exact_container:
+                        _discovery_probe_cache[
+                            id(item)] = None
                     return None
-                _cached_members(iterator)
+                already_retained = \
+                    id(iterator) in _iterator_members \
+                    and _iterator_refs.get(
+                        id(iterator)) is iterator
+                if not already_retained \
+                        and _discovery_retained[0] \
+                        >= _discovery_retained_cap:
+                    raise RuntimeError(
+                        "discovery retained budget")
+                members, _complete = (
+                    _cached_members(iterator))
+                if not already_retained:
+                    _discovery_retained[0] += (
+                        len(members))
+                    if _discovery_retained[0] > \
+                            _discovery_retained_cap:
+                        raise RuntimeError(
+                            "discovery retained "
+                            "budget")
+                if exact_container:
+                    _discovery_probe_cache[
+                        id(item)] = id(iterator)
                 return id(iterator)
 
             try:
@@ -26696,6 +26807,184 @@ class ConsentDryRunTest(unittest.TestCase):
             "discovery traversal failure "
             "omitted the shared location")
 
+    def test_retained_pass_merges_queued_passes(
+            self):
+        # Round 52 (Sol r50 defect 1):
+        # collection returned the
+        # retained first pass at once,
+        # discarding the queued second
+        # pass, so a wrapper alternating
+        # between a cached iterator and
+        # a fresh one rebuilt without
+        # the fresh pass's member and
+        # the audit accepted the loss.
+        # A retained pass is pass
+        # evidence; the remaining queued
+        # passes still collect and merge.
+        trash = Path("/q52")
+        backup = Path("/r52")
+        raw = iter(["/q52/base"])
+
+        class Wrap:
+            def __init__(self):
+                self.calls = 0
+
+            def __iter__(self):
+                self.calls += 1
+                if self.calls % 2 == 1:
+                    return raw
+                return iter(["/q52/only"])
+
+            def __repr__(self):
+                return "clean"
+
+        error = OSError("failed /q52")
+        error.placeholder_location = [Wrap(), raw]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            [list(inner) for inner in
+             corrected.placeholder_location],
+            [["/r52/base", "/r52/only"],
+             ["/r52/base"]],
+            "queued second pass was discarded "
+            "behind the retained first pass")
+        shared = iter(["/q52/base"])
+
+        class WrapAlone:
+            def __init__(self):
+                self.calls = 0
+
+            def __iter__(self):
+                self.calls += 1
+                if self.calls % 2 == 1:
+                    return shared
+                return iter(["/q52/only"])
+
+            def __repr__(self):
+                return "clean"
+
+        error = OSError("failed /q52")
+        error.placeholder_location = [WrapAlone()]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            [sorted(inner) for inner in
+             corrected.placeholder_location],
+            [["/r52/base", "/r52/only"]],
+            "alternating wrapper alone lost "
+            "a pass between scan and rebuild")
+
+    def test_audit_accepts_path_normalized_location(
+            self):
+        # Round 52 (Sol r50 defect 2):
+        # the audit's expected key kept
+        # a stable PathLike spelling
+        # Path normalization collapses,
+        # so the max-union required
+        # both spellings and the
+        # correctly rebuilt location
+        # fell through to a plain error
+        # with no location attribute.
+        # The expected key takes the
+        # same Path conversion the
+        # rebuild applies.
+        trash = Path("/q52")
+        backup = Path("/r52")
+
+        class StablePath(os.PathLike):
+            def __fspath__(self):
+                return "/staging//entry"
+
+        error = OSError("failed /q52")
+        error.placeholder_location = StablePath()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            corrected.placeholder_location,
+            Path("/staging/entry"),
+            "stable Path-normalized location "
+            "was dropped by the audit")
+        error = OSError("failed /q52")
+        error.placeholder_location = [
+            StablePath(), "/q52/child"]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertEqual(
+            list(corrected.placeholder_location),
+            [Path("/staging/entry"),
+             "/r52/child"],
+            "Path-normalized sibling lost "
+            "beside a restored child")
+
+    def test_discovery_bounds_retained_aggregate(
+            self):
+        # Round 52 (Sol r50 defect 3):
+        # discovery's per-iterator
+        # retained bound permitted
+        # quadratic retained memory on
+        # exact args — every occurrence
+        # of one large list minted and
+        # pinned a fresh materialization.
+        # Exact containers probe once
+        # per identity, and retained
+        # members charge one aggregate
+        # budget whose exhaustion takes
+        # the conservative fallback.
+        import time
+        trash = Path("/q52")
+        backup = Path("/r52")
+
+        class FixedErr(OSError):
+            def __str__(self):
+                return "failed /q52"
+
+            def __repr__(self):
+                return "FixedErr('failed /q52')"
+
+            @property
+            def args(self):
+                return self._args_value
+
+            @args.setter
+            def args(self, value):
+                self._args_value = value
+
+        big = [None] * 21000
+        shared_loc = ["/q52/child"]
+        error = FixedErr("failed /q52")
+        error.args = tuple(
+            [big] * 500 + [shared_loc])
+        error.placeholder_location = shared_loc
+        error.stranded_locations = ["/q52/other"]
+        started = time.monotonic()
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        elapsed = time.monotonic() - started
+        self.assertLess(
+            elapsed, 5.0,
+            "repeated exact container was "
+            "re-materialized per occurrence")
+        self.assertIn(
+            ["/r52/child"], corrected.args,
+            "shared location lost beside "
+            "repeated exact containers")
+        self.assertNotIn(
+            ["/r52/other"], corrected.args,
+            "conclusive discovery exposed "
+            "an unshared location")
+        error = FixedErr("failed /q52")
+        error.args = tuple(
+            [None] * 21000 for _ in range(20))
+        error.placeholder_location = ["/q52/child"]
+        corrected = ConsentFixture._restored_discard_error(
+            error, trash, backup)
+        self.assertIn(
+            ["/r52/child"], corrected.args,
+            "aggregate budget exhaustion "
+            "omitted the location instead "
+            "of taking the fallback")
+
     def test_tail_backslash_run_matches_promptly(
             self):
         # Round 49 (Sol r44B-loop defect 4):
@@ -27294,6 +27583,11 @@ class DocumentTieInTest(unittest.TestCase):
                        "never from the rebuilt\nvalue alone",
                        "Both of the probe's\niterators queue as passes",
                        "Discovery\nthat raises",
+                       "A retained pass is pass\nevidence",
+                       "remaining queued passes still\ncollect and merge",
+                       "same Path conversion the\nrebuild applies",
+                       "probes an exact container once\nper identity",
+                       "one aggregate\nbudget",
                        "atomic\nescape units",
                        "any character a\nliteral must escape",
                        "exhausts its\npull budget is inconclusive",

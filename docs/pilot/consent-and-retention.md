@@ -590,7 +590,24 @@ iteration still triggers. Discovery
 that raises — acquiring its iterator or
 traversing it — is inconclusive, so the
 shared location stays exposed at its
-restored counterpart. Tail
+restored counterpart. A retained pass is pass
+evidence, not the whole collection: the
+remaining queued passes still
+collect and merge, so an alternating
+wrapper rebuilds with every pass's
+members, and a live pass retains its
+members under its iterator's identity
+for the rebuild that follows the scan.
+The audit's expected path key takes the
+same Path conversion the
+rebuild applies, so a stable spelling
+Path normalizes satisfies its own
+expectation. Discovery probes an exact container once
+per identity and charges retained
+members to one aggregate
+budget; exhausting it is inconclusive,
+so locations stay exposed at their
+restored counterparts. Tail
 and excursion matching consume atomic
 escape units, so a long backslash run
 matches in linear time.
