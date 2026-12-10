@@ -4,8 +4,10 @@ Every world contact is an injected fake. These tests verify lease,
 quarantine, and reset logic only; they are not host evidence.
 """
 
+import errno
 import json
 import os
+import subprocess
 import sys
 from fractions import Fraction
 import tempfile
@@ -27,6 +29,22 @@ from opg.native_supervisor import (
     ReleaseIncompleteError,
     SupervisorError,
     VerificationError,
+    WorkerOutcomeUnknown,
+    _AmbiguousOpen,
+    _PublicationUncertain,
+    _StateDenied,
+    _WorkerDenied,
+    _WorkerFiles,
+    _WorkerRefused,
+    _WORKER_OPEN_BUDGET,
+    _acquire_worker_lock,
+    _execute_worker_request,
+    _install_fork_guard,
+    _launch_worker,
+    _make_worker_record,
+    _publish_worker_state,
+    _validate_worker_record,
+    _validate_worker_request,
 )
 
 CONFIG = validate_config({
@@ -31914,3 +31932,1056 @@ class NativeSupervisorTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# =====================================================================
+# Fresh-process worker substrate tests (redesign tickets 1-3)
+# =====================================================================
+#
+# These tests exercise the isolated replacement path: one fresh
+# interpreter per operation, bounded raw descriptors retained to
+# process exit, and one authoritative state record. They are
+# structurally new-path tests: the symbols under test did not exist
+# at e7f94db (fix69), so they fail there by construction
+# (ImportError/AttributeError), not by a behavior change in the
+# legacy path, which the classes above continue to cover.
+#
+# Worker-logic tests that need fault injection run the worker logic
+# in a driver subprocess: the in-process seam retains the flock in
+# the test process by design (process exit is the only release), so
+# successor decisions are always judged by a fresh worker process.
+
+_FAKE_PROVIDER_SOURCE = '''
+import json
+import os
+
+
+def _mark(config, event, **extra):
+    entry = {"event": event, "pid": os.getpid()}
+    entry.update(extra)
+    with open(config["marker_path"], "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\\n")
+
+
+class _Provider:
+    def __init__(self, config):
+        self.config = config
+        _mark(config, "factory")
+        if config.get("mode") == "probe":
+            self._probe("factory")
+
+    def _probe(self, phase):
+        config = self.config
+        sentinel_fd = config.get("sentinel_fd")
+        sentinel_path = config.get("sentinel_path")
+        fstat_result = "absent"
+        try:
+            os.fstat(sentinel_fd)
+            fstat_result = "present"
+        except OSError:
+            fstat_result = "absent"
+        try:
+            fd_link = os.readlink("/proc/self/fd/%d" % sentinel_fd)
+        except OSError:
+            fd_link = None
+        fd_paths = []
+        try:
+            for name in os.listdir("/proc/self/fd"):
+                try:
+                    fd_paths.append(os.readlink("/proc/self/fd/" + name))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        _mark(config, "probe", phase=phase, fstat=fstat_result,
+              fd_link=fd_link,
+              sentinel_inherited=sentinel_path in fd_paths)
+
+    def run_episode(self, binding):
+        config = self.config
+        mode = config.get("mode", "complete")
+        state = None
+        try:
+            with open(config["state_path"], encoding="utf-8") as handle:
+                state = json.load(handle)
+        except (OSError, ValueError):
+            state = None
+        _mark(config, "run", observed_state=state)
+        if mode == "probe":
+            self._probe("run")
+        if mode == "refuse":
+            from opg.native_supervisor import LeaseRefused
+            raise LeaseRefused("fake definitive refusal")
+        if mode == "fail":
+            raise RuntimeError("fake runner failure")
+        if mode == "fork":
+            os.fork()
+            _mark(config, "fork_child")
+            return {"cleanup_status": "complete"}
+        if mode == "fork_mp":
+            import multiprocessing
+            multiprocessing.get_context("fork")
+            _mark(config, "fork_mp_child")
+            return {"cleanup_status": "complete"}
+        if mode == "kill":
+            os._exit(3)
+        if mode == "close_stdout":
+            os.close(1)
+            return {"cleanup_status": "complete"}
+        if mode == "pause":
+            _mark(config, "paused")
+            for _ in range(600):
+                if os.path.exists(config["release_path"]):
+                    break
+                import time
+                time.sleep(0.05)
+            return {"cleanup_status": "complete"}
+        if mode == "bad_cleanup":
+            return {"cleanup_status": "incomplete"}
+        return {"cleanup_status": "complete", "ticks": binding["expected_ticks"]}
+
+    def verify_cleanup(self, binding, result):
+        return self.config.get("mode") != "verify_false"
+
+
+def make_provider(config):
+    return _Provider(config)
+'''
+
+_DRIVER_SOURCE = '''
+import json
+import os
+import sys
+
+from opg.native_supervisor import (
+    LeaseRefused,
+    _WorkerFiles,
+    _execute_worker_request,
+    _make_worker_record,
+    _publish_worker_state,
+)
+
+
+class FakeProvider:
+    def __init__(self, spec):
+        self.spec = spec
+        self.calls = []
+
+    def run_episode(self, binding):
+        self.calls.append("run")
+        mode = self.spec.get("provider_mode", "complete")
+        if mode == "refuse":
+            raise LeaseRefused("driver definitive refusal")
+        if mode == "fail":
+            raise RuntimeError("driver runner failure")
+        if mode == "bad_cleanup":
+            return {"cleanup_status": "incomplete"}
+        return {"cleanup_status": "complete"}
+
+    def verify_cleanup(self, binding, result):
+        self.calls.append("verify")
+        return self.spec.get("provider_mode") != "verify_false"
+
+
+def main():
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        spec = json.load(handle)
+    report = {"open_attempts": 0, "opened_fds": [], "closed_fds": [],
+              "fsync_calls": 0, "fsync_identities": [], "secret_fd": None}
+    real_open, real_close = os.open, os.close
+    real_fsync, real_replace, real_write = os.fsync, os.replace, os.write
+    patch = spec.get("patch") or {}
+    state_name = os.path.basename(spec["request"]["state_path"] or
+                                  spec["request"]["lock_path"] + ".state.json")
+    lock_name = os.path.basename(spec["request"]["lock_path"])
+
+    def counting_open(name, flags, mode=0o777, *, dir_fd=None):
+        report["open_attempts"] += 1
+        fd = real_open(name, flags, mode, dir_fd=dir_fd)
+        report["opened_fds"].append(fd)
+        return fd
+
+    def counting_close(fd):
+        report["closed_fds"].append(fd)
+        return real_close(fd)
+
+    def counting_fsync(fd):
+        report["fsync_calls"] += 1
+        try:
+            info = os.fstat(fd)
+            report["fsync_identities"].append([info.st_dev, info.st_ino])
+        except OSError:
+            report["fsync_identities"].append(None)
+        if patch.get("fsync_fail_at") == report["fsync_calls"]:
+            raise OSError(5, "injected fsync failure")
+        return real_fsync(fd)
+
+    os.open = counting_open
+    os.close = counting_close
+    os.fsync = counting_fsync
+
+    if patch.get("name") == "open_ambiguous_state":
+        def ambiguous_open(name, flags, mode=0o777, *, dir_fd=None):
+            report["open_attempts"] += 1
+            fd = real_open(name, flags, mode, dir_fd=dir_fd)
+            report["opened_fds"].append(fd)
+            if name == state_name and not flags & os.O_CREAT:
+                report["secret_fd"] = fd
+                raise RuntimeError("injected failure after real open")
+            return fd
+        os.open = ambiguous_open
+    elif patch.get("name") == "open_ambiguous_excl":
+        def ambiguous_excl(name, flags, mode=0o777, *, dir_fd=None):
+            report["open_attempts"] += 1
+            fd = real_open(name, flags, mode, dir_fd=dir_fd)
+            report["opened_fds"].append(fd)
+            if name == lock_name and flags & os.O_EXCL:
+                report["secret_fd"] = fd
+                raise RuntimeError("injected failure after exclusive create")
+            return fd
+        os.open = ambiguous_excl
+    elif patch.get("name") in ("replace_fail_before", "replace_fail_after"):
+        calls = {"n": 0}
+        def failing_replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            calls["n"] += 1
+            if calls["n"] == patch.get("at", 1):
+                if patch["name"] == "replace_fail_after":
+                    real_replace(src, dst, src_dir_fd=src_dir_fd,
+                                 dst_dir_fd=dst_dir_fd)
+                raise OSError(5, "injected replace failure")
+            return real_replace(src, dst, src_dir_fd=src_dir_fd,
+                                dst_dir_fd=dst_dir_fd)
+        os.replace = failing_replace
+    elif patch.get("name") == "write_short_fail":
+        calls = {"n": 0}
+        def short_write(fd, data):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_write(fd, bytes(data)[: max(1, len(data) // 2)])
+            raise OSError(5, "injected write failure")
+        os.write = short_write
+
+    provider = FakeProvider(spec)
+    if patch.get("name") == "dir_swap_publish":
+        files = _WorkerFiles(spec["request"]["lock_path"],
+                             spec["request"]["state_path"], budget=8)
+        state_dir = os.path.dirname(spec["request"]["state_path"])
+        os.rename(state_dir, state_dir + ".old")
+        os.mkdir(state_dir)
+        try:
+            _publish_worker_state(files, _make_worker_record("idle", "swap"))
+            report["result"] = {"outcome": "published"}
+        except Exception as exc:
+            report["result"] = {"outcome": type(exc).__name__}
+    else:
+        report["result"] = _execute_worker_request(
+            spec["request"], providers=provider)
+    report["provider_calls"] = provider.calls
+    sys.stdout.write(json.dumps(report) + "\\n")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+class WorkerSubstrateTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = self._tmp.name
+        self.lock_path = os.path.join(self.dir, "host.lock")
+        self.state_path = self.lock_path + ".state.json"
+        self.marker_path = os.path.join(self.dir, "marker.jsonl")
+        self.provider_module = os.path.join(self.dir, "opg_fake_provider.py")
+        with open(self.provider_module, "w", encoding="utf-8") as handle:
+            handle.write(_FAKE_PROVIDER_SOURCE)
+        self.driver_module = os.path.join(self.dir, "opg_worker_driver.py")
+        with open(self.driver_module, "w", encoding="utf-8") as handle:
+            handle.write(_DRIVER_SOURCE)
+        self._old_pythonpath = os.environ.get("PYTHONPATH")
+        os.environ["PYTHONPATH"] = self.dir + (
+            os.pathsep + self._old_pythonpath if self._old_pythonpath else "")
+        self.addCleanup(self._restore_pythonpath)
+
+    def _restore_pythonpath(self):
+        if self._old_pythonpath is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = self._old_pythonpath
+
+    def fake_config(self, mode="complete", **extra):
+        config = {"marker_path": self.marker_path, "mode": mode,
+                  "state_path": self.state_path}
+        config.update(extra)
+        return config
+
+    def run_fake(self, mode="complete", **extra):
+        return NativeSupervisor.run_once(
+            self.lock_path, factory="opg_fake_provider:make_provider",
+            config=self.fake_config(mode, **extra),
+            horizon_ticks=4, timeout_seconds=30,
+            worker_timeout_seconds=60)
+
+    def markers(self):
+        if not os.path.exists(self.marker_path):
+            return []
+        with open(self.marker_path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def read_record(self):
+        with open(self.state_path, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def write_record(self, record, *, lock=True):
+        if lock:
+            open(self.lock_path, "w").close()
+        with open(self.state_path, "w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+
+    def run_driver(self, request, *, patch=None, provider_mode="complete"):
+        spec = {"request": request, "patch": patch,
+                "provider_mode": provider_mode}
+        spec_path = os.path.join(self.dir, "driver-spec.json")
+        with open(spec_path, "w", encoding="utf-8") as handle:
+            json.dump(spec, handle)
+        env = dict(os.environ)
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env["PYTHONPATH"] = os.pathsep.join(
+            [self.dir, repo, env.get("PYTHONPATH", "")])
+        proc = subprocess.run(
+            [sys.executable, self.driver_module, spec_path],
+            capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def driver_request(self, op="run"):
+        return {
+            "v": 1, "op": op, "lock_path": self.lock_path,
+            "state_path": self.state_path,
+            "factory": "opg_fake_provider:make_provider" if op == "run" else None,
+            "config": {},
+            "lease": {"plan_sha256": None, "horizon_ticks": 4,
+                      "timeout_seconds": 30} if op == "run" else None,
+        }
+
+
+class WorkerRequestValidationTest(WorkerSubstrateTestBase):
+    """Ticket 1: bounded requests, rejected before any mutation."""
+
+    def test_valid_request_normalizes_binding(self):
+        req = _validate_worker_request(self.driver_request())
+        self.assertEqual(req.binding["expected_ticks"], 5)
+        self.assertEqual(req.binding["horizon_ticks"], 4)
+
+    def test_invalid_requests_rejected(self):
+        base = self.driver_request()
+        cases = []
+        for mutation in (
+                {"v": 2}, {"op": "bogus"}, {"lock_path": ""},
+                {"lock_path": 7}, {"extra": 1},
+                {"factory": "no selector"}, {"factory": "mod:"},
+                {"factory": ":attr"}, {"factory": "a" * 300 + ":f"},
+                {"config": []}, {"config": {"x": "y" * 40000}},
+                {"lease": None},
+                {"lease": {"plan_sha256": "zz", "horizon_ticks": 4,
+                           "timeout_seconds": 30}},
+                {"lease": {"plan_sha256": None, "horizon_ticks": 0,
+                           "timeout_seconds": 30}},
+                {"lease": {"plan_sha256": None, "horizon_ticks": True,
+                           "timeout_seconds": 30}},
+                {"lease": {"plan_sha256": None, "horizon_ticks": 4,
+                           "timeout_seconds": float("inf")}},
+                {"lease": {"plan_sha256": None, "horizon_ticks": 4,
+                           "timeout_seconds": 30, "expected_ticks": 9}},
+                {"lease": {"plan_sha256": None, "horizon_ticks": 4,
+                           "timeout_seconds": 30, "surprise": 1}},
+        ):
+            case = dict(base)
+            case.update(mutation)
+            cases.append(case)
+        init = self.driver_request("initialize")
+        init["factory"] = "opg_fake_provider:make_provider"
+        cases.append(init)
+        for case in cases:
+            with self.assertRaises(_WorkerRefused, msg=repr(case)):
+                _validate_worker_request(case)
+
+    def test_invalid_request_mutates_nothing(self):
+        for request in (
+                {"v": 1, "op": "bogus", "lock_path": self.lock_path},
+                {"v": 1, "op": "run", "lock_path": self.lock_path,
+                 "factory": "bad selector!", "config": {},
+                 "lease": {"plan_sha256": None, "horizon_ticks": 4,
+                           "timeout_seconds": 30}},
+                "not an object",
+        ):
+            result = _execute_worker_request(request)
+            self.assertEqual(result["outcome"], "refused")
+            self.assertFalse(os.path.exists(self.lock_path))
+            self.assertFalse(os.path.exists(self.state_path))
+
+    def test_parent_rejects_invalid_request_before_launch(self):
+        with self.assertRaises(ValueError):
+            _launch_worker({"v": 1, "op": "run", "lock_path": self.lock_path,
+                            "factory": "bad selector!", "config": {},
+                            "lease": {"plan_sha256": None,
+                                      "horizon_ticks": 4,
+                                      "timeout_seconds": 30}})
+        self.assertFalse(os.path.exists(self.lock_path))
+
+    def test_fresh_interpreter_rejects_malformed_request(self):
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = dict(os.environ)
+        env["PYTHONPATH"] = repo
+        for payload in (b"not json",
+                        json.dumps({"v": 1, "op": "run",
+                                    "lock_path": self.lock_path,
+                                    "factory": "bad selector!",
+                                    "config": {},
+                                    "lease": {"plan_sha256": None,
+                                              "horizon_ticks": 4,
+                                              "timeout_seconds": 30}}
+                                   ).encode()):
+            proc = subprocess.run(
+                [sys.executable, "-m", "opg.native_supervisor", "--worker"],
+                input=payload, capture_output=True, timeout=60, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            result = json.loads(proc.stdout.decode())
+            self.assertEqual(result["outcome"], "refused")
+            self.assertFalse(os.path.exists(self.lock_path))
+            self.assertFalse(os.path.exists(self.state_path))
+
+
+class WorkerRecordValidationTest(WorkerSubstrateTestBase):
+    """Ticket 3: strict single-record schema, validated before grants."""
+
+    def test_valid_records_round_trip(self):
+        idle = _make_worker_record("idle", "ready")
+        self.assertEqual(_validate_worker_record(idle), idle)
+        binding = {"plan_sha256": "a" * 64, "horizon_ticks": 4,
+                   "expected_ticks": 5, "timeout_seconds": 30}
+        running = _make_worker_record("running", "go", lease=binding)
+        self.assertEqual(_validate_worker_record(running), running)
+
+    def test_record_validation_matrix(self):
+        binding = {"plan_sha256": None, "horizon_ticks": 4,
+                   "expected_ticks": 5, "timeout_seconds": 30}
+        good = _make_worker_record("idle", "ready")
+        cases = {
+            "not an object": [],
+            "legacy schema": {**good, "schema": "opg.native-supervisor-state.v1"},
+            "missing schema": {k: v for k, v in good.items() if k != "schema"},
+            "extra field": {**good, "extra": 1},
+            "missing field": {k: v for k, v in good.items() if k != "detail"},
+            "unknown state": {**good, "state": "flying"},
+            "detail not text": {**good, "detail": 3},
+            "detail oversized": {**good, "detail": "x" * 2000},
+            "lease on idle": {**good, "lease": binding},
+            "lease missing on running": {**good, "state": "running"},
+            "binding ticks inconsistent": {
+                **good, "state": "running",
+                "lease": {**binding, "expected_ticks": 9}},
+            "binding field missing": {
+                **good, "state": "leased",
+                "lease": {k: v for k, v in binding.items()
+                          if k != "timeout_seconds"}},
+            "reset id on running": {
+                **good, "state": "running", "lease": binding,
+                "reset_id": "reset-1"},
+            "reset id empty": {**good, "reset_id": ""},
+        }
+        for label, record in cases.items():
+            with self.assertRaises(_StateDenied, msg=label) as caught:
+                _validate_worker_record(record)
+            expected = "unsupported" if label == "legacy schema" else "corrupt"
+            self.assertEqual(caught.exception.kind, expected, label)
+
+    def test_invalid_records_deny_grants_without_mutation(self):
+        binding = {"plan_sha256": None, "horizon_ticks": 4,
+                   "expected_ticks": 5, "timeout_seconds": 30}
+        variants = {
+            "malformed json": None,
+            "legacy schema": {"schema": "opg.native-supervisor-state.v1",
+                              "state": "idle", "detail": "legacy",
+                              "generation": 1, "attempt": None},
+            "lease on idle": {**_make_worker_record("idle", "x"),
+                              "lease": binding},
+            "unknown state": {**_make_worker_record("idle", "x"),
+                              "state": "flying"},
+        }
+        for label, record in variants.items():
+            with self.subTest(label=label):
+                subdir = tempfile.mkdtemp(dir=self.dir)
+                lock = os.path.join(subdir, "host.lock")
+                state = lock + ".state.json"
+                open(lock, "w").close()
+                with open(state, "w", encoding="utf-8") as handle:
+                    handle.write("not json" if record is None
+                                 else json.dumps(record))
+                with self.assertRaises(QuarantinedError):
+                    NativeSupervisor.run_once(
+                        lock, factory="opg_fake_provider:make_provider",
+                        config={"marker_path": os.path.join(subdir, "m"),
+                                "mode": "complete", "state_path": state},
+                        horizon_ticks=4, timeout_seconds=30,
+                        worker_timeout_seconds=60)
+                # Factory construction is mutation-free and may
+                # mark; the runner must never be invoked.
+                marker = os.path.join(subdir, "m")
+                events = []
+                if os.path.exists(marker):
+                    with open(marker, encoding="utf-8") as handle:
+                        events = [json.loads(line)["event"]
+                                  for line in handle if line.strip()]
+                self.assertNotIn("run", events)
+
+    def test_unsafe_state_paths_deny_without_blocking(self):
+        for kind in ("fifo", "symlink", "directory"):
+            with self.subTest(kind=kind):
+                subdir = tempfile.mkdtemp(dir=self.dir)
+                lock = os.path.join(subdir, "host.lock")
+                state = lock + ".state.json"
+                open(lock, "w").close()
+                if kind == "fifo":
+                    os.mkfifo(state)
+                elif kind == "symlink":
+                    target = os.path.join(subdir, "target.json")
+                    with open(target, "w", encoding="utf-8") as handle:
+                        json.dump(_make_worker_record("idle", "x"), handle)
+                    os.symlink(target, state)
+                else:
+                    os.mkdir(state)
+                with self.assertRaises(QuarantinedError):
+                    NativeSupervisor.run_once(
+                        lock, factory="opg_fake_provider:make_provider",
+                        config={"marker_path": os.path.join(subdir, "m"),
+                                "mode": "complete", "state_path": state},
+                        horizon_ticks=4, timeout_seconds=30,
+                        worker_timeout_seconds=30)
+
+
+class WorkerDescriptorBudgetTest(WorkerSubstrateTestBase):
+    """Ticket 2: published budgets, raw retention, ambiguous opens."""
+
+    def test_run_open_count_matches_published_budget(self):
+        NativeSupervisor.initialize(self.lock_path)
+        report = self.run_driver(self.driver_request())
+        self.assertEqual(report["result"]["outcome"], "completed")
+        # Shared directory: 1 pin + 1 lock + 1 read + 4 temps.
+        self.assertEqual(report["open_attempts"], 7)
+        self.assertLessEqual(report["open_attempts"],
+                             _WORKER_OPEN_BUDGET["run"])
+        # No retained descriptor is ever closed by the worker.
+        self.assertTrue(set(report["opened_fds"]).isdisjoint(
+            report["closed_fds"]))
+
+    def test_split_directory_run_open_count(self):
+        state_dir = os.path.join(self.dir, "state-dir")
+        os.mkdir(state_dir)
+        state_path = os.path.join(state_dir, "state.json")
+        NativeSupervisor.initialize(self.lock_path, state_path=state_path)
+        request = self.driver_request()
+        request["state_path"] = state_path
+        report = self.run_driver(request)
+        self.assertEqual(report["result"]["outcome"], "completed")
+        # Split directories: 2 pins + 1 lock + 1 read + 4 temps.
+        self.assertEqual(report["open_attempts"], 8)
+        self.assertEqual(report["open_attempts"],
+                         _WORKER_OPEN_BUDGET["run"])
+
+    def test_initialize_and_inspect_open_counts(self):
+        report = self.run_driver(self.driver_request("initialize"))
+        self.assertEqual(report["result"]["outcome"], "initialized")
+        # Fresh branch: 1 pin + 1 exclusive create + 1 temp.
+        self.assertEqual(report["open_attempts"], 3)
+        report = self.run_driver(self.driver_request("initialize"))
+        self.assertEqual(report["result"]["outcome"], "refused")
+        # EEXIST fallback: 1 pin + 1 create attempt + 1 fallback
+        # open + 1 authoritative read.
+        self.assertEqual(report["open_attempts"], 4)
+        self.assertLessEqual(report["open_attempts"],
+                             _WORKER_OPEN_BUDGET["initialize"])
+        report = self.run_driver(self.driver_request("inspect"))
+        self.assertEqual(report["result"]["outcome"], "inspected")
+        self.assertEqual(report["open_attempts"], 3)
+        self.assertLessEqual(report["open_attempts"],
+                             _WORKER_OPEN_BUDGET["inspect"])
+
+    def test_ambiguous_open_ends_operation_and_exits(self):
+        NativeSupervisor.initialize(self.lock_path)
+        report = self.run_driver(
+            self.driver_request(),
+            patch={"name": "open_ambiguous_state"})
+        self.assertEqual(report["result"]["outcome"], "unknown")
+        self.assertFalse(report["result"]["runner_invoked"])
+        self.assertEqual(report["provider_calls"], [])
+        # The secretly allocated descriptor was never closed by
+        # number, and no further opens followed the ambiguous one:
+        # pin + lock + the ambiguous state open, then exit.
+        self.assertEqual(report["open_attempts"], 3)
+        self.assertNotIn(report["secret_fd"], report["closed_fds"])
+        # Process exit released the flock: a successor proceeds.
+        self.assertEqual(self.read_record()["state"], "idle")
+        result = self.run_fake()
+        self.assertEqual(result["outcome"], "completed")
+
+    def test_ambiguous_exclusive_create_allows_no_fallback(self):
+        report = self.run_driver(
+            self.driver_request("initialize"),
+            patch={"name": "open_ambiguous_excl"})
+        self.assertEqual(report["result"]["outcome"], "unknown")
+        # Pin + the ambiguous create attempt; no fallback open.
+        self.assertEqual(report["open_attempts"], 2)
+        self.assertTrue(os.path.exists(self.lock_path))
+        self.assertFalse(os.path.exists(self.state_path))
+        # The created inode is prior-use evidence: missing state
+        # now denies both initialization and grants.
+        with self.assertRaises(QuarantinedError):
+            NativeSupervisor.initialize(self.lock_path)
+        with self.assertRaises(QuarantinedError):
+            self.run_fake()
+
+    def test_eexist_fallback_is_the_only_fallback(self):
+        NativeSupervisor.initialize(self.lock_path)
+        with open(self.state_path, "rb") as handle:
+            before = handle.read()
+        with self.assertRaises(LeaseRefused):
+            NativeSupervisor.initialize(self.lock_path)
+        with open(self.state_path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_directory_replacement_fails_closed(self):
+        state_dir = os.path.join(self.dir, "state-dir")
+        os.mkdir(state_dir)
+        state_path = os.path.join(state_dir, "state.json")
+        request = self.driver_request()
+        request["state_path"] = state_path
+        report = self.run_driver(request, patch={"name": "dir_swap_publish"})
+        self.assertEqual(report["result"]["outcome"], "_PublicationUncertain")
+        # The publication landed in the pinned (renamed) directory,
+        # never in the replacement now occupying the path.
+        self.assertFalse(os.path.exists(state_path))
+        self.assertTrue(os.path.exists(
+            os.path.join(state_dir + ".old", "state.json")))
+
+
+class WorkerPublicationFaultTest(WorkerSubstrateTestBase):
+    """Ticket 3: publication fault matrix and successor decisions."""
+
+    def setUp(self):
+        super().setUp()
+        NativeSupervisor.initialize(self.lock_path)
+
+    def successor_grants(self):
+        result = self.run_fake()
+        self.assertEqual(result["outcome"], "completed")
+
+    def successor_denies(self):
+        with self.assertRaises(QuarantinedError):
+            self.run_fake()
+
+    def test_temp_fsync_failure_leaves_old_idle_grantable(self):
+        # fsyncs: durability establishment 1-2, leased temp 3.
+        report = self.run_driver(self.driver_request(),
+                                 patch={"fsync_fail_at": 3})
+        self.assertEqual(report["result"]["outcome"], "refused")
+        self.assertEqual(report["provider_calls"], [])
+        self.assertEqual(self.read_record()["state"], "idle")
+        self.successor_grants()
+
+    def test_short_write_failure_leaves_old_idle_grantable(self):
+        report = self.run_driver(self.driver_request(),
+                                 patch={"name": "write_short_fail"})
+        self.assertEqual(report["result"]["outcome"], "refused")
+        self.assertEqual(report["provider_calls"], [])
+        self.assertEqual(self.read_record()["state"], "idle")
+        self.successor_grants()
+
+    def test_replace_failure_before_effect_leaves_old_idle(self):
+        report = self.run_driver(
+            self.driver_request(),
+            patch={"name": "replace_fail_before", "at": 1})
+        self.assertEqual(report["result"]["outcome"], "refused")
+        self.assertEqual(report["provider_calls"], [])
+        self.assertEqual(self.read_record()["state"], "idle")
+        self.successor_grants()
+
+    def test_replace_failure_after_effect_leaves_leased_denial(self):
+        report = self.run_driver(
+            self.driver_request(),
+            patch={"name": "replace_fail_after", "at": 1})
+        self.assertEqual(report["result"]["outcome"], "refused")
+        self.assertEqual(report["provider_calls"], [])
+        self.assertEqual(self.read_record()["state"], "leased")
+        self.successor_denies()
+        self.assertEqual(self.read_record()["state"], "quarantined")
+
+    def test_directory_fsync_failure_leaves_leased_denial(self):
+        # fsyncs: establishment 1-2, leased temp 3, leased dir 4.
+        report = self.run_driver(self.driver_request(),
+                                 patch={"fsync_fail_at": 4})
+        self.assertEqual(report["result"]["outcome"], "refused")
+        self.assertEqual(report["provider_calls"], [])
+        self.assertEqual(self.read_record()["state"], "leased")
+        self.successor_denies()
+
+    def test_running_publication_failure_never_invokes_runner(self):
+        # fsyncs: establishment 1-2, leased 3-4, running temp 5.
+        report = self.run_driver(self.driver_request(),
+                                 patch={"fsync_fail_at": 5})
+        self.assertEqual(report["result"]["outcome"], "refused")
+        self.assertFalse(report["result"]["runner_invoked"])
+        self.assertEqual(report["provider_calls"], [])
+        self.assertEqual(self.read_record()["state"], "leased")
+        self.successor_denies()
+
+    def test_cleaned_publication_failure_is_unknown_and_denies(self):
+        # fsyncs: establishment 1-2, leased 3-4, running 5-6,
+        # cleaned temp 7.
+        report = self.run_driver(self.driver_request(),
+                                 patch={"fsync_fail_at": 7})
+        self.assertEqual(report["result"]["outcome"], "unknown")
+        self.assertTrue(report["result"]["runner_invoked"])
+        self.assertEqual(report["provider_calls"], ["run", "verify"])
+        self.assertEqual(self.read_record()["state"], "running")
+        self.successor_denies()
+        # No replay: the successor denied without a second run.
+        runs = [m for m in self.markers() if m["event"] == "run"]
+        self.assertEqual(runs, [])
+
+    def test_recovery_establishes_durability_before_grant(self):
+        # Simulate an idle left visible by an interrupted replace:
+        # rewrite the record with no fsync at all.
+        with open(self.state_path, "w", encoding="utf-8") as handle:
+            json.dump(_make_worker_record("idle", "visible but unsynced"),
+                      handle)
+        state_info = os.stat(self.state_path)
+        dir_info = os.stat(self.dir)
+        report = self.run_driver(self.driver_request())
+        self.assertEqual(report["result"]["outcome"], "completed")
+        # The first two fsyncs establish durability: the exact
+        # record, then its directory, before any publication.
+        self.assertEqual(report["fsync_identities"][0],
+                         [state_info.st_dev, state_info.st_ino])
+        self.assertEqual(report["fsync_identities"][1],
+                         [dir_info.st_dev, dir_info.st_ino])
+
+    def test_recovery_fsync_failure_refuses_grant(self):
+        report = self.run_driver(self.driver_request(),
+                                 patch={"fsync_fail_at": 1})
+        # Fsync 1 is durability establishment of the idle record;
+        # failing it refuses the grant before any publication.
+        self.assertEqual(report["result"]["outcome"], "refused")
+        self.assertEqual(report["provider_calls"], [])
+        self.assertEqual(self.read_record()["state"], "idle")
+        self.successor_grants()
+
+
+class WorkerRecoveryTest(WorkerSubstrateTestBase):
+    """Ticket 3: initialization rules, interrupted states, authority."""
+
+    def test_run_and_inspect_require_initialization(self):
+        with self.assertRaises(QuarantinedError):
+            self.run_fake()
+        with self.assertRaises(QuarantinedError):
+            NativeSupervisor.inspect_state(self.lock_path)
+        self.assertFalse(os.path.exists(self.lock_path))
+
+    def test_preexisting_empty_lock_denies_initialization(self):
+        open(self.lock_path, "w").close()
+        with self.assertRaises(QuarantinedError):
+            NativeSupervisor.initialize(self.lock_path)
+        self.assertFalse(os.path.exists(self.state_path))
+
+    def test_legacy_evidence_denies_fresh_initialization(self):
+        with open(self.state_path + ".init.json", "w",
+                  encoding="utf-8") as handle:
+            handle.write("{}")
+        with self.assertRaises(QuarantinedError):
+            NativeSupervisor.initialize(self.lock_path)
+        self.assertFalse(os.path.exists(self.state_path))
+        with self.assertRaises(QuarantinedError):
+            NativeSupervisor.initialize(self.lock_path)
+
+    def test_missing_state_with_lock_denies(self):
+        open(self.lock_path, "w").close()
+        with self.assertRaises(QuarantinedError):
+            self.run_fake()
+        info = NativeSupervisor.inspect_state(self.lock_path)
+        self.assertFalse(info["grantable"])
+        self.assertIsNone(info["state"])
+
+    def test_interrupted_states_deny_and_quarantine(self):
+        binding = {"plan_sha256": None, "horizon_ticks": 4,
+                   "expected_ticks": 5, "timeout_seconds": 30}
+        for state in ("leased", "running", "cleaned"):
+            with self.subTest(state=state):
+                subdir = tempfile.mkdtemp(dir=self.dir)
+                lock = os.path.join(subdir, "host.lock")
+                state_path = lock + ".state.json"
+                open(lock, "w").close()
+                with open(state_path, "w", encoding="utf-8") as handle:
+                    json.dump(_make_worker_record(state, "interrupted",
+                                                  lease=binding), handle)
+                with self.assertRaises(QuarantinedError):
+                    NativeSupervisor.run_once(
+                        lock, factory="opg_fake_provider:make_provider",
+                        config={"marker_path": os.path.join(subdir, "m"),
+                                "mode": "complete",
+                                "state_path": state_path},
+                        horizon_ticks=4, timeout_seconds=30,
+                        worker_timeout_seconds=60)
+                with open(state_path, encoding="utf-8") as handle:
+                    self.assertEqual(json.load(handle)["state"],
+                                     "quarantined")
+
+    def test_failed_quarantine_publication_still_denies(self):
+        binding = {"plan_sha256": None, "horizon_ticks": 4,
+                   "expected_ticks": 5, "timeout_seconds": 30}
+        self.write_record(_make_worker_record("running", "interrupted",
+                                              lease=binding))
+        report = self.run_driver(
+            self.driver_request(),
+            patch={"name": "replace_fail_before", "at": 1})
+        self.assertEqual(report["result"]["outcome"], "denied")
+        self.assertEqual(report["provider_calls"], [])
+        self.assertEqual(self.read_record()["state"], "running")
+        with self.assertRaises(QuarantinedError):
+            self.run_fake()
+
+    def test_leftover_temps_supply_no_state(self):
+        temp = os.path.join(self.dir, ".host.lock.state.json.tmp.1.deadbeef")
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(_make_worker_record("idle", "temp only"), handle)
+        open(self.lock_path, "w").close()
+        with self.assertRaises(QuarantinedError):
+            self.run_fake()
+        # With a valid authoritative record the temp is inert.
+        os.unlink(self.lock_path)
+        NativeSupervisor.initialize(self.lock_path)
+        result = self.run_fake()
+        self.assertEqual(result["outcome"], "completed")
+
+    def test_legacy_siblings_supply_no_substitute_state(self):
+        NativeSupervisor.initialize(self.lock_path)
+        with open(self.state_path + ".quarantine.json", "w",
+                  encoding="utf-8") as handle:
+            handle.write("{}")
+        result = self.run_fake()
+        self.assertEqual(result["outcome"], "completed")
+
+    def test_transitions_publish_through_single_record(self):
+        NativeSupervisor.initialize(self.lock_path)
+        result = self.run_fake()
+        self.assertEqual(result["outcome"], "completed")
+        run_marks = [m for m in self.markers() if m["event"] == "run"]
+        self.assertEqual(len(run_marks), 1)
+        observed = run_marks[0]["observed_state"]
+        self.assertEqual(observed["state"], "running")
+        self.assertEqual(observed["lease"]["horizon_ticks"], 4)
+        self.assertEqual(observed["lease"]["expected_ticks"], 5)
+        final = self.read_record()
+        self.assertEqual(final["state"], "idle")
+        self.assertIsNone(final["lease"])
+
+    def test_runner_failure_quarantines(self):
+        NativeSupervisor.initialize(self.lock_path)
+        with self.assertRaises(QuarantinedError):
+            self.run_fake("fail")
+        self.assertEqual(self.read_record()["state"], "quarantined")
+
+    def test_unverified_cleanup_quarantines(self):
+        NativeSupervisor.initialize(self.lock_path)
+        with self.assertRaises(QuarantinedError):
+            self.run_fake("bad_cleanup")
+        self.assertEqual(self.read_record()["state"], "quarantined")
+
+    def test_verify_false_quarantines(self):
+        NativeSupervisor.initialize(self.lock_path)
+        with self.assertRaises(QuarantinedError):
+            self.run_fake("verify_false")
+        self.assertEqual(self.read_record()["state"], "quarantined")
+
+    def test_definitive_refusal_restores_idle(self):
+        NativeSupervisor.initialize(self.lock_path)
+        with self.assertRaises(LeaseRefused):
+            self.run_fake("refuse")
+        info = NativeSupervisor.inspect_state(self.lock_path)
+        self.assertEqual(info["state"], "idle")
+        self.assertTrue(info["grantable"])
+
+    def test_lock_inode_is_stable(self):
+        NativeSupervisor.initialize(self.lock_path)
+        before = os.stat(self.lock_path)
+        self.run_fake()
+        NativeSupervisor.inspect_state(self.lock_path)
+        after = os.stat(self.lock_path)
+        self.assertEqual((before.st_dev, before.st_ino),
+                         (after.st_dev, after.st_ino))
+
+
+class WorkerProcessTest(WorkerSubstrateTestBase):
+    """Ticket 1-2: fresh interpreter, inheritance, fork rule, exclusion."""
+
+    def test_fresh_interpreter_runs_fake_provider(self):
+        NativeSupervisor.initialize(self.lock_path)
+        result = self.run_fake()
+        self.assertEqual(result["outcome"], "completed")
+        self.assertTrue(result["runner_invoked"])
+        factory_marks = [m for m in self.markers() if m["event"] == "factory"]
+        self.assertEqual(len(factory_marks), 1)
+        self.assertNotEqual(factory_marks[0]["pid"], os.getpid())
+        self.assertEqual(result["result"]["ticks"], 5)
+
+    def test_inherited_sentinel_descriptor_is_not_visible(self):
+        NativeSupervisor.initialize(self.lock_path)
+        sentinel_path = os.path.join(self.dir, "sentinel.txt")
+        sentinel_fd = os.open(sentinel_path, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, sentinel_fd)
+        os.set_inheritable(sentinel_fd, True)
+        result = self.run_fake("probe", sentinel_fd=sentinel_fd,
+                               sentinel_path=sentinel_path)
+        self.assertEqual(result["outcome"], "completed")
+        probes = [m for m in self.markers() if m["event"] == "probe"]
+        self.assertEqual(len(probes), 2)
+        for probe in probes:
+            # The sentinel number may be reused by the worker's own
+            # descriptors; identity is the proof: no worker
+            # descriptor names the sentinel file.
+            self.assertFalse(probe["sentinel_inherited"], probe)
+            self.assertNotEqual(probe["fd_link"], sentinel_path, probe)
+
+    def test_forbidden_fork_route_is_refused(self):
+        NativeSupervisor.initialize(self.lock_path)
+        with self.assertRaises(QuarantinedError):
+            self.run_fake("fork")
+        events = [m["event"] for m in self.markers()]
+        self.assertNotIn("fork_child", events)
+        self.assertEqual(self.read_record()["state"], "quarantined")
+
+    def test_forbidden_multiprocessing_fork_is_refused(self):
+        NativeSupervisor.initialize(self.lock_path)
+        with self.assertRaises(QuarantinedError):
+            self.run_fake("fork_mp")
+        events = [m["event"] for m in self.markers()]
+        self.assertNotIn("fork_mp_child", events)
+
+    def test_fork_guard_unit(self):
+        import multiprocessing
+        replaced = _install_fork_guard()
+        try:
+            with self.assertRaises(SupervisorError):
+                os.fork()
+            with self.assertRaises(SupervisorError):
+                multiprocessing.get_context("fork")
+        finally:
+            for name, original in replaced.items():
+                if name == "multiprocessing.get_context":
+                    multiprocessing.get_context = original
+                else:
+                    setattr(os, name, original)
+
+    def test_worker_killed_mid_run_is_unknown_and_denies_successor(self):
+        NativeSupervisor.initialize(self.lock_path)
+        with self.assertRaises(WorkerOutcomeUnknown):
+            self.run_fake("kill")
+        self.assertEqual(self.read_record()["state"], "running")
+        with self.assertRaises(QuarantinedError):
+            self.run_fake()
+        self.assertEqual(self.read_record()["state"], "quarantined")
+
+    def test_lost_reply_after_durable_idle_is_inspectable(self):
+        NativeSupervisor.initialize(self.lock_path)
+        with self.assertRaises(WorkerOutcomeUnknown):
+            self.run_fake("close_stdout")
+        info = NativeSupervisor.inspect_state(self.lock_path)
+        self.assertEqual(info["state"], "idle")
+        self.assertTrue(info["grantable"])
+        runs = [m for m in self.markers() if m["event"] == "run"]
+        self.assertEqual(len(runs), 1)
+        # An explicitly submitted new lease may proceed; nothing
+        # replayed the lost one.
+        result = self.run_fake()
+        self.assertEqual(result["outcome"], "completed")
+        runs = [m for m in self.markers() if m["event"] == "run"]
+        self.assertEqual(len(runs), 2)
+
+    def test_reply_usable_only_after_worker_exit(self):
+        NativeSupervisor.initialize(self.lock_path)
+        release_path = os.path.join(self.dir, "release")
+        outcome = {}
+
+        def call():
+            try:
+                outcome["result"] = self.run_fake(
+                    "pause", release_path=release_path)
+            except BaseException as exc:  # pragma: no cover - failure path
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=call)
+        thread.start()
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if any(m["event"] == "paused" for m in self.markers()):
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("worker never reached the pause")
+        # While the worker lives, no reply has been delivered and a
+        # rival cannot acquire the flock.
+        self.assertTrue(thread.is_alive())
+        self.assertNotIn("result", outcome)
+        with self.assertRaises(LeaseUnavailable):
+            NativeSupervisor.inspect_state(self.lock_path,
+                                           worker_timeout_seconds=30)
+        open(release_path, "w").close()
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(outcome["result"]["outcome"], "completed")
+
+    def test_rival_excluded_while_predecessor_paused_with_idle(self):
+        NativeSupervisor.initialize(self.lock_path)
+        ready_path = os.path.join(self.dir, "predecessor-ready")
+        release_path = os.path.join(self.dir, "predecessor-release")
+        harness = os.path.join(self.dir, "predecessor.py")
+        with open(harness, "w", encoding="utf-8") as handle:
+            handle.write(
+                "import os, sys, time\n"
+                "from opg.native_supervisor import (\n"
+                "    _WorkerFiles, _acquire_worker_lock,\n"
+                "    _make_worker_record, _publish_worker_state)\n"
+                "files = _WorkerFiles(sys.argv[1], sys.argv[2], budget=8)\n"
+                "_acquire_worker_lock(files)\n"
+                "_publish_worker_state(files, _make_worker_record(\n"
+                "    'idle', 'predecessor paused with durable idle'))\n"
+                "open(sys.argv[3], 'w').close()\n"
+                "for _ in range(600):\n"
+                "    if os.path.exists(sys.argv[4]):\n"
+                "        break\n"
+                "    time.sleep(0.05)\n")
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = dict(os.environ)
+        env["PYTHONPATH"] = repo
+        predecessor = subprocess.Popen(
+            [sys.executable, harness, self.lock_path, self.state_path,
+             ready_path, release_path], env=env)
+        self.addCleanup(predecessor.kill)
+        deadline = time.time() + 30
+        while time.time() < deadline and not os.path.exists(ready_path):
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(ready_path))
+        # Durable idle is visible, yet the live flock excludes rivals.
+        self.assertEqual(self.read_record()["state"], "idle")
+        with self.assertRaises(LeaseUnavailable):
+            self.run_fake()
+        with self.assertRaises(LeaseUnavailable):
+            NativeSupervisor.inspect_state(self.lock_path,
+                                           worker_timeout_seconds=30)
+        # After predecessor exit the rival progresses promptly.
+        started = time.time()
+        open(release_path, "w").close()
+        predecessor.wait(30)
+        result = self.run_fake()
+        self.assertEqual(result["outcome"], "completed")
+        self.assertLess(time.time() - started, 30)

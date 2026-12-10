@@ -223,10 +223,14 @@ from dataclasses import dataclass
 import _thread
 import errno
 from fractions import Fraction
+import importlib
 import json
 import math
 import os
 from pathlib import Path
+import re
+import stat as _stat
+import subprocess
 import sys
 import threading
 from time import monotonic
@@ -21377,6 +21381,117 @@ class NativeSupervisor:
             return {"state": self._state, "detail": self._detail,
                     "lock_held": self._lock.held}
 
+    # -- fresh-process worker entry points (redesign tickets 1-3) ----------
+    #
+    # These classmethods are the isolated replacement path. Each one
+    # launches one fresh interpreter (``_launch_worker``) that owns the
+    # flock, the durable state record, and the gated episode for exactly
+    # one operation, then exits; process exit is the only lock release.
+    # The parent holds no lease descriptor and never writes state.
+    #
+    # They deliberately do not use instance state: constructing a
+    # ``NativeSupervisor`` runs the legacy in-process initialization,
+    # which remains the production path until ticket 7 switches entry
+    # points. Callers of the worker path pass paths and value data
+    # only; runner and inspection providers are constructed inside the
+    # worker from the ``factory`` selector (``"module:attr"``) and the
+    # JSON ``config`` mapping. Arbitrary closures and live clients
+    # never cross the process boundary.
+
+    @classmethod
+    def run_once(cls, lock_path, *, factory, state_path=None, config=None,
+                 plan_sha256=None, horizon_ticks=None, timeout_seconds=None,
+                 worker_timeout_seconds=None):
+        """Run one gated episode in a fresh worker process.
+
+        Returns the worker result mapping on a completed, verified
+        run. Raises ``LeaseUnavailable`` when a rival worker holds the
+        flock, ``LeaseRefused`` for a definitive pre-mutation refusal,
+        ``QuarantinedError`` when durable state denies the grant, and
+        ``WorkerOutcomeUnknown`` when the worker's reply is unusable
+        after the operation could have started (inspect durable state
+        before any retry; the episode is never replayed).
+        """
+        request = {
+            "v": 1,
+            "op": "run",
+            "lock_path": str(lock_path),
+            "state_path": None if state_path is None else str(state_path),
+            "factory": factory,
+            "config": {} if config is None else config,
+            "lease": {
+                "plan_sha256": plan_sha256,
+                "horizon_ticks": horizon_ticks,
+                "timeout_seconds": timeout_seconds,
+            },
+        }
+        if worker_timeout_seconds is None and isinstance(
+                timeout_seconds, (int, float)):
+            worker_timeout_seconds = float(timeout_seconds) + 120.0
+        result = _launch_worker(request,
+                                timeout_seconds=worker_timeout_seconds)
+        return cls._worker_outcome_or_raise(result)
+
+    @classmethod
+    def initialize(cls, lock_path, *, state_path=None,
+                   worker_timeout_seconds=None):
+        """Explicitly initialize fresh worker state (durable ``idle``).
+
+        Only a worker that exclusively creates the lock inode and
+        finds no authoritative or legacy evidence under the flock may
+        publish the first record. A preexisting lock inode, including
+        an empty one, makes missing state a denial.
+        """
+        request = {
+            "v": 1,
+            "op": "initialize",
+            "lock_path": str(lock_path),
+            "state_path": None if state_path is None else str(state_path),
+            "factory": None,
+            "config": {},
+            "lease": None,
+        }
+        result = _launch_worker(request,
+                                timeout_seconds=worker_timeout_seconds)
+        return cls._worker_outcome_or_raise(result)
+
+    @classmethod
+    def inspect_state(cls, lock_path, *, state_path=None,
+                      worker_timeout_seconds=None):
+        """Inspect durable worker state under the flock in a fresh worker.
+
+        Reports the authoritative record and whether an ``idle``
+        record's durability was established under the flock. This
+        launches a worker; it never creates a lock inode and never
+        mutates the world.
+        """
+        request = {
+            "v": 1,
+            "op": "inspect",
+            "lock_path": str(lock_path),
+            "state_path": None if state_path is None else str(state_path),
+            "factory": None,
+            "config": {},
+            "lease": None,
+        }
+        result = _launch_worker(request,
+                                timeout_seconds=worker_timeout_seconds)
+        return cls._worker_outcome_or_raise(result)
+
+    @classmethod
+    def _worker_outcome_or_raise(cls, result):
+        outcome = result["outcome"]
+        if outcome in ("completed", "initialized", "inspected"):
+            return result
+        detail = result.get("detail") or outcome
+        if outcome == "unavailable":
+            raise LeaseUnavailable(detail)
+        if outcome == "denied":
+            raise QuarantinedError(detail)
+        if outcome == "refused":
+            raise LeaseRefused(detail)
+        raise WorkerOutcomeUnknown(detail)
+
     # -- inspections ---------------------------------------------------------
 
     def _inspect_world(self):
@@ -23040,3 +23155,1187 @@ def handles_from(client, world):
         "world": id(world),
         "map": world.get_map().name,
     }
+
+
+# =====================================================================
+# Fresh-process worker substrate (redesign tickets 1-3)
+# =====================================================================
+#
+# This section is the isolated replacement ownership path adopted in
+# CODEX-T22-DESIGN.md. One short-lived worker process owns the flock,
+# the single authoritative state record, and at most one gated
+# episode; process exit is the only release mechanism. The legacy
+# in-process machinery above remains the production path until ticket
+# 7 switches entry points and deletes it. Nothing in this section
+# constructs ``NativeSupervisor`` (whose ``__init__`` runs legacy
+# initialization) and nothing here imports CARLA.
+#
+# Ticket 4 moves the preserved domain checks (plan binding,
+# dedication inspection, clock validation, cleanup verification) into
+# ``_run_worker_lease``; ticket 5 adds reset; ticket 6 adds legacy
+# migration. This round builds the launcher, the bounded raw
+# descriptor ownership, and the single-record persistence/recovery
+# substrate those tickets stand on.
+
+WORKER_SCHEMA = "opg.native-supervisor-state.v2"
+
+_WORKER_REQUEST_MAX_BYTES = 64 * 1024
+_WORKER_RESULT_MAX_BYTES = 64 * 1024
+_WORKER_CONFIG_MAX_BYTES = 32 * 1024
+_WORKER_RUNNER_ECHO_MAX_BYTES = 16 * 1024
+_WORKER_DETAIL_MAX_CHARS = 1024
+_WORKER_PATH_MAX_CHARS = 4096
+_WORKER_FACTORY_MAX_CHARS = 256
+_WORKER_FACTORY_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$")
+_WORKER_PLAN_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_WORKER_OPS = ("run", "initialize", "inspect")
+_WORKER_OUTCOMES = ("completed", "initialized", "inspected", "refused",
+                    "denied", "unavailable", "unknown")
+_WORKER_REQUEST_KEYS = frozenset(
+    ("v", "op", "lock_path", "state_path", "factory", "config", "lease"))
+_WORKER_RESULT_KEYS = frozenset(
+    ("v", "op", "outcome", "state", "detail", "runner_invoked",
+     "result", "grantable"))
+_WORKER_RECORD_KEYS = frozenset(
+    ("schema", "state", "detail", "lease", "reset_id"))
+_WORKER_BINDING_KEYS = frozenset(
+    ("plan_sha256", "horizon_ticks", "expected_ticks", "timeout_seconds"))
+
+# Errnos from a failed open syscall that prove no descriptor was
+# allocated: the kernel rejected the open before installing an fd.
+# Any other failure (including an exception raised after a real open
+# allocated an fd whose number Python never received) is ambiguous:
+# the operation ends and the worker exits without searching by
+# number, retrying, or closing anything. The expected EEXIST from
+# exclusive creation is the canonical unambiguous fallback case.
+_UNAMBIGUOUS_OPEN_ERRNOS = frozenset((
+    errno.ENOENT, errno.EEXIST, errno.ENOTDIR, errno.EISDIR,
+    errno.ELOOP, errno.ENAMETOOLONG, errno.EACCES, errno.EPERM,
+))
+
+# Published per-operation descriptor-open budgets (ticket 2). The
+# counts cover every open the worker itself attempts through
+# ``_WorkerFiles`` from the first lease-owned open to process exit:
+# directory pins, lock opens, the authoritative read, and one
+# exclusive temp open per publication. Interpreter startup opens
+# (imports) happen before the first lease-owned open, are closed by
+# the interpreter, and are outside this budget; the inherited
+# standard streams (fds 0, 1, 2, pipes created by the parent) are
+# not worker opens. A single pinned directory serves both paths
+# when the configured lock and state directories coincide.
+#
+# run (bound 8): 2 directory pins (1 when shared) + 1 lock open
+#   + 1 authoritative read + up to 4 publication temps on
+#   leased -> running -> cleaned -> idle. Shorter branches:
+#   unavailable flock = pins + lock only; denied state = pins +
+#   lock + read + at most 1 quarantine temp; running-publication
+#   failure = pins + lock + read + 2 temps (leased, running) with
+#   the runner never invoked; quarantine after runner failure =
+#   pins + lock + read + 3 temps (leased, running, quarantined).
+# initialize (bound 6): 2 pins (1 when shared) + 1 exclusive-create
+#   lock attempt + 1 fallback lock open after an unambiguous EEXIST
+#   + 1 authoritative read on the fallback branch + 1 publication
+#   temp on the fresh branch (the fresh branch uses no fallback
+#   open and no read: 4 attempts split-directory, 3 shared).
+# inspect (bound 4): 2 pins (1 when shared) + 1 lock open + 1 read.
+# migration (ticket 6, reserved bound 8): 2 pins + 1 lock open
+#   + up to 4 legacy record reads + 1 publication temp.
+_WORKER_OPEN_BUDGET = {"run": 8, "initialize": 6, "inspect": 4}
+
+
+class WorkerOutcomeUnknown(SupervisorError):
+    """The worker's reply was unusable after work could have started.
+
+    The episode may or may not have run; durable state under a fresh
+    flock inspection is the only authority. Never replay the request
+    automatically.
+    """
+
+
+class _WorkerRefused(Exception):
+    """Definitive refusal before any mutation could occur."""
+
+
+class _WorkerDenied(Exception):
+    """Durable state (or its absence) denies the requested grant."""
+
+
+class _WorkerUnavailable(Exception):
+    """A rival worker holds the flock."""
+
+
+class _AmbiguousOpen(Exception):
+    """An open may have allocated a descriptor before raising.
+
+    The operation ends immediately and the worker exits; kernel
+    teardown releases the descriptor table. No search by number, no
+    retry, no cleanup close, no further world action.
+    """
+
+
+class _PublicationUncertain(Exception):
+    """A state publication's storage result is uncertain.
+
+    The operation stops; the visible record (old or new) governs
+    successors, which must establish durability under a fresh flock
+    before granting.
+    """
+
+
+class _OpenFailed(Exception):
+    """An open failed unambiguously: no descriptor was allocated."""
+
+    def __init__(self, error):
+        super().__init__(str(error))
+        self.errno = error.errno
+        self.error = error
+
+
+class _StateDenied(Exception):
+    """The authoritative record cannot support a grant."""
+
+    def __init__(self, kind, detail):
+        super().__init__(detail)
+        self.kind = kind  # missing|corrupt|unsupported|unreadable|unsafe|identity
+        self.detail = detail
+
+
+@dataclass
+class _WorkerRequest:
+    op: str
+    lock_path: str
+    state_path: str
+    factory: object  # str for run, None otherwise
+    config: dict
+    binding: object  # dict for run, None otherwise
+
+    def to_wire(self):
+        lease = None
+        if self.binding is not None:
+            lease = {
+                "plan_sha256": self.binding["plan_sha256"],
+                "horizon_ticks": self.binding["horizon_ticks"],
+                "timeout_seconds": self.binding["timeout_seconds"],
+            }
+        return {
+            "v": 1,
+            "op": self.op,
+            "lock_path": self.lock_path,
+            "state_path": self.state_path,
+            "factory": self.factory,
+            "config": self.config,
+            "lease": lease,
+        }
+
+
+def _worker_result(op, outcome, *, state=None, detail="",
+                   runner_invoked=False, result=None, grantable=None):
+    if outcome not in _WORKER_OUTCOMES:
+        raise ValueError(f"unknown worker outcome {outcome!r}")
+    return {
+        "v": 1,
+        "op": op,
+        "outcome": outcome,
+        "state": state,
+        "detail": str(detail)[:_WORKER_DETAIL_MAX_CHARS],
+        "runner_invoked": bool(runner_invoked),
+        "result": result,
+        "grantable": grantable,
+    }
+
+
+def _bounded_runner_echo(result):
+    """Echo a runner result only when it is bounded JSON value data."""
+    if not isinstance(result, dict):
+        return None
+    try:
+        encoded = json.dumps(result)
+    except (TypeError, ValueError):
+        return None
+    if len(encoded.encode("utf-8")) > _WORKER_RUNNER_ECHO_MAX_BYTES:
+        return None
+    return json.loads(encoded)
+
+
+# -- request / result / record validation ---------------------------------
+
+def _validate_worker_binding(lease):
+    if not isinstance(lease, dict):
+        raise _WorkerRefused("run request requires a lease binding object")
+    if set(lease) - {"plan_sha256", "horizon_ticks", "timeout_seconds",
+                     "expected_ticks"}:
+        raise _WorkerRefused("lease binding carries unknown fields")
+    plan_sha256 = lease.get("plan_sha256")
+    if plan_sha256 is not None and (
+            type(plan_sha256) is not str
+            or not _WORKER_PLAN_SHA256_RE.match(plan_sha256)):
+        raise _WorkerRefused("plan_sha256 must be a lowercase hex digest")
+    horizon = lease.get("horizon_ticks")
+    if type(horizon) is not int or not 1 <= horizon <= 1_000_000:
+        raise _WorkerRefused("horizon_ticks must be a positive integer")
+    timeout = lease.get("timeout_seconds")
+    if type(timeout) is bool or not isinstance(timeout, (int, float)) \
+            or not math.isfinite(timeout) or not 0 < timeout <= 86_400:
+        raise _WorkerRefused("timeout_seconds must be finite and positive")
+    expected = horizon + PRIMING_TICKS
+    if "expected_ticks" in lease and lease["expected_ticks"] != expected:
+        raise _WorkerRefused(
+            "expected_ticks must equal horizon_ticks + priming tick")
+    return {
+        "plan_sha256": plan_sha256,
+        "horizon_ticks": horizon,
+        "expected_ticks": expected,
+        "timeout_seconds": timeout,
+    }
+
+
+def _validate_worker_request(data):
+    """Validate a worker request completely, before any mutation."""
+    if not isinstance(data, dict):
+        raise _WorkerRefused("worker request must be a JSON object")
+    if set(data) - _WORKER_REQUEST_KEYS:
+        raise _WorkerRefused("worker request carries unknown fields")
+    if data.get("v") != 1 or type(data.get("v")) is not int:
+        raise _WorkerRefused("worker request version must be 1")
+    op = data.get("op")
+    if op not in _WORKER_OPS:
+        raise _WorkerRefused(f"unknown worker operation {op!r}")
+    lock_path = data.get("lock_path")
+    if type(lock_path) is not str or not lock_path \
+            or len(lock_path) > _WORKER_PATH_MAX_CHARS:
+        raise _WorkerRefused("lock_path must be a nonempty bounded string")
+    state_path = data.get("state_path")
+    if state_path is None:
+        state_path = lock_path + ".state.json"
+    elif type(state_path) is not str or not state_path \
+            or len(state_path) > _WORKER_PATH_MAX_CHARS:
+        raise _WorkerRefused("state_path must be a nonempty bounded string")
+    config = data.get("config", {})
+    if not isinstance(config, dict):
+        raise _WorkerRefused("config must be a JSON object")
+    try:
+        config_encoded = json.dumps(config).encode("utf-8")
+    except (TypeError, ValueError):
+        raise _WorkerRefused("config must be JSON value data") from None
+    if len(config_encoded) > _WORKER_CONFIG_MAX_BYTES:
+        raise _WorkerRefused("config exceeds the bounded request size")
+    config = json.loads(config_encoded.decode("utf-8"))
+    factory = data.get("factory")
+    lease = data.get("lease")
+    binding = None
+    if op == "run":
+        if type(factory) is not str or len(factory) > _WORKER_FACTORY_MAX_CHARS \
+                or not _WORKER_FACTORY_RE.match(factory):
+            raise _WorkerRefused(
+                "factory must be a bounded 'module:attr' selector")
+        binding = _validate_worker_binding(lease)
+    else:
+        if factory is not None:
+            raise _WorkerRefused(f"{op} takes no provider factory")
+        if lease is not None:
+            raise _WorkerRefused(f"{op} takes no lease binding")
+    return _WorkerRequest(op=op, lock_path=lock_path, state_path=state_path,
+                          factory=factory, config=config, binding=binding)
+
+
+def _validate_worker_result(data, expected_op):
+    """Validate a worker reply; return it or raise ValueError."""
+    if not isinstance(data, dict) or set(data) != _WORKER_RESULT_KEYS:
+        raise ValueError("worker result has the wrong shape")
+    if data["v"] != 1 or type(data["v"]) is not int:
+        raise ValueError("worker result version must be 1")
+    if data["op"] != expected_op:
+        raise ValueError("worker result operation mismatch")
+    if data["outcome"] not in _WORKER_OUTCOMES:
+        raise ValueError("worker result outcome is unknown")
+    if data["state"] is not None and data["state"] not in STATES:
+        raise ValueError("worker result state is unknown")
+    if type(data["detail"]) is not str \
+            or len(data["detail"]) > _WORKER_DETAIL_MAX_CHARS:
+        raise ValueError("worker result detail is unbounded")
+    if type(data["runner_invoked"]) is not bool:
+        raise ValueError("worker result runner flag must be boolean")
+    if data["result"] is not None and not isinstance(data["result"], dict):
+        raise ValueError("worker result payload must be an object or null")
+    if data["grantable"] is not None \
+            and type(data["grantable"]) is not bool:
+        raise ValueError("worker result grantable flag must be boolean")
+    return data
+
+
+def _validate_worker_record(data):
+    """Validate the single authoritative record; return it normalized.
+
+    Raises ``_StateDenied`` with kind ``unsupported`` for a record
+    whose schema string names another format version, and
+    ``corrupt`` for every other structural violation. Validation
+    covers exact fields, field types and values, allowed
+    state/binding combinations, and the supported schema version,
+    all before any grant.
+    """
+    if not isinstance(data, dict):
+        raise _StateDenied("corrupt", "state record is not a JSON object")
+    schema = data.get("schema")
+    if schema != WORKER_SCHEMA:
+        if type(schema) is str and schema.startswith(
+                "opg.native-supervisor-state."):
+            raise _StateDenied(
+                "unsupported", f"unsupported state schema {schema!r}")
+        raise _StateDenied("corrupt", "state record schema is missing")
+    if set(data) != _WORKER_RECORD_KEYS:
+        raise _StateDenied("corrupt", "state record fields are not exact")
+    state = data["state"]
+    if state not in STATES:
+        raise _StateDenied("corrupt", f"unknown state {state!r}")
+    detail = data["detail"]
+    if type(detail) is not str or len(detail) > _WORKER_DETAIL_MAX_CHARS:
+        raise _StateDenied("corrupt", "state detail is not bounded text")
+    lease = data["lease"]
+    if state in _INTERRUPTED_STATES:
+        if not isinstance(lease, dict) or set(lease) != _WORKER_BINDING_KEYS:
+            raise _StateDenied(
+                "corrupt", f"{state} record lacks an exact lease binding")
+        try:
+            binding = _validate_worker_binding(
+                {k: lease[k] for k in
+                 ("plan_sha256", "horizon_ticks", "timeout_seconds")})
+        except _WorkerRefused as exc:
+            raise _StateDenied("corrupt", str(exc)) from None
+        if lease["expected_ticks"] != binding["expected_ticks"]:
+            raise _StateDenied(
+                "corrupt", "lease binding tick count is inconsistent")
+        lease = binding
+    elif lease is not None:
+        raise _StateDenied(
+            "corrupt", f"{state} record must not carry a lease binding")
+    reset_id = data["reset_id"]
+    if reset_id is not None and (
+            state != "idle" or type(reset_id) is not str
+            or not 1 <= len(reset_id) <= 128):
+        raise _StateDenied(
+            "corrupt", "reset correlation is only valid on an idle record")
+    return {"schema": WORKER_SCHEMA, "state": state, "detail": detail,
+            "lease": lease, "reset_id": reset_id}
+
+
+def _make_worker_record(state, detail, *, lease=None, reset_id=None):
+    record = {"schema": WORKER_SCHEMA, "state": state,
+              "detail": str(detail)[:_WORKER_DETAIL_MAX_CHARS],
+              "lease": lease, "reset_id": reset_id}
+    return _validate_worker_record(record)
+
+
+# -- bounded raw descriptors and the stable flock (ticket 2) ---------------
+
+class _WorkerFiles:
+    """The worker's retained raw descriptors, released only by exit.
+
+    Every lease-owned open goes through ``_open`` and lands in
+    ``_retained`` as a raw integer: no file objects, no finalizers,
+    no duplication, no transfer, no explicit unlock, and no close
+    wrapper anywhere in the worker path. Process teardown is the
+    only release mechanism, for the flock and for every other
+    retained descriptor. ``open_attempts`` counts syscall attempts
+    against the published per-operation budget; exceeding the budget
+    aborts the operation before another open is attempted.
+    """
+
+    def __init__(self, lock_path, state_path, *, budget):
+        self.lock_path = Path(lock_path)
+        self.state_path = Path(state_path)
+        self.lock_name = self.lock_path.name
+        self.state_name = self.state_path.name
+        if not self.lock_name or self.lock_name in (".", "..") \
+                or not self.state_name or self.state_name in (".", ".."):
+            raise _WorkerRefused("lock and state paths must name files")
+        self.lock_dir_path = self.lock_path.parent
+        self.state_dir_path = self.state_path.parent
+        self.budget = budget
+        self.open_attempts = 0
+        self._retained = []
+        self._temp_counter = 0
+        self.mutation_possible = False
+        self.lock_fd = None
+        self.lock_identity = None
+        self.state_fd = None
+        self.state_identity = None
+        shared = os.path.abspath(str(self.lock_dir_path)) == \
+            os.path.abspath(str(self.state_dir_path))
+        self.lock_dir_fd, self.lock_dir_identity = self._pin_dir(
+            self.lock_dir_path)
+        if shared:
+            self.state_dir_fd = self.lock_dir_fd
+            self.state_dir_identity = self.lock_dir_identity
+        else:
+            self.state_dir_fd, self.state_dir_identity = self._pin_dir(
+                self.state_dir_path)
+
+    def _open(self, name, flags, mode=0o600, *, dir_fd=None):
+        """Open one retained raw descriptor or end the operation.
+
+        An unambiguous syscall failure (see
+        ``_UNAMBIGUOUS_OPEN_ERRNOS``) raises ``_OpenFailed`` and
+        permits the caller's documented fallback. Anything else —
+        an unknown errno, a non-OSError, an interrupt, or a
+        non-integer result — may mean a descriptor was allocated
+        whose number was never received, and raises
+        ``_AmbiguousOpen``.
+        """
+        if self.open_attempts >= self.budget:
+            raise _AmbiguousOpen(
+                "descriptor-open budget exhausted; ending operation")
+        self.open_attempts += 1
+        try:
+            if dir_fd is None:
+                fd = os.open(name, flags, mode)
+            else:
+                fd = os.open(name, flags, mode, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno in _UNAMBIGUOUS_OPEN_ERRNOS:
+                raise _OpenFailed(exc) from None
+            raise _AmbiguousOpen(
+                f"ambiguous open failure: {exc!r}") from None
+        except BaseException as exc:
+            raise _AmbiguousOpen(
+                f"ambiguous open interruption: {exc!r}") from None
+        if type(fd) is not int or fd < 0:
+            raise _AmbiguousOpen("open returned no usable descriptor")
+        self._retained.append(fd)
+        return fd
+
+    def _pin_dir(self, dir_path):
+        try:
+            fd = self._open(
+                str(dir_path),
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except _OpenFailed as exc:
+            raise _WorkerRefused(
+                f"directory {dir_path} cannot be pinned: {exc.error}"
+            ) from None
+        try:
+            info = os.fstat(fd)
+        except BaseException as exc:
+            raise _AmbiguousOpen(
+                f"directory pin inspection interrupted: {exc!r}") from None
+        if not _stat.S_ISDIR(info.st_mode):
+            raise _WorkerRefused(f"{dir_path} is not a directory")
+        identity = (info.st_dev, info.st_ino)
+        self._require_path_identity(dir_path, identity, "directory")
+        return fd, identity
+
+    @staticmethod
+    def _require_path_identity(path, identity, label, *, dir_fd=None):
+        try:
+            if dir_fd is None:
+                info = os.stat(str(path))
+            else:
+                info = os.stat(str(path), dir_fd=dir_fd)
+        except OSError as exc:
+            raise _WorkerRefused(
+                f"{label} path identity cannot be confirmed: {exc}"
+            ) from None
+        if (info.st_dev, info.st_ino) != identity:
+            raise _WorkerRefused(
+                f"{label} path no longer names the pinned object")
+
+    def verify_dir_identity(self, which):
+        if which == "lock":
+            self._require_path_identity(
+                self.lock_dir_path, self.lock_dir_identity, "lock directory")
+        else:
+            self._require_path_identity(
+                self.state_dir_path, self.state_dir_identity,
+                "state directory")
+
+    def verify_lock_identity(self):
+        self._require_path_identity(
+            self.lock_name, self.lock_identity, "lock inode",
+            dir_fd=self.lock_dir_fd)
+
+    def verify_state_identity(self):
+        self._require_path_identity(
+            self.state_name, self.state_identity, "state record",
+            dir_fd=self.state_dir_fd)
+
+
+def _acquire_worker_lock(files, *, create=False):
+    """Open the stable lock inode and take the exclusive flock.
+
+    Normal operations never create the inode: a missing lock file
+    denies. Initialization passes ``create=True`` and exclusively
+    creates it; the expected ``EEXIST`` is the one unambiguous
+    fallback, opening the preexisting inode so the caller can deny
+    fresh initialization under the flock. The raw descriptor is
+    retained until process exit; there is no unlock or close.
+    Returns True only when this call created the inode.
+    """
+    if fcntl is None:
+        raise _WorkerRefused("flock requires a POSIX host")
+    flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    created = False
+    if create:
+        try:
+            fd = files._open(files.lock_name,
+                             flags | os.O_CREAT | os.O_EXCL,
+                             dir_fd=files.lock_dir_fd)
+            created = True
+            files.mutation_possible = True
+        except _OpenFailed as exc:
+            if exc.errno != errno.EEXIST:
+                raise _WorkerDenied(
+                    f"lock inode cannot be created: {exc.error}") from None
+            fd = files._open(files.lock_name, flags,
+                             dir_fd=files.lock_dir_fd)
+    else:
+        try:
+            fd = files._open(files.lock_name, flags,
+                             dir_fd=files.lock_dir_fd)
+        except _OpenFailed as exc:
+            if exc.errno == errno.ENOENT:
+                raise _WorkerDenied(
+                    "not initialized: lock inode is absent") from None
+            raise _WorkerDenied(
+                f"lock inode cannot be opened: {exc.error}") from None
+    try:
+        info = os.fstat(fd)
+    except BaseException as exc:
+        raise _AmbiguousOpen(
+            f"lock inspection interrupted: {exc!r}") from None
+    if not _stat.S_ISREG(info.st_mode):
+        raise _WorkerDenied("lock path is not a regular file")
+    files.lock_fd = fd
+    files.lock_identity = (info.st_dev, info.st_ino)
+    files.verify_lock_identity()
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EWOULDBLOCK, errno.EACCES):
+            raise _WorkerUnavailable(
+                "a cooperating worker holds the flock") from None
+        raise _WorkerDenied(f"flock failed: {exc}") from None
+    except BaseException as exc:
+        raise _AmbiguousOpen(
+            f"flock interrupted: {exc!r}") from None
+    files.verify_lock_identity()
+    files.verify_dir_identity("lock")
+    if created:
+        # Durable prior-use evidence: the lock directory entry must
+        # survive a crash before any state is published against it.
+        try:
+            os.fsync(files.lock_dir_fd)
+        except BaseException as exc:
+            raise _PublicationUncertain(
+                f"lock directory fsync uncertain: {exc!r}") from None
+    return created
+
+
+# -- single-record persistence and recovery (ticket 3) ---------------------
+
+def _read_worker_state(files):
+    """Read and validate the one authoritative record under the flock.
+
+    Legacy siblings and temp files supply no substitute state: only
+    the configured state pathname is consulted. The retained record
+    descriptor is kept for durability establishment. Raises
+    ``_StateDenied`` for missing, corrupt, unsupported, unreadable,
+    unsafe, or identity-mismatched evidence.
+    """
+    try:
+        fd = files._open(
+            files.state_name,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=files.state_dir_fd)
+    except _OpenFailed as exc:
+        if exc.errno == errno.ENOENT:
+            raise _StateDenied(
+                "missing", "authoritative state record is absent") from None
+        raise _StateDenied(
+            "unreadable", f"state record cannot be opened: {exc.error}"
+        ) from None
+    try:
+        info = os.fstat(fd)
+    except BaseException as exc:
+        raise _AmbiguousOpen(
+            f"state inspection interrupted: {exc!r}") from None
+    if not _stat.S_ISREG(info.st_mode):
+        raise _StateDenied(
+            "unsafe", "state path is not a regular file")
+    files.state_fd = fd
+    files.state_identity = (info.st_dev, info.st_ino)
+    try:
+        files.verify_state_identity()
+    except _WorkerRefused as exc:
+        raise _StateDenied("identity", str(exc)) from None
+    chunks = []
+    total = 0
+    while total <= _RECORD_MAX_BYTES:
+        try:
+            chunk = os.read(fd, min(65536, _RECORD_MAX_BYTES + 1 - total))
+        except OSError as exc:
+            raise _StateDenied(
+                "unreadable", f"state record read failed: {exc}") from None
+        except BaseException as exc:
+            raise _AmbiguousOpen(
+                f"state read interrupted: {exc!r}") from None
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > _RECORD_MAX_BYTES:
+        raise _StateDenied("corrupt", "state record exceeds the size bound")
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise _StateDenied(
+            "corrupt", "state record is not valid JSON") from None
+    return _validate_worker_record(data)
+
+
+def _publish_worker_state(files, record):
+    """Publish one transition through the authoritative pathname.
+
+    Exclusive same-directory temp, complete write, synchronous temp
+    fsync, atomic replace, synchronous state-directory fsync — all
+    descriptor-relative to the pinned state directory, under the
+    flock. Any failure or interruption is an uncertain storage
+    result: the operation stops and successors judge the visible
+    record. Pathname cleanup of the temp under the same flock is
+    best-effort and carries no grant authority.
+    """
+    record = _validate_worker_record(record)
+    data = json.dumps(record, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8")
+    files._temp_counter += 1
+    # Pid plus per-operation counter: unique among live workers,
+    # and minting the name attempts no opens of its own, keeping
+    # the published budget exact. A stale temp from a dead worker
+    # with a recycled pid yields EEXIST, which stops the
+    # publication safely below.
+    temp_name = ".{}.tmp.{}.{}".format(
+        files.state_name, os.getpid(), files._temp_counter)
+    files.mutation_possible = True
+    try:
+        fd = files._open(
+            temp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
+            | os.O_NOFOLLOW,
+            dir_fd=files.state_dir_fd)
+    except _OpenFailed as exc:
+        raise _PublicationUncertain(
+            f"publication temp cannot be created: {exc.error}") from None
+    try:
+        _write_all(fd, data)
+        os.fsync(fd)
+        os.replace(temp_name, files.state_name,
+                   src_dir_fd=files.state_dir_fd,
+                   dst_dir_fd=files.state_dir_fd)
+    except BaseException as exc:
+        try:
+            os.unlink(temp_name, dir_fd=files.state_dir_fd)
+        except BaseException:
+            pass
+        raise _PublicationUncertain(
+            f"state publication uncertain: {exc!r}") from None
+    try:
+        os.fsync(files.state_dir_fd)
+    except BaseException as exc:
+        raise _PublicationUncertain(
+            f"state directory fsync uncertain: {exc!r}") from None
+    try:
+        files.verify_dir_identity("state")
+        info = os.fstat(fd)
+    except BaseException as exc:
+        raise _PublicationUncertain(
+            f"published record cannot be confirmed: {exc!r}") from None
+    files.state_fd = fd
+    files.state_identity = (info.st_dev, info.st_ino)
+    try:
+        files.verify_state_identity()
+    except _WorkerRefused as exc:
+        raise _PublicationUncertain(str(exc)) from None
+
+
+def _establish_state_durability(files, record):
+    """Establish a visible ``idle`` record's durability before a grant.
+
+    Under the flock: synchronously fsync the exact pinned record and
+    its directory, then confirm the state pathname still names that
+    record in the pinned directory. This covers an ``idle`` left
+    visible by an interrupted replace or directory sync. Any failed
+    check refuses the grant.
+    """
+    if record["state"] != "idle":
+        raise _WorkerRefused("only an idle record can establish a grant")
+    try:
+        os.fsync(files.state_fd)
+        os.fsync(files.state_dir_fd)
+    except BaseException as exc:
+        raise _WorkerRefused(
+            f"state durability cannot be established: {exc!r}") from None
+    files.verify_dir_identity("state")
+    files.verify_state_identity()
+    files.verify_lock_identity()
+
+
+def _initialize_worker(files):
+    """Create fresh ``idle``; the only path that may do so.
+
+    Requires exclusive creation of the lock inode, absence of
+    authoritative and legacy evidence under the flock, and durable
+    lock-directory evidence (established in ``_acquire_worker_lock``)
+    before publishing state. A preexisting inode — including an
+    empty one left by a dead initializer — makes missing state a
+    denial and valid state an already-initialized refusal.
+    """
+    created = _acquire_worker_lock(files, create=True)
+    if not created:
+        try:
+            record = _read_worker_state(files)
+        except _StateDenied as denied:
+            raise _WorkerDenied(
+                "preexisting lock inode with "
+                f"{denied.kind} state denies initialization") from None
+        raise _WorkerRefused(
+            f"already initialized (state {record['state']})")
+    evidence = (
+        (files.state_name, "authoritative state record"),
+        (files.state_name + ".init.json", "legacy init marker"),
+        (files.state_name + ".quarantine.json", "legacy quarantine marker"),
+        (files.state_name + ".commit.json", "legacy commit record"),
+    )
+    for name, label in evidence:
+        try:
+            os.stat(name, dir_fd=files.state_dir_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _WorkerDenied(
+                f"{label} evidence cannot be checked: {exc}") from None
+        raise _WorkerDenied(
+            f"{label} is present; fresh initialization is refused")
+    record = _make_worker_record(
+        "idle", "initialized by explicit worker initialization")
+    _publish_worker_state(files, record)
+    return record
+
+
+def _inspect_worker(files):
+    """Inspect the authoritative record under the flock; never grants."""
+    _acquire_worker_lock(files)
+    try:
+        record = _read_worker_state(files)
+    except _StateDenied as denied:
+        return {"state": None, "grantable": False,
+                "detail": f"{denied.kind}: {denied.detail}"}
+    grantable = False
+    detail = record["detail"]
+    if record["state"] == "idle":
+        try:
+            _establish_state_durability(files, record)
+            grantable = True
+        except _WorkerRefused as exc:
+            detail = f"idle record durability unproven: {exc}"
+    return {"state": record["state"], "grantable": grantable,
+            "detail": detail}
+
+
+def _run_worker_lease(files, providers, binding, progress):
+    """Execute at most one gated episode inside the worker.
+
+    Substrate sequence (tickets 1-3): acquire the flock, replay the
+    single record, establish durability of a visible ``idle``, then
+    publish ``leased`` and ``running`` before invoking the gated
+    runner exactly once. ``cleaned`` requires the runner's positive
+    cleanup confirmation plus the provider's verification hook;
+    ``idle`` follows synchronously. A negative or uncertain world
+    result quarantines or leaves a denying record; an uncertain
+    storage result ends the operation. Ticket 4 inserts the
+    preserved domain checks (plan binding, dedication inspection,
+    clock validation, frame/teardown verification) into this
+    sequence; until entry points switch in ticket 7 this path is
+    isolated from production callers.
+    """
+    _acquire_worker_lock(files)
+    try:
+        record = _read_worker_state(files)
+    except _StateDenied as denied:
+        # Missing, corrupt, unsupported, or unreadable evidence
+        # denies without being rewritten: a successor must see the
+        # same denial, and an unsupported record must never be
+        # overwritten by a binary that cannot read it.
+        raise _WorkerDenied(
+            f"{denied.kind} state denies the grant: {denied.detail}"
+        ) from None
+    state = record["state"]
+    if state in _INTERRUPTED_STATES:
+        try:
+            _publish_worker_state(files, _make_worker_record(
+                "quarantined",
+                f"recovered interrupted lease in state {state}; "
+                "world restoration unproven"))
+        except _PublicationUncertain:
+            pass  # the predecessor record still denies
+        raise _WorkerDenied(
+            f"interrupted lease in state {state} requires explicit reset")
+    if state == "quarantined":
+        raise _WorkerDenied(record["detail"] or "world is quarantined")
+    _establish_state_durability(files, record)
+    _publish_worker_state(files, _make_worker_record(
+        "leased", "lease granted; episode not started", lease=binding))
+    # Durable running precedes any world mutation. If this
+    # publication is uncertain the operation stops here and the
+    # runner is never invoked; leased/running both deny successors.
+    _publish_worker_state(files, _make_worker_record(
+        "running", "gated episode running", lease=binding))
+    progress["runner_invoked"] = True
+    try:
+        result = providers.run_episode(dict(binding))
+    except LeaseRefused as exc:
+        # Definitive pre-mutation refusal: the provider states the
+        # episode never started, so the worker may restore durable
+        # idle while it still owns the flock. An uncertain restore
+        # leaves leased/running denying successors, which is safe.
+        try:
+            _publish_worker_state(files, _make_worker_record(
+                "idle", f"definitive pre-mutation refusal: {exc}"))
+        except _PublicationUncertain:
+            pass
+        return _worker_result(
+            "run", "refused", state="idle",
+            detail=f"definitive pre-mutation refusal: {exc}",
+            runner_invoked=True)
+    except BaseException as exc:
+        _quarantine_worker(files,
+                           f"runner failed: {type(exc).__name__}: {exc}")
+        return _worker_result(
+            "run", "denied", state="quarantined",
+            detail=f"runner failed without verified cleanup: {exc}",
+            runner_invoked=True)
+    if not isinstance(result, dict) \
+            or result.get("cleanup_status") != "complete":
+        _quarantine_worker(
+            files, "runner result lacks positive cleanup confirmation")
+        return _worker_result(
+            "run", "denied", state="quarantined",
+            detail="runner result lacks positive cleanup confirmation",
+            runner_invoked=True,
+            result=_bounded_runner_echo(result))
+    try:
+        verified = providers.verify_cleanup(dict(binding), result)
+    except BaseException:
+        verified = False
+    if verified is not True:
+        _quarantine_worker(files, "cleanup verification failed")
+        return _worker_result(
+            "run", "denied", state="quarantined",
+            detail="cleanup verification failed",
+            runner_invoked=True,
+            result=_bounded_runner_echo(result))
+    _publish_worker_state(files, _make_worker_record(
+        "cleaned", "cleanup positively verified", lease=binding))
+    _publish_worker_state(files, _make_worker_record(
+        "idle", "verified cleanup; world idle"))
+    return _worker_result(
+        "run", "completed", state="idle",
+        detail="episode completed with verified cleanup",
+        runner_invoked=True,
+        result=_bounded_runner_echo(result))
+
+
+def _quarantine_worker(files, detail):
+    try:
+        _publish_worker_state(files, _make_worker_record(
+            "quarantined", detail))
+    except _PublicationUncertain:
+        pass  # the running record still denies every successor
+
+
+# -- provider factory, fork guard, launcher (ticket 1) ---------------------
+
+class _RefusingProvider:
+    """Built-in provider for hosts with no qualified wiring yet."""
+
+    def run_episode(self, binding):
+        raise LeaseRefused(
+            "no production provider is configured for this host")
+
+    def verify_cleanup(self, binding, result):
+        return False
+
+
+def _refusing_provider_factory(config):
+    return _RefusingProvider()
+
+
+def _resolve_worker_factory(selector, config):
+    """Construct providers inside the worker from trusted selection.
+
+    The selector is a bounded ``module:attr`` name validated with
+    the request; the factory receives JSON value data only and
+    returns the provider object. Import and construction are
+    mutation-free and happen before the flock is opened, so an
+    invalid factory rejects the request before any mutation.
+    """
+    module_name, _, attr = selector.partition(":")
+    try:
+        module = importlib.import_module(module_name)
+        factory = getattr(module, attr)
+    except BaseException as exc:
+        raise _WorkerRefused(
+            f"provider factory {selector!r} cannot be resolved: {exc}"
+        ) from None
+    if not callable(factory):
+        raise _WorkerRefused(
+            f"provider factory {selector!r} is not callable")
+    try:
+        providers = factory(json.loads(json.dumps(config)))
+    except BaseException as exc:
+        raise _WorkerRefused(
+            f"provider factory {selector!r} failed: {exc}") from None
+    return providers
+
+
+def _validate_provider(providers):
+    for name in ("run_episode", "verify_cleanup"):
+        if not callable(getattr(providers, name, None)):
+            raise _WorkerRefused(
+                f"provider lacks a callable {name}")
+
+
+def _install_fork_guard():
+    """Prohibit descriptor-retaining process creation in the worker.
+
+    From before the first lease-owned open through process exit the
+    worker and its providers must not raw-fork, use fork-only
+    multiprocessing, or spawn processes that could retain the
+    descriptor table: a forked descendant would keep the flock's
+    open file description alive past worker exit. ``CLOEXEC``
+    closes retained descriptors at exec and cannot enforce this
+    rule, so the guard removes the fork routes in Python; native
+    provider behavior remains part of the production audit (ticket
+    4). Returns the replaced callables for test restoration.
+    """
+    def _forbidden(*args, **kwargs):
+        raise SupervisorError(
+            "fork is prohibited inside the lease worker")
+
+    replaced = {}
+    for name in ("fork", "forkpty", "posix_spawn", "posix_spawnp"):
+        if hasattr(os, name):
+            replaced[name] = getattr(os, name)
+            setattr(os, name, _forbidden)
+    try:
+        import multiprocessing
+    except ImportError:
+        multiprocessing = None
+    if multiprocessing is not None:
+        original_get_context = multiprocessing.get_context
+
+        def _guarded_get_context(method=None):
+            if method in ("fork", "forkserver"):
+                raise SupervisorError(
+                    "fork-based multiprocessing is prohibited "
+                    "inside the lease worker")
+            return original_get_context(method)
+
+        replaced["multiprocessing.get_context"] = original_get_context
+        multiprocessing.get_context = _guarded_get_context
+    return replaced
+
+
+def _execute_worker_request(request, *, providers=None, _fork_guard=False):
+    """Execute one validated worker operation; return the result mapping.
+
+    This is the private callable-injection seam for worker-logic
+    tests: passing ``providers`` skips factory resolution so tests
+    can drive the worker logic in-process with fakes. Production
+    workers resolve providers from the request's factory selector
+    and install the fork guard before the first lease-owned open.
+    """
+    progress = {"runner_invoked": False}
+    op = request.get("op") if isinstance(request, dict) else None
+    if op not in _WORKER_OPS:
+        op = "run"  # parent pre-validation makes this unreachable
+    files = None
+    try:
+        req = _validate_worker_request(request)
+        op = req.op
+        if _fork_guard:
+            _install_fork_guard()
+        files = _WorkerFiles(req.lock_path, req.state_path,
+                             budget=_WORKER_OPEN_BUDGET[req.op])
+        if req.op == "initialize":
+            _initialize_worker(files)
+            return _worker_result(
+                "initialize", "initialized", state="idle",
+                detail="fresh idle state published")
+        if req.op == "inspect":
+            info = _inspect_worker(files)
+            return _worker_result(
+                "inspect", "inspected", state=info["state"],
+                detail=info["detail"], grantable=info["grantable"])
+        if providers is None:
+            providers = _resolve_worker_factory(req.factory, req.config)
+        _validate_provider(providers)
+        return _run_worker_lease(files, providers, req.binding, progress)
+    except _WorkerUnavailable as exc:
+        return _worker_result(op, "unavailable", detail=str(exc),
+                              runner_invoked=progress["runner_invoked"])
+    except _WorkerDenied as exc:
+        return _worker_result(op, "denied", detail=str(exc),
+                              runner_invoked=progress["runner_invoked"])
+    except _WorkerRefused as exc:
+        return _worker_result(op, "refused", detail=str(exc),
+                              runner_invoked=progress["runner_invoked"])
+    except _AmbiguousOpen as exc:
+        return _worker_result(
+            op, "unknown",
+            detail=f"ambiguous descriptor open; worker exits: {exc}",
+            runner_invoked=progress["runner_invoked"])
+    except _PublicationUncertain as exc:
+        if progress["runner_invoked"]:
+            return _worker_result(
+                op, "unknown",
+                detail=f"storage result uncertain after mutation: {exc}",
+                runner_invoked=True)
+        return _worker_result(
+            op, "refused",
+            detail=f"storage result uncertain before mutation: {exc}",
+            runner_invoked=False)
+    except BaseException as exc:
+        mutation_possible = progress["runner_invoked"] or (
+            files is not None and files.mutation_possible)
+        if mutation_possible:
+            return _worker_result(
+                op, "unknown",
+                detail=f"worker failed after work could have started: "
+                       f"{type(exc).__name__}: {exc}",
+                runner_invoked=progress["runner_invoked"])
+        return _worker_result(
+            op, "refused",
+            detail=f"worker failed before mutation: "
+                   f"{type(exc).__name__}: {exc}",
+            runner_invoked=False)
+
+
+def _launch_worker(request, *, timeout_seconds=None):
+    """Launch one fresh worker interpreter and wait for its exit.
+
+    The parent launches and waits; it holds no lease descriptor and
+    has no authority to write state. The child's inherited
+    descriptor set is exactly its standard streams (pipes created
+    here): ``close_fds`` is on, no descriptors are passed, and the
+    worker's own opens are ``CLOEXEC``. A reply is usable only
+    after confirmed worker exit with status 0 and a strictly valid
+    result object. A missing, malformed, or interrupted reply —
+    nonzero exit, timeout kill, oversized or invalid output — is an
+    unknown outcome whenever the operation could have started; a
+    launch failure before the process started is a refusal.
+    """
+    try:
+        req = _validate_worker_request(request)
+    except _WorkerRefused as exc:
+        raise ValueError(str(exc)) from None
+    payload = json.dumps(req.to_wire()).encode("utf-8")
+    if len(payload) > _WORKER_REQUEST_MAX_BYTES:
+        raise ValueError("worker request exceeds the bounded size")
+    env = dict(os.environ)
+    package_parent = str(Path(__file__).resolve().parent.parent)
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = package_parent + (
+        os.pathsep + existing if existing else "")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "opg.native_supervisor", "--worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, close_fds=True, pass_fds=(),
+            start_new_session=True, env=env)
+    except OSError as exc:
+        return _worker_result(req.op, "refused",
+                              detail=f"worker launch failed: {exc}")
+    try:
+        out, _err = proc.communicate(payload, timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return _worker_result(
+            req.op, "unknown",
+            detail="worker exceeded its time budget and was killed; "
+                   "inspect durable state before any retry")
+    if proc.returncode != 0:
+        return _worker_result(
+            req.op, "unknown",
+            detail=f"worker exited with status {proc.returncode}; "
+                   "inspect durable state before any retry")
+    if len(out) > _WORKER_RESULT_MAX_BYTES:
+        return _worker_result(
+            req.op, "unknown", detail="worker reply exceeds the bound")
+    try:
+        data = json.loads(out.decode("utf-8"))
+        return _validate_worker_result(data, req.op)
+    except (ValueError, UnicodeDecodeError):
+        return _worker_result(
+            req.op, "unknown",
+            detail="worker reply is missing or malformed; "
+                   "inspect durable state before any retry")
+
+
+def _emit_worker_result(result):
+    payload = json.dumps(result).encode("utf-8") + b"\n"
+    view = memoryview(payload)
+    while view:
+        written = os.write(1, view)
+        if written <= 0:
+            raise OSError("short write on the worker reply channel")
+        view = view[written:]
+
+
+def _worker_main():
+    """Fresh-interpreter entry: read one request, run it, reply, exit.
+
+    The reply is written on the inherited stdout pipe and the
+    process exits via ``os._exit`` so kernel teardown — never a
+    cleanup close — releases every retained descriptor.
+    """
+    # Running as ``__main__`` via ``-m`` would make a factory's
+    # ``import opg.native_supervisor`` load a second module instance
+    # whose exception classes differ from this one's. Alias the
+    # package name to this module so providers and worker share one
+    # class identity (e.g. ``LeaseRefused``).
+    sys.modules.setdefault("opg.native_supervisor", sys.modules[__name__])
+    chunks = []
+    total = 0
+    while total <= _WORKER_REQUEST_MAX_BYTES:
+        chunk = os.read(0, min(65536, _WORKER_REQUEST_MAX_BYTES + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > _WORKER_REQUEST_MAX_BYTES:
+        result = _worker_result(
+            None, "refused", detail="worker request exceeds the bound")
+        result["op"] = "run"
+        try:
+            _emit_worker_result(result)
+        except BaseException:
+            os._exit(3)
+        os._exit(0)
+    try:
+        request = json.loads(b"".join(chunks).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        request = None
+    if request is None:
+        result = _worker_result(
+            "run", "refused", detail="worker request is not valid JSON")
+    else:
+        result = _execute_worker_request(request, _fork_guard=True)
+    try:
+        _emit_worker_result(result)
+    except BaseException:
+        os._exit(3)
+    os._exit(0)
+
+
+if __name__ == "__main__" and "--worker" in sys.argv[1:]:
+    _worker_main()

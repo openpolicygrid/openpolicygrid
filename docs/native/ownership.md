@@ -2344,3 +2344,165 @@ Until that host work runs, native execution remains blocked and this
 supervisor is a fake-verified lease core awaiting its host.
 
 - Delivery and durability classification are interrupt-exact at return boundaries: tokens and leases are delivered through pending slots with frame locals cleared, so a retained traceback cannot pin an undelivered flock; descriptor release verifies the open-description sentinel (inode, 16-byte content token, bounded sentinel file position, `F_GETFL` flags) before closing, so a retry never closes or unlocks a same-inode replacement description, an `EIO` identity check retains the registration until the owned descriptor is verifiably closed, and a recorded incomplete release is reaped by later lock observations even while the caller retains its exception; directory-fsync durability is recorded by a confirming retry fsync, so an interrupt after a completed sync is never misclassified as undurable, and fsync ambiguity is sticky across mixed retry sequences, keyed by directory identity, until a confirming fsync of the same directory completes; seal landing requires positive inode-plus-content proof (a missing temp file, a failed stat, or an unreadable destination proves nothing); the fail-closed reset path raises only on proven-durable denial classified against the durable state, accounting for denial landed anywhere in the attempt and for grant avenues (attempt-bound, positively proven landings only) landed over it, an unresolved denial classification (pending, or denial already proven durable) blocks every commit recording until the fallback classification completes it — the recording choke point delegates while pending and refuses outright over proven denial, and a commit decision is accepted only with the commit recorded classification-closed — a completed fsync over complete grant avenues with no fallback denial landing classifies as a grant even when verification reads fail (durable denial is never recorded over a grant the fsync persisted), a failed verification read otherwise never records a commit over landed denial, and the wrapper's recorded-commit return absorbs interrupts at its own outcome check; a verified reset reports its recorded success even if final reporting is interrupted; and reset failure reporting works on Python 3.10 (no `sys.exception()`).
+
+## 7. Redesign round 1: fresh-process worker substrate (tickets 1–3)
+
+Status: implemented and isolated. The process-per-lease redesign
+adopted 2026-12-10 replaces the in-process ownership core of
+sections 1–6. Round 1 builds the substrate — fresh-interpreter
+launcher, bounded raw-descriptor flock ownership, and
+single-record persistence/recovery — alongside the legacy path.
+Entry points switch and the legacy machinery is deleted in ticket
+7; the domain checks move into the worker in ticket 4, reset in
+ticket 5, and legacy cutover in ticket 6. Until then the worker
+path (`NativeSupervisor.run_once`, `NativeSupervisor.initialize`,
+`NativeSupervisor.inspect_state`) is not wired to production
+callers, and sections 1–6 remain the shipped contract. Nothing in
+this section is host evidence; T24 still owns real-host inspection
+and qualification.
+
+### 7.1 One fresh interpreter per operation
+
+Each operation — lease attempt, initialization, or state
+inspection — runs in one short-lived worker process
+(`python -m opg.native_supervisor --worker`). The parent launches
+and waits; it holds no lease descriptor and never writes state.
+The request is a bounded JSON object (64 KiB) carrying paths, a
+worker-side provider factory selector (`module:attr`), JSON config
+value data, and the lease binding values. The worker validates
+the request completely before any mutation, resolves and
+constructs providers locally (import and construction are
+mutation-free), and only then opens the flock. Arbitrary closures,
+live clients, and lock descriptors never cross the boundary.
+
+The child's inherited descriptor set is exactly its standard
+streams (pipes created by the parent): `close_fds` is on, no
+descriptors are passed, and every worker open is `CLOEXEC`. The
+reply is a bounded JSON object on stdout, usable only after
+confirmed worker exit with status 0 and strict result validation.
+A missing, malformed, or interrupted reply — nonzero exit,
+timeout kill, oversized or invalid output — is an unknown outcome
+whenever the operation could have started; durable state under a
+fresh flock inspection is then the only authority, and the
+request is never replayed automatically. A launch failure before
+the process started is a refusal.
+
+From before the first lease-owned open through process exit, the
+worker prohibits raw fork, fork-only multiprocessing, and
+`posix_spawn` routes that could retain the descriptor table past
+worker exit (`CLOEXEC` closes descriptors at exec and cannot
+enforce this rule). The Python guard provides regression
+coverage; native provider process creation remains part of the
+production audit in ticket 4. Parent death, a broken reply
+channel, and timeout reporting confer no authority to write
+state. A live hung worker retains ownership; the external
+hard-timeout boundary of section 5 can kill it.
+
+### 7.2 Bounded raw descriptors and the stable flock
+
+The worker pins the lock and state directories (one pin when the
+configured paths share a directory), verifies each pinned
+identity against its pathname, and opens the stable regular lock
+inode descriptor-relative with `CLOEXEC` and `O_NOFOLLOW`, takes
+the exclusive `flock` (nonblocking: a held flock reports
+unavailable), and retains the raw descriptor until process exit.
+There is no duplication, transfer, explicit unlock, or close
+wrapper anywhere in the worker path; kernel teardown at exit is
+the only release. The lock inode is never unlinked or replaced,
+across initialization, runs, and (later) reset and migration.
+Path identities — directory, lock inode, and state record — are
+re-confirmed before any grant and after every publication; a
+detected identity change or unsafe file type fails closed.
+
+Retained handles are raw integers with no finalizers. If an open
+may have allocated a descriptor before raising, the operation
+ends and the worker exits: no search by number, no retry, no
+cleanup close, no further world action. Fallback is permitted
+only after an unambiguous syscall failure proving no descriptor
+was allocated — the expected `EEXIST` from exclusive lock-inode
+creation is the canonical case.
+
+Published per-operation open budgets (counting every open the
+worker attempts from the first lease-owned open; interpreter
+startup opens and the inherited standard streams are outside the
+budget):
+
+| Operation | Bound | Accounting |
+|---|---|---|
+| run | 8 | 2 directory pins (1 shared) + 1 lock + 1 authoritative read + up to 4 publication temps (`leased → running → cleaned → idle`) |
+| initialize | 6 | 2 pins (1 shared) + 1 exclusive-create attempt + 1 `EEXIST` fallback open + 1 read on the fallback branch + 1 temp on the fresh branch |
+| inspect | 4 | 2 pins (1 shared) + 1 lock + 1 read |
+| migration (ticket 6, reserved) | 8 | 2 pins + 1 lock + up to 4 legacy reads + 1 temp |
+
+Shorter run branches: unavailable flock = pins + lock; denied
+state = pins + lock + read + at most 1 quarantine temp;
+running-publication failure = pins + lock + read + 2 temps with
+the runner never invoked; quarantine after runner failure =
+pins + lock + read + 3 temps; definitive pre-mutation refusal =
+pins + lock + read + 3 temps (`leased`, `running`, `idle`).
+
+### 7.3 One authoritative state record
+
+Explicit initialization and every transition publish one
+versioned record (`opg.native-supervisor-state.v2`) at the
+configured state path. The record carries exactly: schema,
+state (`idle`, `leased`, `running`, `cleaned`, `quarantined`), a
+bounded diagnostic detail, the lease binding (required exactly
+on `leased`/`running`/`cleaned`: plan digest, horizon ticks,
+expected ticks = horizon + priming tick, timeout), and a reset
+correlation (only on `idle`; written by ticket 5). Validation —
+bounded input, exact fields, types and values, allowed
+combinations, supported version — completes before any grant.
+Normal workers consult only this pathname; legacy siblings and
+temp files supply no substitute state.
+
+Publication under the flock: exclusive same-directory temp,
+complete write, synchronous temp `fsync`, atomic replace,
+synchronous state-directory `fsync`, then path-identity
+confirmation. Any failure is an uncertain storage result and
+ends the operation. Temp pathname cleanup under the same flock
+is best-effort and carries no authority.
+
+Recovery replays the single record under a newly acquired flock.
+Before granting on a visible `idle`, the worker fsyncs the exact
+pinned record and its directory and confirms path identity —
+covering an `idle` left visible by an interrupted replace or
+directory sync. A failed check refuses the grant. A recovered
+`leased`, `running`, or `cleaned` denies and requires explicit
+reset; the worker records quarantine under the flock, and if
+that write fails the predecessor record still denies. Missing,
+corrupt, unsupported, or unreadable state denies without being
+rewritten.
+
+Only explicit initialization creates fresh `idle`: it requires
+exclusive creation of the lock inode, durable lock-directory
+evidence, and absence of authoritative or legacy evidence under
+the flock. Normal run and inspect operations never create a lock
+inode; a preexisting inode, including an empty one, makes
+missing state a denial.
+
+### 7.4 Crash-prefix successor decisions (implemented boundaries)
+
+Process-kill and fault-injection tests exercise worker death;
+host-crash outcomes follow the stated filesystem premises
+(atomic same-directory replace, fsync ordering) and are modeled,
+not crash-tested. For every publication prefix, the successor
+re-acquires the flock, validates the visible record, and
+establishes durability before any grant:
+
+| Boundary | Successor decision |
+|---|---|
+| Before lock-inode creation | Run/inspect refuse; explicit initialization may proceed only after proving freshness. |
+| Lock inode created, before durable first `idle` | Existing lock plus absent/invalid state denies; a valid visible first `idle` is usable only after durability establishment. |
+| `idle → leased` | Old `idle` can still grant after durability establishment (no mutation was authorized); recovered `leased` denies. |
+| `leased → running` (incl. death before runner entry) | Both deny; the runner is entered only after durable `running`. |
+| Runner entry → verification / quarantine | `running` and `quarantined` deny; a failed quarantine write cannot make the old record grantable. |
+| `running → cleaned` | Both deny on restart; `cleaned` is published only after positive verification. |
+| `cleaned → idle` | Old `cleaned` denies; new `idle` is eligible only after durability establishment and predecessor flock release, including after reply loss. |
+| Successor interrupted during validation/durability | No grant or mutation by that successor; the next worker repeats locked inspection. |
+
+Reset (ticket 5), legacy cutover (ticket 6), the entry-point
+switch and legacy deletion (ticket 7), and the final crash proof
+(ticket 8) extend this table; the full proof enumerates each
+publication prefix (temp creation/write, temp fsync, replace
+with uncertain effect, directory fsync, reply) separately.
