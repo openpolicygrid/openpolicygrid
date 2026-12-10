@@ -397,34 +397,69 @@ Transitions to quarantine:
   the stamp — an interrupt on entry to the stamp, between
   its stores, or at the retry loop's own header finds the
   start-bound proof already recorded, and recovery keys on
-  the holder itself. The caller harvests the worker through
-  the completion event the worker itself sets, absorbing
-  interrupts while it waits, and keeps the directory
-  descriptor open until that event stands: thread-state
-  queries never decide the worker is done, because an
-  interrupted join can mark a thread stopped while its
-  target still runs, and releasing the descriptor then
-  would hand the delayed syscall a closed or reused fd. A
-  start that reports failure is likewise decided from the
-  worker's own entry signal, never from the exception
-  alone: an interrupt at the start return boundary for a
-  worker already launched harvests that worker exactly
-  like a clean start, with no duplicate fsync, while a
-  worker that cannot start at all fails the attempt
-  closed as a plain failure — the syscall never runs
-  inline on the calling thread, where an interrupt at its
-  return would lose a returned fsync's proof — and the
-  retry sequence starts a fresh worker. The retry
-  initialization runs inside
-  the attempt guard and the loop header is guarded the same
-  way, so an interrupt delivered between attempts or as
-  control returns to the header is one more failed attempt
-  the recovery publication classifies, never a bare exit
-  that drops an earlier attempt's ambiguity; the
-  transition from the loop into publication is guarded
-  the same way, and the
-  publication itself is idempotent and retried past
-  interrupts delivered inside it. Recovery settles
+  The worker fsyncs its own dup'd descriptor and
+  closes it itself, so the descriptor's lifetime is
+  bound to the worker's completion: no caller-side
+  close can hand the delayed syscall a closed or
+  reused fd, however the harvest is interrupted.
+  The caller harvests the worker through the
+  completion event the worker itself sets, absorbing
+  interrupts while it waits and waiting without a
+  deadline: thread-state queries never decide the
+  worker is done, because an interrupted join can
+  mark a thread stopped while its target still runs,
+  and neither an entry signal nor an ident can prove
+  a pending bootstrap will never run, so no grace
+  period decides launch. Launch is idempotent —
+  harvest re-drives it, and a native thread is
+  created at most once, relaunched only when no
+  native thread can exist — and harvest is layered
+  through the attempt finally, the attempt handler,
+  the loop-header handler, the publication step, and
+  the descriptor cleanup, so an interrupt at any
+  single harvest boundary leaves the worker for the
+  next layer, never abandoned between launch and
+  harvest. A start that reports failure is decided
+  the same way: an interrupt at the start return
+  boundary for a worker already launched harvests
+  that worker exactly like a clean start, with no
+  duplicate fsync, while a confirmed creation
+  refusal — a RuntimeError from the native launch,
+  the one report that proves no thread was created
+  — fails the attempt closed as a plain EAGAIN
+  failure, the syscall never running inline on the
+  calling thread, where an interrupt at its return
+  would lose a returned fsync's proof, and the retry
+  sequence starts a fresh worker; a descriptor that
+  cannot be dup'd fails the attempt the same way.
+  Interrupts classify by phase: while an attempt's
+  outcome is unknown they classify ambiguity, and
+  once every attempt has a known outcome — a
+  harvested proof, a clean error, or a noted attempt
+  interrupt — the phase settles before publication
+  runs, and later interrupts, at the loop-to-
+  publication transition or inside publication
+  itself, propagate without manufacturing ambiguity
+  or stamping an unbounded marker past a completed
+  attempt, because no syscall is in flight that
+  they could have persisted. The minimal evidence —
+  ambiguity flags when an attempt interrupt is
+  noted, proof flags when a harvest completes — is
+  published incrementally through direct assignments
+  and stamp merges, with no sampled read before the
+  flags, so it stands in shared state even if every
+  later publication layer is itself interrupted;
+  the settled publication then retries harvest,
+  minimal evidence, and the completion recorder
+  until it completes, its loop header inside the
+  guard, never exhausting into a bare exit that
+  discards known ambiguity or a holder's proof.
+  The retry initialization runs inside the attempt
+  guard and the loop header is guarded the same
+  way, so an interrupt delivered between attempts
+  or as control returns to the header still reaches
+  that publication, never a bare exit that drops an
+  earlier attempt's ambiguity.
   unbounded ambiguity a completing attempt postdates —
   an attempt that started after the marker arose bound
   its coverage past every landing the ambiguous attempt

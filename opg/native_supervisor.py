@@ -1107,6 +1107,60 @@ class _HostLock:
         return self._fd is not None
 
 
+class _FsyncWorker(threading.Thread):
+    """Worker thread running one directory fsync.
+
+    Launch is idempotent and interrupt-safe: ``start()``
+    may be called again by the harvest path after an
+    interrupt inside a previous ``start()``. A native
+    thread is created at most once. CPython registers
+    the thread in ``threading._limbo`` before creating
+    it and the bootstrap sets ``_started``/``ident``
+    before unregistering, so a launch interrupted
+    before creation (no limbo entry, no started flag,
+    no ident) is distinguishable from a pending
+    bootstrap, and only the former relaunches. Neither
+    an entry event nor an ident alone can prove a
+    pending bootstrap will never run, so no grace
+    deadline decides launch: harvest waits for the
+    worker's own completion event without a deadline.
+    A ``RuntimeError`` from the native launch is a
+    confirmed creation refusal: it is recorded as
+    refused, harvest never relaunches it, and the
+    attempt fails closed as ``EAGAIN`` with no inline
+    fsync on the calling thread.
+    """
+
+    def __init__(self, target):
+        super().__init__(target=target, daemon=True)
+        self._launch_lock = threading.Lock()
+        self._launch_state = "new"
+        self.launch_refused = False
+
+    def _native_may_exist(self):
+        if self._started.is_set() or self.ident is not None:
+            return True
+        limbo = getattr(threading, "_limbo", None)
+        return limbo is not None and self in limbo
+
+    def start(self):
+        with self._launch_lock:
+            if self._launch_state in ("launched", "refused"):
+                return
+            if self._launch_state == "launching" \
+                    and self._native_may_exist():
+                return
+            self._launch_state = "launching"
+            try:
+                super().start()
+            except RuntimeError:
+                self._launch_state = "refused"
+                self.launch_refused = True
+                raise
+            self._launch_state = "launched"
+
+
+
 class NativeSupervisor:
     """Lease, run, verify, and quarantine one dedicated native world.
 
@@ -1901,594 +1955,583 @@ class NativeSupervisor:
                 # the start-bound proof already
                 # recorded and can never discard it.
                 completion_holder = []
-                publish_state = {}
+                # Phase state machine: "attempts" while a worker
+                # syscall may still be in flight or an attempt's
+                # outcome is not yet known; "settled" once every
+                # attempt has a known outcome (a harvested proof, a
+                # clean error, or a noted attempt interrupt). The
+                # phase freezes in the publication step, before any
+                # publication operation runs, and interrupt noting
+                # classifies by it: an interrupt delivered after
+                # the phase settles — during publication, at the
+                # loop-to-publication transition, in the outer
+                # descriptor cleanup — propagates without creating
+                # ambiguity, because no syscall is in flight that
+                # it could have persisted. Only attempt-phase
+                # interrupts classify ambiguity.
+                phase = "attempts"
+                recorder_recorded = False
+                publish_done = False
+                # Workers whose launch may have created a native
+                # thread and whose outcome is not yet resolved.
+                # Every exit path harvests this list: the attempt
+                # finally, the attempt handler, the loop-header
+                # handler, the publication step, and the outer
+                # descriptor cleanup. An interrupt at any single
+                # harvest call line therefore leaves the worker
+                # for the next layer, never abandoned.
+                outstanding = []
+                unknown_identity_tuple = (
+                    "unknown", box["fsync_dir_path"])
+
+                def _alloc_event():
+                    # Allocate a fresh fsync event past every event
+                    # stamped so far. The counter stamp is this
+                    # call family's own key, read back by direct
+                    # indexing so a preempted sample cannot strand
+                    # the allocation; nested syncs allocate from
+                    # the same counter, keeping events monotonic.
+                    try:
+                        counter = box["fsync_event_counter"]
+                    except KeyError:
+                        counter = 0
+                    counter += 1
+                    box["fsync_event_counter"] = counter
+                    return counter
 
                 def _record_unbounded_marker():
-                    # Stamp unbounded ambiguity with a
-                    # fresh event past every completion
-                    # stamped so far: the recorder
-                    # keeps the classification pending
-                    # beside a proof exactly when this
-                    # marker postdates that proof's
-                    # completing attempt (see
-                    # _record_denial_fsync_completion).
+                    # Stamp unbounded ambiguity with a fresh event
+                    # past every completion stamped so far: the
+                    # recorder keeps the classification pending
+                    # beside a proof exactly when this marker
+                    # postdates that proof's completing attempt
+                    # (see _record_denial_fsync_completion).
                     nonlocal unbounded_marker_event
-                    marker_event = box.get(
-                        "fsync_event_counter", 0) + 1
+                    marker_event = _alloc_event()
                     unbounded_marker_event = max(
                         unbounded_marker_event, marker_event)
-                    box["fsync_event_counter"] = \
-                        marker_event
-                    events = dict(box.get(
-                        "ambiguous_unbounded_events")
-                        or {})
+                    try:
+                        events = box["ambiguous_unbounded_events"]
+                    except KeyError:
+                        events = {}
                     events[dir_identity] = marker_event
-                    box["ambiguous_unbounded_events"] = \
-                        events
+                    box["ambiguous_unbounded_events"] = events
+
+                def _note_propagation_interrupt(exc):
+                    # Record an interrupt for propagation only: it
+                    # arrived after every attempt's outcome was
+                    # known, so it classifies nothing. The first
+                    # recorded exception keeps winning propagation,
+                    # exactly as attempt noting preserves it.
+                    nonlocal interrupt
+                    if interrupt is None:
+                        interrupt = exc
+
+                def _merge_completion_stamp():
+                    # Merge this completion's sequence and event
+                    # stamps into the box stamps, preserving any
+                    # higher stamp a nested sync recorded. The
+                    # stamp keys are this call family's own,
+                    # read back by direct indexing and merged by
+                    # max, so re-running the merge after an
+                    # interrupt is idempotent.
+                    try:
+                        seqs = box["durable_mutation_seqs"]
+                    except KeyError:
+                        seqs = {}
+                    seqs[dir_identity] = max(
+                        seqs.get(dir_identity, 0), completion_seq)
+                    box["durable_mutation_seqs"] = seqs
+                    try:
+                        events = box["durable_attempt_events"]
+                    except KeyError:
+                        events = {}
+                    events[dir_identity] = max(
+                        events.get(dir_identity, 0), completion_event)
+                    box["durable_attempt_events"] = events
+
+                def _publish_minimal():
+                    # Publish the minimal evidence — proof flags
+                    # or ambiguity flags — through direct
+                    # assignments and stamp merges only: no
+                    # sampled reads precede the flags, so an
+                    # interrupt delivered inside publication
+                    # cannot strand the evidence in locals. This
+                    # runs incrementally: when an attempt
+                    # interrupt is noted, when a worker harvest
+                    # completes, and again in the settled
+                    # publication step. It is idempotent and
+                    # recomputes the retain decision from the
+                    # current locals on every run. The completion
+                    # recorder (the full publication) runs after
+                    # it and refines the sink's recorded proof;
+                    # the box proof stamped here already proves
+                    # denial through the box scan when the
+                    # recorder itself is preempted.
+                    nonlocal completion_seq, completion_grant_seq
+                    nonlocal completion_event
+                    if completion_holder:
+                        completion_seq, completion_grant_seq, \
+                            completion_event = \
+                            completion_holder[-1][:3]
+                        # The completed sync settles only the
+                        # ambiguity it covers: an interrupted
+                        # attempt that may have persisted a
+                        # landing past the covered sequence keeps
+                        # this directory's ambiguity in both the
+                        # box and the shared sink. Unbounded
+                        # ambiguity stands against this completion
+                        # only when it arose after the completing
+                        # attempt started: its marker postdates
+                        # the completion's attempt event, or its
+                        # marker recording was preempted in an
+                        # attempt no earlier than the completing
+                        # one. A completing attempt that started
+                        # after the marker arose bound its
+                        # coverage past every landing the
+                        # ambiguous attempt may have persisted, so
+                        # its completion settles the older
+                        # ambiguity without re-dating the marker.
+                        unbounded_stands = ambiguous_unbounded and (
+                            unbounded_marker_event > completion_event
+                            or unbounded_after_attempt
+                            >= completion_event)
+                        retain_ambiguity = unbounded_stands or (
+                            ambiguous_seq is not None
+                            and ambiguous_seq > completion_seq)
+                        durable_ids.add(dir_identity)
+                        box["durable"] = True
+                        box["fsync_dir_identity"] = dir_identity
+                        box["durable_identities"] = durable_ids
+                        if sink is not None:
+                            box["grant_event_seq_at_completion"] = \
+                                completion_grant_seq
+                        if retain_ambiguity:
+                            unknown_ids.add(dir_identity)
+                            box["unknown"] = True
+                            box["unknown_identities"] = unknown_ids
+                            if sink is not None:
+                                sink.setdefault(
+                                    "denial_unknown_dirs",
+                                    set()).add(dir_identity)
+                                sink["denial_unknown"] = True
+                                # The recording below resolves only
+                                # the covered sequence; the newer
+                                # attempt's classification stays
+                                # pending beside its ambiguity. The
+                                # pending flag is recorded before
+                                # the recorder runs — and the
+                                # recorder preserves it whenever a
+                                # landing or ambiguity beyond the
+                                # covered sequence stands — so an
+                                # interrupt at the recorder's return
+                                # cannot leave the older completion
+                                # closing the newer classification.
+                                sink["denial_classification_pending"] \
+                                    = True
+                            if unbounded_stands:
+                                # Re-stamp the unbounded marker past
+                                # this proof in case its recording
+                                # in the attempt handler was itself
+                                # preempted. A marker this completion
+                                # settles is never re-stamped.
+                                try:
+                                    _record_unbounded_marker()
+                                except BaseException:
+                                    pass
+                        else:
+                            unknown_ids.discard(dir_identity)
+                            box["unknown"] = False
+                            box["unknown_identities"] = unknown_ids
+                            if sink is not None:
+                                unknown_dirs = sink.setdefault(
+                                    "denial_unknown_dirs", set())
+                                if dir_identity[0] != "unknown":
+                                    unknown_dirs.discard(dir_identity)
+                                    unknown_dirs.discard(
+                                        unknown_identity_tuple)
+                                sink["denial_unknown"] = bool(
+                                    unknown_dirs)
+                        _merge_completion_stamp()
+                    elif saw_interrupt:
+                        # Ambiguity is sticky across the whole
+                        # retry sequence, classified by every
+                        # attempt, never by the first exception
+                        # alone: an interrupt anywhere in the
+                        # sequence may have landed after a
+                        # completed fsync, so completion is
+                        # unproven until a confirming fsync
+                        # completes. Record the ambiguity so
+                        # outcome decisions fail closed instead
+                        # of treating the sync as proven
+                        # non-completion. Only a completed fsync
+                        # (above) clears it. The shared ambiguity
+                        # sink records it at noting time, so an
+                        # interrupt delivered at any later
+                        # classification or return boundary
+                        # cannot lose it.
+                        unknown_ids.add(dir_identity)
+                        box["unknown"] = True
+                        box["unknown_identities"] = unknown_ids
+                        if sink is not None:
+                            sink.setdefault(
+                                "denial_unknown_dirs",
+                                set()).add(dir_identity)
+                            sink["denial_unknown"] = True
 
                 def _note_attempt_interrupt(exc):
                     nonlocal interrupt, saw_interrupt
                     nonlocal ambiguous_seq
                     nonlocal ambiguous_unbounded
                     nonlocal unbounded_after_attempt
+                    if phase == "settled":
+                        _note_propagation_interrupt(exc)
+                        return
                     if interrupt is None:
                         interrupt = exc
                     if isinstance(exc, OSError):
                         return
                     saw_interrupt = True
-                    # This attempt may have persisted
-                    # every landing recorded up to the
-                    # interrupt — its syscall may have
-                    # completed before the interrupt
-                    # landed — so its ambiguity
-                    # reaches the sequence now
-                    # recorded, not only the sequence
-                    # bound at its start. A sequence
-                    # that cannot even be sampled
-                    # leaves the reach unbounded: the
-                    # ambiguity stands against every
-                    # completion this call publishes,
-                    # however the current sequence
+                    # This attempt may have persisted every
+                    # landing recorded up to the interrupt — its
+                    # syscall may have completed before the
+                    # interrupt landed — so its ambiguity
+                    # reaches the sequence now recorded, not
+                    # only the sequence bound at its start. A
+                    # sequence that cannot even be sampled
+                    # leaves the reach unbounded: the ambiguity
+                    # stands against every completion this call
+                    # publishes, however the current sequence
                     # compares to the covered one.
                     try:
-                        current_seq = box.get(
-                            "mutation_seq", 0)
+                        current_seq = box.get("mutation_seq", 0)
                     except BaseException:
                         current_seq = None
                     if current_seq is None:
                         ambiguous_unbounded = True
                         unbounded_after_attempt = max(
-                            unbounded_after_attempt,
-                            attempt_event)
+                            unbounded_after_attempt, attempt_event)
                         try:
                             _record_unbounded_marker()
                         except BaseException:
                             pass
                         current_seq = attempt_seq \
-                            if attempt_seq is not None \
-                            else 0
+                            if attempt_seq is not None else 0
                     ambiguous_seq = max(
                         ambiguous_seq
-                        if ambiguous_seq is not None
-                        else -1,
-                        attempt_seq
-                        if attempt_seq is not None
-                        else 0,
+                        if ambiguous_seq is not None else -1,
+                        attempt_seq if attempt_seq is not None else 0,
                         current_seq)
+                    # Stamp the ambiguity into shared state at
+                    # noting time: the minimal evidence stands
+                    # even if every later publication layer is
+                    # itself interrupted.
+                    try:
+                        _publish_minimal()
+                    except BaseException:
+                        pass
 
-                def _publish_recovery():
-                    nonlocal completion_seq
-                    nonlocal completion_grant_seq
-                    nonlocal completion_event
-                    nonlocal durable_ids
-                    if "covered" not in publish_state:
-                        publish_state["covered"] = sink.get(
-                            "denial_fsync_covered") \
-                            if sink is not None else None
-                    if completion_holder:
-                        completion_seq, \
-                            completion_grant_seq, \
-                            completion_event = \
-                            completion_holder[-1][:3]
-                        # A fsync of this call completed
-                        # but an interrupt preempted its
-                        # publication (and every
-                        # confirming retry then failed):
-                        # publish the completion now,
-                        # before the interrupt propagates,
-                        # stamping the sequences bound at
-                        # the completing attempt's start
-                        # — a landing recorded after that
-                        # attempt started keeps a higher
-                        # sequence and borrows nothing
-                        # from this completion (see
-                        # _record_denial_fsync_completion).
-                        # The completed sync settles only
-                        # the ambiguity it covers: an
-                        # interrupted attempt that may
-                        # have persisted a landing past
-                        # the covered sequence (a newer
-                        # sync whose syscall completed
-                        # but whose completion recording
-                        # an interrupt preempted) keeps
-                        # this directory's ambiguity in
-                        # both the box and the shared
-                        # sink — publishing the older
-                        # completion must not erase the
-                        # evidence that the newer denial
-                        # may already be durable.
-                        # Unbounded ambiguity stands
-                        # against this completion only
-                        # when it arose after the
-                        # completing attempt started:
-                        # its marker postdates the
-                        # completion's attempt event,
-                        # or its marker recording was
-                        # preempted in an attempt no
-                        # earlier than the completing
-                        # one. A completing attempt
-                        # that started after the
-                        # marker arose bound its
-                        # coverage past every landing
-                        # the ambiguous attempt may
-                        # have persisted, so its
-                        # completion settles the older
-                        # ambiguity: recovery must
-                        # publish the proof and settle,
-                        # never re-date the marker
-                        # past the proof.
-                        unbounded_stands = \
-                            ambiguous_unbounded and (
-                                unbounded_marker_event
-                                > completion_event
-                                or unbounded_after_attempt
-                                >= completion_event)
-                        retain_ambiguity = \
-                            unbounded_stands or (
-                                ambiguous_seq is not None
-                                and ambiguous_seq
-                                > completion_seq)
-                        seqs = dict(
-                            box.get(
-                                "durable_mutation_seqs")
-                            or {})
-                        seqs[dir_identity] = max(
-                            seqs.get(dir_identity, 0),
-                            completion_seq)
-                        durable_ids = durable_ids | {
-                            dir_identity}
-                        events = dict(
-                            box.get(
-                                "durable_attempt_events")
-                            or {})
-                        events[dir_identity] = max(
-                            events.get(dir_identity, 0),
-                            completion_event)
-                        completion_update = {
-                            "durable_attempt_events":
-                                events,
-                            "fsync_dir_identity":
-                                dir_identity,
-                            "durable": True,
-                            "durable_identities":
-                                durable_ids,
-                            "durable_mutation_seqs": seqs,
-                        }
-                        if sink is not None:
-                            completion_update[
-                                "grant_event_seq_at_completion"
-                            ] = completion_grant_seq
-                        box.update(completion_update)
-                        if retain_ambiguity:
-                            unknown_ids.add(dir_identity)
-                            box["unknown"] = True
-                            if sink is not None:
-                                sink.setdefault(
-                                    "denial_unknown_dirs",
-                                    set()).add(dir_identity)
-                                sink["denial_unknown"] = True
-                        else:
-                            unknown_ids.discard(dir_identity)
-                            box["unknown"] = False
-                            if sink is not None:
-                                unknown_dirs = sink.setdefault(
-                                    "denial_unknown_dirs", set())
-                                if dir_identity[0] != "unknown":
-                                    unknown_dirs.discard(
-                                        dir_identity)
-                                    unknown_dirs.discard(
-                                        ("unknown",
-                                         os.path.realpath(
-                                             str(parent))))
-                                sink["denial_unknown"] = bool(
-                                    unknown_dirs)
-                        if retain_ambiguity \
-                                and sink is not None:
-                            # The recording below resolves
-                            # only the covered sequence;
-                            # the newer attempt's
-                            # classification stays pending
-                            # beside its ambiguity. The
-                            # pending flag is recorded
-                            # BEFORE the recorder runs —
-                            # and the recorder preserves it
-                            # whenever a landing or
-                            # ambiguity beyond the covered
-                            # sequence stands (see
-                            # _record_denial_fsync_
-                            # completion) — so an interrupt
-                            # at the recorder's return
-                            # cannot leave the older
-                            # completion closing the newer
-                            # classification.
-                            sink[
-                                "denial_classification_pending"
-                            ] = True
-                        if unbounded_stands:
-                            # Re-stamp the
-                            # unbounded marker
-                            # past this proof in
-                            # case its recording
-                            # in the attempt
-                            # handler was itself
-                            # preempted: the
-                            # recorder keeps the
-                            # classification
-                            # pending beside a
-                            # proof the marker
-                            # postdates. A marker
-                            # this completion
-                            # settles is never
-                            # re-stamped: moving it
-                            # past the proof would
-                            # re-date settled
-                            # ambiguity as newer
-                            # than the fsync that
-                            # persisted past it.
-                            _record_unbounded_marker()
-                        recorder_done = \
-                            sink is not None \
-                            and sink.get(
-                                "denial_fsync_box") \
-                            is box \
-                            and sink.get(
-                                "denial_fsync_covered") \
-                            is not publish_state["covered"]
-                        if not recorder_done:
+                def _close_entry_fd(entry):
+                    if entry["fd"] is not None \
+                            and not entry["fd_closed"]:
+                        entry["fd_closed"] = True
+                        try:
+                            os.close(entry["fd"])
+                        except OSError:
+                            pass
+
+                def _harvest_entry(entry, settled=False):
+                    # Wait for the worker's own completion
+                    # signal, absorbing interrupts delivered to
+                    # this thread while waiting: the worker is
+                    # unaffected by them, and the attempt's
+                    # outcome is known exactly only once the
+                    # signal stands. There is no deadline: a
+                    # pending bootstrap is given however long
+                    # it takes, because no entry signal can
+                    # prove it will never run. Launch is
+                    # re-driven through the worker's idempotent
+                    # start(), which relaunches only when no
+                    # native thread can exist; a confirmed
+                    # creation refusal resolves the attempt as
+                    # EAGAIN and the caller closes the dup'd
+                    # descriptor the worker never owned. On
+                    # completion the minimal proof is published
+                    # before the entry resolves.
+                    while True:
+                        try:
+                            if entry["done"].is_set():
+                                _publish_minimal()
+                                entry["fd_closed"] = True
+                                entry["resolved"] = True
+                                return
+                            worker = entry["worker"]
+                            if worker is None:
+                                _close_entry_fd(entry)
+                                entry["resolved"] = True
+                                return
+                            try:
+                                worker.start()
+                            except RuntimeError:
+                                pass
+                            if worker.launch_refused \
+                                    and not worker._native_may_exist():
+                                entry["outcome"].setdefault(
+                                    "error",
+                                    OSError(
+                                        errno.EAGAIN,
+                                        "cannot start fsync "
+                                        "worker thread"))
+                                _close_entry_fd(entry)
+                                entry["resolved"] = True
+                                return
+                            if entry["done"].is_set():
+                                continue
+                            entry["done"].wait(0.05)
+                        except BaseException as exc:
+                            if settled:
+                                _note_propagation_interrupt(exc)
+                            else:
+                                _note_attempt_interrupt(exc)
+                                entry["interrupted"] = True
+
+                def _harvest_outstanding(settled=False):
+                    for entry in outstanding:
+                        if not entry["resolved"]:
+                            _harvest_entry(entry, settled=settled)
+
+                def _publish_step():
+                    # Settled publication: freeze the phase
+                    # before any publication operation, harvest
+                    # any worker an interrupted harvest layer
+                    # left outstanding, publish the minimal
+                    # evidence, then run the completion recorder
+                    # once. Every step is idempotent, so the
+                    # guard below retries the whole step past
+                    # interrupts delivered inside it. The
+                    # recorder's single update replaces the
+                    # covered list, so an interrupt delivered
+                    # at its return — after the recording
+                    # landed — is detected from the replaced
+                    # list and the recorder is not run again:
+                    # retrying a recording that already landed
+                    # would re-raise at the same return
+                    # boundary forever. The covered snapshot
+                    # is taken defensively after the minimal
+                    # evidence stands, so a sample interrupt
+                    # can neither strand the evidence nor
+                    # block the recorder.
+                    nonlocal phase, publish_done, recorder_recorded
+                    phase = "settled"
+                    _harvest_outstanding(settled=True)
+                    _publish_minimal()
+                    if completion_holder and sink is not None \
+                            and not recorder_recorded:
+                        try:
+                            covered_before = sink.get(
+                                "denial_fsync_covered")
+                        except BaseException:
+                            covered_before = None
+                        try:
                             cls._record_denial_fsync_completion(
                                 sink, box)
-                    elif saw_interrupt:
-                        # Ambiguity is sticky across the whole
-                        # retry sequence, classified by every
-                        # attempt, never by the first exception
-                        # alone: an interrupt anywhere in the
-                        # sequence (for example EIO, then an
-                        # interrupt after the fsync completed,
-                        # then EIO) may have landed after a
-                        # completed fsync, so completion is
-                        # unproven until a confirming fsync
-                        # completes. Record the ambiguity so
-                        # outcome decisions fail closed instead
-                        # of treating the sync as proven
-                        # non-completion. Only a completed
-                        # fsync (above) clears it. The shared
-                        # ambiguity sink records it on the same
-                        # line, so an interrupt delivered at any
-                        # later classification or return boundary
-                        # cannot lose it: every retry of the
-                        # same reset decision carries it forward
-                        # until a confirming fsync completes.
-                        unknown_ids.add(dir_identity)
-                        box["unknown"] = True
-                        if sink is not None:
-                            sink.setdefault(
-                                "denial_unknown_dirs",
-                                set()).add(dir_identity)
-                            sink["denial_unknown"] = True
+                        except BaseException:
+                            try:
+                                recorded = sink.get(
+                                    "denial_fsync_box") is box \
+                                    and sink.get(
+                                        "denial_fsync_covered") \
+                                    is not covered_before
+                            except BaseException:
+                                recorded = False
+                            if recorded:
+                                recorder_recorded = True
+                            raise
+                        recorder_recorded = True
+                    publish_done = True
+
+                def _publish_guard():
+                    # Retry settled publication until it
+                    # completes: the loop header sits inside
+                    # the guard, and exhaustion never falls
+                    # through to a bare exit. Interrupts
+                    # delivered inside publication are
+                    # propagation-only — the phase is settled,
+                    # so they manufacture no ambiguity.
+                    try:
+                        while not publish_done:
+                            try:
+                                _publish_step()
+                            except BaseException as exc:
+                                _note_propagation_interrupt(exc)
+                    except BaseException as exc:
+                        _note_propagation_interrupt(exc)
+                        _publish_guard()
+
                 try:
                     for _ in range(3):
                         try:
-                            # Bind this attempt's
-                            # coverage before its
-                            # syscall runs: the attempt
-                            # covers the landings
-                            # sequenced up to now and no
-                            # landing recorded after
-                            # this point, whenever the
-                            # syscall itself returns.
-                            # The binding — including
-                            # the per-attempt
-                            # initialization — runs
-                            # inside the attempt's
-                            # guard, so an interrupt
-                            # delivered between
-                            # attempts, at the retry
-                            # initialization itself, is
-                            # one more failed attempt
-                            # the retry sequence and
-                            # the recovery publication
-                            # below still classify: an
-                            # earlier attempt's
-                            # ambiguity is never
-                            # dropped by a bare exit
-                            # that skips them. The
-                            # loop header itself is
-                            # guarded the same way (the
-                            # handler below the loop),
-                            # so an interrupt delivered
-                            # as control returns to the
-                            # header classifies the
-                            # earlier attempts too.
+                            # Bind this attempt's coverage before
+                            # its syscall runs: the attempt covers
+                            # the landings sequenced up to now and
+                            # no landing recorded after this point,
+                            # whenever the syscall itself returns.
+                            # The binding — including the
+                            # per-attempt initialization — runs
+                            # inside the attempt's guard, so an
+                            # interrupt delivered between attempts
+                            # is one more failed attempt the retry
+                            # sequence and the publication below
+                            # still classify.
                             attempt_seq = None
                             attempt_grant_seq = 0
-                            attempt_event = box.get(
-                                "fsync_event_counter", 0) + 1
-                            box["fsync_event_counter"] = \
-                                attempt_event
-                            attempt_seq = box.get(
-                                "mutation_seq", 0)
+                            attempt_event = _alloc_event()
+                            attempt_seq = box.get("mutation_seq", 0)
                             attempt_grant_seq = sink.get(
                                 "grant_event_seq", 0) \
                                 if sink is not None else 0
-                            # The fsync runs in a worker
-                            # thread that stamps the
-                            # completion holder the
-                            # moment os.fsync returns.
-                            # Interrupts are delivered
-                            # to this thread, never to
-                            # the worker, so no
-                            # interrupt point exists
-                            # between the syscall's
-                            # return and the stamp: a
-                            # returned fsync's
-                            # start-bound proof is
-                            # recorded before this
-                            # thread can observe the
-                            # return at all. A worker
-                            # whose fsync raises
-                            # records the error instead
-                            # and stamps nothing — an
-                            # interrupted syscall stays
-                            # ambiguous, never proof.
+                            # The fsync runs in a worker thread
+                            # that stamps the completion holder
+                            # the moment os.fsync returns.
+                            # Interrupts are delivered to this
+                            # thread, never to the worker, so no
+                            # interrupt point exists between the
+                            # syscall's return and the stamp. The
+                            # worker fsyncs its own dup'd
+                            # descriptor and closes it itself:
+                            # the descriptor's lifetime is bound
+                            # to the worker's completion, so a
+                            # caller-side close can never hand
+                            # the delayed syscall a closed or
+                            # reused fd, however the harvest is
+                            # interrupted. The worker announces
+                            # completion through an event it sets
+                            # itself, never through thread-state
+                            # queries: an interrupted join can
+                            # mark a thread stopped while its
+                            # target still runs, so is_alive()/
+                            # join() state must never decide that
+                            # the worker is done.
                             outcome = {}
-                            # The worker announces itself
-                            # and its completion through
-                            # events it sets itself, never
-                            # through thread-state queries:
-                            # an interrupted join can mark
-                            # a thread stopped while its
-                            # target still runs, so
-                            # is_alive()/join() state must
-                            # never decide that the worker
-                            # is done or that the fd may
-                            # close. The descriptor stays
-                            # open until the worker's own
-                            # completion event is observed.
                             entered_event = threading.Event()
                             done_event = threading.Event()
-
-                            def _run_fsync():
-                                try:
-                                    entered_event.set()
-                                    completion_holder.append((attempt_seq, attempt_grant_seq, attempt_event, os.fsync(dir_fd)))
-                                except BaseException as exc:
-                                    outcome["error"] = exc
-                                finally:
-                                    done_event.set()
-
-                            attempt_interrupted = False
-
-                            def _harvest_worker():
-                                # Wait for the worker's
-                                # own completion signal,
-                                # absorbing interrupts
-                                # delivered to this
-                                # thread while waiting:
-                                # the worker is
-                                # unaffected by them, and
-                                # the attempt's outcome
-                                # is known exactly only
-                                # once the signal stands.
-                                nonlocal attempt_interrupted
-                                while True:
-                                    try:
-                                        if done_event.is_set():
-                                            return
-                                        done_event.wait(0.05)
-                                    except BaseException \
-                                            as exc:
-                                        _note_attempt_interrupt(
-                                            exc)
-                                        attempt_interrupted = \
-                                            True
-
-                            def _worker_launched(worker,
-                                                 grace=True):
-                                # Whether start()
-                                # launched the worker,
-                                # decided from state the
-                                # worker itself publishes
-                                # (its entry event, its
-                                # thread ident) — never
-                                # from the start call's
-                                # exception alone: an
-                                # interrupt at the start
-                                # return boundary can
-                                # report failure for a
-                                # worker already running.
-                                # A launched worker whose
-                                # entry is not yet
-                                # visible is given a
-                                # bounded grace to
-                                # announce itself; a
-                                # worker that never
-                                # announces and carries
-                                # no ident was never
-                                # launched.
-                                if entered_event.is_set() \
-                                        or worker.ident \
-                                        is not None:
-                                    return True
-                                if not grace:
-                                    # A start failure
-                                    # reported before the
-                                    # launch wait (thread
-                                    # creation refused)
-                                    # launches nothing:
-                                    # no entry can follow.
-                                    return False
-                                deadline = monotonic() + 2.0
-                                while monotonic() < deadline:
-                                    try:
-                                        if entered_event.wait(
-                                                0.01):
-                                            return True
-                                        if worker.ident \
-                                                is not None:
-                                            return True
-                                    except BaseException \
-                                            as exc:
-                                        _note_attempt_interrupt(
-                                            exc)
-                                return entered_event.is_set() \
-                                    or worker.ident \
-                                    is not None
-
-                            worker = threading.Thread(
-                                target=_run_fsync,
-                                daemon=True)
-                            launched = False
+                            entry = {
+                                "worker": None, "fd": None,
+                                "done": done_event,
+                                "outcome": outcome,
+                                "interrupted": False,
+                                "resolved": False,
+                                "fd_closed": False,
+                            }
+                            outstanding.append(entry)
                             try:
-                                worker.start()
-                                launched = True
-                            except BaseException as exc:
-                                if _worker_launched(
-                                        worker,
-                                        grace=not isinstance(
-                                            exc, RuntimeError)):
-                                    # The worker is
-                                    # running despite the
-                                    # start boundary's
-                                    # report: account for
-                                    # it exactly like a
-                                    # clean start — keep
-                                    # the fd valid and
-                                    # harvest its result
-                                    # below, never discard
-                                    # it and never issue a
-                                    # duplicate fsync.
-                                    launched = True
-                                    _note_attempt_interrupt(
-                                        exc)
-                                    attempt_interrupted = True
-                                elif isinstance(exc,
-                                                RuntimeError):
-                                    # No worker could
-                                    # start, so the
-                                    # syscall never ran:
-                                    # the attempt fails
-                                    # closed as a plain
-                                    # failure and the
-                                    # retry sequence
-                                    # starts a fresh
-                                    # worker. The fsync
-                                    # never runs inline on
-                                    # this thread, where
-                                    # an interrupt at the
-                                    # syscall's return
-                                    # would lose a
-                                    # returned fsync's
-                                    # proof.
-                                    outcome["error"] = OSError(
-                                        errno.EAGAIN,
-                                        "cannot start fsync "
-                                        "worker thread")
-                                else:
-                                    # Interrupted before
-                                    # any worker launched:
-                                    # the syscall never
-                                    # ran, and the
-                                    # interrupt classifies
-                                    # the attempt like any
-                                    # other.
-                                    _note_attempt_interrupt(
-                                        exc)
-                                    attempt_interrupted = True
-                            if launched:
-                                _harvest_worker()
+                                entry["fd"] = os.dup(dir_fd)
+                            except OSError as exc:
+                                # No descriptor could be dup'd, so
+                                # no worker starts and the syscall
+                                # never runs: the attempt fails
+                                # closed as a plain failure and the
+                                # retry sequence starts fresh. The
+                                # fsync never runs inline on this
+                                # thread, where an interrupt at the
+                                # syscall's return would lose a
+                                # returned fsync's proof.
+                                outcome["error"] = exc
+                            if "error" not in outcome:
+                                def _run_fsync(_entry=entry):
+                                    try:
+                                        entered_event.set()
+                                        completion_holder.append((
+                                            attempt_seq,
+                                            attempt_grant_seq,
+                                            attempt_event,
+                                            os.fsync(_entry["fd"])))
+                                    except BaseException as exc:
+                                        outcome["error"] = exc
+                                    finally:
+                                        try:
+                                            os.close(_entry["fd"])
+                                        except BaseException:
+                                            pass
+                                        done_event.set()
+
+                                worker = _FsyncWorker(
+                                    target=_run_fsync)
+                                entry["worker"] = worker
+                                try:
+                                    worker.start()
+                                except RuntimeError:
+                                    # Confirmed creation refusal,
+                                    # recorded on the worker: the
+                                    # harvest in the finally
+                                    # resolves the attempt as
+                                    # EAGAIN. No worker could
+                                    # start, so the syscall never
+                                    # ran.
+                                    pass
+                                except BaseException as exc:
+                                    # Interrupted inside start():
+                                    # the worker may already be
+                                    # launched despite the start
+                                    # boundary's report. Account
+                                    # for it exactly like a clean
+                                    # start — the harvest below
+                                    # keeps its descriptor valid
+                                    # and collects its result,
+                                    # never discarding it and
+                                    # never issuing a duplicate
+                                    # fsync.
+                                    _note_attempt_interrupt(exc)
+                                    entry["interrupted"] = True
+                                finally:
+                                    _harvest_entry(entry)
+                            else:
+                                entry["resolved"] = True
                             if "error" in outcome:
                                 raise outcome["error"]
-                            if attempt_interrupted:
+                            if entry["interrupted"]:
                                 raise interrupt
-                            # The worker stamped the
-                            # holder before this thread
-                            # could resume: the bound
-                            # sequences below are the
-                            # completing attempt's own,
-                            # however this thread was
-                            # interrupted around the
-                            # harvest.
-                            completion_seq, \
-                                completion_grant_seq, \
+                            # The worker stamped the holder
+                            # before this thread could resume:
+                            # the bound sequences below are the
+                            # completing attempt's own, however
+                            # this thread was interrupted around
+                            # the harvest.
+                            completion_seq, completion_grant_seq, \
                                 completion_event = \
                                 completion_holder[-1][:3]
                             completed_this_call = True
                             # Publish the completion in one
-                            # update: the durable bit, the
-                            # synced identity, and the
-                            # mutation sequence the sync
-                            # covers land together, so no
-                            # interrupt point exists between
-                            # "durable" and its sequence
-                            # stamp. A durable bit whose
-                            # stamp an interrupt preempted
-                            # would let a landing sequenced
-                            # after this sync borrow a
-                            # completion that persisted the
-                            # pre-landing state (see
-                            # _box_denial_completion_covers).
-                            # The stamp binds the completion
-                            # to the sequence bound at this
-                            # attempt's start: this sync
-                            # persisted every mutation landed
-                            # up to it, and no mutation
-                            # landed after it may borrow the
-                            # completion (see
-                            # _unlink_record). The
-                            # grant-event ordering stamps in
-                            # the same update: which grant
-                            # avenue landings this fsync
-                            # could have persisted is decided
-                            # by the avenue sequence bound at
-                            # the attempt's start, never
-                            # reconstructed from a later
-                            # state in which avenues may have
-                            # landed after this fsync (see
-                            # _grant_fsync_proven).
+                            # update: the durable bit, the synced
+                            # identity, and the mutation sequence
+                            # the sync covers land together, so
+                            # no interrupt point exists between
+                            # "durable" and its sequence stamp.
+                            # The stamp binds the completion to
+                            # the sequence bound at this attempt's
+                            # start: this sync persisted every
+                            # mutation landed up to it, and no
+                            # mutation landed after it may borrow
+                            # the completion. The grant-event
+                            # ordering stamps in the same update.
                             seqs = dict(
-                                box.get(
-                                    "durable_mutation_seqs")
+                                box.get("durable_mutation_seqs")
                                 or {})
                             seqs[dir_identity] = max(
                                 seqs.get(dir_identity, 0),
                                 completion_seq)
-                            durable_ids = durable_ids | {
-                                dir_identity}
+                            durable_ids.add(dir_identity)
                             events = dict(
-                                box.get(
-                                    "durable_attempt_events")
+                                box.get("durable_attempt_events")
                                 or {})
                             events[dir_identity] = max(
                                 events.get(dir_identity, 0),
                                 completion_event)
                             completion_update = {
-                                "durable_attempt_events":
-                                    events,
-                                "fsync_dir_identity":
-                                    dir_identity,
+                                "durable_attempt_events": events,
+                                "fsync_dir_identity": dir_identity,
                                 "durable": True,
-                                "durable_identities":
-                                    durable_ids,
+                                "durable_identities": durable_ids,
                                 "durable_mutation_seqs": seqs,
                             }
                             if sink is not None:
@@ -2500,29 +2543,23 @@ class NativeSupervisor:
                             # its proof in shared state here, at
                             # the fsync itself — never in a
                             # helper return or a caller merge an
-                            # interrupt can preempt (see
-                            # _record_denial_fsync_completion).
-                            # The retry loop re-runs this
-                            # recording when an interrupt
-                            # preempts it, and the shared box
-                            # above carries the completion fact
-                            # even when every retry then fails.
+                            # interrupt can preempt. The retry
+                            # loop re-runs this recording when an
+                            # interrupt preempts it, and the
+                            # shared box above carries the
+                            # completion fact even when every
+                            # retry then fails.
                             cls._record_denial_fsync_completion(
                                 sink, box)
+                            recorder_recorded = True
                             # A completed fsync is the one event
                             # that resolves ambiguity: it proves
                             # the directory state durable, so any
                             # earlier ambiguous attempt in this
                             # sequence is settled. The shared
-                            # ambiguity sink (when a reset decision
-                            # installed one) clears this
+                            # ambiguity sink clears this
                             # directory's ambiguity on the same
-                            # line: the completion persists every
-                            # pending change of this directory,
-                            # settling ambiguity recorded by
-                            # earlier syncs of this directory in
-                            # the same decision as well — and no
-                            # other directory's.
+                            # line — and no other directory's.
                             unknown_ids.discard(dir_identity)
                             box["unknown"] = False
                             if sink is not None:
@@ -2534,116 +2571,82 @@ class NativeSupervisor:
                                     # be established, so it cannot
                                     # prove it synced the directory
                                     # any recorded ambiguity
-                                    # belongs to — the directory at
-                                    # this path may have been
-                                    # replaced since the ambiguous
-                                    # sync. It clears nothing:
-                                    # ambiguity persists and the
-                                    # decision fails closed instead
-                                    # of settling on a guess.
+                                    # belongs to. It clears
+                                    # nothing: ambiguity persists
+                                    # and the decision fails
+                                    # closed instead of settling
+                                    # on a guess.
                                     pass
                                 else:
                                     unknown_dirs.discard(dir_identity)
-                                    # A completing fsync with a
-                                    # proven identity also settles
-                                    # unknown-identity ambiguity
-                                    # recorded for this path: the
-                                    # fsync proves the directory
-                                    # now at the path durable, and
-                                    # every classification re-reads
-                                    # the current records, so
-                                    # ambiguity about an earlier
-                                    # sync whose directory identity
-                                    # was unreadable cannot change
-                                    # the outcome. Known-identity
-                                    # ambiguity of a different
-                                    # directory is never settled
-                                    # this way.
                                     unknown_dirs.discard(
-                                        ("unknown",
-                                         os.path.realpath(
-                                             str(parent))))
+                                        unknown_identity_tuple)
                                 sink["denial_unknown"] = bool(
                                     unknown_dirs)
                             break
                         except BaseException as exc:
-                            # An interrupt may land after
-                            # the fsync completed but
-                            # before its recording on the
-                            # same line. A confirming
-                            # fsync settles the
-                            # classification exactly: the
-                            # directory state is durable
-                            # iff some fsync completed,
-                            # and the retry both proves
-                            # and records it before the
+                            # An interrupt may land after the
+                            # fsync completed but before its
+                            # recording. Harvest any worker the
+                            # interrupted attempt left
+                            # outstanding first — its outcome
+                            # decides the classification — then
+                            # classify the interrupt and let a
+                            # confirming fsync settle the
+                            # classification exactly before the
                             # interrupt propagates.
+                            _harvest_outstanding()
                             _note_attempt_interrupt(exc)
                             continue
                 except BaseException as exc:
-                    # An interrupt delivered at the
-                    # retry loop's own boundary — as
-                    # control returns to the loop
-                    # header, before the next attempt
-                    # enters its guard — escapes the
-                    # attempt handler above. Classify
-                    # it exactly like an attempt
-                    # interrupt and fall through to
-                    # the recovery publication: an
-                    # earlier attempt's ambiguity or
-                    # completion proof must never be
-                    # dropped by a bare exit that
-                    # skips the publication.
-                    _note_attempt_interrupt(exc)
-                # The transition from the retry loop
-                # into recovery publication is itself
-                # guarded: an interrupt delivered on
-                # the transition — after the loop
-                # guard, before publication runs —
-                # is classified like an attempt
-                # interrupt and publication retries
-                # past it, so neither an earlier
-                # attempt's ambiguity nor a completed
-                # attempt's proof in the holder is
-                # dropped by a bare exit through fd
-                # cleanup. The completion holder is
-                # stamped by the fsync worker the
-                # moment os.fsync returns, so its
-                # presence alone proves a completed
-                # attempt — including one whose
-                # interrupt landed on entry to the
-                # stamp, between its stores, or at
-                # the retry loop's header. The
-                # publication is idempotent and
-                # retried past interrupts delivered
-                # inside it: publishing the proof
-                # and ambiguity must never itself be
-                # preempted into a partial state. The
-                # recorder runs once per publication:
-                # its single update replaces the
-                # covered list, so a retry after an
-                # interrupt at the recorder's return
-                # sees the recording already landed
-                # and does not run it again.
-                for _publish_try in range(10):
-                    try:
-                        if interrupt is not None:
-                            _publish_recovery()
-                        break
-                    except BaseException as exc:
+                    # An interrupt delivered at the retry
+                    # loop's own boundary — as control returns
+                    # to the loop header, before the next
+                    # attempt enters its guard — escapes the
+                    # attempt handler above. With a worker
+                    # outstanding it classifies like an attempt
+                    # interrupt and the harvest resolves that
+                    # worker; with every attempt harvested its
+                    # outcome is already known, so the
+                    # interrupt is propagation-only and
+                    # manufactures no ambiguity. Either way the
+                    # settled publication in the finally
+                    # publishes the earlier attempts' evidence.
+                    if any(not e["resolved"] for e in outstanding):
                         _note_attempt_interrupt(exc)
-                        continue
+                        _harvest_outstanding()
+                    else:
+                        _note_propagation_interrupt(exc)
+                finally:
+                    # Settled publication runs on every exit
+                    # path. The minimal evidence already
+                    # stands in shared state from noting and
+                    # harvest time, so even an interrupt at
+                    # this call cannot discard it; the guard
+                    # retries the full publication — harvest,
+                    # minimal evidence, recorder — until it
+                    # completes.
+                    _publish_guard()
                 if interrupt is not None:
                     raise interrupt
             finally:
-                # A pinned descriptor belongs to the pin's
-                # owner, which closes it on release; only
-                # a descriptor opened here is closed here.
-                if pinned_fd is None:
-                    os.close(dir_fd)
+                # Harvest any worker an interrupted
+                # publication left outstanding before the
+                # descriptor closes. A pinned descriptor
+                # belongs to the pin's owner, which closes
+                # it on release; only a descriptor opened
+                # here is closed here. Each worker's own
+                # dup'd descriptor was already closed by
+                # the worker itself.
+                try:
+                    _harvest_outstanding(settled=True)
+                finally:
+                    if pinned_fd is None:
+                        os.close(dir_fd)
         except OSError as exc:
             raise SupervisorError(
                 f"directory fsync failed for {parent}: {exc}") from exc
+
 
     # While the current thread's depth is nonzero,
     # _write_json_atomic lands renames without the directory
