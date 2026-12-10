@@ -493,7 +493,94 @@ Transitions to quarantine:
   bounded acquire retries past is recorded as a
   claim-lock fault and folded into the outcome
   after the target runs (r63-12), so a cancelled
-  fsync never reports clean evidence. The claim
+  fsync never reports clean evidence.
+  Compatibility claim-lock ownership is a token
+  discipline (r69): the ownership mutex
+  serializes every compatibility-lock operation,
+  and ownership is proven only by a token minted
+  inside that mutex. Every acquire path — timed,
+  enter-only, recursive — appends a pending token
+  (verified by read-back; exhaustion attempts no
+  acquire at all) before the acquire call, so a
+  landing-then-raising acquire is never
+  unrecorded: a timed fault adopts the token as
+  held, an enter-only fault resolves it against
+  a level account, and a clean success converts
+  it to held in the same critical section.
+  Resolution never counts releases against an
+  assumed landing: an upper-bound level account
+  starts at one, clean releases decrement it,
+  probe acquisitions increment it, and the token
+  frees only when the account reaches zero or a
+  witness proves the lock free. The foreign
+  acquire call itself runs outside the mutex
+  with the pending token standing, so a paused
+  foreign entry cannot strand the mutex; a
+  foreign thread's token resolves by probe or
+  witness only, never by an exit or release
+  from this thread, which could steal the
+  owner's landed level on a lock whose release
+  is not owner-enforced — and a conversion
+  verifies the token still stands, so a token
+  another thread's resolution already freed
+  fails closed instead of converting. The witness
+  thread is joined inside the critical section
+  (never timed out past it), releases only its
+  own levels, and its unknown verdict is
+  evidence in neither direction — token absence
+  under the mutex is the only nonownership
+  proof, and an unreadable token snapshot fails
+  closed toward the drain instead of
+  authorizing a foreign release. Release drains
+  only the calling thread's tokens, and the
+  hold record is a mirror of held tokens, never
+  an authority: a stale record cannot authorize
+  entry while another thread's token stands.
+  This removes the witness/probe inference
+  class — handoff windows, outlived witnesses,
+  balancing miscounts, stale-record entry — by
+  construction: no observation of the foreign
+  lock happens outside the mutex, and every
+  foreign state that cannot be observed
+  atomically resolves to unknown and fails
+  closed (a bounded leak, never a release).
+  Descriptor closes raise the stamp generation
+  floor before identity capture (r69): any path
+  that can arm a close first stores a floor
+  above every prior proof generation and
+  verifies it by read-back, so an
+  identity-unavailable close aborts before
+  arming instead of consuming its marker with
+  an old proof intact. Capture processes every
+  matching stamp record — a direct sentinel hit
+  never starves later records — and a faulted
+  record read is unknown, hence reachable,
+  never absent: a restored-mark read fault
+  cannot hide an orphan. Reclaim channels claim
+  before closing (r69): a stamp-record slot or
+  pending-guard entry is cleared and verified
+  before its child close runs, so a finish gate
+  can never re-enter the reclaim it is already
+  running, and an unlanded child re-publishes
+  its entry. Receipt-free pending guards have a
+  capture consumer: capture on a description
+  closes pending guards whose identity matches
+  it (or whose number is proven gone) through
+  their own receipts. Guard-box reads are
+  strict: an exhausted read is unknown, never
+  empty, so acquisition never overwrites a live
+  boxed entry, adoption requires a matched
+  entry, and a boxed slot whose final recovery
+  claims nothing is published before the close
+  returns. The reaper registers on independent
+  channels (r69): an append-only list and the
+  pending set confirm separately, a lease whose
+  registration exhausts on every channel is
+  never claimed, the drain reads each channel
+  on its own proof, and a discard keeps
+  whichever channel still holds the only
+  reference — set-only registration survives
+  until the attribute channel confirms. The claim
   loop and dispatch run inside one terminal
   guarantee (r63-13) whose locals are
   pre-initialized, with a thread-entry backstop
