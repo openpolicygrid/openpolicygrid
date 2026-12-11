@@ -320,10 +320,15 @@ a substitute directory installed at the staging
 pathname, even after teardown's identity sample,
 is renamed back, preserved, and reported, never
 removed; after a removal the parent directory is
-scanned for the claimed identity, so a claimed
-directory that survived elsewhere, or a staging
-pathname reoccupied after the claim rename, is
-likewise named. Reporting on an exception exit
+scanned for the claimed identity, and an
+identity-verified survivor marks the established
+staging path relocated and unverified — the scan
+name itself is never rendered as a diagnostic
+location, because only locations the fixture
+established may be named — while a staging
+pathname reoccupied after the claim rename is
+recorded only when the occupant's identity still
+matches the claimed directory. Reporting on an exception exit
 runs after teardown, so a staging pathname
 teardown itself preserves — a failed parent
 open, exhausted teardown names, or an entry
@@ -341,8 +346,12 @@ named; a survivor gets one second
 identity-verified removal attempt and is
 preserved and reported when it cannot be
 removed empty, and a survivor is recorded in the
-ledger at identification time, before that second
-attempt, so an interrupted attempt still names it.
+ledger at identification time — against the
+established staging path, never the scan name —
+before that second
+attempt, so an interrupted attempt still reports
+the established staging path as relocated and
+unverified instead of naming the scan result.
 A recorded staging location is named from its
 ledger record when verification cannot observe
 it: only a file-not-found result proves a recorded
@@ -470,12 +479,34 @@ and every established location are recorded in a bounded operation-scoped
 recovery ledger: one ledger is created fresh per discard operation, owned
 by the fixture, and carried only through the operation's own call chain —
 never stored on the class, never passed as a mutable container through
-wrapped callables, and never reachable from an exception payload. Locations
-enter the ledger only as exact strings computed by fixture code from
-fixture-known path components at the moment the fixture establishes the
-location on disk, normalized once at establishment, and are discarded when
-provably gone; the ledger dies with the operation, so no process-lifetime
-registry retains signals, causes, or tracebacks. Placeholder signals carry
+wrapped callables, and never reachable from an exception payload. A nested
+discard operation creates its own ledger; the inner operation never sees,
+freezes, prunes, or writes the outer operation's records, and no ambient
+or context-carried ledger exists. Every location is first recorded as an
+intent — an exact string computed by fixture code from fixture-known path
+components, bounds-checked component-wise against the operation's
+registered roots (a path escaping its root, or any location when no root
+is registered, is never claimed) — before the filesystem effect that
+could establish it, and an intent is promoted to established only on an
+identity-verified observation: the device and inode captured at the
+first post-effect observation must match the identity the fixture
+expects, never mere existence. An entry that exists without a verified
+identity, or whose verification fails for any reason other than a
+file-not-found proof of absence, renders as recorded but unverified
+instead of being asserted preserved or silently dropped; entries are
+structured records, never joined or split on newline, so a filename
+containing a newline round-trips exactly. A successful recovery retry
+clears the staged entries it restored, so the report never names a
+staging location the retry already emptied. Handlers consume only the
+ledger's frozen snapshot — immutable entries returned by establishment —
+so no mutable list crosses a wrapper boundary into rendering, and a
+snapshot taken before a wrapped call cannot be altered by it. The
+ledger closes when the operation exits: retained references through
+exception tracebacks, copied contexts, or captured arguments observe a
+closed ledger whose recording is inert, and the ledger
+dies with the operation, so no process-lifetime registry retains
+signals, causes, or
+tracebacks. Placeholder signals carry
 no provenance: handlers consult only ledger entries established during
 their own call, so a signal the call did not establish — forged, replayed,
 or bare — establishes nothing and takes the ordinary-failure route, with no
@@ -491,7 +522,18 @@ cannot supply staging locations. Interrupts are never classified through
 ``isinstance``: ordinary handling catches ``Exception`` and lets
 ``BaseException`` propagate naturally, cleanup during interrupt
 propagation cannot mask the original interrupt, and a descriptor close
-that raises the first interrupt propagates it. A failed restore wrapper
+that raises the first interrupt propagates it. Interrupt handling is
+first-interrupt-wins: cleanup closes every descriptor it owns, preserves
+the first interrupt, and suppresses only later ordinary errors, and
+staging recovery likewise suppresses only a second interrupt, never the
+first. Descriptor ownership is single-owner: a holder is cleared before
+its close, so no descriptor is closed twice and no close failure can
+delete a registration twice. An interrupt escaping the discard root
+preserves the interrupt's identity and retains its location evidence:
+the quarantine candidate is recorded as an intent before the move, and
+the interrupt is re-raised explicitly chained from a fixture error
+naming the established locations, so the evidence travels with the
+interrupt instead of being lost at the root boundary. A failed restore wrapper
 explicitly chains the triggering error while the outer diagnostic omits its
 text. The pending exception graph is not traversed or repaired;
 callbacks cannot alter which location the renderer reports
