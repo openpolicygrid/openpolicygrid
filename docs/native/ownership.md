@@ -132,6 +132,23 @@ is one close syscall per descriptor pinned under those checks), and
 registry snapshots and retirement are sliced or O(1) so a backlog
 cannot delay cancellation observation; expiry retains the entry
 (R18A-3).
+R19A closes the remaining gaps in that proof. For reap-only entries,
+the supervisor freezes the freeze scope — group members plus
+descendant-era session members, exactly the processes that can fork
+group members or trade into the group — with pidfds before validating
+a clear result; a member that disappears,
+changes incarnation, or cannot be pinned invalidates the proof. This
+prevents both same-tick PID reuse and existing processes exchanging
+group membership between stat reads from making a continuously occupied
+group appear empty. The signaling path uses the same freeze-and-validate
+rule before it accepts clear. Reap-only scans also compare the PID
+namespace inode of the procfs mount with the caller's namespace; matching
+numeric PID and PGID values alone do not establish that `/proc` describes
+the caller's namespace. Claim release and member-fd teardown preserve
+ownership when the sweep deadline or cancellation latch arrives: pending
+releases/closes are drained in later bounded slices. Every confirmation
+stat is followed by a deadline check, and an expired confirmation cannot
+retire an entry (R19A-1 through R19A-5).
 An ambiguous member — present but not admitted for signaling — is never
 signaled and blocks retirement.
 The entry persists, with bounded retries, until the group is proven
@@ -179,16 +196,29 @@ the descriptor is closed once, and a close error is treated as
 closed (Linux releases the descriptor even when close reports an
 error); `(st_dev, st_ino, st_mode)` metadata is not ownership proof
 and never authorizes a retry-close against a recycled number.
-Registry ownership transfers at the moment registration stores (or
-parks) the descriptor — the caller's ownership slot is cleared inside
-registration, before any later failable step — so a post-registration
-exception can never leave a stale owner able to re-register a closed
-and recycled number (R18B-7). An fdinfo read failure other than a
-missing entry is unknown ownership state: the registry retains the
-pidfd and retries, and retirement remains pending until it can safely
-close the descriptor; a missing fdinfo entry proves the number is
-already closed and discharges ownership without a second close
-(R18B-8).
+Registry ownership transfers at the moment registration stores or parks
+the descriptor; the transfer callback clears the caller's slot at that
+point, before any later failable step. A parked item has one owner even
+if a sweep merges and consumes it before the registering call resumes
+(R18B-7, R19B-3). Launch proof and its tick bound are monotonic: a failed
+late bound refresh cannot erase an earlier saved bound, and a competing
+reap after pipe provenance was established retains the pidfd and proof
+for reaped-mode cleanup (R19B-1). Registry reap and signal operations
+claim the entry before validating and duplicating its pidfd; an external
+close cannot race between validation and the dup and redirect an
+operation to a replacement descriptor (R19B-2).
+
+An fdinfo read failure, including `ENOENT`, is unknown ownership state,
+not proof that the descriptor is closed. The registry retains the pidfd
+and retries. Registry pidfd ownership also records the open-file
+description's device and inode when it stores the descriptor; `Pid: -1`
+alone does not authorize use or close of a reaped pidfd. Closing is a
+single attempt: if Linux reports an error after releasing the number, the
+registry discharges that ownership and never retries against a recycled
+fd number (R18B-8, R19B-5, R19B-6). Helper acquisition that cannot start
+within its original budget defers without running inline, and fallback
+signaling rechecks the deadline after identity verification before it
+signals (R19B-4).
 If group cleanup is incomplete, the orphan registry entry and its identity
 are retained for a later sweep even after the leader is reaped. Sweeping
 continues to reap retained leaders after cancellation; cancellation
