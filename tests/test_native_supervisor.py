@@ -35700,11 +35700,21 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                 killed["value"] = "stopped"
             elif sig == __import__("signal").SIGKILL:
                 killed["value"] = True
+        def thread_states(pid):
+            return [fake_stat(pid)[1]]
+
+        def run_witness(pid):
+            return ((pid, 1 if killed["value"] else 0, 0),)
+
         with mock.patch("opg.native_supervisor._procfs_matches_caller", return_value=True), \
                 mock.patch("opg.native_supervisor._proc_identity", return_value=identity), \
                 mock.patch("opg.native_supervisor._leader_unreaped", return_value=True), \
                 mock.patch("opg.native_supervisor.os.listdir", return_value=[str(identity[0])]), \
                 mock.patch("opg.native_supervisor._proc_stat", side_effect=fake_stat), \
+                mock.patch("opg.native_supervisor._proc_thread_states",
+                           side_effect=thread_states, create=True), \
+                mock.patch("opg.native_supervisor._proc_run_witness",
+                           side_effect=run_witness, create=True), \
                 mock.patch("opg.native_supervisor.os.pidfd_open", return_value=71), \
                 mock.patch("builtins.open", side_effect=lambda *_a, **_k: __import__("io").StringIO("Pid:\t424242\n")), \
                 mock.patch("opg.native_supervisor.os.close"), \
@@ -35920,10 +35930,20 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             registrar.start()
             resume.set()
             sweep.join(2); registrar.join(2)
-            self.assertIn(proc, registry)
+            # The registrar's zero budget is already expired,
+            # so its registration parks instead of taking the
+            # registry lock after expiry (R20A-4); the sweep
+            # must not lose the obligation either way.
+            pending = native_supervisor_module._WORKER_ORPHAN_PENDING
+            self.assertTrue(
+                proc in registry
+                or any(item[0] is proc for item in pending),
+                "concurrent registration was lost")
             live["value"] = False
             native_supervisor_module._sweep_worker_orphans()
             self.assertNotIn(proc, registry)
+            self.assertFalse(
+                any(item[0] is proc for item in pending))
         finally:
             resume.set()
             sweep.join(2)
@@ -36787,13 +36807,12 @@ os.kill(child_pid, signal.SIGKILL)
             with mock.patch("opg.native_supervisor.signal.pidfd_send_signal",
                             side_effect=record_and_deliver):
                 native_supervisor_module._sweep_worker_orphans()
-            # The freeze proof SIGSTOP/SIGCONTs session members
-            # (reversible, R19A-1); the safety property is that
-            # no replacement member is ever killed.
+            # Classification precedes every signal (R20 N1):
+            # proven replacement-session nonmembers are never
+            # pinned or signaled — no SIGSTOP, SIGCONT, or
+            # SIGKILL reaches the replacement session.
             self.assertEqual(
-                [sig for _fd, sig in sent
-                 if sig == signal_module.SIGKILL], [],
-                "replacement session was killed")
+                sent, [], "replacement session was signaled")
             self.assertNotIn(stub, native_supervisor_module._WORKER_ORPHANS,
                              "stale entry did not retire")
             self.assertIsNone(replacement.poll())
@@ -38666,50 +38685,101 @@ class WorkerR18FixTest(WorkerSubstrateTestBase):
             module._WORKER_ORPHANS.remove(proc)
 
     def test_r18_a1_pid_reuse_is_not_a_stable_clear_confirmation(self):
+        # Discriminating incarnation regression (R20 (b)):
+        # member 123 in the group is pinned and stopped, then
+        # its PID is reused by a new live group incarnation.
+        # Verification is tied to the pinned incarnation (the
+        # old fd reports ESRCH/gone), so a correct freeze
+        # must re-pin the new incarnation — pin count 2, the
+        # second pin stopped — and retain the obligation. A
+        # freeze that ignores the incarnation change (the old
+        # test stubbed verification to always succeed and
+        # only counted reads) pins once and clears.
+        module = native_supervisor_module
         proc = type("Proc", (), {"pid": 900001})()
-        # The numeric PID is stable while the incarnation changes
-        # after the first read. The freeze snapshot must wait for
-        # the new incarnation to appear unchanged on consecutive
-        # reads before confirming clear.
-        stat_reads = []
-        stopped = {"v": False}
+        state = {"tick": 10, "stopped": False, "reused": False}
+        pins = []
+
         def read_stat(_pid):
-            stat_reads.append(None)
-            tick = 10 if len(stat_reads) == 1 else 11
-            return (123, tick, 900001, 1), ("T" if stopped["v"] else "S")
-        def fake_signal(_fd, sig):
+            if state["stopped"] and not state["reused"]:
+                # Reuse lands after the first incarnation is
+                # stopped: same PID, new tick, running, in
+                # the group.
+                state["reused"] = True
+                state["tick"] = 11
+                state["stopped"] = False
+            return (123, state["tick"], 900001, 900001), (
+                "T" if state["stopped"] else "S")
+
+        def pin(pid, deadline=None):
+            fd = os.open("/dev/null", os.O_RDONLY)
+            pins.append((fd, state["tick"]))
+            return fd
+
+        def verify(fd, pid, ident):
+            pinned = dict(pins).get(fd)
+            return pinned is not None and pinned == ident[1]
+
+        def fake_signal(fd, sig):
             import signal as signal_module
+            pinned = dict(pins).get(fd)
+            if pinned is None or pinned != state["tick"]:
+                raise OSError(errno.ESRCH, "pinned incarnation gone")
             if sig == signal_module.SIGSTOP:
-                stopped["v"] = True
+                state["stopped"] = True
             elif sig == signal_module.SIGCONT:
-                stopped["v"] = False
-        with mock.patch.object(native_supervisor_module.os, "listdir",
+                state["stopped"] = False
+
+        def thread_states(pid):
+            return ["T" if state["stopped"] else "S"]
+
+        def run_witness(pid):
+            return ((pid, 1 if state["reused"] else 0, 0),)
+
+        with mock.patch.object(module.os, "listdir",
                                return_value=["123"]), \
-                mock.patch.object(native_supervisor_module, "_proc_stat",
+                mock.patch.object(module, "_proc_stat",
                                   side_effect=read_stat), \
-                mock.patch.object(native_supervisor_module, "_proc_ppid",
+                mock.patch.object(module, "_proc_ppid",
                                   return_value=1), \
-                mock.patch.object(native_supervisor_module, "_pin_member_fd",
-                                  side_effect=lambda pid, deadline=None:
-                                  os.open("/dev/null", os.O_RDONLY)), \
-                mock.patch.object(native_supervisor_module.signal,
+                mock.patch.object(module, "_pin_member_fd",
+                                  side_effect=pin), \
+                mock.patch.object(module.signal,
                                   "pidfd_send_signal",
                                   side_effect=fake_signal), \
-                mock.patch.object(native_supervisor_module,
-                                  "_verify_member_fd",
-                                  return_value=True, create=True), \
-                mock.patch.object(native_supervisor_module,
-                                  "_procfs_matches_caller", return_value=True), \
-                mock.patch.object(native_supervisor_module.time, "sleep"):
-            native_supervisor_module._WORKER_ORPHAN_REAP_IDENTITIES[proc] = (
+                mock.patch.object(module, "_verify_member_fd",
+                                  side_effect=verify, create=True), \
+                mock.patch.object(module, "_proc_thread_states",
+                                  side_effect=thread_states,
+                                  create=True), \
+                mock.patch.object(module, "_proc_run_witness",
+                                  side_effect=run_witness,
+                                  create=True), \
+                mock.patch.object(module, "_procfs_matches_caller",
+                                  return_value=True), \
+                mock.patch.object(module.time, "sleep"):
+            module._WORKER_ORPHAN_REAP_IDENTITIES[proc] = (
                 900001, 1, 900001, 900001)
+            module._WORKER_ORPHAN_BOUND_UNTIL[proc] = 1000
             try:
-                self.assertTrue(native_supervisor_module._group_clear_unproven(
-                    proc, deadline=time.monotonic() + 1))
-                self.assertGreaterEqual(len(stat_reads), 4)
+                result = module._group_clear_unproven(
+                    proc, deadline=time.monotonic() + 5)
+                # The new incarnation is a live group member:
+                # the obligation is retained, and the retry
+                # was caused by the incarnation change (a
+                # second pin of the new tick, stopped).
+                self.assertFalse(result)
+                self.assertEqual([tick for _fd, tick in pins],
+                                 [10, 11])
+                self.assertTrue(state["reused"])
             finally:
-                native_supervisor_module._WORKER_ORPHAN_REAP_IDENTITIES.pop(
-                    proc, None)
+                module._WORKER_ORPHAN_REAP_IDENTITIES.pop(proc, None)
+                module._WORKER_ORPHAN_BOUND_UNTIL.pop(proc, None)
+                for fd, _tick in pins:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
     def test_r18_a2_reap_only_clear_rejects_foreign_procfs_namespace(self):
         proc = type("Proc", (), {"pid": 900002})()
@@ -39179,14 +39249,24 @@ class WorkerR18FixTest(WorkerSubstrateTestBase):
 
     def test_r18_b8_fdinfo_failure_retains_registry_pidfd(self):
         proc = type("Proc", (), {"pid": 900004})()
-        native_supervisor_module._WORKER_ORPHAN_PIDFDS[proc] = 42
+        fd = os.open("/dev/null", os.O_RDONLY)
+        native_supervisor_module._WORKER_ORPHAN_PIDFDS[proc] = fd
         try:
             with mock.patch("builtins.open", side_effect=OSError(errno.EMFILE,
-                                                                  "fd table full")):
+                                                                  "fd table full")), \
+                    mock.patch.object(
+                        native_supervisor_module.os, "dup",
+                        side_effect=OSError(errno.EMFILE,
+                                            "fd table full")):
                 self.assertFalse(native_supervisor_module._close_held_pidfd(proc))
-            self.assertEqual(native_supervisor_module._WORKER_ORPHAN_PIDFDS[proc], 42)
+            self.assertEqual(native_supervisor_module._WORKER_ORPHAN_PIDFDS[proc], fd)
+            os.fstat(fd)
         finally:
             native_supervisor_module._WORKER_ORPHAN_PIDFDS.pop(proc, None)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def test_r18_b8_reap_entry_fdinfo_failure_retains_fd_and_zombie(self):
         module = native_supervisor_module
@@ -39311,6 +39391,8 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
                           for pid, (ident, state, ppid)
                           in procs.items()}
             self.fd_pid = {}
+            self.threads = {}
+            self.run_counters = {}
             self.signals = []
             self.stat_hooks = []
             self.listdir_hooks = []
@@ -39364,6 +39446,30 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
             elif sig == signal_module.SIGKILL:
                 self.procs[pid][1] = "Z"
 
+        def act(self, pid):
+            """Model pid running: its run witness changes."""
+            self.run_counters[pid] = self.run_counters.get(pid, 0) + 1
+
+        def thread_states(self, pid):
+            entry = self.procs.get(pid)
+            if entry is None:
+                return None
+            threads = self.threads.get(pid)
+            if threads is None:
+                return [entry[1]]
+            return list(threads)
+
+        def run_witness(self, pid):
+            entry = self.procs.get(pid)
+            if entry is None:
+                return None
+            threads = self.threads.get(pid)
+            tids = [pid] if threads is None else list(range(
+                pid * 1000, pid * 1000 + len(threads)))
+            return tuple(sorted(
+                (tid, self.run_counters.get(pid, 0), 0)
+                for tid in tids))
+
         def fake_open(self, path, *args, **kwargs):
             if "fdinfo" in str(path):
                 import io
@@ -39390,10 +39496,16 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
                                   side_effect=self.send_signal),
                 mock.patch.object(module, "_procfs_matches_caller",
                                   return_value=True),
+                mock.patch.object(module, "_proc_thread_states",
+                                  side_effect=self.thread_states,
+                                  create=True),
+                mock.patch.object(module, "_proc_run_witness",
+                                  side_effect=self.run_witness,
+                                  create=True),
                 mock.patch("builtins.open", side_effect=self.fake_open),
             )
 
-        def run(self, fn):
+        def run(self, fn, close_fds=True):
             patches = self.patches()
             for patch in patches:
                 patch.start()
@@ -39402,11 +39514,12 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
             finally:
                 for patch in reversed(patches):
                     patch.stop()
-                for fd in list(self.fd_pid):
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+                if close_fds:
+                    for fd in list(self.fd_pid):
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
 
     def _carrier_fake(self):
         session = group = 900001
@@ -39419,6 +39532,7 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
         def fork_carrier(f, pid):
             if pid == 123 and not fired["fork"]:
                 fired["fork"] = True
+                f.act(124)
                 # P forks carrier C at X's recycled PID (same
                 # start tick) and leaves the group.
                 f.procs[123] = [(123, 10, session, group), "S", 124]
@@ -39427,6 +39541,7 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
         def carrier_forks(f):
             if f.listdir_count == 2 and not fired["carrier"]:
                 fired["carrier"] = True
+                f.act(123)
                 # C forks live member D and leaves the group
                 # before its stat read.
                 # D starts at/after the retained tick bound, so
@@ -39481,12 +39596,14 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
         def stage1(f, pid):
             if pid == 123 and stage["n"] == 0 and acting(124):
                 stage["n"] = 1
+                f.act(124)
                 f.procs[123] = [(123, 10, session, group), "S", 124]
                 f.procs[124] = [(124, 10, session, 1), "S", session]
 
         def stage2(f):
             if stage["n"] == 1 and acting(123):
                 stage["n"] = 2
+                f.act(123)
                 f.procs[125] = [(125, 10, session, group), "S", 123]
                 f.procs[123] = [(123, 10, session, 1), "S", 124]
 
@@ -39494,6 +39611,7 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
             if pid == 124 and stage["n"] == 2 and acting(125) \
                     and f.listdir_count >= 3:
                 stage["n"] = 3
+                f.act(125)
                 del f.procs[123]
                 f.procs[123] = [(123, 10, session, group), "S", 125]
                 f.procs[125] = [(125, 10, session, 1), "S", 123]
@@ -39501,6 +39619,7 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
         def stage4(f):
             if stage["n"] == 3 and acting(123):
                 stage["n"] = 4
+                f.act(123)
                 f.procs[126] = [(126, 10, session, group), "S", 123]
                 f.procs[123] = [(123, 10, session, 1), "S", 125]
 
@@ -39556,6 +39675,8 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
 
         def trade(f, pid):
             if pid == 125 and f.procs[125][1] != "T":
+                f.act(124)
+                f.act(125)
                 p_group = f.procs[124][0][3]
                 q_group = f.procs[125][0][3]
                 f.procs[124][0] = (124, 10, session, q_group)
@@ -39568,6 +39689,8 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
                 # leaves it, so each pass repeats the trade.
                 # Stopped members cannot trade.
                 if f.procs[124][1] != "T" and f.procs[125][1] != "T":
+                    f.act(124)
+                    f.act(125)
                     f.procs[124][0] = (124, 10, session, group)
                     f.procs[125][0] = (125, 10, session, 777)
 
@@ -39700,16 +39823,28 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
             self.assertTrue(module._procfs_matches_caller())
 
     def test_r19_a4_sweep_release_bounded_by_remaining_budget(self):
+        # The latch callback must actually fire (R20 (c)):
+        # the sweep's clear check latches cancellation and
+        # starts a lock holder, so the sweep's own release
+        # runs contended under a short remaining budget.
         module = native_supervisor_module
         proc = type("Proc", (), {"pid": 900020, "returncode": 0})()
+        # Isolate from registry leftovers of earlier tests:
+        # the sweep budget assertions assume proc is the only
+        # entry the sweep processes.
+        with module._WORKER_ORPHANS_LOCK:
+            saved_orphans = list(module._WORKER_ORPHANS)
+            saved_set = set(module._WORKER_ORPHAN_SET)
+            saved_claims = dict(module._WORKER_ORPHAN_CLAIMS)
+            module._WORKER_ORPHANS[:] = []
+            module._WORKER_ORPHAN_SET.clear()
+            module._WORKER_ORPHAN_CLAIMS.clear()
+        saved_pending = list(module._WORKER_ORPHAN_PENDING)
+        saved_releases = list(module._PENDING_CLAIM_RELEASES)
+        module._WORKER_ORPHAN_PENDING[:] = []
+        module._PENDING_CLAIM_RELEASES[:] = []
         module._register_worker_orphan(proc)
         latched_at = {}
-
-        def clear_with_latch(_proc, deadline=None):
-            latched_at["t"] = time.monotonic()
-            module._SUPERVISOR_CANCEL.set()
-            return False
-
         holder_acquired = threading.Event()
 
         def hold_lock():
@@ -39718,39 +39853,47 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
             time.sleep(1.3)
             module._WORKER_ORPHANS_LOCK.release()
 
+        def clear_with_latch(_proc, deadline=None):
+            latched_at["t"] = time.monotonic()
+            module._SUPERVISOR_CANCEL.set()
+            holder = threading.Thread(target=hold_lock, daemon=True)
+            holder.start()
+            latched_at["holder"] = holder
+            self.assertTrue(holder_acquired.wait(2))
+            return False
+
         try:
             with mock.patch.object(module, "_reap_entry",
                                    return_value=True), \
                     mock.patch.object(
                         module, "_group_clear_unproven",
                         side_effect=clear_with_latch):
-                # Claim first, then contend the release.
-                self.assertTrue(module._claim_registered_orphan_entry(
-                    proc, deadline=time.monotonic() + 2))
-                holder = threading.Thread(target=hold_lock,
-                                          daemon=True)
-                holder.start()
-                self.assertTrue(holder_acquired.wait(2))
                 started = time.monotonic()
-                try:
-                    module._release_orphan_entry(
-                        proc, deadline=time.monotonic() + 0.25)
-                except TypeError:
-                    # Pristine signature: unbounded release.
-                    module._release_orphan_entry(proc)
+                module._sweep_worker_orphans(
+                    deadline=time.monotonic() + 0.25)
                 elapsed = time.monotonic() - started
+            self.assertIn("t", latched_at)
             self.assertLess(elapsed, 0.8)
             # Claim semantics preserved while deferred.
             self.assertIn(proc, module._WORKER_ORPHAN_CLAIMS)
-            holder.join(5)
+            latched_at["holder"].join(5)
             drain = getattr(module, "_drain_pending_claim_releases",
                             None)
-            if drain is not None:
-                drain(deadline=time.monotonic() + 2)
+            self.assertIsNotNone(drain)
+            drain(deadline=time.monotonic() + 2,
+                  latched_at_start=True)
             self.assertNotIn(proc, module._WORKER_ORPHAN_CLAIMS)
         finally:
             module._SUPERVISOR_CANCEL.clear()
             self._cleanup_entry(proc)
+            with module._WORKER_ORPHANS_LOCK:
+                module._WORKER_ORPHANS[:] = saved_orphans
+                module._WORKER_ORPHAN_SET.clear()
+                module._WORKER_ORPHAN_SET.update(saved_set)
+                module._WORKER_ORPHAN_CLAIMS.clear()
+                module._WORKER_ORPHAN_CLAIMS.update(saved_claims)
+            module._WORKER_ORPHAN_PENDING[:] = saved_pending
+            module._PENDING_CLAIM_RELEASES[:] = saved_releases
 
     def test_r19_a4_member_fd_closes_slice_on_latch(self):
         module = native_supervisor_module
@@ -39791,16 +39934,23 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
         try:
             with mock.patch.object(module.os, "close",
                                    side_effect=slow_close):
-                _sent, _complete = fake.run(run_signaling)
+                # close_fds=False: the fake must not close the
+                # queued descriptors itself, or the drain
+                # assertions below pass even if the drain
+                # never closes a live FD (R20 (c)).
+                _sent, _complete = fake.run(run_signaling,
+                                            close_fds=False)
             self.assertLess(timed["elapsed"], 1.0)
             pending = list(getattr(
                 module, "_PENDING_MEMBER_FD_CLOSES", []))
             self.assertTrue(pending)
+            for fd, _cont in pending:
+                os.fstat(fd)  # still live before the drain
             module._SUPERVISOR_CANCEL.clear()
             drain = getattr(module,
                             "_drain_pending_member_fd_closes", None)
-            if drain is not None:
-                drain(deadline=time.monotonic() + 5)
+            self.assertIsNotNone(drain)
+            drain(deadline=time.monotonic() + 5)
             self.assertEqual(
                 getattr(module, "_PENDING_MEMBER_FD_CLOSES", []), [])
             for fd, _cont in pending:
@@ -39947,8 +40097,9 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
                 # verification seam.
                 os.close(registry_fd)
                 tmp = os.pidfd_open(foreign.pid, 0)
-                os.dup2(tmp, registry_fd)
-                os.close(tmp)
+                if tmp != registry_fd:
+                    os.dup2(tmp, registry_fd)
+                    os.close(tmp)
 
         def swap_then_verify(proc, fd, pid):
             do_swap()
@@ -40004,7 +40155,11 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
         real_dup = os.dup
 
         def dup_with_close_attempt(fd):
-            close_results.append(module._close_held_pidfd(proc))
+            closer = threading.Thread(
+                target=lambda: close_results.append(
+                    module._close_held_pidfd(proc)))
+            closer.start()
+            closer.join(5)
             return real_dup(fd)
 
         try:
@@ -40149,9 +40304,18 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
             time.sleep(0.1)
             return True
 
+        real_kcmp = getattr(module, "_kcmp_same_file", None)
+
+        def slow_kcmp(fd1, fd2):
+            time.sleep(0.1)
+            return real_kcmp(fd1, fd2) if real_kcmp else True
+
         try:
             with mock.patch.object(module, "_verify_pidfd_incarnation",
-                                   side_effect=slow_verify):
+                                   side_effect=slow_verify), \
+                    mock.patch.object(module, "_kcmp_same_file",
+                                      side_effect=slow_kcmp,
+                                      create=True):
                 killed = module._kill_worker_pidfd(
                     proc, identity, deadline=time.monotonic() + 0.05)
             self.assertFalse(killed)
@@ -40243,3 +40407,1401 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
                     real_close(fd)
                 except OSError:
                     pass
+
+class WorkerR20FixTest(WorkerSubstrateTestBase):
+    """R20 regressions: thread-group freeze, witness continuity,
+    description-bound ownership, acknowledged handoffs."""
+
+    def _cleanup_entry(self, proc):
+        module = native_supervisor_module
+        if module._registry_lock_acquire(None):
+            try:
+                module._retire_worker_orphan(proc)
+            finally:
+                module._WORKER_ORPHANS_LOCK.release()
+        for table in (module._WORKER_ORPHAN_IDENTITIES,
+                      module._WORKER_ORPHAN_CEILINGS,
+                      module._WORKER_ORPHAN_MEMBERS,
+                      module._WORKER_ORPHAN_BOUND_UNTIL,
+                      module._WORKER_ORPHAN_REAP_IDENTITIES,
+                      module._WORKER_ORPHAN_PIDFDS,
+                      module._WORKER_ORPHAN_EXIT_STATUS,
+                      getattr(module, "_WORKER_ORPHAN_CLAIMS", {}),
+                      getattr(module,
+                              "_WORKER_ORPHAN_PIDFD_DESCRIPTIONS", {})):
+            table.pop(proc, None)
+        witnesses = getattr(module, "_WORKER_ORPHAN_PIDFD_WITNESSES",
+                            {})
+        witness = witnesses.pop(proc, -1)
+        if witness is not None and witness >= 0:
+            try:
+                os.close(witness)
+            except OSError:
+                pass
+        for group in (module._WORKER_ORPHAN_UNPROVEN,
+                      module._WORKER_ORPHAN_REAPED_MODE,
+                      module._WORKER_ORPHAN_SWEEPING,
+                      module._WORKER_ORPHAN_SET):
+            group.discard(proc)
+        if proc in module._WORKER_ORPHANS:
+            module._WORKER_ORPHANS.remove(proc)
+        module._WORKER_ORPHAN_PENDING[:] = [
+            item for item in module._WORKER_ORPHAN_PENDING
+            if item[0] is not proc]
+
+    class _Fake20(WorkerR19FixTest._FakeProcfs):
+        """Thread-aware fake: SIGSTOP stops the whole group."""
+
+        def send_signal(self, fd, sig):
+            import signal as signal_module
+            pid = self.fd_pid.get(fd)
+            self.signals.append((pid, sig))
+            if pid is None or pid not in self.procs:
+                raise OSError(errno.ESRCH, "no such process")
+            if sig == signal_module.SIGSTOP:
+                self.procs[pid][1] = "T"
+                if pid in self.threads:
+                    self.threads[pid] = [
+                        "T" if thread not in ("Z", "X", "x") else thread
+                        for thread in self.threads[pid]]
+            elif sig == signal_module.SIGCONT:
+                if self.procs[pid][1] == "T":
+                    self.procs[pid][1] = "S"
+                if pid in self.threads:
+                    self.threads[pid] = [
+                        "S" if thread == "T" else thread
+                        for thread in self.threads[pid]]
+            elif sig == signal_module.SIGKILL:
+                self.procs[pid][1] = "Z"
+                if pid in self.threads:
+                    self.threads[pid] = [
+                        "Z" for _thread in self.threads[pid]]
+
+        def sibling_runnable(self, pid):
+            threads = self.threads.get(pid)
+            if threads is None:
+                return self.procs[pid][1] not in ("T", "t", "Z")
+            return any(thread not in ("T", "t", "Z", "X", "x")
+                       for thread in threads)
+
+    def _reap_only_proc(self, bound=None):
+        module = native_supervisor_module
+        proc = type("Proc", (), {"pid": 900001})()
+        module._WORKER_ORPHAN_REAP_IDENTITIES[proc] = (
+            900001, 1, 900001, 900001)
+        if bound is not None:
+            module._WORKER_ORPHAN_BOUND_UNTIL[proc] = bound
+        return proc
+
+    def _clear_reap_only(self, proc):
+        module = native_supervisor_module
+        module._WORKER_ORPHAN_REAP_IDENTITIES.pop(proc, None)
+        module._WORKER_ORPHAN_BOUND_UNTIL.pop(proc, None)
+        module._WORKER_ORPHAN_MEMBERS.pop(proc, None)
+
+    # -- A1: Z thread-group leader with a runnable sibling --
+
+    def test_r20_a1_z_leader_live_sibling_retains_obligation(self):
+        module = native_supervisor_module
+        proc = self._reap_only_proc(bound=1000)
+        session = group = 900001
+        fake = self._Fake20({
+            130: ((130, 10, session, group), "Z", 1),
+        })
+        fake.threads[130] = ["Z", "S"]
+        forked = {"done": False}
+
+        def sibling_forks(f, pid):
+            # After the final listing captured [130], the
+            # runnable sibling forks a carrier into the group.
+            if pid == 130 and f.listdir_count >= 3 \
+                    and f.sibling_runnable(130) \
+                    and not forked["done"]:
+                forked["done"] = True
+                f.act(130)
+                f.procs[131] = [(131, 10, session, group), "S", 130]
+
+        fake.stat_hooks.append(sibling_forks)
+        try:
+            result = fake.run(lambda: module._group_clear_unproven(
+                proc, deadline=time.monotonic() + 5))
+            self.assertFalse(result)
+            import signal as signal_module
+            self.assertIn((130, signal_module.SIGSTOP), fake.signals)
+            live_group = [
+                pid for pid, (ident, state, _ppid)
+                in fake.procs.items()
+                if ident[3] == group and state != "Z"]
+            self.assertFalse(result and live_group)
+        finally:
+            self._clear_reap_only(proc)
+
+    # -- A2: helper-assisted trade with identical snapshots --
+
+    def test_r20_a2_helper_trade_breaks_witness_continuity(self):
+        # Helper-assisted trade (R20A-2): P (125) starts in
+        # the target group, Q (124) in a second group. After
+        # every stat/identity read of the pair the helper
+        # resumes them, the outside member joins the group
+        # through the occupant anchor, and the occupant
+        # leaves and stops again — so every read captures its
+        # target stopped in the second group while the group
+        # stays continuously occupied. State samples alone
+        # clear; the run witness must not.
+        module = native_supervisor_module
+        proc = self._reap_only_proc(bound=1000)
+        session = group = 900001
+        fake = self._Fake20({
+            125: ((125, 10, session, group), "S", 1),
+            124: ((124, 10, session, 777), "S", 1),
+            130: ((130, 10, session, 777), "S", 1),
+        })
+        real_listdir = fake.listdir
+
+        def ordered_listdir(path):
+            snapshot = ["124", "130", "125"] + [
+                name for name in real_listdir(path)
+                if name not in ("124", "125", "130")]
+            return snapshot
+
+        fake.listdir = ordered_listdir
+
+        def trade(f, pid):
+            if pid not in (124, 125):
+                return
+            f.act(124)
+            f.act(125)
+            if f.procs[124][0][3] == group:
+                f.procs[125][0] = (125, 10, session, group)
+                f.procs[124][0] = (124, 10, session, 777)
+            else:
+                f.procs[124][0] = (124, 10, session, group)
+                f.procs[125][0] = (125, 10, session, 777)
+
+        fake.stat_hooks.append(trade)
+        # Identity reads are reads too: the helper trades
+        # after each one, so pin verification also captures
+        # the second group while occupation alternates.
+        real_identity = fake.identity
+
+        def trading_identity(pid):
+            captured = real_identity(pid)
+            trade(fake, pid)
+            return captured
+
+        fake.identity = trading_identity
+        try:
+            result = fake.run(lambda: module._group_clear_unproven(
+                proc, deadline=time.monotonic() + 5))
+            self.assertFalse(result)
+            # The group is in fact occupied at the end.
+            occupants = [
+                pid for pid, (ident, _s, _p) in fake.procs.items()
+                if ident[3] == group]
+            self.assertTrue(occupants)
+        finally:
+            self._clear_reap_only(proc)
+
+    # -- A4: sliced walks --
+
+    def test_r20_a4_release_sigcont_slices_on_latch(self):
+        module = native_supervisor_module
+        proc = self._reap_only_proc(bound=1000)
+        procs = {
+            1000 + i: ((1000 + i, 10, 900001, 900001), "S", 1)
+            for i in range(63)}
+        fake = self._Fake20(procs)
+        import signal as signal_module
+        real_send = fake.send_signal
+        latched_at = {}
+
+        def slow_cont(fd, sig):
+            if sig == signal_module.SIGCONT:
+                if "t" not in latched_at:
+                    latched_at["t"] = time.monotonic()
+                    module._SUPERVISOR_CANCEL.set()
+                time.sleep(0.02)
+            return real_send(fd, sig)
+
+        fake.send_signal = slow_cont
+        timed = {}
+
+        def run_clear():
+            result = module._group_clear_unproven(
+                proc, deadline=time.monotonic() + 10)
+            timed["elapsed"] = time.monotonic() - latched_at["t"]
+            return result
+
+        try:
+            fake.run(run_clear, close_fds=False)
+            self.assertLess(timed["elapsed"], 1.0)
+            pending = list(module._PENDING_MEMBER_FD_CLOSES)
+            self.assertTrue(pending)
+            self.assertTrue(any(cont for _fd, cont in pending))
+            module._SUPERVISOR_CANCEL.clear()
+            module._drain_pending_member_fd_closes(
+                deadline=time.monotonic() + 5)
+            self.assertEqual(module._PENDING_MEMBER_FD_CLOSES, [])
+            for fd, _cont in pending:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+        finally:
+            module._SUPERVISOR_CANCEL.clear()
+            module._drain_pending_member_fd_closes(
+                deadline=time.monotonic() + 5)
+            self._clear_reap_only(proc)
+
+    def test_r20_a4_claim_drain_slices_and_refuses_expired(self):
+        module = native_supervisor_module
+        procs = [type("Proc", (), {"pid": 910000 + i})()
+                 for i in range(50)]
+        owner = threading.get_ident()
+        for proc in procs:
+            module._register_worker_orphan(proc)
+            module._WORKER_ORPHAN_CLAIMS[proc] = [owner, 1]
+            module._PENDING_CLAIM_RELEASES.append((proc, owner))
+        real_release = module._release_claim_locked
+        calls = {"n": 0}
+
+        def slow_release(proc, claim_owner):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                module._SUPERVISOR_CANCEL.set()
+            time.sleep(0.01)
+            return real_release(proc, claim_owner)
+
+        try:
+            started = time.monotonic()
+            with mock.patch.object(module, "_release_claim_locked",
+                                   side_effect=slow_release):
+                module._drain_pending_claim_releases(
+                    deadline=time.monotonic() + 10)
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertTrue(module._PENDING_CLAIM_RELEASES)
+            module._SUPERVISOR_CANCEL.clear()
+            # An expired budget never takes the lock or
+            # applies the batch.
+            before = len(module._PENDING_CLAIM_RELEASES)
+            module._drain_pending_claim_releases(
+                deadline=time.monotonic() - 1)
+            self.assertEqual(
+                len(module._PENDING_CLAIM_RELEASES), before)
+            module._drain_pending_claim_releases(
+                deadline=time.monotonic() + 5,
+                latched_at_start=True)
+            self.assertEqual(module._PENDING_CLAIM_RELEASES, [])
+        finally:
+            module._SUPERVISOR_CANCEL.clear()
+            module._PENDING_CLAIM_RELEASES[:] = [
+                item for item in module._PENDING_CLAIM_RELEASES
+                if item[0] not in procs]
+            for proc in procs:
+                self._cleanup_entry(proc)
+
+    def test_r20_a4_stop_and_death_walks_slice_on_latch(self):
+        module = native_supervisor_module
+        import signal as signal_module
+        # Stop-verification walk.
+        proc = self._reap_only_proc(bound=1000)
+        procs = {
+            1000 + i: ((1000 + i, 10, 900001, 900001), "S", 1)
+            for i in range(63)}
+        fake = self._Fake20(procs)
+        real_stat = fake.stat
+        stops = {"n": 0}
+        latched_at = {}
+        real_send = fake.send_signal
+
+        def counting_send(fd, sig):
+            result = real_send(fd, sig)
+            if sig == signal_module.SIGSTOP:
+                stops["n"] += 1
+                if stops["n"] == 63:
+                    latched_at["t"] = time.monotonic()
+                    module._SUPERVISOR_CANCEL.set()
+            return result
+
+        def slow_stat(pid):
+            if "t" in latched_at:
+                time.sleep(0.02)
+            return real_stat(pid)
+
+        fake.send_signal = counting_send
+        fake.stat = slow_stat
+        timed = {}
+
+        def run_clear():
+            result = module._group_clear_unproven(
+                proc, deadline=time.monotonic() + 10)
+            timed["elapsed"] = time.monotonic() - latched_at["t"]
+            return result
+
+        try:
+            fake.run(run_clear)
+            self.assertLess(timed["elapsed"], 1.0)
+        finally:
+            module._SUPERVISOR_CANCEL.clear()
+            module._drain_pending_member_fd_closes(
+                deadline=time.monotonic() + 5)
+            self._clear_reap_only(proc)
+        # Post-kill death walk.
+        proc = type("Proc", (), {"pid": 900001})()
+        module._WORKER_ORPHAN_BOUND_UNTIL[proc] = 1000
+        fake = self._Fake20(procs)
+        real_stat = fake.stat
+        latched_at = {}
+
+        def slow_death_stat(pid):
+            entry = fake.procs.get(pid)
+            if entry is not None and entry[1] == "Z":
+                if "t" not in latched_at:
+                    latched_at["t"] = time.monotonic()
+                    module._SUPERVISOR_CANCEL.set()
+                time.sleep(0.02)
+            return real_stat(pid)
+
+        fake.stat = slow_death_stat
+
+        def run_signaling():
+            result = module._signal_worker_members(
+                900001, (900001, 1, 900001, 900001), proc=proc,
+                allow_reaped=True,
+                _deadline=time.monotonic() + 10)
+            timed["elapsed"] = time.monotonic() - latched_at["t"]
+            return result
+
+        try:
+            fake.run(run_signaling)
+            self.assertLess(timed["elapsed"], 1.0)
+        finally:
+            module._SUPERVISOR_CANCEL.clear()
+            module._drain_pending_member_fd_closes(
+                deadline=time.monotonic() + 5)
+            module._WORKER_ORPHAN_BOUND_UNTIL.pop(proc, None)
+            module._WORKER_ORPHAN_MEMBERS.pop(proc, None)
+
+    # -- (a): pre-leader members are classified --
+
+    def test_r20_a_preleader_members_block_clear(self):
+        module = native_supervisor_module
+        session = group = 900001
+        # Pre-leader member inside the target group.
+        proc = self._reap_only_proc()
+        module._WORKER_ORPHAN_REAP_IDENTITIES[proc] = (
+            900001, 10, session, group)
+        fake = self._Fake20({
+            120: ((120, 1, session, group), "S", 1),
+        })
+        try:
+            self.assertFalse(fake.run(
+                lambda: module._group_clear_unproven(
+                    proc, deadline=time.monotonic() + 5)))
+        finally:
+            self._clear_reap_only(proc)
+        # Pre-leader member outside, zombie anchor in group.
+        proc = self._reap_only_proc()
+        module._WORKER_ORPHAN_REAP_IDENTITIES[proc] = (
+            900001, 10, session, group)
+        fake = self._Fake20({
+            120: ((120, 1, session, 777), "S", 1),
+            130: ((130, 20, session, group), "Z", 1),
+        })
+        try:
+            self.assertFalse(fake.run(
+                lambda: module._group_clear_unproven(
+                    proc, deadline=time.monotonic() + 5)))
+        finally:
+            self._clear_reap_only(proc)
+
+    # -- B1: launcher handoff carries the proof --
+
+    def test_r20_b1_launcher_handoff_carries_proof(self):
+        module = native_supervisor_module
+        real_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        real_fd = os.open("/dev/null", os.O_RDONLY)
+        captured = {}
+
+        def fake_pin(child, launch_pin):
+            launch_pin["pidfd"] = real_fd
+            launch_pin["identity"] = (child.pid, 1, child.pid, child.pid)
+            launch_pin["reap_only"] = True
+            launch_pin["bound_until"] = 55
+
+        def fake_wait(proc, **kwargs):
+            captured.update(kwargs)
+            return False
+
+        try:
+            with mock.patch.object(module.subprocess, "Popen",
+                                   return_value=real_proc), \
+                    mock.patch.object(module, "_pin_worker_launch_child",
+                                      side_effect=fake_pin), \
+                    mock.patch.object(module, "_bounded_worker_wait",
+                                      side_effect=fake_wait):
+                module._launch_worker(self.driver_request("initialize"))
+            self.assertTrue(captured.get("identity_proven"))
+            self.assertEqual(captured.get("bound_until"), 55)
+        finally:
+            try:
+                os.close(real_fd)
+            except OSError:
+                pass
+            if real_proc.poll() is None:
+                real_proc.kill()
+                real_proc.wait()
+
+    # -- B2: description-bound kill / bound / fresh capture --
+
+    def _spawn_sleeper(self, seconds=30):
+        return subprocess.Popen(
+            [sys.executable, "-c",
+             f"import time; time.sleep({seconds})"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+
+    def _spawn_exited(self, code):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", f"import sys; sys.exit({code})"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        deadline = time.monotonic() + 5
+        while native_supervisor_module._proc_stat(proc.pid)[1] != "Z":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+        return proc
+
+    def _tuple_agreement_patches(self, module, proc, identity):
+        import io
+        real_open = open
+
+        def fdinfo_open(path, *args, **kwargs):
+            if "fdinfo" in str(path):
+                return io.StringIO("Pid:\t%s\n" % proc.pid)
+            return real_open(path, *args, **kwargs)
+
+        wait_info = type("Info", (), {
+            "si_pid": proc.pid,
+            "si_code": getattr(os, "CLD_EXITED", 1),
+            "si_status": 0})()
+        return (
+            mock.patch.object(module, "_proc_identity",
+                              return_value=identity),
+            mock.patch("builtins.open", side_effect=fdinfo_open),
+            mock.patch.object(module.os, "waitid",
+                              return_value=wait_info),
+        )
+
+    def test_r20_b2_kill_rejects_swapped_same_tuple_pidfd(self):
+        module = native_supervisor_module
+        original = self._spawn_sleeper()
+        foreign = self._spawn_sleeper()
+        identity = module._proc_identity(original.pid)
+        registry_fd = os.pidfd_open(original.pid, 0)
+        foreign_fd = os.pidfd_open(foreign.pid, 0)
+        module._register_worker_orphan(
+            original, identity=identity, identity_proven=True,
+            pidfd=registry_fd, reap_identity=identity)
+        real_dup = os.dup
+        swapped = {"done": False}
+
+        def dup_with_swap(fd):
+            if not swapped["done"] and fd == registry_fd:
+                swapped["done"] = True
+                os.close(registry_fd)
+                os.dup2(foreign_fd, registry_fd)
+            return real_dup(fd)
+
+        patches = self._tuple_agreement_patches(
+            module, original, identity)
+        try:
+            for patch in patches:
+                patch.start()
+            try:
+                with mock.patch.object(module.os, "dup",
+                                       side_effect=dup_with_swap):
+                    killed = module._kill_worker_pidfd(
+                        original, identity,
+                        deadline=time.monotonic() + 5)
+            finally:
+                for patch in reversed(patches):
+                    patch.stop()
+            self.assertFalse(killed)
+            self.assertIsNone(foreign.poll())
+            self.assertIsNone(original.poll())
+        finally:
+            self._cleanup_entry(original)
+            for proc in (original, foreign):
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            for fd in (foreign_fd,):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def test_r20_b2_bound_refresh_rejects_replacement(self):
+        module = native_supervisor_module
+        original = self._spawn_exited(7)
+        foreign = self._spawn_exited(9)
+        identity = module._proc_identity(original.pid)
+        registry_fd = os.pidfd_open(original.pid, 0)
+        foreign_fd = os.pidfd_open(foreign.pid, 0)
+        module._register_worker_orphan(
+            original, identity=identity, identity_proven=True,
+            pidfd=registry_fd, reap_identity=identity,
+            bound_until=10)
+        # A competing reaper consumes the original; the bound
+        # refresh then runs against a swapped-in descriptor.
+        os.waitpid(original.pid, 0)
+        real_bound = module._capture_reap_bound
+
+        def bound_with_swap(proc, deadline=None):
+            os.close(registry_fd)
+            os.dup2(foreign_fd, registry_fd)
+            return real_bound(proc, deadline=deadline)
+
+        patches = self._tuple_agreement_patches(
+            module, original, identity)
+        try:
+            for patch in patches:
+                patch.start()
+            try:
+                with mock.patch.object(
+                        module, "_capture_reap_bound",
+                        side_effect=bound_with_swap), \
+                        mock.patch.object(module, "_tick_now",
+                                          return_value=999):
+                    module._reap_entry(
+                        original, deadline=time.monotonic() + 5)
+            finally:
+                for patch in reversed(patches):
+                    patch.stop()
+            self.assertEqual(
+                module._WORKER_ORPHAN_BOUND_UNTIL.get(original), 10)
+        finally:
+            self._cleanup_entry(original)
+            for proc in (original, foreign):
+                try:
+                    os.waitpid(proc.pid, 0)
+                except (ChildProcessError, OSError):
+                    pass
+            try:
+                os.close(foreign_fd)
+            except OSError:
+                pass
+
+    def test_r20_b2_fresh_capture_dup_first_verifies(self):
+        module = native_supervisor_module
+        original = self._spawn_sleeper()
+        foreign = self._spawn_sleeper()
+        identity = module._proc_identity(original.pid)
+        foreign_fd = os.pidfd_open(foreign.pid, 0)
+        captured_fd = {}
+        real_capture = module._capture_entry_proof
+        real_verify = module._verify_pidfd_incarnation
+
+        def capture_recording(proc, deadline=None):
+            captured, fd = real_capture(proc, deadline=deadline)
+            captured_fd["fd"] = fd
+            return captured, fd
+
+        def verify_then_swap(fd, pid, ident):
+            result = real_verify(fd, pid, ident)
+            target = captured_fd.get("fd", -1)
+            if result and target >= 0:
+                # Swap the published capture number for a
+                # foreign pidfd after verification.
+                os.close(target)
+                os.dup2(foreign_fd, target)
+            return result
+
+        try:
+            with mock.patch.object(module, "_capture_entry_proof",
+                                   side_effect=capture_recording), \
+                    mock.patch.object(
+                        module, "_verify_pidfd_incarnation",
+                        side_effect=verify_then_swap):
+                killed = module._kill_worker_pidfd(
+                    original, identity,
+                    deadline=time.monotonic() + 5)
+            self.assertTrue(killed)
+            self.assertIsNone(foreign.poll())
+            deadline = time.monotonic() + 5
+            while original.poll() is None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.005)
+            self.assertEqual(original.returncode, -9)
+        finally:
+            self._cleanup_entry(original)
+            for proc in (original, foreign):
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            try:
+                os.close(foreign_fd)
+            except OSError:
+                pass
+
+    # -- B3: acknowledged handoffs --
+
+    def test_r20_b3_lockless_append_transfer_acknowledged(self):
+        module = native_supervisor_module
+        proc = self._spawn_exited(0)
+        identity = module._proc_identity(proc.pid)
+        fd = os.pidfd_open(proc.pid, 0)
+        events = []
+        real_pending = module._WORKER_ORPHAN_PENDING
+
+        class _HookList(list):
+            def append(self, item):
+                super().append(item)
+                # A sweep merges, reaps, and closes before the
+                # producer's transfer callback runs; an
+                # exception then lands before the callback.
+                module._WORKER_ORPHAN_PENDING_LOCK.release()
+                module._WORKER_ORPHANS_LOCK.release()
+                module._merge_pending_orphans(
+                    deadline=time.monotonic() + 5)
+                module._reap_entry(
+                    proc, deadline=time.monotonic() + 5)
+                raise KeyboardInterrupt("producer interrupted")
+
+        module._WORKER_ORPHAN_PENDING = _HookList(real_pending)
+        module._WORKER_ORPHAN_PENDING_LOCK.acquire()
+        module._WORKER_ORPHANS_LOCK.acquire()
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                module._register_worker_orphan(
+                    proc, identity=identity, identity_proven=True,
+                    deadline=time.monotonic() + 0.05, pidfd=fd,
+                    reap_identity=identity,
+                    _pidfd_transfer=lambda: events.append("transfer"))
+            # The producer learned ownership moved exactly
+            # once, so its recovery cannot re-register the
+            # recycled number.
+            self.assertEqual(events, ["transfer"])
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        finally:
+            module._WORKER_ORPHAN_PENDING = real_pending
+            self._cleanup_entry(proc)
+            try:
+                os.waitpid(proc.pid, 0)
+            except (ChildProcessError, OSError):
+                pass
+
+    def test_r20_b3_merge_restores_item_on_interrupt(self):
+        module = native_supervisor_module
+        proc = self._spawn_exited(0)
+        identity = module._proc_identity(proc.pid)
+        fd = os.pidfd_open(proc.pid, 0)
+        module._WORKER_ORPHANS_LOCK.acquire()
+        try:
+            module._register_worker_orphan(
+                proc, identity=identity, identity_proven=True,
+                deadline=time.monotonic() + 0.05, pidfd=fd,
+                reap_identity=identity)
+        finally:
+            module._WORKER_ORPHANS_LOCK.release()
+        self.assertEqual(len(module._WORKER_ORPHAN_PENDING), 1)
+        try:
+            with mock.patch.object(
+                    module, "_apply_registration_locked",
+                    side_effect=KeyboardInterrupt("merge interrupted")):
+                with self.assertRaises(KeyboardInterrupt):
+                    module._merge_pending_orphans(
+                        deadline=time.monotonic() + 5)
+            # The popped item was restored with its fd.
+            self.assertEqual(len(module._WORKER_ORPHAN_PENDING), 1)
+            os.fstat(fd)
+            module._merge_pending_orphans(
+                deadline=time.monotonic() + 5)
+            self.assertIn(proc, module._WORKER_ORPHANS)
+            self.assertTrue(module._reap_entry(
+                proc, deadline=time.monotonic() + 5))
+            self.assertEqual(proc.returncode, 0)
+        finally:
+            self._cleanup_entry(proc)
+            try:
+                os.waitpid(proc.pid, 0)
+            except (ChildProcessError, OSError):
+                pass
+
+    def test_r20_b3_direct_registration_capture_before_publish(self):
+        module = native_supervisor_module
+        proc = self._spawn_exited(0)
+        identity = module._proc_identity(proc.pid)
+        fd = os.pidfd_open(proc.pid, 0)
+        events = []
+        real_fstat = os.fstat
+        calls = {"n": 0}
+
+        def interrupting_fstat(target):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise KeyboardInterrupt("capture interrupted")
+            return real_fstat(target)
+
+        try:
+            with mock.patch.object(module.os, "fstat",
+                                   side_effect=interrupting_fstat):
+                with self.assertRaises(KeyboardInterrupt):
+                    module._register_worker_orphan(
+                        proc, identity=identity, identity_proven=True,
+                        pidfd=fd, reap_identity=identity,
+                        _pidfd_transfer=lambda: events.append("transfer"))
+            # Nothing was published and no transfer fired: the
+            # caller still owns the live descriptor.
+            self.assertNotIn(proc, module._WORKER_ORPHAN_PIDFDS)
+            self.assertEqual(events, [])
+            os.fstat(fd)
+            module._register_worker_orphan(
+                proc, identity=identity, identity_proven=True,
+                pidfd=fd, reap_identity=identity,
+                _pidfd_transfer=lambda: events.append("transfer"))
+            self.assertEqual(events, ["transfer"])
+            self.assertTrue(module._reap_entry(
+                proc, deadline=time.monotonic() + 5))
+        finally:
+            self._cleanup_entry(proc)
+            try:
+                os.waitpid(proc.pid, 0)
+            except (ChildProcessError, OSError):
+                pass
+
+    # -- B6: first close bound to the verified description --
+
+    def test_r20_b6_first_close_survives_swap_and_collision(self):
+        module = native_supervisor_module
+        real_ownership = module._pidfd_ownership
+        for collide in (False, True):
+            original = self._spawn_exited(0)
+            foreign = self._spawn_exited(0)
+            registry_fd = os.pidfd_open(original.pid, 0)
+            foreign_fd = os.pidfd_open(foreign.pid, 0)
+            original.wait()
+            foreign.wait()
+            module._register_worker_orphan(original, pidfd=registry_fd)
+            swapped = {"done": False}
+
+            def swap_after_verify(proc, fd, pid):
+                result = real_ownership(proc, fd, pid)
+                if not swapped["done"]:
+                    swapped["done"] = True
+                    os.close(registry_fd)
+                    os.dup2(foreign_fd, registry_fd)
+                return result
+
+            def swap_before_verify(proc, fd, pid):
+                if not swapped["done"]:
+                    swapped["done"] = True
+                    os.close(registry_fd)
+                    os.dup2(foreign_fd, registry_fd)
+                return real_ownership(proc, fd, pid)
+
+            patches = [mock.patch.object(
+                module, "_pidfd_ownership",
+                side_effect=(swap_before_verify if collide
+                             else swap_after_verify))]
+            if collide:
+                real_fstat = os.fstat
+
+                def colliding_fstat(fd):
+                    info = real_fstat(fd)
+                    return type("Stat", (), {
+                        "st_dev": 1, "st_ino": 1,
+                        "st_mode": info.st_mode})()
+
+                patches.append(mock.patch.object(
+                    module.os, "fstat", side_effect=colliding_fstat))
+            try:
+                for patch in patches:
+                    patch.start()
+                try:
+                    self.assertTrue(
+                        module._close_held_pidfd(original))
+                finally:
+                    for patch in reversed(patches):
+                        patch.stop()
+                # The unrelated pidfd on the recycled number
+                # was not closed.
+                try:
+                    os.fstat(registry_fd)
+                except OSError:
+                    self.fail("foreign pidfd was closed")
+            finally:
+                self._cleanup_entry(original)
+                for fd in (registry_fd, foreign_fd):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    # -- N1: no signals to foreign or pre-stopped processes --
+
+    def test_r20_n1_replacement_and_prestopped_never_signaled(self):
+        module = native_supervisor_module
+        import signal as signal_module
+        session = group = 900001
+        # Replacement session: ceiling chain proves nonmembers.
+        proc = type("Proc", (), {"pid": group})()
+        module._WORKER_ORPHAN_BOUND_UNTIL[proc] = 50
+        fake = self._Fake20({
+            group: ((group, 100, session, group), "S", 1),
+            140: ((140, 110, session, group), "S", group),
+        })
+        try:
+            _sent, complete = fake.run(
+                lambda: module._signal_worker_members(
+                    group, (group, 1, session, group), proc=proc,
+                    allow_reaped=True,
+                    _deadline=time.monotonic() + 5))
+            self.assertTrue(complete)
+            self.assertEqual(fake.signals, [])
+        finally:
+            module._WORKER_ORPHAN_BOUND_UNTIL.pop(proc, None)
+            module._WORKER_ORPHAN_MEMBERS.pop(proc, None)
+            module._WORKER_ORPHAN_CEILINGS.pop(proc, None)
+        # Pre-stopped member keeps its stop; no SIGCONT.
+        proc = self._reap_only_proc(bound=1000)
+        fake = self._Fake20({
+            141: ((141, 10, session, 777), "T", 1),
+        })
+        try:
+            result = fake.run(lambda: module._group_clear_unproven(
+                proc, deadline=time.monotonic() + 5))
+            self.assertTrue(result)
+            self.assertEqual(fake.procs[141][1], "T")
+            self.assertNotIn((141, signal_module.SIGCONT),
+                             fake.signals)
+            self.assertNotIn((141, signal_module.SIGSTOP),
+                             fake.signals)
+        finally:
+            self._clear_reap_only(proc)
+
+    def test_r20_n1_unverified_pin_never_continued(self):
+        module = native_supervisor_module
+        import signal as signal_module
+        proc = self._reap_only_proc(bound=1000)
+        session = group = 900001
+        fake = self._Fake20({
+            142: ((142, 10, session, group), "S", 1),
+        })
+        real_pin = fake.pin
+
+        def bad_pin(pid, deadline=None):
+            fd = real_pin(pid, deadline)
+            # The pidfd never verifies: fdinfo names another
+            # process, then the member leaves the session.
+            fake.fd_pid[fd] = 999999
+            fake.procs[142][0] = (142, 10, 555, 555)
+            return fd
+
+        fake.pin = bad_pin
+        try:
+            fake.run(lambda: module._group_clear_unproven(
+                proc, deadline=time.monotonic() + 5))
+            conts = [sig for _pid, sig in fake.signals
+                     if sig == signal_module.SIGCONT]
+            self.assertEqual(conts, [])
+        finally:
+            self._clear_reap_only(proc)
+
+    # -- N2: freeze exceptions release partial state --
+
+    def test_r20_n2_freeze_interrupt_resumes_and_closes(self):
+        module = native_supervisor_module
+        import signal as signal_module
+        proc = self._reap_only_proc(bound=1000)
+        session = group = 900001
+        fake = self._Fake20({
+            150: ((150, 10, session, group), "S", 1),
+            151: ((151, 10, session, group), "S", 1),
+        })
+        real_send = fake.send_signal
+        stops = {"n": 0}
+
+        def interrupting_send(fd, sig):
+            if sig == signal_module.SIGSTOP:
+                stops["n"] += 1
+                if stops["n"] == 2:
+                    raise KeyboardInterrupt("freeze interrupted")
+            return real_send(fd, sig)
+
+        fake.send_signal = interrupting_send
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                fake.run(lambda: module._group_clear_unproven(
+                    proc, deadline=time.monotonic() + 5),
+                    close_fds=False)
+            # The first member was resumed, not stranded.
+            self.assertEqual(fake.procs[150][1], "S")
+            self.assertIn((150, signal_module.SIGCONT), fake.signals)
+            # Its pidfd was closed or deferred, never leaked
+            # as an untracked open descriptor.
+            fd150 = [fd for fd, pid in fake.fd_pid.items()
+                     if pid == 150][0]
+            pending_fds = [fd for fd, _c
+                           in module._PENDING_MEMBER_FD_CLOSES]
+            if fd150 not in pending_fds:
+                with self.assertRaises(OSError):
+                    os.fstat(fd150)
+        finally:
+            module._drain_pending_member_fd_closes(
+                deadline=time.monotonic() + 5)
+            for fd in list(fake.fd_pid):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._clear_reap_only(proc)
+
+    # -- N3: interrupted deferred close discharges once --
+
+    def test_r20_n3_interrupted_close_never_requeues(self):
+        module = native_supervisor_module
+        fd = os.open("/dev/null", os.O_RDONLY)
+        module._PENDING_MEMBER_FD_CLOSES.append((fd, False))
+        real_close = os.close
+
+        def close_then_interrupt(target):
+            real_close(target)
+            raise KeyboardInterrupt("close interrupted")
+
+        try:
+            with mock.patch.object(module.os, "close",
+                                   side_effect=close_then_interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    module._drain_pending_member_fd_closes(
+                        deadline=time.monotonic() + 5)
+            self.assertEqual(module._PENDING_MEMBER_FD_CLOSES, [])
+            recycled = os.open("/dev/null", os.O_RDONLY)
+            try:
+                module._drain_pending_member_fd_closes(
+                    deadline=time.monotonic() + 5)
+                os.fstat(recycled)
+            finally:
+                real_close(recycled)
+        finally:
+            module._PENDING_MEMBER_FD_CLOSES[:] = [
+                item for item in module._PENDING_MEMBER_FD_CLOSES
+                if item[0] != fd]
+
+    # -- N4: retirement commit rechecks the deadline --
+
+    def test_r20_n4_retirement_commit_rechecks_deadline(self):
+        module = native_supervisor_module
+        proc = self._spawn_exited(0)
+        identity = module._proc_identity(proc.pid)
+        fd = os.pidfd_open(proc.pid, 0)
+        module._register_worker_orphan(
+            proc, identity=None, pidfd=fd,
+            reap_identity=identity, exit_status=0,
+            reaped_mode=True)
+        real_ownership = module._pidfd_ownership
+
+        def slow_ownership(entry_proc, entry_fd, pid):
+            time.sleep(0.1)
+            return real_ownership(entry_proc, entry_fd, pid)
+
+        def slow_clear(_proc, deadline=None):
+            time.sleep(0.25)
+            return True
+
+        try:
+            with mock.patch.object(module, "_reap_entry",
+                                   return_value=True), \
+                    mock.patch.object(module, "_group_clear_unproven",
+                                      side_effect=slow_clear), \
+                    mock.patch.object(module, "_pidfd_ownership",
+                                      side_effect=slow_ownership):
+                module._sweep_worker_orphans(
+                    deadline=time.monotonic() + 0.3)
+            self.assertIn(proc, module._WORKER_ORPHANS)
+        finally:
+            self._cleanup_entry(proc)
+            try:
+                os.waitpid(proc.pid, 0)
+            except (ChildProcessError, OSError):
+                pass
+
+    # -- N5: dup failure defers with the pin tracked --
+
+    def test_r20_n5_dup_failure_defers_and_ebadf_discharges(self):
+        module = native_supervisor_module
+        # EMFILE: the live pin stays tracked, never overwritten.
+        proc = self._spawn_sleeper()
+        identity = module._proc_identity(proc.pid)
+        registry_fd = os.pidfd_open(proc.pid, 0)
+        module._register_worker_orphan(
+            proc, identity=identity, identity_proven=True,
+            pidfd=registry_fd, reap_identity=identity)
+        real_dup = os.dup
+        dup_calls = {"n": 0}
+
+        def emfile_dup(fd):
+            dup_calls["n"] += 1
+            if dup_calls["n"] == 1:
+                raise OSError(errno.EMFILE, "fd table full")
+            return real_dup(fd)
+
+        try:
+            with mock.patch.object(module.os, "dup",
+                                   side_effect=emfile_dup):
+                self.assertFalse(module._reap_entry(
+                    proc, deadline=time.monotonic() + 5))
+            self.assertEqual(
+                module._WORKER_ORPHAN_PIDFDS.get(proc), registry_fd)
+            os.fstat(registry_fd)
+        finally:
+            self._cleanup_entry(proc)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        # EBADF: the proven-closed pin is discharged even
+        # though the fresh capture then fails.
+        proc = self._spawn_exited(0)
+        identity = module._proc_identity(proc.pid)
+        registry_fd = os.pidfd_open(proc.pid, 0)
+        module._register_worker_orphan(
+            proc, identity=None, pidfd=registry_fd,
+            reap_identity=identity)
+        os.close(registry_fd)
+        try:
+            self.assertFalse(module._reap_entry(
+                proc, deadline=time.monotonic() + 5))
+            self.assertNotIn(proc, module._WORKER_ORPHAN_PIDFDS)
+            self.assertEqual(module._proc_stat(proc.pid)[1], "Z")
+        finally:
+            self._cleanup_entry(proc)
+            try:
+                os.waitpid(proc.pid, 0)
+            except (ChildProcessError, OSError):
+                pass
+
+    # -- N6: recoverable verification failures repair --
+
+    def test_r20_n6_fstat_failure_repairs_and_emfile_loop_breaks(self):
+        module = native_supervisor_module
+        proc = self._spawn_exited(3)
+        identity = module._proc_identity(proc.pid)
+        fd = os.pidfd_open(proc.pid, 0)
+        real_fstat = os.fstat
+        calls = {"n": 0}
+
+        def failing_fstat(target):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError(errno.EIO, "transient fstat failure")
+            return real_fstat(target)
+
+        try:
+            with mock.patch.object(module.os, "fstat",
+                                   side_effect=failing_fstat):
+                module._register_worker_orphan(
+                    proc, identity=None, pidfd=fd,
+                    reap_identity=identity)
+            self.assertTrue(module._reap_entry(
+                proc, deadline=time.monotonic() + 5))
+            self.assertEqual(proc.returncode, 3)
+        finally:
+            self._cleanup_entry(proc)
+            try:
+                os.waitpid(proc.pid, 0)
+            except (ChildProcessError, OSError):
+                pass
+        # One-free-slot model: fdinfo fails EMFILE only while
+        # a dup holds the slot.
+        proc = self._spawn_exited(5)
+        identity = module._proc_identity(proc.pid)
+        fd = os.pidfd_open(proc.pid, 0)
+        module._register_worker_orphan(
+            proc, identity=None, pidfd=fd, reap_identity=identity)
+        slot = {"dup_fd": -1}
+        real_dup = os.dup
+        real_close = os.close
+        real_open = open
+
+        def slot_dup(target):
+            dup_fd = real_dup(target)
+            slot["dup_fd"] = dup_fd
+            return dup_fd
+
+        def slot_close(target):
+            if target == slot["dup_fd"]:
+                slot["dup_fd"] = -1
+            return real_close(target)
+
+        def slot_open(path, *args, **kwargs):
+            if "fdinfo" in str(path) and slot["dup_fd"] >= 0:
+                raise OSError(errno.EMFILE, "fd table full")
+            return real_open(path, *args, **kwargs)
+
+        try:
+            with mock.patch.object(module.os, "dup",
+                                   side_effect=slot_dup), \
+                    mock.patch.object(module.os, "close",
+                                      side_effect=slot_close), \
+                    mock.patch("builtins.open", side_effect=slot_open):
+                self.assertTrue(module._reap_entry(
+                    proc, deadline=time.monotonic() + 5))
+            self.assertEqual(proc.returncode, 5)
+        finally:
+            self._cleanup_entry(proc)
+            try:
+                os.waitpid(proc.pid, 0)
+            except (ChildProcessError, OSError):
+                pass
+
+    # -- N7: deadline discipline at publication points --
+
+    def test_r20_n7_expired_budget_publishes_nothing(self):
+        module = native_supervisor_module
+        proc = self._spawn_sleeper()
+        try:
+            real_provenance = module._verify_launch_child_provenance
+            calls = {"n": 0}
+
+            def slow_provenance(child, binding):
+                calls["n"] += 1
+                if calls["n"] >= 2:
+                    time.sleep(0.1)
+                return real_provenance(child, binding)
+
+            with mock.patch.object(
+                    module, "_verify_launch_child_provenance",
+                    side_effect=slow_provenance):
+                identity = module._capture_entry_identity(
+                    proc, deadline=time.monotonic() + 0.05)
+            self.assertIsNone(identity)
+            self.assertNotIn(proc, module._WORKER_ORPHAN_PIDFDS)
+            # An expired budget never starts the helper.
+            ran = []
+            with self.assertRaises(TimeoutError):
+                module._acquire_in_helper(
+                    lambda: ran.append(True),
+                    deadline=time.monotonic() - 1)
+            self.assertEqual(ran, [])
+            # The member-pin join is bounded by the budget.
+            joins = []
+            real_join = threading.Thread.join
+
+            def recording_join(thread, timeout=None):
+                joins.append(timeout)
+                return real_join(thread, timeout)
+
+            with mock.patch.object(threading.Thread, "join",
+                                   recording_join):
+                fd = module._pin_member_fd(
+                    proc.pid, deadline=time.monotonic() + 0.02)
+            if fd >= 0:
+                os.close(fd)
+            self.assertTrue(joins)
+            self.assertTrue(all(
+                timeout is not None and timeout <= 0.02
+                for timeout in joins))
+        finally:
+            self._cleanup_entry(proc)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    # -- N8: member-pin startup failure reclaims the helper --
+
+    def test_r20_n8_pin_start_failure_reclaims_helper(self):
+        module = native_supervisor_module
+        proc = self._spawn_sleeper()
+        real_start = threading.Thread.start
+
+        def start_then_raise(thread):
+            real_start(thread)
+            raise RuntimeError("start raised after native creation")
+
+        try:
+            with mock.patch.object(threading.Thread, "start",
+                                   start_then_raise):
+                fd = module._pin_member_fd(
+                    proc.pid, deadline=time.monotonic() + 5)
+            self.assertGreaterEqual(fd, 0)
+            os.fstat(fd)
+            os.close(fd)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    # -- fix20C repairs: holes found auditing the partial --
+
+    def test_r20_b6_kcmp_unavailable_never_closes_on_fingerprint(self):
+        # With kcmp unavailable, a fingerprint match alone
+        # must never license closing a reaped pin: anonymous-
+        # inode metadata collides across dead pidfds (B6).
+        module = native_supervisor_module
+        proc = self._spawn_exited(0)
+        registry_fd = os.pidfd_open(proc.pid, 0)
+        proc.wait()
+        module._register_worker_orphan(proc, pidfd=registry_fd)
+        try:
+            with mock.patch.object(module, "_kcmp_same_file",
+                                   return_value=None, create=True):
+                self.assertFalse(module._close_held_pidfd(proc))
+            os.fstat(registry_fd)  # retained, not closed
+            self.assertEqual(
+                module._WORKER_ORPHAN_PIDFDS.get(proc), registry_fd)
+        finally:
+            self._cleanup_entry(proc)
+            try:
+                os.close(registry_fd)
+            except OSError:
+                pass
+
+    def test_r20_b2_reaped_pin_survives_pid_recycle(self):
+        # A verified dup of a reaped pin stays "ok" when the
+        # numeric PID was recycled: waitid ECHILD through the
+        # dup proves the reaped incarnation before any procfs
+        # comparison can reject it.
+        module = native_supervisor_module
+        proc = self._spawn_exited(0)
+        registry_fd = os.pidfd_open(proc.pid, 0)
+        identity = module._proc_identity(proc.pid)
+        proc.wait()
+        module._register_worker_orphan(
+            proc, identity=identity, pidfd=registry_fd)
+        recycled = (proc.pid, identity[1] + 999999,
+                    proc.pid, proc.pid)
+        try:
+            with mock.patch.object(module, "_proc_identity",
+                                   return_value=recycled):
+                work_fd, status = module._verified_registry_dup(
+                    proc, identity=identity)
+            self.assertEqual(status, "ok")
+            self.assertGreaterEqual(work_fd, 0)
+            os.close(work_fd)
+        finally:
+            self._cleanup_entry(proc)
+            try:
+                os.close(registry_fd)
+            except OSError:
+                pass
+
+    def test_r20_n8_pin_settle_failure_abandons_slot(self):
+        # Thread.start() raises after native creation with the
+        # budget already spent: the slot is abandoned so the
+        # helper closes its own fd instead of publishing one
+        # nobody collects.
+        module = native_supervisor_module
+        proc = self._spawn_sleeper()
+        real_thread = threading.Thread
+        spawned = []
+
+        class LateStartThread:
+            def __init__(self, target=None, name=None, daemon=None):
+                self._target = target
+                self.ident = None
+
+            def start(self):
+                time.sleep(0.02)
+                real = real_thread(target=self._target, daemon=True)
+                spawned.append(real)
+                real.start()
+                self.ident = real.ident
+                raise RuntimeError("start raised after creation")
+
+            def join(self, timeout=None):
+                for real in spawned:
+                    real.join(timeout)
+
+        def fd_count():
+            return len(os.listdir("/proc/self/fd"))
+
+        try:
+            before = fd_count()
+            with mock.patch.object(threading, "Thread",
+                                   LateStartThread):
+                fd = module._pin_member_fd(
+                    proc.pid, deadline=time.monotonic() + 0.005)
+            for real in spawned:
+                real.join(2)
+            if fd is not None and fd >= 0:
+                os.close(fd)
+            self.assertEqual(fd_count(), before)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_r20_b3_recovery_reregister_dedupes_parked_item(self):
+        # A recovery re-registration of a parked descriptor
+        # acknowledges the parked item instead of appending a
+        # stale twin that would publish a closed number.
+        module = native_supervisor_module
+        proc = self._spawn_exited(0)
+        registry_fd = os.pidfd_open(proc.pid, 0)
+        proc.wait()
+        fired = {"first": 0, "second": 0}
+
+        def first_cb():
+            fired["first"] += 1
+
+        def second_cb():
+            fired["second"] += 1
+
+        module._WORKER_ORPHANS_LOCK.acquire()
+        try:
+            self.assertFalse(module._register_worker_orphan(
+                proc, pidfd=registry_fd,
+                deadline=time.monotonic() + 0.2,
+                _pidfd_transfer=first_cb))
+            self.assertFalse(module._register_worker_orphan(
+                proc, pidfd=registry_fd,
+                deadline=time.monotonic() + 0.2,
+                _pidfd_transfer=second_cb))
+            parked = [item for item in module._WORKER_ORPHAN_PENDING
+                      if item[0] is proc]
+            self.assertEqual(len(parked), 1)
+            self.assertEqual(fired["second"], 1)
+        finally:
+            module._WORKER_ORPHANS_LOCK.release()
+        try:
+            module._merge_pending_orphans(
+                deadline=time.monotonic() + 2)
+            self.assertEqual(
+                module._WORKER_ORPHAN_PIDFDS.get(proc), registry_fd)
+            self.assertTrue(module._close_held_pidfd(proc))
+            module._merge_pending_orphans(
+                deadline=time.monotonic() + 2)
+            self.assertEqual(
+                module._WORKER_ORPHAN_PIDFDS.get(proc, -1), -1)
+        finally:
+            self._cleanup_entry(proc)
+            try:
+                os.close(registry_fd)
+            except OSError:
+                pass
+
+    def test_r20_a4_deadline_less_claim_drain_slices(self):
+        # A deadline-less claim drain slices on a one-second
+        # window: a latched backlog cannot delay the
+        # cancellation checkpoint past the bound (A4).
+        module = native_supervisor_module
+        saved = list(module._PENDING_CLAIM_RELEASES)
+        module._PENDING_CLAIM_RELEASES[:] = [
+            (object(), 424242) for _ in range(400)]
+
+        def slow_release(_proc, _owner):
+            time.sleep(0.01)
+
+        try:
+            with mock.patch.object(module, "_release_claim_locked",
+                                   side_effect=slow_release):
+                started = time.monotonic()
+                module._drain_pending_claim_releases()
+                elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 2.0)
+            self.assertTrue(module._PENDING_CLAIM_RELEASES)
+        finally:
+            module._PENDING_CLAIM_RELEASES[:] = saved

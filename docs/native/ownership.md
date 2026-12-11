@@ -111,44 +111,47 @@ was verified through its pidfd — starttime match and unreaped-child
 proof on both sides of the tick sample, so the bound can never be
 refreshed against a replacement and a same-tick start is ambiguous,
 never admitted. Unbound members are left alone.
-Retirement requires proven clear (R16A-2, R17A-1): two consecutive
-complete empty enumerations, the confirming pass enumerating no new
-PIDs, find no live process in the recorded session/group other than
-proven non-members (predating the recorded leader, the replacement
-leader itself, or members whose parent chain reaches a still-verified
-replacement leader through members started at or after its ceiling).
-A pass in which an enumerated PID vanishes or is a group zombie at
-its stat read is invalid — that process may have forked a successor
-the pass never visited — and never proves clear; the reap-only clear
-check follows the same rule and first verifies that procfs belongs to
-the caller's PID namespace. Confirmation tracks each observed
-`(pid, starttime)` incarnation, so a recycled numeric PID cannot satisfy
-the second-pass stability check: a carrier that forks a group member
-and leaves the group between passes changes the incarnation set and
-forces a further pass that enumerates the member (R18A-1). Enumeration,
-member handling, and parent-chain classification check the same sweep
-deadline and cancellation latch at item boundaries (descriptor cleanup
-is one close syscall per descriptor pinned under those checks), and
-registry snapshots and retirement are sliced or O(1) so a backlog
-cannot delay cancellation observation; expiry retains the entry
-(R18A-3).
-R19A closes the remaining gaps in that proof. For reap-only entries,
-the supervisor freezes the freeze scope — group members plus
-descendant-era session members, exactly the processes that can fork
-group members or trade into the group — with pidfds before validating
-a clear result; a member that disappears,
-changes incarnation, or cannot be pinned invalidates the proof. This
-prevents both same-tick PID reuse and existing processes exchanging
-group membership between stat reads from making a continuously occupied
-group appear empty. The signaling path uses the same freeze-and-validate
-rule before it accepts clear. Reap-only scans also compare the PID
-namespace inode of the procfs mount with the caller's namespace; matching
-numeric PID and PGID values alone do not establish that `/proc` describes
-the caller's namespace. Claim release and member-fd teardown preserve
-ownership when the sweep deadline or cancellation latch arrives: pending
-releases/closes are drained in later bounded slices. Every confirmation
-stat is followed by a deadline check, and an expired confirmation cannot
-retire an entry (R19A-1 through R19A-5).
+Retirement requires proven clear (R16A-2, R17A-1, R19A, R20A): the
+clear proof is taken only under a freeze-stabilized session, never
+from scan pairs alone — same-tick PID reuse and setpgid membership
+trading defeat any finite sequence of non-simultaneous reads.
+Classification precedes every signal: each enumerated member is
+classified admissible/incarnation-bound (SIGSTOP authorized),
+ambiguous (pinned and witness-tracked, never signaled), or proven
+non-member (never pinned or signaled; replacement-session members
+whose parent chain reaches a still-verified replacement leader
+through members started at or after its ceiling, and the replacement
+leader itself). Pre-leader members are classified like any other —
+in the group, or outside it while the group exists, they are
+ambiguous and block clear. A member counts as stopped only when
+every thread of its group is stopped: a `Z` thread-group leader
+with runnable sibling threads is live, is stopped through the
+group, and blocks clear. Stability requires the classified
+stop/watch sets to match the frozen sets across a fresh complete
+enumeration with identities unchanged, and the snapshot brackets
+its two enumerations with run-witness checks — per-thread
+context-switch and CPU totals that change whenever a thread runs —
+so a member resumed by an external helper to trade groups or fork
+inside the window fails the proof closed even when every state
+sample reads stopped. SIGCONT is owed only to members the freeze
+actually stopped, never to pre-stopped processes or unverified
+pins; resumes and descriptor closes are sliced on the same
+deadline/latch discipline as every other walk, with ownership of
+the remainder retained in pending lists drained by later slices.
+Reap-only scans first verify that procfs belongs to the caller's
+PID namespace by namespace inode, never by numeric coincidence.
+Expiry at any point — including during retirement's descriptor
+cleanup, whose commit rechecks the deadline — retains the entry.
+Registry pidfd ownership is description-bound: a store-time
+witness duplicate lets `kcmp` prove a later dup still names the
+recorded open file description (immune to anonymous-inode
+`(st_dev, st_ino)` collisions and to same-tuple pidfd swaps), the
+close path re-proves the number names that description
+immediately before its single close attempt, and missing
+description evidence is repaired when the descriptor can prove
+itself again. Handoffs are acknowledged exactly once, so a merge
+that reaps and closes before the producer resumes cannot leave
+the producer registering a recycled number.
 An ambiguous member — present but not admitted for signaling — is never
 signaled and blocks retirement.
 The entry persists, with bounded retries, until the group is proven
