@@ -173,6 +173,26 @@ with ownership of the remainder retained in pending lists
 drained by later slices; pending items are peeked, never
 popped before processing, so an interruption at dequeue
 cannot lose a resume debt (R22A-8).
+When a delivery-moment membership check detects a move and
+the immediate SIGCONT fails or is interrupted, the freeze entry
+keeps its stop debt; teardown retries resume until SIGCONT is
+accepted or the pidfd proves the incarnation gone (R23A-9).
+Procfs task and session directory names are read incrementally
+with a deadline/cancellation check per entry, and task-set
+stability comparison is likewise checkpointed (R23A-2).
+Deferred claim releases remain queued until their tokenized
+commit; replay finishes a zero-depth tombstone, and a direct
+release is applied or queued before unrelated drain work begins
+(R23A-3/4/5).
+Any runnable task sampled in state `R` invalidates the run
+witness, even when its prior nonzero schedstat value has not
+yet been updated (R23A-1). A failed post-SIGSTOP membership
+read now triggers an immediate undo attempt; if SIGCONT fails,
+the freeze entry retains the resume debt for teardown (R23A-7/9).
+The final membership-to-SIGKILL delivery gap remains open:
+procfs membership and pidfd signaling are separate kernel
+operations, so a member can leave the target group between
+them (R23A-8).
 Reap-only scans first verify that procfs belongs to the caller's
 PID namespace by namespace inode, never by numeric coincidence.
 Expiry at any point — including during retirement's descriptor
@@ -186,12 +206,15 @@ or bound refresh: without a witness proof, authorization
 requires the pipe-bound incarnation proof a same-tuple
 replacement cannot satisfy, and when `kcmp` is unavailable the
 pin is retained unclosed rather than orphaned. Publication is
-slot-proven: a fresh or parked descriptor publishes only with
-a witness `kcmp` match or a pipe-bound/zombie proof on the
-slot itself — a closed, foreign, or witness-less slot never
-registers, a same-number republish never replaces sound
-evidence with evidence for a different description, and a
-duplicate number is disposed only under the same proof
+slot-proven: a fresh or parked descriptor publishes only after
+the current slot proof succeeds; an inconclusive recheck of a
+parked proof remains queued. A reaped pidfd also needs its
+historical witness and saved live provenance, not fresh evidence
+captured after reaping (R23B-2/3). Same-number replay applies
+all obligation fields instead of treating a numeric match as a
+complete duplicate (R23B-6/7). A same-number republish never
+replaces sound evidence with evidence for a different description,
+and a duplicate number is disposed only under the same proof
 (R22B-1, R22B-3, R22B-4, R22B-5). Obligation fields (identity,
 reap identity, bound, exit status) store before the pidfd
 publishes, and publication is deadline-rechecked after the
@@ -222,10 +245,26 @@ of stalling on EMFILE (R22B-13). A stale fdinfo sample never
 orphans a pin: ownership sandwiches fdinfo reads against
 `kcmp` and treats inconsistent samples as unknown, never
 foreign (R22B-11).
-Handoffs are acknowledged exactly once (the fired mark lands
-before the callback runs, so an interrupted callback is
-never replayed, and a twin recovery sharing one callback
-fires it once — R22B-9), parked handoffs carry park-time
+Fresh publication performs a post-store proof, parked
+publication rejects inconclusive rechecks, and one-slot
+verification uses the store-time witness itself as the work
+fd. These checks close the reported stale-publication,
+verify-to-dup, and verify-to-signal cases (R23B-1/2/4/5).
+The final kcmp-to-close race remains open: Linux has no
+compare-and-close operation, so an external fd-table recycle
+between the comparison and close cannot be detected (R23B-10).
+Merge applies obligation fields on numeric twins, keeps items
+queued through disposal, and acknowledges only after an
+idempotent ownership callback returns (R23B-6/7/8/9). Close
+and recovery retain ownership on inconclusive proof, preserve
+private-fd cleanup ownership, and retry deadline-bound repair
+and startup settlement (R23B-11/12/13/14/15/16/17/19/20).
+Successful-exit consuming waits receive the same absolute
+cutoff as finalization (R23B-18).
+Handoff callbacks are ownership stores and may be retried if
+interrupted before returning; they must remain idempotent. The
+ack mark follows successful callback return, so a pre-callback
+interrupt cannot strand the transfer (R23B-9). Parked handoffs carry park-time
 description evidence re-bound by `kcmp` at merge, and merge
 restoration is commit-aware: items are peeked until their
 commit point, the commit mark lands after disposal closes,

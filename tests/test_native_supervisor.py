@@ -34858,6 +34858,31 @@ class _ScaledClock:
         self.t += 0.001
         return self.t
 
+
+def _scandir_result(names):
+    """Fake os.scandir result over fixed names (R23A-2 seam).
+
+    Production directory walks read through os.scandir with a
+    cancellation checkpoint per entry, so procfs fakes that
+    patch os.listdir must present the same listing through
+    scandir entries.
+    """
+    class Entry:
+        def __init__(self, name):
+            self.name = name
+
+    class Entries:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def __iter__(self):
+            return iter([Entry(name) for name in names])
+
+    return Entries()
+
 class WorkerR10CompletionTest(WorkerSubstrateTestBase):
     def test_r12_unverified_member_fd_is_never_signaled(self):
         identity = (424244, 100, 424244, 424244)
@@ -34867,10 +34892,12 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
         def listdir(_path):
             scans["count"] += 1
             return [str(identity[0])] if scans["count"] == 1 else []
+        def scandir(_path):
+            return _scandir_result(listdir(_path))
         with mock.patch("opg.native_supervisor._procfs_matches_caller", return_value=True), \
                 mock.patch("opg.native_supervisor._proc_identity", return_value=identity), \
                 mock.patch("opg.native_supervisor._leader_unreaped", return_value=True), \
-                mock.patch("opg.native_supervisor.os.listdir", side_effect=listdir), \
+                mock.patch("opg.native_supervisor.os.scandir", side_effect=scandir), \
                 mock.patch("opg.native_supervisor._proc_stat", return_value=(identity, "R")), \
                 mock.patch("opg.native_supervisor._proc_ppid", return_value=1), \
                 mock.patch("opg.native_supervisor.os.pidfd_open", return_value=73), \
@@ -34927,7 +34954,13 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             def tracked_pidfd_open(pid, flags=0):
                 fd = real_pidfd_open(pid, flags)
                 fd_to_pid[fd] = pid
-                opens.append((pid, fd))
+                # Record the description inode alongside the
+                # number: bound closes dup a reference and
+                # the freed number is reused by later dups,
+                # so closes must be attributed by
+                # (number, inode) to count the owned
+                # descriptor's close exactly once.
+                opens.append((pid, fd, os.fstat(fd).st_ino))
                 return fd
 
             a_fdinfo_attempts = {"n": 0}
@@ -34958,7 +34991,11 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                 os.kill(pid, sig)
 
             def tracked_close(fd):
-                closes.append(fd)
+                try:
+                    ino = os.fstat(fd).st_ino
+                except OSError:
+                    ino = None
+                closes.append((fd, ino))
                 return real_close(fd)
 
             with mock.patch("opg.native_supervisor.os.pidfd_open",
@@ -34970,7 +35007,8 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                                side_effect=fake_send):
                 _sent, complete = native_supervisor_module._signal_worker_members(
                     leader.pid, identity, proc=leader)
-            a_opens = [fd for pid, fd in opens if pid == member_a]
+            a_opens = [(fd, ino) for pid, fd, ino in opens
+                       if pid == member_a]
             self.assertEqual(len(a_opens), 1,
                              "pending descriptor was overwritten by a reopen")
             self.assertEqual(closes.count(a_opens[0]), 1,
@@ -35062,6 +35100,9 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                 mock.patch("opg.native_supervisor._proc_identity", return_value=identity), \
                 mock.patch("opg.native_supervisor._leader_unreaped", return_value=True), \
                 mock.patch("opg.native_supervisor.os.listdir", return_value=[str(identity[0])]), \
+                mock.patch("opg.native_supervisor.os.scandir",
+                           side_effect=lambda _p: _scandir_result(
+                               [str(identity[0])])), \
                 mock.patch("opg.native_supervisor._proc_stat", return_value=(identity, "R")), \
                 mock.patch("opg.native_supervisor.os.pidfd_open", return_value=76), \
                 mock.patch("builtins.open", side_effect=lambda *a, **k: __import__("io").StringIO("Pid:\t424248\n")), \
@@ -35204,6 +35245,8 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
         closed = []
         def listdir(_path):
             return [str(pid_a), str(pid_b)]
+        def scandir(_path):
+            return _scandir_result(listdir(_path))
         def proc_stat(pid):
             return identities[pid], "R"
         def fdinfo(path, **_kwargs):
@@ -35217,7 +35260,7 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
         with mock.patch("opg.native_supervisor._procfs_matches_caller", return_value=True), \
                 mock.patch("opg.native_supervisor._proc_identity", side_effect=lambda pid: identities[pid]), \
                 mock.patch("opg.native_supervisor._leader_unreaped", return_value=True), \
-                mock.patch("opg.native_supervisor.os.listdir", side_effect=listdir), \
+                mock.patch("opg.native_supervisor.os.scandir", side_effect=scandir), \
                 mock.patch("opg.native_supervisor._proc_stat", side_effect=proc_stat), \
                 mock.patch("opg.native_supervisor._proc_ppid", side_effect=lambda pid: pid_a if pid == pid_b else 1), \
                 mock.patch("opg.native_supervisor.os.pidfd_open", side_effect=lambda pid, flags=0: 81 if pid == pid_a else 82), \
@@ -35498,6 +35541,9 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                 mock.patch("opg.native_supervisor._proc_identity", return_value=identity), \
                 mock.patch("opg.native_supervisor._leader_unreaped", return_value=True), \
                 mock.patch("opg.native_supervisor.os.listdir", return_value=[str(identity[0])]), \
+                mock.patch("opg.native_supervisor.os.scandir",
+                           side_effect=lambda _p: _scandir_result(
+                               [str(identity[0])])), \
                 mock.patch("opg.native_supervisor._proc_stat", return_value=(identity, "R")), \
                 mock.patch("opg.native_supervisor.os.pidfd_open", return_value=74), \
                 mock.patch("builtins.open", side_effect=lambda *_a, **_k: __import__("io").StringIO("Pid:\t424245\n")), \
@@ -35580,7 +35626,8 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             raise AssertionError(path)
         with mock.patch("opg.native_supervisor._proc_identity", side_effect=proc_identity), \
                 mock.patch("opg.native_supervisor.os.readlink", side_effect=readlink), \
-                mock.patch("opg.native_supervisor.os.listdir", return_value=[str(pid)]), \
+                mock.patch("opg.native_supervisor.os.scandir",
+                           side_effect=lambda _p: _scandir_result([str(pid)])), \
                 mock.patch("opg.native_supervisor._proc_stat", return_value=(identity, "R")), \
                 mock.patch("opg.native_supervisor.os.pidfd_open", return_value=75), \
                 mock.patch("builtins.open", return_value=__import__("io").StringIO("Pid:\t424246\n")), \
@@ -35710,6 +35757,9 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                 mock.patch("opg.native_supervisor._proc_identity", return_value=identity), \
                 mock.patch("opg.native_supervisor._leader_unreaped", return_value=True), \
                 mock.patch("opg.native_supervisor.os.listdir", return_value=[str(identity[0])]), \
+                mock.patch("opg.native_supervisor.os.scandir",
+                           side_effect=lambda _p: _scandir_result(
+                               [str(identity[0])])), \
                 mock.patch("opg.native_supervisor._proc_stat", side_effect=fake_stat), \
                 mock.patch("opg.native_supervisor._proc_thread_states",
                            side_effect=thread_states, create=True), \
@@ -35731,7 +35781,9 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             # sound; retirement still requires the reap.
             self.assertTrue(complete)
             with mock.patch("opg.native_supervisor.os.listdir",
-                            return_value=[]):
+                            return_value=[]), \
+                    mock.patch("opg.native_supervisor.os.scandir",
+                               side_effect=lambda _p: _scandir_result([])):
                 _sent2, complete = (
                     native_supervisor_module._signal_worker_members(
                         identity[0], identity,
@@ -35750,7 +35802,8 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
         with mock.patch("opg.native_supervisor._procfs_matches_caller", return_value=True), \
                 mock.patch("opg.native_supervisor._proc_identity", return_value=identity), \
                 mock.patch("opg.native_supervisor._leader_unreaped", return_value=True), \
-                mock.patch("opg.native_supervisor.os.listdir", return_value=[str(identity[0])]), \
+                mock.patch("opg.native_supervisor.os.scandir",
+                           side_effect=lambda _p: _scandir_result([str(identity[0])])), \
                 mock.patch("opg.native_supervisor._proc_stat", side_effect=stat), \
                 mock.patch("opg.native_supervisor.os.pidfd_open", return_value=72), \
                 mock.patch("builtins.open", return_value=__import__("io").StringIO("Pid:\t424243\n")), \
@@ -36056,23 +36109,38 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             proc.kill(); proc.wait()
             self.skipTest("procfs PID namespace does not match Popen PID namespace")
         real_listdir = os.listdir
+        real_scandir = os.scandir
         triggered = {"done": False}
+        def trigger_fork():
+            triggered["done"] = True
+            # Snapshot is pre-fork; now let the child fork its
+            # descendant, after this enumeration.
+            with open(flag_path, "w") as handle:
+                handle.write("go")
+            until = time.monotonic() + 5
+            while time.monotonic() < until and not os.path.exists(gpid_path):
+                time.sleep(0.005)
         def listdir_after_fork(path="."):
             listing = real_listdir(path)
             if path == "/proc" and not triggered["done"]:
-                triggered["done"] = True
-                # Snapshot is pre-fork; now let the child fork its
-                # descendant, after this enumeration.
-                with open(flag_path, "w") as handle:
-                    handle.write("go")
-                until = time.monotonic() + 5
-                while time.monotonic() < until and not os.path.exists(gpid_path):
-                    time.sleep(0.005)
+                trigger_fork()
             return listing
+        def scandir_after_fork(path="."):
+            # Production enumeration walks /proc through
+            # scandir (R23A-2): capture the pre-fork names,
+            # trigger the fork, then yield the captured
+            # snapshot exactly as the listdir hook did.
+            with real_scandir(path) as entries:
+                names = [entry.name for entry in entries]
+            if path == "/proc" and not triggered["done"]:
+                trigger_fork()
+            return _scandir_result(names)
         grandchild_pid = None
         try:
             with mock.patch("opg.native_supervisor.os.listdir",
-                            side_effect=listdir_after_fork):
+                            side_effect=listdir_after_fork), \
+                    mock.patch("opg.native_supervisor.os.scandir",
+                               side_effect=scandir_after_fork):
                 collected = _collect_worker_reply(proc, b"{}", 3.0)
             self.assertTrue(triggered["done"], "cleanup enumeration never ran")
             with open(gpid_path, encoding="ascii") as handle:
@@ -38047,6 +38115,9 @@ class WorkerR17FixTest(WorkerSubstrateTestBase):
                 return ([str(descendant_pid)] if listdirs["n"] == 1
                         else [str(successor_pid)])
 
+            def scandir(_path):
+                return _scandir_result(listdir(_path))
+
             def stat(pid):
                 if pid == descendant_pid:
                     if vanish:
@@ -38059,8 +38130,8 @@ class WorkerR17FixTest(WorkerSubstrateTestBase):
                 with mock.patch(
                         "opg.native_supervisor._procfs_matches_caller",
                         return_value=True), \
-                        mock.patch("opg.native_supervisor.os.listdir",
-                                   side_effect=listdir), \
+                        mock.patch("opg.native_supervisor.os.scandir",
+                                   side_effect=scandir), \
                         mock.patch("opg.native_supervisor._proc_stat",
                                    side_effect=stat), \
                         mock.patch("opg.native_supervisor._proc_ppid",
@@ -38722,6 +38793,13 @@ class WorkerR18FixTest(WorkerSubstrateTestBase):
             listdirs["n"] += 1
             return ["123"]
 
+        def counting_scandir(_path):
+            # Production walks directories through scandir
+            # (R23A-2); count it as the same enumeration
+            # seam the reuse trigger watches.
+            listdirs["n"] += 1
+            return _scandir_result(["123"])
+
         def pin(pid, deadline=None):
             fd = os.open("/dev/null", os.O_RDONLY)
             pins.append((fd, state["tick"]))
@@ -38764,6 +38842,8 @@ class WorkerR18FixTest(WorkerSubstrateTestBase):
 
         with mock.patch.object(module.os, "listdir",
                                side_effect=counting_listdir), \
+                mock.patch.object(module.os, "scandir",
+                                  side_effect=counting_scandir), \
                 mock.patch.object(module, "_proc_stat",
                                   side_effect=read_stat), \
                 mock.patch.object(module, "_proc_identity",
@@ -39439,6 +39519,25 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
                 hook(self)
             return snapshot
 
+        def scandir(self, path):
+            names = self.listdir(path)
+
+            class Entry:
+                def __init__(self, name):
+                    self.name = name
+
+            class Entries:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+                def __iter__(self):
+                    return iter([Entry(name) for name in names])
+
+            return Entries()
+
         def stat(self, pid):
             entry = self.procs.get(pid)
             if entry is None:
@@ -39517,6 +39616,8 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
             return (
                 mock.patch.object(module.os, "listdir",
                                   side_effect=self.listdir),
+                mock.patch.object(module.os, "scandir",
+                                  side_effect=self.scandir),
                 mock.patch.object(module, "_proc_stat",
                                   side_effect=self.stat),
                 mock.patch.object(module, "_proc_identity",
@@ -40409,9 +40510,9 @@ class WorkerR19FixTest(WorkerSubstrateTestBase):
             stderr=subprocess.PIPE, start_new_session=True)
         registry_fd = os.pidfd_open(original.pid, 0)
         foreign_fd = os.pidfd_open(foreign.pid, 0)
+        module._register_worker_orphan(original, pidfd=registry_fd)
         original.wait()
         foreign.wait()
-        module._register_worker_orphan(original, pidfd=registry_fd)
         close_attempts = []
         real_close = os.close
 
@@ -41720,8 +41821,12 @@ class WorkerR20FixTest(WorkerSubstrateTestBase):
         module = native_supervisor_module
         proc = self._spawn_exited(0)
         registry_fd = os.pidfd_open(proc.pid, 0)
-        proc.wait()
+        # Register while the pin can still prove itself
+        # (zombie incarnation proof captures the witness);
+        # a fresh reaped fd with no proof-time witness is
+        # rejected under R23B-3.
         module._register_worker_orphan(proc, pidfd=registry_fd)
+        proc.wait()
         try:
             with mock.patch.object(module, "_kcmp_same_file",
                                    return_value=None, create=True):
@@ -41745,9 +41850,9 @@ class WorkerR20FixTest(WorkerSubstrateTestBase):
         proc = self._spawn_exited(0)
         registry_fd = os.pidfd_open(proc.pid, 0)
         identity = module._proc_identity(proc.pid)
-        proc.wait()
         module._register_worker_orphan(
             proc, identity=identity, pidfd=registry_fd)
+        proc.wait()
         recycled = (proc.pid, identity[1] + 999999,
                     proc.pid, proc.pid)
         try:
@@ -41818,7 +41923,6 @@ class WorkerR20FixTest(WorkerSubstrateTestBase):
         module = native_supervisor_module
         proc = self._spawn_exited(0)
         registry_fd = os.pidfd_open(proc.pid, 0)
-        proc.wait()
         fired = {"first": 0, "second": 0}
 
         def first_cb():
@@ -41843,6 +41947,7 @@ class WorkerR20FixTest(WorkerSubstrateTestBase):
             self.assertEqual(fired["second"], 1)
         finally:
             module._WORKER_ORPHANS_LOCK.release()
+        proc.wait()
         try:
             module._merge_pending_orphans(
                 deadline=time.monotonic() + 2)
@@ -42682,10 +42787,11 @@ class WorkerR21FixTest(WorkerSubstrateTestBase):
             except (ChildProcessError, OSError):
                 pass
 
-    # -- B7: ack callback exactly once (R22B-9 supersedes
-    # the R21 retry semantics: the fired mark commits
-    # before the callback, so an interrupted callback is
-    # never invoked twice) --
+    # -- B7: ack callback exactly once (R23B-9 supersedes
+    # R22B-9: the fired mark commits only after the
+    # callback's idempotent ownership store returns, so
+    # a callback interrupted before transferring is
+    # retried instead of firing zero times) --
 
     def test_r21_b7_ack_interrupt_retries_callback(self):
         module = native_supervisor_module
@@ -42699,9 +42805,9 @@ class WorkerR21FixTest(WorkerSubstrateTestBase):
 
         with self.assertRaises(KeyboardInterrupt):
             module._fire_transfer_once(ack, callback)
-        self.assertTrue(ack["fired"])
+        self.assertFalse(ack["fired"])
         module._fire_transfer_once(ack, callback)
-        self.assertEqual(calls["n"], 1)
+        self.assertEqual(calls["n"], 2)
         self.assertTrue(ack["fired"])
 
     # -- B8/B9/B11: description-bound first close --
@@ -42860,11 +42966,14 @@ class WorkerR21FixTest(WorkerSubstrateTestBase):
         identity = module._proc_identity(proc.pid)
         fd = os.pidfd_open(proc.pid, 0)
         real_dup = os.dup
-        state = {"failed": False}
+        state = {"failed": 0}
 
         def failing_dup(target):
-            if not state["failed"]:
-                state["failed"] = True
+            # Fail the capture dup and the proof-time
+            # witness dup (R23B-16) so registration lands
+            # witness-free; capacity then restores.
+            if state["failed"] < 2:
+                state["failed"] += 1
                 raise OSError(errno.EMFILE, "transient dup failure")
             return real_dup(target)
 
@@ -42874,6 +42983,12 @@ class WorkerR21FixTest(WorkerSubstrateTestBase):
                 module._register_worker_orphan(
                     proc, identity=identity, identity_proven=True,
                     pidfd=fd, reap_identity=identity)
+            # Simulate the witness-free state the transient
+            # dup failures aimed for (proof-time capture
+            # may have repaired it during registration).
+            witness = module._WORKER_ORPHAN_PIDFD_WITNESSES.pop(proc, -1)
+            if witness >= 0:
+                os.close(witness)
             self.assertNotIn(
                 proc, module._WORKER_ORPHAN_PIDFD_WITNESSES)
             # Capacity restored: ownership verification
@@ -43177,6 +43292,11 @@ class WorkerR22FixTest(WorkerSubstrateTestBase):
             proc.wait(timeout=5)
         except BaseException:
             pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except BaseException:
+                pass
 
     class _FlakyLock:
         """Lock wrapper whose first release raises KI."""
@@ -43699,7 +43819,7 @@ class WorkerR22FixTest(WorkerSubstrateTestBase):
             real_proof = module._pipe_bound_proof
             swapped = {"done": False}
 
-            def proof_then_swap(entry_proc, fd, pid, ident):
+            def proof_then_swap(entry_proc, fd, pid, ident, **_kwargs):
                 result = real_proof(entry_proc, fd, pid, ident)
                 if result and not swapped["done"]:
                     swapped["done"] = True
@@ -43971,7 +44091,7 @@ class WorkerR22FixTest(WorkerSubstrateTestBase):
 
     # -- B9: acknowledgement exactly once --
 
-    def test_r22_b9_ack_callback_runs_exactly_once(self):
+    def test_r23_b9_ack_retries_callback_interrupted_before_transfer(self):
         module = native_supervisor_module
         ack = module._new_transfer_ack()
         calls = {"n": 0}
@@ -43979,16 +44099,14 @@ class WorkerR22FixTest(WorkerSubstrateTestBase):
 
         def callback():
             calls["n"] += 1
+            if calls["n"] == 1:
+                raise KeyboardInterrupt("before slot update")
             slot["owned"] = False
-            raise KeyboardInterrupt("after slot update")
 
         with self.assertRaises(KeyboardInterrupt):
             module._fire_transfer_once(ack, callback)
-        try:
-            module._fire_transfer_once(ack, callback)
-        except KeyboardInterrupt:
-            pass
-        self.assertEqual(calls["n"], 1)
+        module._fire_transfer_once(ack, callback)
+        self.assertEqual(calls["n"], 2)
         self.assertFalse(slot["owned"])
 
     def test_r22_b9_twin_recovery_fires_callback_once(self):
@@ -44165,13 +44283,27 @@ class WorkerR22FixTest(WorkerSubstrateTestBase):
                                side_effect=tracking_close), \
                     mock.patch("builtins.open",
                                side_effect=one_slot_open):
+                # R23B-4 supersedes the running-child half
+                # of this contract: a running child's
+                # one-slot dup cannot be bound slot-free,
+                # so repair defers (unknown, pin retained)
+                # instead of certifying a possible
+                # replacement. Progress resumes when the
+                # child exits: the zombie dup binds by
+                # si_pid and verification succeeds.
                 work_fd, status = module._verified_registry_dup(
                     proc, deadline=time.monotonic() + 5,
                     identity=identity)
-                if status != "ok":
+                self.assertEqual(status, "unknown")
+                self.assertIn(proc, module._WORKER_ORPHAN_PIDFDS)
+                proc.kill()
+                for _attempt in range(100):
                     work_fd, status = module._verified_registry_dup(
                         proc, deadline=time.monotonic() + 5,
                         identity=identity)
+                    if status == "ok":
+                        break
+                    time.sleep(0.01)
                 self.assertEqual(status, "ok")
                 tracking_close(work_fd)
         finally:
@@ -44370,3 +44502,296 @@ class WorkerR22FixTest(WorkerSubstrateTestBase):
                 os.fstat(opened["fd"])
         finally:
             self._kill_wait(proc)
+
+class WorkerR23FixTest(WorkerSubstrateTestBase):
+    """R23 regressions for ownership, deadlines, and bounded work."""
+
+    def _spawn_sleeper(self, seconds=30):
+        return subprocess.Popen(
+            [sys.executable, "-c",
+             "import time; time.sleep(%d)" % seconds],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+
+    def _kill_wait(self, proc):
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except BaseException:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except BaseException:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except BaseException:
+                pass
+
+    def test_r23_a9_failed_resume_keeps_debt_for_teardown(self):
+        module = native_supervisor_module
+        entry = [42, (1, 2, 3, 4), "live", True, True, None]
+        with mock.patch.object(module, "_pidfd_gone", return_value=False):
+            module._clear_resume_debt_after_undo(entry, 42, resumed=False)
+        self.assertTrue(entry[3])
+        self.assertTrue(entry[4])
+
+    def test_r23_a9_successful_resume_clears_debt(self):
+        module = native_supervisor_module
+        entry = [42, (1, 2, 3, 4), "live", True, True, None]
+        with mock.patch.object(module, "_pidfd_gone") as gone:
+            module._clear_resume_debt_after_undo(entry, 42, resumed=True)
+        gone.assert_not_called()
+        self.assertFalse(entry[3])
+        self.assertFalse(entry[4])
+
+    def test_r23_b3_reaped_fd_needs_historical_store_witness(self):
+        module = native_supervisor_module
+        proc = self._spawn_sleeper()
+        held = os.pidfd_open(proc.pid, 0)
+        witness = os.dup(held)
+        try:
+            with mock.patch.object(module, "_fd_proven_closed",
+                                   return_value=False), \
+                    mock.patch.object(module, "_kcmp_same_file",
+                                      return_value=True), \
+                    mock.patch.object(module, "_fdinfo_pid",
+                                      return_value="-1"):
+                result = module._slot_proven(
+                    proc, witness, proc.pid,
+                    identity=(proc.pid, 1, proc.pid, proc.pid),
+                    witness=witness)
+            self.assertEqual(result, "unknown")
+        finally:
+            os.close(witness)
+            os.close(held)
+            self._kill_wait(proc)
+
+    def test_r23_a4_replay_clears_zero_depth_claim_tombstone(self):
+        module = native_supervisor_module
+        proc = object()
+        owner = threading.get_ident()
+        token = (987654, 1)
+        saved = module._WORKER_ORPHAN_CLAIMS.get(proc)
+        module._WORKER_ORPHAN_CLAIMS[proc] = [owner, 1, {token}, 987654]
+        module._CLAIM_RELEASE_TOKEN[0] = token
+        try:
+            with module._WORKER_ORPHANS_LOCK:
+                module._release_claim_locked(proc, owner)
+            self.assertNotIn(proc, module._WORKER_ORPHAN_CLAIMS)
+        finally:
+            module._CLAIM_RELEASE_TOKEN[0] = None
+            if saved is None:
+                module._WORKER_ORPHAN_CLAIMS.pop(proc, None)
+            else:
+                module._WORKER_ORPHAN_CLAIMS[proc] = saved
+
+    def test_r23_a3_claim_release_is_not_detached_as_a_batch(self):
+        module = native_supervisor_module
+        saved = module._PENDING_CLAIM_RELEASES
+
+        class InterruptOnSliceDelete(list):
+            def __delitem__(self, key):
+                if isinstance(key, slice):
+                    raise KeyboardInterrupt("between batch copy and delete")
+                return super().__delitem__(key)
+
+        queue = InterruptOnSliceDelete([(object(), 888)])
+        module._PENDING_CLAIM_RELEASES = queue
+        try:
+            module._drain_pending_claim_releases(
+                deadline=time.monotonic() + 5)
+            self.assertEqual(queue, [])
+        finally:
+            module._PENDING_CLAIM_RELEASES = saved
+
+    def test_r23_a5_direct_release_survives_pending_drain_interrupt(self):
+        module = native_supervisor_module
+        proc = object()
+        self.assertTrue(module._claim_orphan_entry(proc))
+        try:
+            with mock.patch.object(
+                    module, "_drain_pending_claim_releases",
+                    side_effect=KeyboardInterrupt("unrelated drain")):
+                with self.assertRaises(KeyboardInterrupt):
+                    module._release_orphan_entry(proc)
+            self.assertNotIn(proc, module._WORKER_ORPHAN_CLAIMS)
+        finally:
+            for _ in range(2):
+                module._release_orphan_entry(proc)
+
+    def test_r23_a2_proc_directory_walk_checks_cancel_between_entries(self):
+        module = native_supervisor_module
+        cancel = threading.Event()
+
+        class Entry:
+            def __init__(self, name):
+                self.name = name
+
+        class Entries:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def __iter__(self):
+                yield Entry("1")
+                cancel.set()
+                yield Entry("2")
+
+        with mock.patch.object(module, "_SUPERVISOR_CANCEL", cancel), \
+                mock.patch.object(module.os, "scandir",
+                                  return_value=Entries()):
+            names = module._bounded_proc_names("/proc", None, False)
+        self.assertIsNone(names)
+
+    def test_r23_a2_pending_member_queue_truthiness_is_constant_time(self):
+        module = native_supervisor_module
+
+        class NoIterList(list):
+            def __iter__(self):
+                raise AssertionError("truthiness scanned the backlog")
+
+        queue = module._PendingMemberCloseQueue()
+        queue._deferred = NoIterList([[{}, None]] * 1000)
+        self.assertTrue(queue)
+
+    def test_r23_a2_freeze_item_snapshot_checks_cancel_during_copy(self):
+        module = native_supervisor_module
+        cancel = threading.Event()
+
+        class Mapping(dict):
+            def items(self):
+                yield (1, "one")
+                cancel.set()
+                yield (2, "two")
+
+        self.assertIsNone(module._checkpointed_mapping_items(
+            Mapping(), cancel.is_set))
+
+    def test_r23_a1_nonzero_schedstat_running_thread_is_unwitnessable(self):
+        module = native_supervisor_module
+
+        class Entry:
+            name = "4242"
+
+        class Entries:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def __iter__(self):
+                return iter([Entry()])
+
+        def fake_open(path, *args, **kwargs):
+            import io
+            path = str(path)
+            if path.endswith("/stat"):
+                return io.StringIO("4242 (x) R 1 2 3 0 0 0 0 0 0 0 5 5\n")
+            if path.endswith("/status"):
+                return io.StringIO(
+                    "voluntary_ctxt_switches:\t3\n"
+                    "nonvoluntary_ctxt_switches:\t2\n")
+            return io.StringIO("123456 7 8\n")
+
+        with mock.patch.object(module.os, "listdir",
+                               return_value=["4242"]), \
+                mock.patch.object(module.os, "scandir",
+                                  return_value=Entries()), \
+                mock.patch("builtins.open", side_effect=fake_open):
+            self.assertIsNone(module._proc_run_witness(4242))
+
+    def test_r23_b2_inconclusive_parked_proof_is_not_published(self):
+        module = native_supervisor_module
+        proc = type("Proc", (), {"pid": 4242})()
+        fd = os.open("/dev/null", os.O_RDONLY)
+        witness = os.dup(fd)
+        try:
+            with mock.patch.object(module, "_slot_proven",
+                                   return_value="unknown"), \
+                    mock.patch.object(module, "_orphan_registered_locked",
+                                      return_value=True), \
+                    mock.patch.object(module, "_publish_registry_pidfd"):
+                consumed = module._apply_registration_locked(
+                    proc, None, False, pidfd=fd,
+                    _evidence=(None, witness, True))
+            self.assertFalse(consumed)
+        finally:
+            os.close(witness)
+            os.close(fd)
+
+    def test_r23_b6_same_number_merge_applies_new_obligations(self):
+        module = native_supervisor_module
+        proc = type("Proc", (), {"pid": 4243})()
+        fd = os.open("/dev/null", os.O_RDONLY)
+        witness = os.dup(fd)
+        saved_pending = list(module._WORKER_ORPHAN_PENDING)
+        try:
+            module._WORKER_ORPHAN_PENDING[:] = [
+                (proc, None, False, fd, None, 123, 7, False,
+                 None, None, (None, witness, True))]
+            module._WORKER_ORPHAN_PIDFDS[proc] = fd
+            module._WORKER_ORPHAN_PIDFD_WITNESSES[proc] = witness
+            with mock.patch.object(module, "_slot_proven",
+                                   return_value="proven"), \
+                    mock.patch.object(module, "_orphan_registered_locked",
+                                      return_value=True), \
+                    mock.patch.object(module, "_publish_registry_pidfd"):
+                module._merge_pending_orphans(
+                    deadline=time.monotonic() + 5)
+            self.assertEqual(module._WORKER_ORPHAN_BOUND_UNTIL[proc], 123)
+            self.assertEqual(module._WORKER_ORPHAN_EXIT_STATUS[proc], 7)
+            os.fstat(witness)
+        finally:
+            module._WORKER_ORPHAN_PENDING[:] = saved_pending
+            module._WORKER_ORPHAN_PIDFDS.pop(proc, None)
+            module._WORKER_ORPHAN_PIDFD_WITNESSES.pop(proc, None)
+            module._WORKER_ORPHAN_BOUND_UNTIL.pop(proc, None)
+            module._WORKER_ORPHAN_EXIT_STATUS.pop(proc, None)
+            for owned in (witness, fd):
+                try:
+                    os.close(owned)
+                except OSError:
+                    pass
+
+    def test_r23_b18_successful_exit_reap_receives_finalize_cutoff(self):
+        module = native_supervisor_module
+        with mock.patch.object(module, "_pidfd_reap",
+                               return_value=9) as reap:
+            self.assertEqual(
+                module._pidfd_reap_before_cutoff(12, 4243, 8_000_000_000),
+                9)
+        reap.assert_called_once_with(12, 4243, deadline=8.0)
+
+    def test_r23_a6_expiry_during_inerting_prevents_retirement(self):
+        module = native_supervisor_module
+        proc = type("Proc", (), {"pid": 4244})()
+        expired = {"value": False}
+        with module._WORKER_ORPHANS_LOCK:
+            module._WORKER_ORPHANS.append(proc)
+            module._WORKER_ORPHAN_SET.add(proc)
+            module._WORKER_ORPHAN_INDEX[proc] = len(
+                module._WORKER_ORPHANS) - 1
+            try:
+                def inert(_proc):
+                    expired["value"] = True
+
+                with mock.patch.object(module, "_close_held_pidfd",
+                                       return_value=True), \
+                        mock.patch.object(module, "_make_popen_inert",
+                                          side_effect=inert), \
+                        mock.patch.object(module, "_expired",
+                                          side_effect=lambda _d: expired["value"]):
+                    retired = module._retire_worker_orphan(
+                        proc, deadline=1.0)
+                self.assertFalse(retired)
+                self.assertIn(proc, module._WORKER_ORPHANS)
+            finally:
+                if proc in module._WORKER_ORPHANS:
+                    module._orphan_list_remove_locked(proc)
+                module._WORKER_ORPHAN_SET.discard(proc)
+                module._WORKER_ORPHAN_INDEX.pop(proc, None)
