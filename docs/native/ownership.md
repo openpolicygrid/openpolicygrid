@@ -135,7 +135,11 @@ runtime that change whenever a thread runs, including a run
 that neither switches out nor crosses a clock tick — so a
 member resumed by an external helper to trade groups or fork
 inside the window fails the proof closed even when every state
-sample reads stopped. A member that died inside the window is
+sample reads stopped. An all-zero schedstat triple on a
+running thread is not a valid sample — a thread that stays
+on-CPU across the window reports no switches and no runtime
+delta — so it invalidates the witness instead of proving
+stillness (R22A-1). A member that died inside the window is
 witness-checked like any other: its changed witness invalidates
 the proof, because it may have forked after the saved listing.
 Thread and witness walks require a stable task list; a thread
@@ -145,16 +149,30 @@ pre-leader members outside the group are witness-tracked even
 when a scan samples the group empty — only the
 witness-validated snapshot may clear them, and a pre-leader
 member outside a group the snapshot proves present blocks
-clear. Kill authorization is revalidated at delivery time, and
-the clear decision is re-proven by a final witness-validated
-snapshot before it is accepted. SIGCONT is owed only to members
-the freeze actually stopped — the debt is recorded before the
-stop is delivered and only after a fresh stopped recheck, so
-an external stop is never undone and an interrupted stop is
-never stranded — never to pre-stopped processes or unverified
-pins; resumes and descriptor closes are sliced on the same
-deadline/latch discipline as every other walk, with ownership of
-the remainder retained in pending lists drained by later slices.
+clear. Stop and kill authorization are revalidated at delivery
+time — membership is re-proven after the task walk and after
+the final witness sample, so a member that resumed and left
+the group inside either window is never signaled on stale
+evidence (R22A-5, R22A-6) — and the clear decision is
+re-proven by a final witness-validated snapshot before it is
+accepted. SIGCONT is owed only to members the freeze actually
+stopped — the debt is recorded before the stop is delivered
+and only after a fresh stopped recheck, so an external stop
+is never undone and an interrupted stop is never stranded —
+never to pre-stopped processes or unverified pins; a pin
+refresh that fails transiently retains the entry and its
+resume debt for the next round instead of discarding them
+(R22A-7). Every walk — task lists, freeze signatures,
+snapshot sets, classification loops, teardown sets, and the
+claim-release drain — checkpoints cancellation at every item,
+including the first, and a freeze remainder transfers to the
+pending-close queue as one deferred dict, never as a copied
+remainder (R22A-2). Resumes and descriptor closes are sliced
+on the same deadline/latch discipline as every other walk,
+with ownership of the remainder retained in pending lists
+drained by later slices; pending items are peeked, never
+popped before processing, so an interruption at dequeue
+cannot lose a resume debt (R22A-8).
 Reap-only scans first verify that procfs belongs to the caller's
 PID namespace by namespace inode, never by numeric coincidence.
 Expiry at any point — including during retirement's descriptor
@@ -167,21 +185,54 @@ Tuple and fdinfo agreement alone never authorizes a kill, reap,
 or bound refresh: without a witness proof, authorization
 requires the pipe-bound incarnation proof a same-tuple
 replacement cannot satisfy, and when `kcmp` is unavailable the
-pin is retained unclosed rather than orphaned. Fresh captures
-publish evidence taken from the verified dup, never from the
-original slot, and publication is deadline-rechecked after
-evidence capture. The close path uses at most one free
-descriptor slot at a time and re-proves the number names the
-verified description — deadline check, then `kcmp`, then the
-single close attempt with no seam between proof and close —
-and missing description evidence is repaired whenever the
-descriptor can prove itself again, fingerprint or not.
-Handoffs are acknowledged exactly once (the callback runs
-before the fired mark, so an interrupted callback is retried),
-parked handoffs carry park-time description evidence re-bound
-by `kcmp` at merge, and merge restoration is commit-aware: an
-item whose fd already transferred is never restored for a
-stale second publication. A merge that reaps and closes before
+pin is retained unclosed rather than orphaned. Publication is
+slot-proven: a fresh or parked descriptor publishes only with
+a witness `kcmp` match or a pipe-bound/zombie proof on the
+slot itself — a closed, foreign, or witness-less slot never
+registers, a same-number republish never replaces sound
+evidence with evidence for a different description, and a
+duplicate number is disposed only under the same proof
+(R22B-1, R22B-3, R22B-4, R22B-5). Obligation fields (identity,
+reap identity, bound, exit status) store before the pidfd
+publishes, and publication is deadline-rechecked after the
+final proof and again before the reap identity writes, so a
+proof that crosses expiry publishes nothing (R22B-15). The
+close path uses at most one free descriptor slot at a time
+and re-proves the number names the verified description —
+deadline check, then `kcmp` against a private dup, then the
+close — and a close interrupted before the syscall retries
+only under a fresh description proof, so a post-kernel
+recycle is never closed and a pre-kernel interrupt never
+leaks the pin (R22B-12). One residual window is inherent:
+between the final `kcmp` and the `close` syscall itself
+there is no atomic compare-and-close, so a recycle landing
+in that back-to-back pair under the registry lock cannot be
+detected (R22B-10). Missing description evidence is repaired
+whenever the descriptor can prove itself again, fingerprint
+or not: repair dups first and binds the dup by its own
+fdinfo Pid, waitid, and pipe readlinks, so a slot swapped
+after the proof never certifies its replacement (R22B-2);
+the launch pipe binding is cached at registration, so repair
+survives the collector closing the `Popen` streams, and a
+zombie or reaped pin repairs from its saved live proof plus
+recorded exit status (R22B-14). With one free slot, repair
+runs before any work dup and verification can spend the
+witness slot itself, so every retry makes progress instead
+of stalling on EMFILE (R22B-13). A stale fdinfo sample never
+orphans a pin: ownership sandwiches fdinfo reads against
+`kcmp` and treats inconsistent samples as unknown, never
+foreign (R22B-11).
+Handoffs are acknowledged exactly once (the fired mark lands
+before the callback runs, so an interrupted callback is
+never replayed, and a twin recovery sharing one callback
+fires it once — R22B-9), parked handoffs carry park-time
+description evidence re-bound by `kcmp` at merge, and merge
+restoration is commit-aware: items are peeked until their
+commit point, the commit mark lands after disposal closes,
+a restored item's witness is never closed before its apply
+succeeds, and an item whose fd already transferred is never
+restored for a stale second publication (R22B-6, R22B-7,
+R22B-8). A merge that reaps and closes before
 the producer resumes therefore cannot leave the producer
 registering a recycled number.
 An ambiguous member — present but not admitted for signaling — is never
@@ -212,7 +263,19 @@ and retirement, so its destructor cannot run a numeric wait against
 a replacement child (R18B-2). One per-entry claim serializes sweeps,
 direct reaps, and retirement, and each reap runs through a dup of
 the registry pidfd, so the handle stays valid across both waits and
-is never closed under a concurrent reaper (R18B-6).
+is never closed under a concurrent reaper (R18B-6). Deferred claim
+releases are token-committed: each queued release carries a token,
+the claim depth derives from the set of applied tokens, and
+applying a token is the single commit step — an interruption at
+dequeue loses no release, and a restored release reapplies as a
+no-op instead of dropping a second level (R22A-3). Retirement
+validates its registry-index slot before the final deadline
+check, so no index rebuild can land after expiry (R22A-4).
+Collector bounded cleanup starts no consuming wait after its
+deadline (R22B-16), and member pidfd startup is deadline-gated
+at publication with settlement that abandons and closes the
+slot on any interruption, so a helper scheduled after expiry
+never publishes (R22B-17, R22B-18).
 The tick bound is captured while the held pidfd still proves an
 unreaped leader, before the collector reaps, refreshed through the
 held pidfd immediately before every reap attempt that consumes the
@@ -247,10 +310,12 @@ An fdinfo read failure, including `ENOENT`, is unknown ownership state,
 not proof that the descriptor is closed. The registry retains the pidfd
 and retries. Registry pidfd ownership also records the open-file
 description's device and inode when it stores the descriptor; `Pid: -1`
-alone does not authorize use or close of a reaped pidfd. Closing is a
-single attempt: if Linux reports an error after releasing the number, the
-registry discharges that ownership and never retries against a recycled
-fd number (R18B-8, R19B-5, R19B-6). Helper acquisition that cannot start
+alone does not authorize use or close of a reaped pidfd. Closing is
+description-bound: if Linux reports an error after releasing the
+number, the registry discharges that ownership and never retries
+against a recycled fd number; a retry happens only when a fresh
+`kcmp` proof shows the number still names the verified description
+(R18B-8, R19B-5, R19B-6, R22B-12). Helper acquisition that cannot start
 within its original budget defers without running inline, and fallback
 signaling rechecks the deadline after identity verification before it
 signals (R19B-4).
