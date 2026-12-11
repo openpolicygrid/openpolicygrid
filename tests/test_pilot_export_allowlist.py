@@ -3157,6 +3157,24 @@ class ConsentFixture:
         placeholder_location = None
         stranded_locations = ()
 
+    class _RemovalStagingReport(OSError):
+        """Entry removal failed with staging locations established.
+
+        Round 65 (Sol r54 defect 5): the staging helper
+        establishes preserved-entry and staging locations
+        before the discard entry point renders its
+        diagnostic, but the discard handler replaced the
+        staging report with the canonical-root message and
+        dropped every staging location. This fixture-built
+        signal carries those locations — fixture-generated
+        strings naming paths the staging helper itself
+        established — so the discard handoff can record
+        them in the bounded recovery record. The pending
+        removal error is chained, never formatted.
+        """
+
+        staging_locations = ()
+
     @classmethod
     def _placeholder_remains(cls, location, error,
                              extra_locations=()):
@@ -3165,10 +3183,14 @@ class ConsentFixture:
         for candidate in (location, *extra_locations):
             if candidate is not None and candidate not in locations:
                 locations.append(candidate)
+        # Round 65 (Sol r54 defect 1): the signal message
+        # names only fixture-established locations. The
+        # pending error is never formatted — a hostile
+        # __str__ must not run on a recovery route; the
+        # raise sites chain it with ``from`` instead.
         signal = cls._RenamePlaceholderRemains(
             "no-replace rename claim placeholder remains at "
-            f"{', '.join(str(item) for item in locations)}: "
-            f"{error}")
+            f"{', '.join(str(item) for item in locations)}")
         signal.placeholder_location = location
         signal.stranded_locations = tuple(locations)
         return signal
@@ -3302,8 +3324,8 @@ class ConsentFixture:
             raise
         except OSError as error:
             raise OSError(
-                f"no-replace rename unavailable for {destination}: "
-                f"{error}") from error
+                f"no-replace rename unavailable for {destination}"
+            ) from error
         # Round 32 (Sol r31 defect 2): the claim's
         # identity is sampled from a held descriptor
         # (which also pins the inode against recycling
@@ -3554,7 +3576,7 @@ class ConsentFixture:
         except OSError as error:
             raise OSError(
                 "no-replace rename unavailable for "
-                f"{destination_name}: {error}") from error
+                f"{destination_name}") from error
         # Round 31 (Sol r30 defect 2): the claim
         # descriptor's close runs inside the cleanup
         # try. The close previously sat between the
@@ -3772,17 +3794,23 @@ class ConsentFixture:
         Round 21: a failed restore was swallowed and only
         the deletion error surfaced, hiding that the
         tree remained under its quarantine name. A
-        restore failure now raises its own error naming
-        the tree's actual location, chained from the
-        failure that prompted the restore. An occupied
-        canonical path blocks the restore — renaming
-        back would overwrite another writer's tree — and
-        likewise reports the quarantine location.
+        restore failure now raises its own error, chained
+        from the failure that prompted the restore. An
+        occupied canonical path blocks the restore —
+        renaming back would overwrite another writer's
+        tree.
         Round 22: the restore rename is atomic
         no-replace, so a canonical path a concurrent
         creator takes after any absence observation is
-        never overwritten; the occupation is reported
-        with the tree's quarantine location instead.
+        never overwritten.
+        Round 65 (Sol r54 defects 1 and 3): a failure
+        names the tree's location only where the fixture
+        established it (an occupied canonical path or a
+        stranded claim placeholder leaves the tree at
+        its quarantine name); every other failure raises
+        the fixed uncertainty diagnostic. The pending
+        error is never formatted — a hostile __str__
+        must not run on a recovery route.
         """
         try:
             cls._rename_noreplace(trash, backup)
@@ -3798,26 +3826,22 @@ class ConsentFixture:
             # can strand two entries; name every
             # stranded location the signal carries.
             locations = ", ".join(
-                str(item)
-                for item in cls._signal_locations(error))
+                str(item) for item in cls._signal_locations(error))
             raise OSError(
                 f"quarantine restore failed; tree remains at "
                 f"{trash}; rename claim placeholder remains "
-                f"at {locations}: "
-                f"{error}") from (cause or error)
-        except OSError as error:
+                f"at {locations}") from (cause or error)
+        except OSError:
             raise OSError(
-                f"quarantine restore failed; tree remains at "
-                f"{trash}: {error}") from (cause or error)
-        except Exception as error:
+                "quarantine restore failed; tree location is uncertain") from cause
+        except Exception:
             # Round 23 (Sol r22 defect 3): a non-OSError
             # failure inside the rename (a missing
             # syscall symbol surfacing as AttributeError,
             # say) must not bypass the diagnostic that
             # names the quarantined tree's location.
             raise OSError(
-                f"quarantine restore failed; tree remains at "
-                f"{trash}: {error}") from (cause or error)
+                "quarantine restore failed; tree location is uncertain") from cause
 
     @staticmethod
     def _entry_signature(entry_stat):
@@ -4147,8 +4171,7 @@ class ConsentFixture:
                     continue
                 except OSError as error:
                     raise OSError(
-                        "removal staging unavailable: "
-                        f"{error}") from error
+                        "removal staging unavailable") from error
                 # Round 29 (Sol r28 defect 2):
                 # record the candidate this cleanup
                 # just created BEFORE sampling or
@@ -4167,8 +4190,7 @@ class ConsentFixture:
                         | os.O_NOFOLLOW)
                 except OSError as error:
                     raise OSError(
-                        "removal staging unavailable: "
-                        f"{error}") from error
+                        "removal staging unavailable") from error
                 # Register before verification so no
                 # failure leaks the descriptor.
                 staging["fd"] = staging_fd
@@ -4524,12 +4546,12 @@ class ConsentFixture:
                                 "preserved at "
                                 f"{', '.join(placeholder_ats)} "
                                 "(within the restored "
-                                f"tree): {error}") from restore_error
+                                "tree)") from restore_error
                         except OSError as restore_error:
                             raise OSError(
                                 "removal staging entry "
-                                f"preserved at {staged_path}: "
-                                f"{error}") from restore_error
+                                f"preserved at {staged_path}"
+                            ) from restore_error
                         staging["current"] = None
                         raise
                     staging["current"] = None
@@ -5427,9 +5449,19 @@ class ConsentFixture:
                             "removal staging directory preserved "
                             f"at {root}")
             if notes:
-                raise OSError(
-                    "; ".join(notes)
-                    + f": {primary_error}") from primary_error
+                # Round 65 (Sol r54 defects 1 and 5): the
+                # pending error is never formatted (a
+                # hostile __str__ must not run before the
+                # fixed handoff), and the established
+                # staging locations travel on a fixture
+                # signal so the discard entry point can
+                # record and render them instead of
+                # dropping them behind the canonical-root
+                # message.
+                report = cls._RemovalStagingReport(
+                    "; ".join(notes) + ": entry removal failed")
+                report.staging_locations = tuple(notes)
+                raise report from primary_error
             raise primary_error
         foreign = []
         for root, dirs, files in os.walk(trash):
@@ -5548,16 +5580,60 @@ class ConsentFixture:
 
     @classmethod
     def _restored_discard_error(cls, recovery_state):
-        """Render the bounded recovery outcome captured by the fixture."""
+        """Render the bounded recovery outcome captured by the fixture.
+
+        The record is ``(outcome, backup, staging_locations)``:
+        ``outcome`` is ``"restored"`` or ``"uncertain"``;
+        ``backup`` is the canonical path the fixture
+        established on a successful restore (``None`` when
+        indeterminate); ``staging_locations`` is a tuple of
+        fixture-built strings naming staging locations the
+        staging helper established (round 65, Sol r54
+        defect 5) — those locations are established facts
+        on either outcome, so both renderings name them.
+        Anything outside that shape renders the fixed
+        uncertainty diagnostic.
+        """
+        uncertain = OSError(
+            "raw backup discard failed; restored location is uncertain")
         if (type(recovery_state) is not tuple
-                or len(recovery_state) != 2
-                or recovery_state[0] != "restored"
-                or type(recovery_state[1]) is not type(Path())):
+                or len(recovery_state) != 3):
+            return uncertain
+        outcome, backup, staging_locations = recovery_state
+        if (type(staging_locations) is not tuple
+                or any(type(item) is not str
+                       for item in staging_locations)):
+            return uncertain
+        staging_suffix = (
+            "; " + "; ".join(staging_locations)
+            if staging_locations else "")
+        if outcome == "restored" and type(backup) is type(Path()):
             return OSError(
-                "raw backup discard failed; restored location is uncertain")
-        backup = recovery_state[1]
-        return OSError(
-            f"raw backup discard failed; tree restored at {backup}")
+                "raw backup discard failed; tree restored at "
+                f"{backup}{staging_suffix}")
+        if outcome == "uncertain" and backup is None:
+            return OSError(
+                "raw backup discard failed; restored location "
+                f"is uncertain{staging_suffix}")
+        return uncertain
+
+    @classmethod
+    def _staging_locations_of(cls, error):
+        """Staging locations a fixture staging report established.
+
+        Only the fixture-built ``_RemovalStagingReport``
+        signal carries locations, and only as a tuple of
+        fixture-built strings; any other pending error
+        contributes none. The error itself is never
+        formatted or otherwise read.
+        """
+        if type(error) is not cls._RemovalStagingReport:
+            return ()
+        locations = error.staging_locations
+        if (type(locations) is tuple
+                and all(type(item) is str for item in locations)):
+            return locations
+        return ()
 
     def _discard_attempt_backup(self, backup, proof):
         """Remove an attempt-owned backup via rename quarantine.
@@ -5634,7 +5710,7 @@ class ConsentFixture:
                     f"quarantine claim placeholder remains "
                     f"at {locations} for "
                     f"raw backup discard candidate "
-                    f"{candidate}: {error}") from error
+                    f"{candidate}") from error
             trash = candidate
             break
         if trash is None:
@@ -5664,22 +5740,56 @@ class ConsentFixture:
                                       for name in dirs + files])
                     if not foreign:
                         raise
-        except OSError:
+        except OSError as error:
+            # Round 65 (Sol r54 defect 5): staging locations
+            # the staging helper established are part of the
+            # fixture-owned record, so the rendered
+            # diagnostic names them on either restore
+            # outcome instead of replacing the staging
+            # report with the canonical-root message.
+            staging_locations = self._staging_locations_of(error)
             try:
                 self._restore_quarantine(trash, backup)
-            except BaseException:
-                restored_error = OSError(
-                    "raw backup discard failed; restored location is uncertain")
-            else:
-                # This tuple is the fixture-owned handoff: the outcome and
-                # canonical location are fixed before diagnostic rendering.
+            except (KeyboardInterrupt, SystemExit):
+                # Round 65 (Sol r54 defect 4): interrupts
+                # propagate unchanged; only ordinary
+                # failures take the fixed-diagnostic route.
+                raise
+            except Exception:
                 restored_error = self._restored_discard_error(
-                    ("restored", backup))
+                    ("uncertain", None, staging_locations))
+            else:
+                # This tuple is the fixture-owned handoff: the outcome,
+                # canonical location, and established staging locations
+                # are fixed before diagnostic rendering.
+                restored_error = self._restored_discard_error(
+                    ("restored", backup, staging_locations))
         else:
             restored_error = None
         if restored_error is not None:
             raise restored_error from None
-        self._restore_quarantine(trash, backup)
+        # Round 65 (Sol r54 defect 3): this restore runs
+        # through the same fixed-diagnostic handoff as the
+        # failure route above. An indeterminate restore
+        # renders the fixed uncertainty diagnostic (naming
+        # any staging locations the removal established);
+        # it never surfaces a formatted quarantine-location
+        # error. Interrupts propagate unchanged.
+        # The removal helper's staging entries are the
+        # fixture-built foreign entries naming removal
+        # staging; in-tree entries name paths inside the
+        # tree, whose location an indeterminate restore
+        # cannot claim.
+        staging_locations = tuple(
+            entry for entry in foreign
+            if "removal staging" in entry)
+        try:
+            self._restore_quarantine(trash, backup)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            raise self._restored_discard_error(
+                ("uncertain", None, staging_locations)) from None
         raise OSError(
             f"foreign entries preserved in raw backup at {backup}: "
             f"{sorted(foreign)}")
@@ -17242,7 +17352,7 @@ class ConsentDryRunTest(unittest.TestCase):
             f"stale absolute quarantine path in report: "
             f"{foreign}")
 
-    def _run_recovery_diagnostic(self, error):
+    def _prepare_recovery_diagnostic(self):
         backup = self.root / (
             f"recovery-diagnostic-backup-{time.monotonic_ns()}")
         backup.mkdir()
@@ -17258,17 +17368,43 @@ class ConsentDryRunTest(unittest.TestCase):
         proof = (
             ConsentFixture._backup_path_identity(backup),
             token, True, created_entries)
+        return backup, candidate, proof
+
+    def _run_recovery_diagnostic(self, error):
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
         real_rmdir = Path.rmdir
+        # Round 65 (Sol r54 defect 2): the assertions below
+        # must prove the discard actually ran — the injected
+        # rmdir failure fired against a quarantine tree that
+        # existed with its attempt entry already removed,
+        # and the tree was then restored. Without them the
+        # tests passed against a discard stub that merely
+        # raised the expected message.
+        observed = {"rmdir": False, "quarantine_existed": False,
+                    "trace_removed": False}
 
         def fail_quarantine_rmdir(path_self, *args, **kwargs):
             if path_self == candidate:
+                observed["rmdir"] = True
+                observed["quarantine_existed"] = candidate.is_dir()
+                observed["trace_removed"] = not (
+                    candidate / "trace.jsonl").exists()
                 raise error
             return real_rmdir(path_self, *args, **kwargs)
 
         with mock.patch.object(Path, "rmdir", fail_quarantine_rmdir):
             with self.assertRaises(OSError) as raised:
                 self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(observed["rmdir"],
+                        "injected quarantine rmdir failure did not fire")
+        self.assertTrue(observed["quarantine_existed"],
+                        "quarantine tree did not exist at rmdir failure")
+        self.assertTrue(observed["trace_removed"],
+                        "attempt trace entry was not removed before "
+                        "the rmdir failure")
         self.assertTrue(backup.is_dir())
+        self.assertFalse((backup / "trace.jsonl").exists(),
+                         "attempt trace entry was not removed before recovery")
         self.assertFalse(candidate.exists())
         return backup, raised.exception
 
@@ -17316,6 +17452,260 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertEqual(mapping["location"], "clean")
         self.assertIn(f"tree restored at {backup}", str(diagnostic))
         self.assertNotIn("/quarantine/fraud", str(diagnostic))
+
+    def test_restore_retry_never_formats_hostile_rename_error(self):
+        # Round 65 (Sol r54 defect 1): the first rename-back
+        # raises an OSError whose __str__ raises RuntimeError.
+        # Formatting it inside the restore helper let the
+        # RuntimeError escape the retry handler, stranding
+        # the tree quarantined with no diagnostic. The
+        # callback must never run; the retry restores the
+        # tree and the restored diagnostic is emitted.
+        backup = self.root / "hostile-restore-backup"
+        backup.mkdir()
+        (backup / "trace.jsonl").write_bytes(b"attempt-bytes")
+        token = "hostile-restore-token-0123456789ab"
+        candidate = backup.with_name(".opg-discard-" + token[:16])
+        proof = (
+            ConsentFixture._backup_path_identity(backup),
+            token, True, {})
+        real_rename = ConsentFixture._rename_noreplace
+        called = []
+        attempts = []
+
+        class HostileRenameError(OSError):
+            def __str__(self):
+                called.append(True)
+                raise RuntimeError("hostile __str__")
+
+        def rename_hostile_once(cls, src, dst):
+            if dst == backup and not attempts:
+                attempts.append(True)
+                raise HostileRenameError(
+                    errno.EIO, "Input/output error")
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                self.fx, "_backup_owned_by_attempt",
+                side_effect=[True, False]), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace",
+                    classmethod(rename_hostile_once)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(attempts,
+                        "hostile rename-back failure not exercised")
+        self.assertEqual(called, [],
+                         "hostile __str__ ran on the recovery route")
+        self.assertIn(f"tree restored at {backup}",
+                      str(raised.exception))
+        self.assertEqual((backup / "trace.jsonl").read_bytes(),
+                         b"attempt-bytes",
+                         "retry did not restore the tree")
+        self.assertFalse(candidate.exists(),
+                         "tree left quarantined after retry")
+
+    def test_staging_failure_never_formats_hostile_pending_error(self):
+        # Round 65 (Sol r54 defect 1): the staged entry's
+        # unlink raises an OSError whose __str__ raises
+        # RuntimeError, and the rename-back then fails, so
+        # the staging report is built while that error is
+        # pending. Formatting the pending error ran the
+        # callback before the fixed handoff. The callback
+        # must never run, and the discard diagnostic names
+        # the restored tree and the staging location.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        staging = candidate.with_name(candidate.name + ".stage")
+        real_unlink = os.unlink
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        called = []
+        unlink_failed = []
+        rename_back_failed = []
+
+        class HostileUnlinkError(OSError):
+            def __str__(self):
+                called.append(True)
+                raise RuntimeError("hostile __str__")
+
+        def unlink_hostile(path, *args, **kwargs):
+            if kwargs.get("dir_fd") is not None and not unlink_failed:
+                unlink_failed.append(True)
+                raise HostileUnlinkError(
+                    errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def rename_back_refused(cls, src_fd, src_name,
+                                dst_fd, dst_name):
+            if src_name.startswith("e") and dst_name == "trace.jsonl":
+                rename_back_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        with mock.patch("os.unlink", unlink_hostile), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(rename_back_refused)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(unlink_failed and rename_back_failed,
+                        "staging failure route not exercised")
+        self.assertEqual(called, [],
+                         "hostile __str__ ran on the staging route")
+        diagnostic = str(raised.exception)
+        self.assertIn(f"tree restored at {backup}", diagnostic)
+        staged = list(staging.iterdir())
+        self.assertEqual(len(staged), 1,
+                         "entry not preserved in staging")
+        self.assertIn(str(staged[0]), diagnostic,
+                      "staging location not named in the "
+                      "discard diagnostic")
+        self.assertEqual(staged[0].read_bytes(), b"attempt-bytes")
+
+    def test_foreign_entry_failed_restore_reports_uncertainty(self):
+        # Round 65 (Sol r54 defect 3): a foreign entry is
+        # preserved and the rename-back fails with EIO. The
+        # restore on this route sat outside the guarded
+        # handoff, so the helper's formatted
+        # quarantine-location error escaped, contradicting
+        # the document contract. The diagnostic must be the
+        # fixed uncertainty text with no quarantine-location
+        # claim; the tree stays preserved at its quarantine
+        # name, unreported.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        (backup / "foreign.txt").write_bytes(b"foreign-bytes")
+        real_rename = ConsentFixture._rename_noreplace
+        restore_failed = []
+
+        def rename_back_eio(cls, src, dst):
+            if dst == backup:
+                restore_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error",
+                              str(src))
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace",
+                classmethod(rename_back_eio)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(restore_failed,
+                        "failed restore not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn("restored location is uncertain", diagnostic)
+        self.assertNotIn("tree remains at", diagnostic,
+                         "diagnostic promises a quarantine location")
+        self.assertNotIn(".opg-discard-", diagnostic,
+                         "diagnostic carries a quarantine path")
+        self.assertFalse(backup.exists(),
+                         "canonical path reappeared after failed restore")
+        self.assertEqual(
+            (candidate / "foreign.txt").read_bytes(),
+            b"foreign-bytes",
+            "foreign entry not preserved in the quarantined tree")
+        self.assertFalse((candidate / "trace.jsonl").exists(),
+                         "attempt entry not removed before restore")
+
+    def test_restore_interrupt_propagates_unchanged(self):
+        # Round 65 (Sol r54 defect 4): the quarantine root
+        # rmdir fails with OSError and the recovery
+        # rename-back raises KeyboardInterrupt (then, in a
+        # second run, SystemExit). The recovery catch
+        # converted the interrupt into an ordinary cleanup
+        # OSError. Interrupts must propagate unchanged.
+        for interrupt in (KeyboardInterrupt, SystemExit):
+            with self.subTest(interrupt=interrupt.__name__):
+                backup, candidate, proof = (
+                    self._prepare_recovery_diagnostic())
+                real_rmdir = Path.rmdir
+                real_rename = ConsentFixture._rename_noreplace
+                rmdir_failed = []
+                rename_interrupted = []
+
+                def rmdir_root_fails(path_self, *args, **kwargs):
+                    if path_self == candidate and not rmdir_failed:
+                        rmdir_failed.append(True)
+                        raise OSError(errno.EIO,
+                                      "Input/output error")
+                    return real_rmdir(path_self, *args, **kwargs)
+
+                def rename_interrupt(cls, src, dst):
+                    if dst == backup:
+                        rename_interrupted.append(True)
+                        raise interrupt
+                    return real_rename(src, dst)
+
+                with mock.patch.object(Path, "rmdir",
+                                       rmdir_root_fails), \
+                        mock.patch.object(
+                            ConsentFixture, "_rename_noreplace",
+                            classmethod(rename_interrupt)):
+                    with self.assertRaises(interrupt):
+                        self.fx._discard_attempt_backup(backup, proof)
+                self.assertTrue(rmdir_failed and rename_interrupted,
+                                "interrupt route not exercised")
+                # The interrupted restore leaves the tree at
+                # its quarantine name; clear it so the next
+                # iteration's identical candidate name is free.
+                if candidate.exists():
+                    shutil.rmtree(candidate)
+
+    def test_discard_names_staging_location_after_successful_restore(self):
+        # Round 65 (Sol r54 defect 5): through the discard
+        # entry point, an entry stranded in the staging
+        # sibling by an interrupted rename-back, with the
+        # quarantine root then restoring successfully. The
+        # staging helper identifies the preserved entry, but
+        # the outer handler replaced its report with the
+        # canonical-root message. The discard diagnostic
+        # must name the staging location alongside the
+        # restored tree.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        staging = candidate.with_name(candidate.name + ".stage")
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        swapped = []
+        rename_back_attempts = []
+
+        def rename_at_with_swap(cls, src_fd, src_name,
+                                dst_fd, dst_name):
+            result = real_rename_at(src_fd, src_name,
+                                    dst_fd, dst_name)
+            if src_name == "trace.jsonl" \
+                    and dst_name.startswith("e") and not swapped:
+                swapped.append(True)
+                (staging / dst_name).write_bytes(
+                    b"foreign-regular-bytes")
+            return result
+
+        def rename_back_interrupt(cls, src_fd, src_name,
+                                  dst_fd, dst_name):
+            if src_name.startswith("e") and dst_name == "trace.jsonl":
+                rename_back_attempts.append(True)
+                raise KeyboardInterrupt
+            return rename_at_with_swap(cls, src_fd, src_name,
+                                       dst_fd, dst_name)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(rename_back_interrupt)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(swapped and rename_back_attempts,
+                        "stranded staging entry not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(f"tree restored at {backup}", diagnostic)
+        staged = list(staging.iterdir())
+        self.assertEqual(len(staged), 1,
+                         "entry not preserved in staging")
+        self.assertEqual(staged[0].read_bytes(),
+                         b"foreign-regular-bytes")
+        self.assertIn(str(staged[0]), diagnostic,
+                      "discard diagnostic dropped the staging "
+                      "location")
+        self.assertTrue(backup.is_dir(),
+                        "quarantine root not restored")
+        self.assertFalse(candidate.exists(),
+                         "quarantine name still present")
 
     def test_root_rmdir_failure_names_restored_tree(self):
         # Round 36 (Sol r35 defect 1): the
@@ -17633,93 +18023,103 @@ class ConsentDryRunTest(unittest.TestCase):
 
 
     def test_endless_dict_items_bounded_rebuild_linear(self):
-        # Round 43 (Sol r41A defect 10):
-        # dict-items collection waited for
-        # exhaustion on an endless source,
-        # and rebuilding a reversed tuple of
-        # nested tuples resolved one
-        # dependency per rescan round.
-        trash = self.root / ".opg-discard-dict43-token"
-        backup = self.root / "dict43-backup"
+        # Round 65 (Sol r54 defect 2): the diagnostic
+        # renders from the fixture-owned recovery record
+        # and never reads the pending exception's payload,
+        # so discard cost must not scale with payload size
+        # or iteration behavior. Only the discard
+        # operation is timed — fixture setup and the
+        # filesystem assertions run outside the timed
+        # region, so setup cost cannot mask a superlinear
+        # diagnostic — and the payload is seeded with the
+        # helper's actual quarantine candidate path.
+        def run_timed(build_error):
+            backup, candidate, proof = (
+                self._prepare_recovery_diagnostic())
+            error = build_error(candidate)
+            real_rmdir = Path.rmdir
+            fired = []
+
+            def fail_quarantine_rmdir(path_self, *args, **kwargs):
+                if path_self == candidate:
+                    fired.append(True)
+                    raise error
+                return real_rmdir(path_self, *args, **kwargs)
+
+            with mock.patch.object(Path, "rmdir",
+                                   fail_quarantine_rmdir):
+                started = time.process_time()
+                try:
+                    self.fx._discard_attempt_backup(backup, proof)
+                except OSError as raised:
+                    diagnostic = raised
+                else:
+                    self.fail("discard did not raise")
+                elapsed = time.process_time() - started
+            self.assertTrue(fired,
+                            "injected rmdir failure did not fire")
+            self.assertTrue(backup.is_dir(),
+                            "tree not restored after timed discard")
+            self.assertFalse((backup / "trace.jsonl").exists(),
+                             "attempt entry not removed")
+            self.assertFalse(candidate.exists(),
+                             "quarantine name still present")
+            return elapsed, backup, diagnostic
 
         class EndlessDict(dict):
             def items(self):
                 return (
-                    (index, str(trash))
+                    (index, str(self.location))
                     for index in itertools.count())
 
-        error = OSError(f"failed at {trash}")
-        error.placeholder_location = EndlessDict()
-        # Round 59 (red-team hardening):
-        # the bound is process time, not
-        # wall time — the bounded read
-        # costs ~22s CPU at both 57f5911
-        # and this head, but a 30s wall
-        # bound flaked at 41.5s under
-        # parallel-lane load. An
-        # unbounded read never returns,
-        # so a 45s CPU bound still
-        # falsifies it.
-        started = time.process_time()
-        backup, corrected = self._run_recovery_diagnostic(error)
+        def endless_error(candidate):
+            payload = EndlessDict()
+            payload.location = candidate
+            error = OSError(f"failed at {candidate}")
+            error.placeholder_location = payload
+            return error
+
+        # The bound is process time, not wall time: an
+        # unbounded payload read never returns, so a 45s
+        # CPU bound still falsifies it.
+        elapsed, backup, corrected = run_timed(endless_error)
         self.assertLess(
-            time.process_time() - started, 45,
-            "endless dict items were read "
-            "without bound")
+            elapsed, 45,
+            "endless dict items were read without bound")
         self.assertIn(
             str(backup), str(corrected),
-            "endless dict location blocked "
-            "the restored report")
-        # Round 59 (red-team hardening):
-        # linearity is asserted as a
-        # process-time scaling ratio, not
-        # an absolute wall bound. The old
-        # 5s wall bound sat at the median
-        # of the linear rebuild (base
-        # 7f56619: 4.1s CPU at 6000 nodes;
-        # fix58: 4.7s, per-node cost flat
-        # at both heads), so full-suite
-        # load flaked it without any
-        # complexity change. Process time
-        # excludes descheduling, best-of-2
-        # damps noise, and the ratio stays
-        # falsifiable: linear scaling is
-        # ~4x for a 4x size increase, the
-        # round-43 rescan rebuild is ~16x,
-        # and the 8x bound separates them
-        # with 2x margin on each side.
-        def nested_location(size):
-            nodes = [(str(trash),)]
+            "endless dict location blocked the restored report")
+
+        # Linearity is asserted as a process-time scaling
+        # ratio: a diagnostic whose cost grew
+        # superlinearly with payload size would show ~16x
+        # for a 4x size increase; the 8x bound separates
+        # that from the payload-independent discard cost.
+        def nested_location(size, candidate):
+            nodes = [(str(candidate),)]
             for _index in range(size - 1):
                 nodes.append((nodes[-1],))
             return tuple(reversed(nodes))
 
         def rebuild_cpu(size):
-            # Round 61 (red-team hardening):
-            # best-of-3 with collection
-            # suspended during the timed
-            # rebuild — GC pauses scale
-            # with heap growth and
-            # inflated the large-size
-            # process time under load;
-            # the ratio still falsifies
-            # a quadratic rescan (~16x)
-            # against the 8x bound.
+            # Best-of-3 with collection suspended during
+            # the timed discard — GC pauses scale with heap
+            # growth and inflated the large-size process
+            # time under load.
             import gc as _gc
 
             best = None
             for _trial in range(3):
-                error = OSError(
-                    f"failed at {trash}")
-                error.placeholder_location = \
-                    nested_location(size)
+                def sized_error(candidate, size=size):
+                    error = OSError(f"failed at {candidate}")
+                    error.placeholder_location = \
+                        nested_location(size, candidate)
+                    return error
+
                 _gc.disable()
                 try:
-                    started = time.process_time()
-                    backup, corrected = \
-                        self._run_recovery_diagnostic(error)
-                    elapsed = \
-                        time.process_time() - started
+                    elapsed, backup, corrected = \
+                        run_timed(sized_error)
                 finally:
                     _gc.enable()
                 self.assertIn(
@@ -17734,125 +18134,10 @@ class ConsentDryRunTest(unittest.TestCase):
         large_cpu = rebuild_cpu(6000)
         self.assertLess(
             large_cpu, 8 * small_cpu,
-            "nested-tuple rebuild was not "
-            "linear")
+            "discard cost scaled superlinearly with payload size")
         self.assertLess(
             large_cpu, 30,
-            "nested-tuple rebuild exceeded "
-            "the absolute CPU bound")
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+            "discard exceeded the absolute CPU bound")
 
     def test_fifo_substituted_at_source_does_not_hang(self):
         # Round 28 (Sol r27 defect 3): a FIFO is
@@ -18213,7 +18498,8 @@ class DocumentTieInTest(unittest.TestCase):
                        "foreign entries are preserved",
                        "atomic no-replace",
                        "RENAME_NOREPLACE",
-                       "tree remains at",
+                       "indeterminate restore\nuses fixed uncertainty text",
+                       "Staging locations the removal staging established\nare named in the discard diagnostic on either outcome",
                        "bounded fixture-owned\nrecovery record",
                        "exception graph is not traversed or repaired",
                        "Inode zero means unknown",

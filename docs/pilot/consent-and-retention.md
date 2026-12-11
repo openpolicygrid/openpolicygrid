@@ -448,16 +448,20 @@ deleted only on a match; on a mismatch the tree is
 renamed back and preserved, and a deletion failure
 likewise restores the canonical path before the failure
 is reported. The restore rename is atomic no-replace
-the same way. A failed restore surfaces its own error
-naming the tree's actual location (the tree remains at
-its quarantine name), and an occupied canonical path —
-including one taken after any absence observation —
-blocks the restore the same way rather than overwriting
-another writer's tree. At the fixture recovery decision point, the outcome
+the same way. A failed restore reports the tree's actual
+location only when the fixture can establish it. At the
+fixture recovery decision point, a successful restore
+names the canonical backup path; an indeterminate restore
+uses fixed uncertainty text and makes no quarantine-location
+claim. An occupied canonical path — including one taken
+after any absence observation — blocks the restore rather
+than overwriting another writer's tree. The outcome
 and any established location are recorded in a bounded fixture-owned
 recovery record. Diagnostics render from that record directly: a successful
 restore names the canonical backup path, while an indeterminate recovery
-uses a fixed diagnostic. The pending exception graph is not traversed or repaired;
+uses a fixed diagnostic. Staging locations the removal staging established
+are named in the discard diagnostic on either outcome. The pending
+exception graph is not traversed or repaired;
 callbacks cannot alter which location the renderer reports
 and caller-owned exception state is preserved. T15 retains the enforcement
 role.
