@@ -501,7 +501,13 @@ frozen at operation entry, and no later call — wrapped or internal — can
 widen them. Wrapped callables receive exact path components and effect
 operands plus an inert facade whose recording methods do nothing and whose
 reads are neutral; the ledger itself and every mutation capability stay on
-the fixture side of the call. Return values and exceptions from wrapped
+the fixture side of the call. A facade resolves to the live ledger only
+through fixture code presenting the operation nonce the fixture holds for
+the call in progress; a facade presented without that nonce resolves to an
+empty ledger and records nothing. The exit root is established only from
+candidates the fixture owner authorized for that exit, bounded by the
+frozen roots; a recorded root outside that authorized set supplies no
+candidate. Return values and exceptions from wrapped
 calls are observations only: neither may supply roots, provenance, or
 report records, and a wrapped return value is never read as a location
 list — preserved-entry names come from the fixture's own walk. A nested
@@ -520,7 +526,11 @@ candidates are settled after success, ordinary failure, or interrupt. An
 intent is promoted to established only when a post-effect observation
 matches the identity bound before the effect; a post-effect pathname
 sample never supplies its own expected identity, and a create whose
-identity cannot be tied to the create stays uncertain. Claim cleanup
+identity cannot be tied to the create stays uncertain. A path-based
+mkdir claim is exactly such a create — a substitute swapped in during the
+create itself satisfies every later sample — so it is left in place,
+recorded uncertain, and named by the failure signal, never promoted,
+moved, or removed as a cleanup target. Claim cleanup
 likewise binds the claim identity before the cleanup move lands, never
 from a sample taken after it. An entry that exists without a verified
 identity, or whose verification fails for any reason other than a
@@ -545,11 +555,16 @@ or bare — establishes nothing and takes the ordinary-failure route, with no
 fallback location substituted. Each exit freezes one outcome — the settled
 entries, the exit root if one is established, and the latched first
 interrupt — as immutable fixture values, and rendering consumes only
-that frozen outcome without further filesystem observation. The exit
+that frozen outcome without further filesystem observation. A second
+handler settling the same exit reuses the frozen outcome rather than
+re-probing the filesystem; only a fixture-side state change between exit
+phases — a restore that moves the tree — settles a fresh outcome. The exit
 root is the first candidate whose observed identity matches the tree
 identity the fixture recorded; tree-relative entries resolve against
 the root established for that exit, never a stale base from an earlier
-exit, and an indeterminate restore withholds the root assertion
+exit, and when no candidate establishes a root they resolve against no
+fallback base at all, rendering unverified rather than preserved. An
+indeterminate restore withholds the root assertion
 entirely, rendering the fixed uncertainty diagnostic with no
 quarantine-location promise even when the tree identity is observable
 at the quarantine name. Diagnostics render from the ledger's frozen
