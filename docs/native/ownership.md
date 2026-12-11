@@ -43,10 +43,29 @@ in a separate process and forward cancellation explicitly.
 
 The worker checks its cancellation latch after reading the request, before
 execution, and before publishing the reply. A latched cancellation exits
-without a success reply. The consumer latches cancellation and writes to a nonblocking wake pipe
+without a success reply. Reply publication is atomic against the latch
+(R16A-1): the consumer sets the latch only while holding the publish
+lock; the publisher checks the latch under that lock before each chunk,
+writes non-final chunks with the lock released (a latch set during a
+blocked non-final write suppresses the remainder and the worker exits 4,
+so the parent discards any partial bytes), and writes the final chunk
+while holding the lock, exiting 0 without releasing it. Latch-set is
+therefore lock-ordered against publication: a signal delivered during
+the final write is observed only after publication completes, and parent
+acceptance additionally requires the worker to have exited 0 — a
+complete reply from a worker that exited 4 is discarded. The consumer
+latches cancellation and writes to a nonblocking wake pipe
 watched by the collector. Orphan sweeps check the latch between residual
-rounds and abort on cancellation; collector entry checks it after its
-initial sweep. The collector checks that latch at its safe
+rounds and abort on cancellation; the collector observes the latch
+before its entry sweep and bounds that sweep with a short deadline,
+checking the latch between registry entries, so a registry backlog
+cannot delay cancellation observation past the bound below. Registry
+lock acquisitions are deadline-timed throughout: the lock is held only
+to snapshot or retire entries, never across an entry's scan, a caller's
+deadline starts before registration, and a registration that cannot
+take the lock in time is deferred to a pending slot merged by the next
+sweep rather than blocking the caller or dropping the obligation. The
+collector checks that latch at its safe
 points and polls its selector at intervals no longer than 100 ms. The
 specified cancellation-request observation bound is **1 second** from
 process-directed signal delivery, allowing the selector interval plus
@@ -68,14 +87,37 @@ unless the original identity was already captured and still matches
 (including unreaped-child status). A member descriptor becomes eligible for
 signaling only after its fdinfo identity and pid-namespace checks pass. A
 reaped-leader sweep also requires retained incarnation evidence before it
-signals a member: a member previously seen while the leader was live, one
-that predates a verified replacement ceiling, or one started no later than
-the last tick the original leader was observed as this process's unreaped
-child (alive or zombie, so its PID could not yet have been reused).
-Unbound members are left alone.
+signals a member: a member recorded during a live-leader scan whose
+leader incarnation was verified on both sides of the member read (a pass
+that loses the leader incarnation records and signals nothing), one
+that predates a verified replacement ceiling, or one started strictly
+before the tick bound captured while the original leader incarnation
+was verified through its pidfd — starttime match and unreaped-child
+proof on both sides of the tick sample, so the bound can never be
+refreshed against a replacement and a same-tick start is ambiguous,
+never admitted. Unbound members are left alone.
+Retirement requires proven clear (R16A-2): a complete enumeration finds
+no live process in the recorded session/group other than proven
+non-members (predating the recorded leader, the replacement leader
+itself, or members whose parent chain reaches a still-verified
+replacement leader through members started at or after its ceiling).
+An ambiguous member — present but not admitted for signaling — is
+never signaled and blocks retirement; an incomplete enumeration also
+blocks it. The entry persists, with bounded retries, until the group
+is proven clear or sound non-member evidence arrives.
+Reaping follows the same incarnation discipline (R16B-1): a retained
+`Popen` is reaped only through a pidfd verified against its recorded
+starttime, never by numeric `waitpid`/`poll()` on an unproven
+incarnation, so a competing reaper plus PID reuse cannot make the
+sweep consume a replacement child's status; when the incarnation is
+lost the obligation is retained unreaped instead. The launch pidfd
+has a single owner across the collector handoff (R16B-6): the
+collector clears the launcher's holder at entry, before any close, so
+a collector exception after close cannot make the launcher signal or
+close a recycled descriptor number.
 If group cleanup is incomplete, the orphan registry entry and its identity
 are retained for a later sweep even after the leader is reaped. Sweeping
-continues to poll and reap retained leaders after cancellation; cancellation
+continues to reap retained leaders after cancellation; cancellation
 bounds residual cleanup retries, not the initial reap attempt. A caller's
 bounded wait gives its registry sweep the same monotonic deadline, so
 unrelated cleanup cannot extend that wait. A captured `WNOWAIT` exit status
