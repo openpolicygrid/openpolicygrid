@@ -25033,6 +25033,13 @@ def _pin_worker_launch_child(child, launch_pin):
                 keep_for_reap = True
         if keep_for_reap:
             launch_pin["reap_only"] = True
+            # The reap-only identity is pipe-bound proof by
+            # construction (R21B-1): record it explicitly so
+            # every handoff — including the launcher's
+            # exception recovery — carries the saved proof
+            # instead of re-deriving it from the reap_only
+            # flag.
+            launch_pin["reap_identity_proven"] = True
             launch_pin["identity"] = pipe_bound_identity
             return
         if launch_pin["pidfd"] >= 0:
@@ -25187,7 +25194,8 @@ def _launch_worker(request, *, timeout_seconds=None):
         try: _bounded_worker_wait(
             proc, identity=launch_pin["identity"],
             identity_proven=launch_pin["identity"] is not None
-            and not launch_pin.get("reap_only"),
+            and (not launch_pin.get("reap_only")
+                 or launch_pin.get("reap_identity_proven") is True),
             pidfd=launch_pin["pidfd"] if launch_pin["pidfd"] >= 0 else None,
             reap_identity=launch_pin["identity"]
             if launch_pin.get("reap_only") else None,
@@ -25572,29 +25580,41 @@ def _drain_pending_claim_releases(deadline=None,
             return
         if not latched_at_start and _SUPERVISOR_CANCEL.is_set():
             return
-        with _PENDING_CLAIM_RELEASES_LOCK:
+        # Take from the tail (R21A-4): list-front removal is
+        # O(backlog); tail batches are O(batch). Release order
+        # carries no semantics.
+        if not _PENDING_CLAIM_RELEASES_LOCK.acquire(
+                timeout=max(0.0, deadline - time.monotonic())):
+            return
+        try:
             if not _PENDING_CLAIM_RELEASES:
                 return
-            batch = _PENDING_CLAIM_RELEASES[:16]
-            del _PENDING_CLAIM_RELEASES[:len(batch)]
-        if not _registry_lock_acquire(deadline):
-            with _PENDING_CLAIM_RELEASES_LOCK:
-                _PENDING_CLAIM_RELEASES[:0] = batch
-            return
+            batch = _PENDING_CLAIM_RELEASES[-16:]
+            del _PENDING_CLAIM_RELEASES[-len(batch):]
+        finally:
+            _PENDING_CLAIM_RELEASES_LOCK.release()
         applied = 0
         try:
-            for proc, owner in batch:
-                if applied and (_expired(deadline) or (
-                        not latched_at_start
-                        and _SUPERVISOR_CANCEL.is_set())):
-                    break
-                _release_claim_locked(proc, owner)
-                applied += 1
+            if not _registry_lock_acquire(deadline):
+                return
+            try:
+                for proc, owner in batch:
+                    if applied and (_expired(deadline) or (
+                            not latched_at_start
+                            and _SUPERVISOR_CANCEL.is_set())):
+                        break
+                    _release_claim_locked(proc, owner)
+                    applied += 1
+            finally:
+                _WORKER_ORPHANS_LOCK.release()
         finally:
-            _WORKER_ORPHANS_LOCK.release()
+            # Restore the unapplied suffix on every exit path
+            # (R21A-5): an interruption before the first item
+            # is applied must not lose the queued release.
+            if applied < len(batch):
+                with _PENDING_CLAIM_RELEASES_LOCK:
+                    _PENDING_CLAIM_RELEASES.extend(batch[applied:])
         if applied < len(batch):
-            with _PENDING_CLAIM_RELEASES_LOCK:
-                _PENDING_CLAIM_RELEASES[:0] = batch[applied:]
             return
 
 
@@ -25786,32 +25806,34 @@ def _witness_proves(proc, fd):
 
 
 def _repair_description_evidence(proc, fd, pid, fd_pid):
-    """Re-record missing description evidence when provable (N6).
+    """Re-record missing description evidence when provable.
 
-    A store-time fstat failure must not strand ownership
-    forever: when the descriptor now proves itself (live Pid
-    plus incarnation agreement, or a witness kcmp match for a
-    reaped pin), the fingerprint is recorded and later checks
-    proceed. Unprovable descriptors stay unrecorded.
+    A store-time dup/fstat failure must not strand ownership
+    forever (R21B-12): a missing witness is repaired whenever
+    the descriptor now proves itself — a witness kcmp match,
+    or a live pipe-bound incarnation proof — regardless of
+    whether a fingerprint was recorded. A fingerprint alone
+    never gates or licenses repair: anonymous-inode metadata
+    collides across pidfds. A reaped pin without a witness
+    cannot prove itself and stays unrecorded (retained).
     """
-    if _WORKER_ORPHAN_PIDFD_DESCRIPTIONS.get(proc) is not None:
-        return
     witness = _WORKER_ORPHAN_PIDFD_WITNESSES.get(proc, -1)
-    if witness is not None and witness >= 0:
+    have_witness = witness is not None and witness >= 0
+    if have_witness:
         if _kcmp_same_file(fd, witness) is not True:
             return
     elif fd_pid == str(pid):
         identity = (_WORKER_ORPHAN_IDENTITIES.get(proc)
                     or _WORKER_ORPHAN_REAP_IDENTITIES.get(proc))
-        if identity is None or not _verify_pidfd_incarnation(
-                fd, pid, identity):
+        if identity is None or not _pipe_bound_proof(
+                proc, fd, pid, identity):
             return
     else:
         return
     fingerprint = _description_fingerprint(fd)
     if fingerprint is not None:
         _WORKER_ORPHAN_PIDFD_DESCRIPTIONS[proc] = fingerprint
-    if _WORKER_ORPHAN_PIDFD_WITNESSES.get(proc, -1) < 0:
+    if not have_witness:
         try:
             _WORKER_ORPHAN_PIDFD_WITNESSES[proc] = os.dup(fd)
         except (OSError, ValueError, TypeError):
@@ -25858,17 +25880,24 @@ def _publish_registry_pidfd(proc, fd, fingerprint, witness):
         _WORKER_ORPHAN_PIDFD_DESCRIPTIONS.pop(proc, None)
     # A replaced witness is closed exactly once: re-publishing
     # the same descriptor (restored merge item, recovery
-    # re-register) must never leak the earlier dup.
+    # re-register) must never leak the earlier dup. A
+    # same-descriptor republish whose fresh witness dup
+    # failed keeps the existing witness instead of discarding
+    # it into the missing-witness state (R21B-12).
+    same_fd = _WORKER_ORPHAN_PIDFDS.get(proc, -1) == fd
     replaced = _WORKER_ORPHAN_PIDFD_WITNESSES.pop(proc, -1)
     if witness is not None and witness >= 0:
         _WORKER_ORPHAN_PIDFD_WITNESSES[proc] = witness
+    elif same_fd and replaced is not None and replaced >= 0:
+        _WORKER_ORPHAN_PIDFD_WITNESSES[proc] = replaced
+        replaced = -1
     if replaced is not None and replaced >= 0 \
             and replaced != witness:
         _close_fd_once(replaced)
 
 
-def _store_registry_pidfd(proc, fd):
-    """Store a registry pidfd; return the fd now held.
+def _store_registry_pidfd(proc, fd, deadline=None):
+    """Store a registry pidfd; return the fd now held or -1.
 
     Evidence (fingerprint + witness dup) is captured before
     publication. A live held pin is never overwritten unclosed
@@ -25876,6 +25905,9 @@ def _store_registry_pidfd(proc, fd):
     incoming duplicate is closed once and the held fd stays;
     a held number proven closed or foreign is discharged
     without a close before the incoming fd takes its place.
+    The deadline is rechecked after evidence capture and
+    before publication (R21B-13): an expired budget publishes
+    nothing and returns -1 with ownership still the caller's.
     Caller holds the registry lock or the entry claim.
     """
     held = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
@@ -25889,7 +25921,48 @@ def _store_registry_pidfd(proc, fd):
             return held
         _drop_registry_pidfd(proc)
     fingerprint, witness = _capture_description_evidence(fd)
+    if _expired(deadline):
+        _close_fd_once(witness)
+        return -1
     _publish_registry_pidfd(proc, fd, fingerprint, witness)
+    return fd
+
+
+def _store_verified_fresh(proc, fd, work_fd, captured,
+                          deadline=None):
+    """Publish a fresh capture bound to its verified dup.
+
+    Evidence is captured from the verified dup, never from
+    the original slot (R21B-3): a swap of the original slot
+    after the dup was verified cannot make the registry
+    trust a different description from the one the reap/kill
+    uses. Publication is deadline-rechecked after evidence
+    capture (R21B-13) and immediately re-bound by kcmp: a
+    held number that no longer names the verified
+    description is dropped unclosed and the store fails.
+    Returns the held fd or -1; on -1 the caller still owns
+    fd and work_fd.
+    """
+    held = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
+    if held is not None and held >= 0 and held != fd:
+        pid = getattr(proc, "pid", None)
+        ownership = (_pidfd_ownership(proc, held, pid)
+                     if isinstance(pid, int) and pid > 0
+                     else "unknown")
+        if ownership in ("live", "reaped", "unknown"):
+            return held
+        _drop_registry_pidfd(proc)
+    fingerprint, witness = _capture_description_evidence(work_fd)
+    if _expired(deadline):
+        _close_fd_once(witness)
+        return -1
+    _publish_registry_pidfd(proc, fd, fingerprint, witness)
+    if witness is not None and witness >= 0:
+        same = _kcmp_same_file(fd, witness)
+        if same is False:
+            _drop_registry_pidfd(proc)
+            return -1
+    _WORKER_ORPHAN_REAP_IDENTITIES[proc] = captured
     return fd
 
 
@@ -25931,7 +26004,11 @@ def _pidfd_ownership(proc, fd, pid):
     matches = _description_matches(proc, fd)
     if matches is False:
         return "foreign"
-    if matches is None:
+    if matches is None or _WORKER_ORPHAN_PIDFD_WITNESSES.get(
+            proc, -1) < 0:
+        # Repair missing evidence whenever the descriptor
+        # can now prove itself (R21B-12); a recorded
+        # fingerprint never substitutes for the witness.
         _repair_description_evidence(proc, fd, pid, fd_pid)
         matches = _description_matches(proc, fd)
         if matches is False:
@@ -25945,6 +26022,32 @@ def _pidfd_ownership(proc, fd, pid):
         # stays unknown and the descriptor is retained.
         return "reaped" if _witness_proves(proc, fd) else "unknown"
     return "foreign"
+
+
+def _pipe_bound_proof(proc, fd, pid, identity):
+    """Prove fd pins proc's pipe-bound incarnation (R21B-2/B-3).
+
+    The fdinfo PID, the procfs identity, the Popen pipe
+    provenance, and a WNOWAIT waitid through fd must all
+    agree, with the identity stable across the proof. The
+    pipe binding is what a same-tuple replacement cannot
+    satisfy: it does not hold the original child's pipes.
+    Procs without Popen pipes get no pipe-bound proof.
+    """
+    if identity is None or not isinstance(proc, _POPEN_TYPE):
+        return False
+    streams = [getattr(proc, name, None)
+               for name in ("stdin", "stdout", "stderr")]
+    if not all(stream is not None for stream in streams):
+        return False
+    try:
+        if not _verify_pidfd_incarnation(fd, pid, identity):
+            return False
+        binding = _launch_pipe_binding(proc)
+        _verify_launch_child_provenance(proc, binding)
+        return _verify_pidfd_incarnation(fd, pid, identity)
+    except BaseException:
+        return False
 
 
 def _verified_registry_dup(proc, deadline=None, identity=None):
@@ -25983,6 +26086,15 @@ def _verified_registry_dup(proc, deadline=None, identity=None):
             if same is False:
                 _drop_registry_pidfd(proc)
                 return -1, "foreign"
+            if same is None:
+                if _fd_proven_closed(held):
+                    _drop_registry_pidfd(proc)
+                    return -1, "closed"
+                # kcmp unavailable (R21B-2): fdinfo/tuple
+                # agreement cannot distinguish a same-tuple
+                # replacement, so authorization fails closed
+                # with the pin retained.
+                return -1, "unknown"
             # fdinfo gate before the dup (R19B-5, R20 N6):
             # with one fd slot free the pre-dup lookup uses
             # that slot and succeeds, the dup then takes it,
@@ -26055,9 +26167,13 @@ def _verified_registry_dup(proc, deadline=None, identity=None):
                 return work_fd, "ok"
     finally:
         _WORKER_ORPHANS_LOCK.release()
-    # No witness proof available: fall back to fdinfo-based
-    # ownership on the dup (the dup pins whatever the number
-    # named at dup time, so the classification is stable).
+    # No witness proof available. Tuple/fdinfo agreement
+    # alone never authorizes (R21B-2): a same-tuple
+    # replacement passes every tuple check. Authorization
+    # requires the pipe-bound proof on the dup — the one
+    # evidence a replacement cannot satisfy — or a witness
+    # kcmp proof. Anything else fails closed as unknown
+    # with the pin retained.
     ownership = _pidfd_ownership(proc, work_fd, pid)
     if ownership == "unknown":
         _close_fd_once(work_fd)
@@ -26071,27 +26187,37 @@ def _verified_registry_dup(proc, deadline=None, identity=None):
             finally:
                 _WORKER_ORPHANS_LOCK.release()
         return -1, ownership
-    if identity is not None and ownership == "live" \
-            and not _verify_pidfd_incarnation(work_fd, pid, identity):
+    if ownership == "reaped":
+        if _witness_proves(proc, work_fd):
+            return work_fd, "ok"
         _close_fd_once(work_fd)
-        return -1, "foreign"
+        return -1, "unknown"
+    if identity is None or not _pipe_bound_proof(
+            proc, work_fd, pid, identity):
+        _close_fd_once(work_fd)
+        return -1, "unknown"
     return work_fd, "ok"
 
 
 def _close_held_pidfd(proc, deadline=None, _locked=False):
     """Close the registry pidfd for proc, exactly once.
 
-    The close is bound to the verified description (R20B-6):
-    under the registry lock the number is dup'd, the dup is
-    proven ours (kcmp witness / ownership classification), a
-    second dup re-proves the number still names that same
-    description, and only then is the number closed — with
-    no seam call between the final proof and the close, so an
-    external close+reuse injected at any earlier seam is
-    detected and the foreign descriptor survives. Any close
-    attempt is final for ownership (R19B-6). The close is
-    claim-gated (R19B-2) and deadline-gated: an expired
-    budget defers instead of acting (R20 N4/N7).
+    The close is bound to the verified description and uses
+    at most one free descriptor slot at a time (R21B-11):
+    ownership and pipe-bound proof are read on the held
+    number first (the fdinfo open is transient), then one
+    dup is taken and bound to the held number by kcmp —
+    kcmp needs no new descriptor, so no second dup and no
+    fdinfo open ever coexist with the work dup. The final
+    sequence is deadline check, then kcmp, then close with
+    no seam between the final proof and the close (R21B-8),
+    so a recycle injected during any earlier step is
+    detected and the foreign descriptor survives. When kcmp
+    is unavailable the number is retained unclosed (R21B-9):
+    dropping the slot and closing the witness would orphan
+    a live pin. Any close attempt is final for ownership
+    (R19B-6). The close is claim-gated (R19B-2) and
+    deadline-gated (R20 N4/N7).
     """
     if not _locked:
         if not _registry_lock_acquire(deadline):
@@ -26113,6 +26239,19 @@ def _close_held_pidfd(proc, deadline=None, _locked=False):
         _close_fd_once(fd)
         _drop_registry_pidfd(proc)
         return True
+    # Proof on the held number before any dup exists: the
+    # fdinfo opens inside these checks are transient, so the
+    # one-free-slot budget is never exceeded.
+    ownership = _pidfd_ownership(proc, fd, pid)
+    if ownership == "unknown":
+        return False
+    if ownership in ("closed", "foreign"):
+        _drop_registry_pidfd(proc)
+        return True
+    identity = (_WORKER_ORPHAN_IDENTITIES.get(proc)
+                or _WORKER_ORPHAN_REAP_IDENTITIES.get(proc))
+    pipe_proven = (ownership == "live" and identity is not None
+                   and _pipe_bound_proof(proc, fd, pid, identity))
     try:
         work_fd = os.dup(fd)
     except OSError as exc:
@@ -26120,46 +26259,36 @@ def _close_held_pidfd(proc, deadline=None, _locked=False):
             _drop_registry_pidfd(proc)
             return True
         return False
-    ownership = _pidfd_ownership(proc, work_fd, pid)
-    if ownership == "unknown":
+    # Bind the dup to the verified description: witness kcmp
+    # is decisive; the pipe-bound proof on the held number
+    # carries over only through a kcmp binding dup==held.
+    witness = _WORKER_ORPHAN_PIDFD_WITNESSES.get(proc, -1)
+    if witness is not None and witness >= 0:
+        proven = _kcmp_same_file(work_fd, witness)
+        if proven is False:
+            _close_fd_once(work_fd)
+            _drop_registry_pidfd(proc)
+            return True
+        if proven is None:
+            # kcmp unavailable (R21B-9): retain the slot and
+            # witness; never orphan the pin.
+            _close_fd_once(work_fd)
+            return False
+    elif not pipe_proven:
         _close_fd_once(work_fd)
         return False
-    if ownership in ("closed", "foreign"):
-        _close_fd_once(work_fd)
-        _drop_registry_pidfd(proc)
-        return True
-    # Re-prove the number still names the verified description
-    # immediately before closing it: a swap injected during
-    # the ownership read makes the second dup pin a foreign
-    # description, which the kcmp/fingerprint comparison
-    # against the first dup rejects.
-    try:
-        confirm_fd = os.dup(fd)
-    except OSError:
-        _close_fd_once(work_fd)
-        return False
-    same = _kcmp_same_file(confirm_fd, work_fd)
-    if same is None:
-        # kcmp unavailable: only a witness proof binds the
-        # number to the verified description. Fingerprint
-        # equality alone can be a foreign pidfd sharing
-        # anonymous-inode metadata (R20B-6), so it never
-        # licenses the close; the number is discharged
-        # unclosed instead of risking a foreign descriptor.
-        same = (_witness_proves(proc, confirm_fd)
-                and _pidfd_ownership(proc, confirm_fd, pid)
-                == ownership)
-    if not same:
-        _close_fd_once(confirm_fd)
-        _close_fd_once(work_fd)
-        _drop_registry_pidfd(proc)
-        return True
     if _expired(deadline):
-        _close_fd_once(confirm_fd)
+        _close_fd_once(work_fd)
+        return False
+    same = _kcmp_same_file(fd, work_fd)
+    if same is False:
+        _close_fd_once(work_fd)
+        _drop_registry_pidfd(proc)
+        return True
+    if same is None:
         _close_fd_once(work_fd)
         return False
     _close_fd_once(fd)
-    _close_fd_once(confirm_fd)
     _close_fd_once(work_fd)
     _drop_registry_pidfd(proc)
     return True
@@ -26181,6 +26310,14 @@ def _retire_worker_orphan(proc, deadline=None):
         return False
     if not _close_held_pidfd(proc, deadline=deadline, _locked=True):
         return False
+    if _expired(deadline):
+        return False
+    # Sync the removal index before the commit point and
+    # recheck the deadline after it (R21A-5): an index
+    # rebuild on a large registry must not let the removal
+    # itself land after expiry.
+    _orphan_index_sync_locked()
+    _orphan_set_sync_locked()
     if _expired(deadline):
         return False
     # The leader is proven reaped at retirement; make the
@@ -26225,7 +26362,8 @@ def _apply_registration_locked(proc, identity, identity_proven,
                                pidfd=None, reap_identity=None,
                                bound_until=None, exit_status=None,
                                reaped_mode=False, _pidfd_transfer=None,
-                               _transfer_ack=None):
+                               _transfer_ack=None, deadline=None,
+                               _evidence=None, _commit_box=None):
     """Apply one registration; caller holds the registry lock.
 
     Takes ownership of ``pidfd`` when given: the descriptor is
@@ -26239,6 +26377,17 @@ def _apply_registration_locked(proc, identity, identity_proven,
     post-registration exception can never leave the caller
     believing it still owns a number the registry may already
     have closed and recycled (R18B-7).
+
+    Parked evidence (``_evidence``) is used verbatim instead
+    of capturing from the slot at merge time (R21B-5), and
+    the deadline is rechecked after capture: an expired
+    budget publishes nothing and reports not-consumed so the
+    caller parks/restores the obligation (R21B-13). The
+    commit box is marked consumed at the exact publication
+    point, before any callback or disposal close, so an
+    interruption after publication can never restore an
+    already-transferred item (R21B-6). Returns True when the
+    registration consumed the obligation.
     """
     fingerprint = witness = None
     duplicate = False
@@ -26246,8 +26395,15 @@ def _apply_registration_locked(proc, identity, identity_proven,
         held = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
         if held is not None and held >= 0 and held != pidfd:
             duplicate = True
+        elif _evidence is not None:
+            fingerprint, witness = _evidence
         else:
             fingerprint, witness = _capture_description_evidence(pidfd)
+    if _expired(deadline):
+        if witness is not None and witness >= 0 \
+                and _evidence is None:
+            _close_fd_once(witness)
+        return False
     if not _orphan_registered_locked(proc):
         _WORKER_ORPHANS.append(proc)
         _WORKER_ORPHAN_SET.add(proc)
@@ -26276,12 +26432,22 @@ def _apply_registration_locked(proc, identity, identity_proven,
             # learns the registry owns the duplicate even if
             # the close itself is interrupted (the close is
             # single-attempt, so the number is discharged
-            # either way).
+            # either way). The commit mark precedes the close
+            # so a post-close interruption cannot restore the
+            # consumed item (R21B-6).
+            if _commit_box is not None:
+                _commit_box["consumed"] = True
             _fire_transfer_once(_transfer_ack, _pidfd_transfer)
             _close_fd_once(pidfd)
+            if witness is not None and witness >= 0:
+                _close_fd_once(witness)
         else:
             _publish_registry_pidfd(proc, pidfd, fingerprint, witness)
+            if _commit_box is not None:
+                _commit_box["consumed"] = True
             _fire_transfer_once(_transfer_ack, _pidfd_transfer)
+    elif _commit_box is not None:
+        _commit_box["consumed"] = True
     if bound_until is not None:
         existing = _WORKER_ORPHAN_BOUND_UNTIL.get(proc)
         if existing is None or bound_until > existing:
@@ -26291,6 +26457,7 @@ def _apply_registration_locked(proc, identity, identity_proven,
     if reaped_mode:
         _WORKER_ORPHAN_REAPED_MODE.add(proc)
         _make_popen_inert(proc)
+    return True
 
 
 def _pending_lock_acquire(deadline):
@@ -26330,8 +26497,13 @@ def _fire_transfer_once(ack, callback):
     with ack["lock"]:
         if ack["fired"]:
             return
-        ack["fired"] = True
+        # The callback runs before the fired mark (R21B-7):
+        # an interruption inside the callback leaves the ack
+        # unfired, so a later fire retries the (idempotent)
+        # owner-slot update instead of both sides skipping it
+        # while the producer still believes it owns the fd.
         callback()
+        ack["fired"] = True
 
 
 def _register_worker_orphan(proc, identity=None, identity_proven=True,
@@ -26355,41 +26527,81 @@ def _register_worker_orphan(proc, identity=None, identity_proven=True,
     that merges, reaps, and closes before the producer resumes
     can never leave the producer's recovery registering a
     recycled number.
+
+    A parked item carries description evidence captured at
+    park time (R21B-5), never evidence captured from the
+    slot at merge time. Dedupe covers both paths: a repeat
+    registration for the same (proc, pidfd) — including a
+    recovery that finds the registry lock free — acknowledges
+    the parked item instead of publishing a stale twin.
     """
     ack = _new_transfer_ack() if (
         pidfd is not None and pidfd >= 0
         and _pidfd_transfer is not None) else None
+
+    def parked_twin():
+        """The parked item for this (proc, pidfd), or None."""
+        if pidfd is None or pidfd < 0:
+            return None
+        for pending in _WORKER_ORPHAN_PENDING:
+            if pending[0] is proc and len(pending) > 3 \
+                    and pending[3] == pidfd:
+                return pending
+        return None
+
+    # Direct path: publishing directly while a parked twin
+    # exists would leave the twin to publish a stale number
+    # later (R21B-5), so the twin check runs before the
+    # direct apply. The registry lock is taken first (the
+    # merge never holds the pending lock across a registry
+    # acquisition, so this order cannot deadlock), keeping
+    # the park path's lock cycle — and its park-time
+    # transfer moment — exactly as before. When either lock
+    # cannot be taken, fall through to the park path; the
+    # merge's consumed check is the backstop.
     if _registry_lock_acquire(deadline):
         try:
-            _apply_registration_locked(
-                proc, identity, identity_proven, pidfd=pidfd,
-                reap_identity=reap_identity, bound_until=bound_until,
-                exit_status=exit_status, reaped_mode=reaped_mode,
-                _pidfd_transfer=_pidfd_transfer, _transfer_ack=ack)
-            return True
+            twin = None
+            twin_checked = False
+            if _pending_lock_acquire(deadline):
+                try:
+                    twin = parked_twin()
+                    twin_checked = True
+                finally:
+                    _WORKER_ORPHAN_PENDING_LOCK.release()
+            if twin is not None:
+                _fire_transfer_once(
+                    twin[9] if len(twin) > 9 else None,
+                    twin[8] if len(twin) > 8 else None)
+                _fire_transfer_once(ack, _pidfd_transfer)
+                return False
+            if twin_checked:
+                commit_box = {"consumed": False}
+                applied = _apply_registration_locked(
+                    proc, identity, identity_proven, pidfd=pidfd,
+                    reap_identity=reap_identity,
+                    bound_until=bound_until,
+                    exit_status=exit_status,
+                    reaped_mode=reaped_mode,
+                    _pidfd_transfer=_pidfd_transfer,
+                    _transfer_ack=ack, deadline=deadline,
+                    _commit_box=commit_box)
+                if applied:
+                    return True
         finally:
             _WORKER_ORPHANS_LOCK.release()
+    # Park with evidence captured now, while the producer
+    # still owns the descriptor (R21B-5).
+    evidence = None
+    if pidfd is not None and pidfd >= 0:
+        evidence = _capture_description_evidence(pidfd)
     item = (proc, identity, identity_proven, pidfd, reap_identity,
             bound_until, exit_status, reaped_mode, _pidfd_transfer,
-            ack)
-    # Recovery re-registration dedupe (R20B-3): when an
-    # interruption lands between the first park append and its
-    # ack fire, the producer's recovery registers the same
-    # descriptor again. A second parked item for the same
-    # (proc, pidfd) would merge after the first item's fd was
-    # reaped and closed, publishing a closed or recycled
-    # number. Park at most one item per descriptor: a repeat
-    # registration acknowledges the parked item's transfer
-    # instead of appending a stale twin.
+            ack, evidence)
     parked = None
     if _pending_lock_acquire(deadline):
         try:
-            if pidfd is not None and pidfd >= 0:
-                for pending in _WORKER_ORPHAN_PENDING:
-                    if pending[0] is proc and len(pending) > 3 \
-                            and pending[3] == pidfd:
-                        parked = pending
-                        break
+            parked = parked_twin()
             if parked is None:
                 _WORKER_ORPHAN_PENDING.append(item)
         finally:
@@ -26397,6 +26609,8 @@ def _register_worker_orphan(proc, identity=None, identity_proven=True,
     else:
         _WORKER_ORPHAN_PENDING.append(item)
     if parked is not None:
+        if evidence is not None and evidence[1] >= 0:
+            _close_fd_once(evidence[1])
         _fire_transfer_once(
             parked[9] if len(parked) > 9 else None,
             parked[8] if len(parked) > 8 else None)
@@ -26423,7 +26637,14 @@ def _merge_pending_orphans(deadline=None, latched_at_start=False):
     pending for the next sweep. The transfer ack fires at pop
     time, and any interruption between pop and store restores
     the item to pending — an acknowledged item is never lost
-    with its fd and obligation (R20B-3).
+    with its fd and obligation (R20B-3). Restoration is
+    commit-aware (R21B-6): an item whose registration already
+    published or disposed its fd is never restored, and a
+    pop whose lock release raises still restores. Parked
+    evidence is re-bound by kcmp before publication
+    (R21B-5): a number recycled since park time registers
+    without its fd instead of publishing a foreign
+    descriptor.
     """
     while True:
         if _expired(deadline):
@@ -26432,18 +26653,19 @@ def _merge_pending_orphans(deadline=None, latched_at_start=False):
             return
         if not _pending_lock_acquire(deadline):
             return
+        item = None
+        commit_box = {"consumed": False}
         try:
-            if not _WORKER_ORPHAN_PENDING:
-                return
-            item = _WORKER_ORPHAN_PENDING.pop()
-        finally:
-            _WORKER_ORPHAN_PENDING_LOCK.release()
-        applied = False
-        try:
+            try:
+                if not _WORKER_ORPHAN_PENDING:
+                    return
+                item = _WORKER_ORPHAN_PENDING.pop()
+            finally:
+                _WORKER_ORPHAN_PENDING_LOCK.release()
             (proc, identity, proven, pidfd, reap_identity,
              bound_until, exit_status, reaped_mode,
-             pidfd_transfer, ack) = (
-                item + (None,) * 10)[:10] if len(item) < 10 else item
+             pidfd_transfer, ack, evidence) = (
+                item + (None,) * 11)[:11] if len(item) < 11 else item
             # Ownership moved at pop: acknowledge before any
             # failable step so the producer's recovery can
             # never re-register the number.
@@ -26451,17 +26673,41 @@ def _merge_pending_orphans(deadline=None, latched_at_start=False):
             if not _registry_lock_acquire(deadline):
                 return
             try:
+                # Already-consumed twin (R21B-5): the registry
+                # already holds this number with matching
+                # parked evidence — the obligation landed via
+                # another copy; never publish it again.
+                if pidfd is not None and pidfd >= 0 \
+                        and _WORKER_ORPHAN_PIDFDS.get(proc, -1) == pidfd:
+                    commit_box["consumed"] = True
+                    if evidence is not None and evidence[1] >= 0:
+                        _close_fd_once(evidence[1])
+                    continue
+                # Re-bind parked evidence (R21B-5): a number
+                # recycled since park time fails the kcmp
+                # against its park-time witness; register the
+                # obligation without the foreign fd.
+                if pidfd is not None and pidfd >= 0 \
+                        and evidence is not None \
+                        and evidence[1] is not None \
+                        and evidence[1] >= 0 \
+                        and _kcmp_same_file(pidfd, evidence[1]) \
+                        is False:
+                    _close_fd_once(evidence[1])
+                    evidence = None
+                    pidfd = None
                 _apply_registration_locked(
                     proc, identity, proven, pidfd=pidfd,
                     reap_identity=reap_identity,
                     bound_until=bound_until,
                     exit_status=exit_status, reaped_mode=reaped_mode,
-                    _pidfd_transfer=pidfd_transfer, _transfer_ack=ack)
-                applied = True
+                    _pidfd_transfer=pidfd_transfer, _transfer_ack=ack,
+                    deadline=deadline, _evidence=evidence,
+                    _commit_box=commit_box)
             finally:
                 _WORKER_ORPHANS_LOCK.release()
         finally:
-            if not applied:
+            if item is not None and not commit_box["consumed"]:
                 # Restore the popped item: the fd and its
                 # obligation stay owned by the pending slot
                 # until a later merge stores them.
@@ -26539,9 +26785,26 @@ def _pidfd_for_identity(proc, identity, deadline=None):
     if captured != identity or _expired(deadline):
         _close_fd_once(fd)
         return -1
-    stored = _store_registry_pidfd(proc, fd)
-    _WORKER_ORPHAN_REAP_IDENTITIES.setdefault(proc, captured)
-    return stored
+    # Dup-first (R21B-3): verify the dup against the pipe
+    # binding, then publish evidence captured from the dup.
+    try:
+        work_fd = os.dup(fd)
+    except OSError:
+        _close_fd_once(fd)
+        return -1
+    try:
+        if not _pipe_bound_proof(proc, work_fd, pid, captured) \
+                or _expired(deadline):
+            return -1
+        stored = _store_verified_fresh(
+            proc, fd, work_fd, captured, deadline=deadline)
+        if stored < 0:
+            return -1
+        return stored
+    finally:
+        _close_fd_once(work_fd)
+        if _WORKER_ORPHAN_PIDFDS.get(proc, -1) != fd:
+            _close_fd_once(fd)
 
 
 def _pidfd_exit_status(fd, pid):
@@ -26559,10 +26822,19 @@ def _pidfd_exit_status(fd, pid):
     return -int(info.si_status)
 
 
-def _pidfd_reap(fd, pid):
-    """Reap through a pidfd; return the exit status or None."""
+def _pidfd_reap(fd, pid, deadline=None):
+    """Reap through a pidfd; return the exit status or None.
+
+    The consuming wait is deadline-gated (R21B-14): a probe
+    that returns after expiry defers the reap with the pin
+    retained instead of consuming the status late.
+    """
+    if _expired(deadline):
+        return None
     status = _pidfd_exit_status(fd, pid)
     if status is None:
+        return None
+    if _expired(deadline):
         return None
     info = os.waitid(os.P_PIDFD, fd, os.WEXITED)
     if info is None or getattr(info, "si_pid", 0) != pid:
@@ -26665,7 +26937,27 @@ def _capture_entry_identity(proc, deadline=None):
         if _expired(deadline):
             _close_fd_once(fd)
             return None
-        _store_registry_pidfd(proc, fd)
+        # Publish through the verified dup (R21B-3/B-13):
+        # evidence comes from the dup and expiry during
+        # capture publishes nothing.
+        pid = getattr(proc, "pid", None)
+        try:
+            work_fd = os.dup(fd)
+        except OSError:
+            _close_fd_once(fd)
+            return None
+        try:
+            if not _pipe_bound_proof(proc, work_fd, pid, identity) \
+                    or _expired(deadline):
+                return None
+            if _store_verified_fresh(
+                    proc, fd, work_fd, identity,
+                    deadline=deadline) < 0:
+                return None
+        finally:
+            _close_fd_once(work_fd)
+            if _WORKER_ORPHAN_PIDFDS.get(proc, -1) != fd:
+                _close_fd_once(fd)
     return identity
 
 
@@ -26831,22 +27123,35 @@ def _reap_entry_claimed(proc, deadline=None):
         if identity is not None and captured != identity:
             _close_fd_once(fd)
             return False
-        # Dup-first on the fresh capture too (R20B-2): the
-        # descriptor is duplicated and the dup verified before
-        # anything is published; only verified ownership is
-        # stored, and the reap runs through the dup.
+        # Dup-first on the fresh capture too (R20B-2,
+        # R21B-3): the descriptor is duplicated and the dup
+        # verified against the pipe binding before anything
+        # is published; only verified ownership is stored
+        # (evidence captured from the dup), and the reap runs
+        # through the dup.
         try:
             work_fd = os.dup(fd)
-        except OSError:
-            # Pin the fresh capture and defer: the obligation
-            # stays tracked instead of leaking the descriptor.
+        except OSError as exc:
+            if exc.errno == errno.EBADF:
+                # Confirmed closed (R21B-10): the capture is
+                # gone, so nothing is published — storing the
+                # number would register a closed or recycled
+                # descriptor. The obligation is retained for
+                # a later capture.
+                return False
+            # Resource exhaustion: pin the fresh capture and
+            # defer so the obligation stays tracked instead
+            # of leaking the descriptor.
             if not _expired(deadline):
-                _store_registry_pidfd(proc, fd)
-                _WORKER_ORPHAN_REAP_IDENTITIES[proc] = captured
+                if _store_registry_pidfd(
+                        proc, fd, deadline=deadline) >= 0:
+                    _WORKER_ORPHAN_REAP_IDENTITIES[proc] = captured
+                else:
+                    _close_fd_once(fd)
             else:
                 _close_fd_once(fd)
             return False
-        if not _verify_pidfd_incarnation(work_fd, proc.pid, captured):
+        if not _pipe_bound_proof(proc, work_fd, proc.pid, captured):
             _close_fd_once(work_fd)
             _close_fd_once(fd)
             return False
@@ -26854,8 +27159,12 @@ def _reap_entry_claimed(proc, deadline=None):
             _close_fd_once(work_fd)
             _close_fd_once(fd)
             return False
-        _store_registry_pidfd(proc, fd)
-        _WORKER_ORPHAN_REAP_IDENTITIES[proc] = captured
+        if _store_verified_fresh(
+                proc, fd, work_fd, captured,
+                deadline=deadline) < 0:
+            _close_fd_once(work_fd)
+            _close_fd_once(fd)
+            return False
         if identity is None:
             identity = captured
     # Capture the tick bound while the verified dup still
@@ -26868,7 +27177,7 @@ def _reap_entry_claimed(proc, deadline=None):
         _close_fd_once(work_fd)
         return False
     try:
-        status = _pidfd_reap(work_fd, proc.pid)
+        status = _pidfd_reap(work_fd, proc.pid, deadline=deadline)
     except ChildProcessError:
         _mark_reaped_mode(proc, deadline=deadline)
         return True
@@ -26907,10 +27216,17 @@ def _drain_pending_member_fd_closes(deadline=None,
             return
         if not latched_at_start and _SUPERVISOR_CANCEL.is_set():
             return
-        with _PENDING_MEMBER_FD_CLOSES_LOCK:
+        # Tail pop (R21A-4): front removal scales with the
+        # backlog; close order carries no semantics.
+        if not _PENDING_MEMBER_FD_CLOSES_LOCK.acquire(
+                timeout=max(0.0, slice_deadline - time.monotonic())):
+            return
+        try:
             if not _PENDING_MEMBER_FD_CLOSES:
                 return
-            fd, cont = _PENDING_MEMBER_FD_CLOSES.pop(0)
+            fd, cont = _PENDING_MEMBER_FD_CLOSES.pop()
+        finally:
+            _PENDING_MEMBER_FD_CLOSES_LOCK.release()
         close_attempted = False
         try:
             if cont and hasattr(signal, "pidfd_send_signal"):
@@ -26923,7 +27239,7 @@ def _drain_pending_member_fd_closes(deadline=None,
         except KeyboardInterrupt:
             if not close_attempted:
                 with _PENDING_MEMBER_FD_CLOSES_LOCK:
-                    _PENDING_MEMBER_FD_CLOSES.insert(0, (fd, cont))
+                    _PENDING_MEMBER_FD_CLOSES.append((fd, cont))
             raise
         except BaseException:
             pass
@@ -27012,57 +27328,82 @@ def _pidfd_gone(fd):
     return False
 
 
-def _proc_thread_states(pid):
+def _task_walk_aborted(deadline, latched_at_start):
+    return ((deadline is not None and time.monotonic() >= deadline)
+            or (not latched_at_start
+                and _SUPERVISOR_CANCEL.is_set()))
+
+
+def _proc_thread_states(pid, deadline=None, latched_at_start=False):
     """Per-thread states of a thread group, or None if unknown.
 
     A thread-group leader reporting Z in /proc/<tgid>/stat can
     still have runnable sibling threads after pthread_exit()
     (R20A-1); only the task list proves the group cannot run
-    or fork. Vanished threads are skipped; an unreadable task
-    list is unknown and callers fail closed.
+    or fork. The task list must be stable across the walk
+    (R21A-3): a thread that vanishes mid-walk may have
+    spawned a successor absent from the saved listing, so
+    any vanish, arrival, or set change makes the result
+    unknown and callers fail closed. The walk is sliced on
+    the caller's deadline/latch (R21A-4).
     """
     try:
         tids = os.listdir(f"/proc/{pid}/task")
     except OSError:
         return None
+    wanted = sorted(tid for tid in tids if tid.isdigit())
+    if not wanted:
+        return None
     states = []
-    for tid in tids:
-        if not tid.isdigit():
-            continue
+    for index, tid in enumerate(wanted):
+        if index % 8 == 0 and _task_walk_aborted(
+                deadline, latched_at_start):
+            return None
         try:
             with open(f"/proc/{pid}/task/{tid}/stat",
                       encoding="ascii") as handle:
                 stat = handle.read()
-        except FileNotFoundError:
-            continue
         except (OSError, ValueError, IndexError):
             return None
         fields = stat[stat.rfind(")") + 2:].split()
         if not fields:
             return None
         states.append(fields[0])
+    try:
+        again = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return None
+    if sorted(tid for tid in again if tid.isdigit()) != wanted:
+        return None
     return states
 
 
-def _proc_run_witness(pid):
+def _proc_run_witness(pid, deadline=None, latched_at_start=False):
     """Run witness for a thread group, or None if unreadable.
 
-    Per-thread (tid, context-switch total, utime+stime). A
-    thread that was stopped, ran, and stopped again must have
-    been switched out to stop, so its context-switch total
-    changes: witness equality across a window proves no
-    thread ran inside it, which a state sample at read
-    instants cannot (R20A-2). A fork likewise requires the
-    parent to run, so the parent's witness changes.
+    Per-thread (tid, state, context-switch total, utime+stime,
+    schedstat CPU runtime in nanoseconds). The nanosecond
+    runtime is the load-bearing field (R21A-2): a thread that
+    runs without switching out or crossing a clock-tick
+    boundary — e.g. a setpgid trade between sequential stat
+    reads — still accrues runtime, so witness equality across
+    a window proves no thread ran inside it. A fork likewise
+    requires the parent to run. The task list must be stable
+    across the walk (R21A-3) and the walk is sliced on the
+    caller's deadline/latch (R21A-4).
     """
     try:
         tids = os.listdir(f"/proc/{pid}/task")
     except OSError:
         return None
+    wanted = sorted(tid for tid in tids if tid.isdigit())
+    if not wanted:
+        return None
     rows = []
-    for tid in tids:
-        if not tid.isdigit():
-            continue
+    for index, tid in enumerate(wanted):
+        if index % 8 == 0 and _task_walk_aborted(
+                deadline, latched_at_start):
+            return None
         try:
             with open(f"/proc/{pid}/task/{tid}/stat",
                       encoding="ascii") as handle:
@@ -27070,8 +27411,9 @@ def _proc_run_witness(pid):
             with open(f"/proc/{pid}/task/{tid}/status",
                       encoding="ascii") as handle:
                 status = handle.read()
-        except FileNotFoundError:
-            continue
+            with open(f"/proc/{pid}/task/{tid}/schedstat",
+                      encoding="ascii") as handle:
+                schedstat = handle.read()
         except (OSError, ValueError, IndexError):
             return None
         fields = stat[stat.rfind(")") + 2:].split()
@@ -27089,13 +27431,21 @@ def _proc_run_witness(pid):
             return None
         try:
             cpu = int(fields[11]) + int(fields[12])
-        except ValueError:
+            runtime_ns = int(schedstat.split()[0])
+        except (ValueError, IndexError):
             return None
-        rows.append((int(tid), switches, cpu))
+        rows.append((int(tid), fields[0], switches, cpu, runtime_ns))
+    try:
+        again = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return None
+    if sorted(tid for tid in again if tid.isdigit()) != wanted:
+        return None
     return tuple(sorted(rows))
 
 
-def _member_stopped(pid, state):
+def _member_stopped(pid, state, deadline=None,
+                    latched_at_start=False):
     """True/False/None: every thread of the group is stopped.
 
     Z counts as stopped only when no thread can run (R20A-1);
@@ -27105,12 +27455,12 @@ def _member_stopped(pid, state):
     fail closed.
     """
     if state in ("Z", "X", "x"):
-        threads = _proc_thread_states(pid)
+        threads = _proc_thread_states(pid, deadline, latched_at_start)
         if threads is None:
             return None
         return all(thread in ("Z", "X", "x") for thread in threads)
     if state in ("T", "t"):
-        threads = _proc_thread_states(pid)
+        threads = _proc_thread_states(pid, deadline, latched_at_start)
         if threads is None:
             return None
         return all(thread in ("T", "t", "Z", "X", "x")
@@ -27118,11 +27468,11 @@ def _member_stopped(pid, state):
     return False
 
 
-def _member_dead(pid, state):
+def _member_dead(pid, state, deadline=None, latched_at_start=False):
     """True only when the thread group provably cannot run."""
     if state not in ("Z", "X", "x"):
         return False
-    threads = _proc_thread_states(pid)
+    threads = _proc_thread_states(pid, deadline, latched_at_start)
     if threads is None:
         return False
     return all(thread in ("Z", "X", "x") for thread in threads)
@@ -27315,6 +27665,17 @@ def _freeze_session(session, deadline, latched_at_start,
                             entry[1] = ident
                             entry[2] = wanted
                         else:
+                            # The held pin names a dead or
+                            # foreign incarnation (R21A-9):
+                            # discharge it and re-pin the
+                            # current incarnation next round
+                            # instead of stalling on the stale
+                            # pin. A stop debt on the stale pin
+                            # is discharged by its ESRCH/gone
+                            # state; a live stale pin was never
+                            # verified, so no debt is owed.
+                            _close_fd_once(entry[0])
+                            del frozen[pid]
                             unstable = True
                     else:
                         entry[2] = wanted
@@ -27329,6 +27690,11 @@ def _freeze_session(session, deadline, latched_at_start,
                         entry[1] = ident
                         entry[2] = wanted
                     else:
+                        # Retry the pin (R21A-9): a pin that
+                        # fails verification is discharged and
+                        # re-acquired next round.
+                        _close_fd_once(entry[0])
+                        del frozen[pid]
                         unstable = True
                     continue
                 if entry is not None:
@@ -27384,16 +27750,51 @@ def _freeze_session(session, deadline, latched_at_start,
                     continue
                 if entry[2] == "watch":
                     continue
-                stopped = _member_stopped(pid, members[pid][1])
+                # Fresh stopped recheck immediately before the
+                # signal (R21A-7): the enumeration sample may
+                # predate an external SIGSTOP, and recording a
+                # resume debt for a stop we did not cause would
+                # let release undo that external stop.
+                try:
+                    _fresh_ident, fresh_state = _proc_stat(pid)
+                except FileNotFoundError:
+                    if _pidfd_gone(fd):
+                        entry[2] = "gone"
+                        continue
+                    unstable = True
+                    continue
+                except (OSError, ValueError, IndexError):
+                    unstable = True
+                    continue
+                if _fresh_ident != ident:
+                    # Incarnation changed under the held pin:
+                    # discharge and re-pin next round rather
+                    # than signaling or stalling (R21A-7/A-9).
+                    _close_fd_once(entry[0])
+                    del frozen[pid]
+                    unstable = True
+                    continue
+                stopped = _member_stopped(
+                    pid, fresh_state, effective_deadline,
+                    latched_at_start)
                 if stopped is True:
                     if entry[3]:
                         entry[4] = True
                     continue
+                if stopped is None:
+                    unstable = True
+                    continue
+                # Record the resume debt before delivery
+                # (R21A-8): an interruption inside the signal
+                # call must not strand a stopped member with
+                # no debt recorded. The debt is cleared only
+                # on proof the incarnation is gone.
+                entry[3] = True
                 try:
                     signal.pidfd_send_signal(fd, signal.SIGSTOP)
-                    entry[3] = True
                 except OSError as exc:
                     if exc.errno == errno.ESRCH:
+                        entry[3] = False
                         entry[2] = "gone"
                         continue
                     return frozen, False
@@ -27431,12 +27832,15 @@ def _freeze_session(session, deadline, latched_at_start,
                         all_stopped = False
                         break
                     if entry[2] == "live":
-                        if _member_stopped(pid, state) is not True:
+                        if _member_stopped(
+                                pid, state, effective_deadline,
+                                latched_at_start) is not True:
                             all_stopped = False
                             break
                         if entry[3]:
                             entry[4] = True
-                    witness = _proc_run_witness(pid)
+                    witness = _proc_run_witness(
+                        pid, effective_deadline, latched_at_start)
                     if witness is None:
                         all_stopped = False
                         break
@@ -27471,6 +27875,8 @@ def _freeze_session(session, deadline, latched_at_start,
             for pid, (ident, _s, ppid) in members.items():
                 if pid == os.getpid():
                     continue
+                if aborted():
+                    return frozen, False
                 kinds[pid] = classify(
                     ident, ppid, members, group_exists)
             if {pid for pid, k in kinds.items() if k == "stop"} \
@@ -27489,10 +27895,12 @@ def _freeze_session(session, deadline, latched_at_start,
                     stable = False
                     break
                 if pid in stop_set and _member_stopped(
-                        pid, state) is not True:
+                        pid, state, effective_deadline,
+                        latched_at_start) is not True:
                     stable = False
                     break
-                witness = _proc_run_witness(pid)
+                witness = _proc_run_witness(
+                    pid, effective_deadline, latched_at_start)
                 if witness is None or witness != entry[5]:
                     stable = False
                     break
@@ -27541,11 +27949,18 @@ def _frozen_snapshot(frozen, session, deadline, latched_at_start,
                     and _SUPERVISOR_CANCEL.is_set()))
 
     def kinds_of(members):
+        # Per-item cancellation checks (R21A-4): classification
+        # of a large session must not run past the checkpoint.
         group_exists = any(
             ident[3] == group for ident, _s, _p in members.values())
-        return {pid: classify(ident, ppid, members, group_exists)
-                for pid, (ident, _s, ppid) in members.items()
-                if pid != os.getpid()}
+        kinds = {}
+        for pid, (ident, _s, ppid) in members.items():
+            if pid == os.getpid():
+                continue
+            if aborted():
+                return None
+            kinds[pid] = classify(ident, ppid, members, group_exists)
+        return kinds
 
     stop_set = {pid for pid, entry in frozen.items()
                 if entry[2] == "live"}
@@ -27556,15 +27971,12 @@ def _frozen_snapshot(frozen, session, deadline, latched_at_start,
         for pid in stop_set | watch_set:
             if aborted():
                 return False
-            if _member_dead(pid, members[pid][1]):
-                # A verified-dead member (every thread Z/X)
-                # cannot run, trade, or fork; its witness
-                # legitimately changed when it was scheduled
-                # to die (e.g. the kill rounds' SIGKILL), and
-                # any descendant it forked before dying is
-                # enumerable or itself gone.
-                continue
-            witness = _proc_run_witness(pid)
+            # A member that died between snapshots may have
+            # forked after the saved task list was taken. Its
+            # changed witness therefore invalidates the proof
+            # even when the remaining leader is a zombie.
+            witness = _proc_run_witness(
+                pid, deadline, latched_at_start)
             if witness is None or witness != frozen[pid][5]:
                 return False
         return True
@@ -27574,6 +27986,8 @@ def _frozen_snapshot(frozen, session, deadline, latched_at_start,
     if not complete or aborted():
         return {}, False
     kinds = kinds_of(first)
+    if kinds is None:
+        return {}, False
     if {pid for pid, k in kinds.items() if k == "stop"} != stop_set:
         return {}, False
     if {pid for pid, k in kinds.items() if k == "watch"} != watch_set:
@@ -27587,7 +28001,8 @@ def _frozen_snapshot(frozen, session, deadline, latched_at_start,
         fresh, state, _ppid = first[pid]
         if fresh != entry[1]:
             return {}, False
-        if pid in stop_set and _member_stopped(pid, state) is not True:
+        if pid in stop_set and _member_stopped(
+                pid, state, deadline, latched_at_start) is not True:
             return {}, False
         try:
             verified = _verify_member_fd(entry[0], pid, entry[1])
@@ -27600,10 +28015,13 @@ def _frozen_snapshot(frozen, session, deadline, latched_at_start,
     if not complete or set(second) != set(first):
         return {}, False
     for pid, (ident, state, ppid) in second.items():
+        if aborted():
+            return {}, False
         first_ident, first_state, first_ppid = first[pid]
         if ident != first_ident or ppid != first_ppid:
             return {}, False
-        if pid in stop_set and _member_stopped(pid, state) is not True:
+        if pid in stop_set and _member_stopped(
+                pid, state, deadline, latched_at_start) is not True:
             return {}, False
         if pid in watch_set and state != first_state:
             return {}, False
@@ -27634,7 +28052,8 @@ def _release_freeze(frozen, deadline, latched_at_start,
     slice_deadline = (
         deadline if deadline is not None
         else time.monotonic() + 1.0)
-    items = list(frozen.items())
+    # Consume the freeze in place (R21A-4): no upfront copy
+    # of the whole freeze runs before the first checkpoint.
 
     def cont_owed(pid, entry):
         if entry[0] is None or entry[0] < 0:
@@ -27646,22 +28065,37 @@ def _release_freeze(frozen, deadline, latched_at_start,
         return cont_pids is None or pid in cont_pids
 
     def defer(rest):
-        with _PENDING_MEMBER_FD_CLOSES_LOCK:
-            for rest_pid, rest_entry in rest:
-                if rest_entry[0] is not None and rest_entry[0] >= 0:
+        # Sliced lock holds (R21A-4): the queue lock is never
+        # held across the whole remainder, so a large freeze
+        # cannot stall other queue users past their checkpoint.
+        pending = [(rest_pid, rest_entry) for rest_pid, rest_entry
+                   in rest
+                   if rest_entry[0] is not None and rest_entry[0] >= 0]
+        for start in range(0, len(pending), 16):
+            chunk = pending[start:start + 16]
+            with _PENDING_MEMBER_FD_CLOSES_LOCK:
+                for rest_pid, rest_entry in chunk:
                     _PENDING_MEMBER_FD_CLOSES.append(
                         (rest_entry[0], cont_owed(rest_pid, rest_entry)))
                     rest_entry[0] = -1
 
     interrupted = False
-    for index, (pid, entry) in enumerate(items):
+    while frozen:
+        pid, entry = frozen.popitem()
         if entry[0] is None or entry[0] < 0:
             continue
-        if not interrupted and (
-                time.monotonic() >= slice_deadline
+        if (time.monotonic() >= slice_deadline
                 or (not latched_at_start
                     and _SUPERVISOR_CANCEL.is_set())):
-            defer(items[index:])
+            # Slicing stays active after an interrupted close
+            # (R21A-4): the remainder is deferred with its
+            # ownership intact instead of walking the whole
+            # freeze past the cancellation checkpoint.
+            defer([(pid, entry)] + list(frozen.items()))
+            frozen.clear()
+            if interrupted:
+                raise KeyboardInterrupt(
+                    "interrupted during member fd close")
             return
         fd = entry[0]
         if cont_owed(pid, entry) \
@@ -27669,7 +28103,8 @@ def _release_freeze(frozen, deadline, latched_at_start,
             try:
                 signal.pidfd_send_signal(fd, signal.SIGCONT)
             except KeyboardInterrupt:
-                defer(items[index:])
+                defer([(pid, entry)] + list(frozen.items()))
+                frozen.clear()
                 raise
             except BaseException:
                 pass
@@ -27678,13 +28113,11 @@ def _release_freeze(frozen, deadline, latched_at_start,
             os.close(fd)
         except KeyboardInterrupt:
             # The interrupted close discharged its descriptor
-            # (R20 N3); the remaining descriptors are still
-            # attempted before the interruption surfaces, so
-            # no pinned fd is stranded by the first close
-            # (R12 B10). Slicing governs the non-interrupted
-            # path: the loop-top deadline/latch check is
-            # skipped once interrupted, exactly as the
-            # pre-fix20 release behaved.
+            # (R20 N3); the remaining descriptors keep being
+            # attempted within the slice bound (R12 B10), and
+            # any remainder past the slice is deferred with
+            # ownership intact (R21A-4) rather than walked
+            # past the checkpoint.
             interrupted = True
         except BaseException:
             pass
@@ -27757,13 +28190,18 @@ def _group_clear_unproven(proc, deadline=None):
                     latched_at_start):
             return "nonmember"
         if identity is not None and ident[1] < identity[1]:
-            # Pre-leader member (R20 (a)): classified, never
-            # skipped — in the group it is a live group
+            # Pre-leader member (R20 (a), R21A-6): classified,
+            # never skipped — in the group it is a live group
             # member; outside it can setpgid back while the
-            # group exists.
-            if ident[3] == pgid or group_exists:
+            # group exists. A sampled group_exists=False is
+            # not proof the group is absent (a membership
+            # trade can hide the anchor from every sequential
+            # read), so an outside pre-leader member is
+            # witness-tracked as "outside" and only the
+            # witness-validated snapshot may clear it.
+            if ident[3] == pgid:
                 return "ambiguous"
-            return "nonmember"
+            return "outside"
         if ident[3] == pgid:
             return "bound" if bound(ident) else "ambiguous"
         if not group_exists:
@@ -27800,10 +28238,54 @@ def _group_clear_unproven(proc, deadline=None):
         group_exists = any(
             ident[3] == pgid for ident, _s, _p in snapshot.values())
         for member_pid, (ident, state, ppid) in snapshot.items():
-            if _member_dead(member_pid, state):
+            if _member_dead(member_pid, state, deadline,
+                            latched_at_start):
                 continue
-            if classify(ident, ppid, snapshot, group_exists) \
-                    not in ("nonmember", "outside"):
+            kind = classify(ident, ppid, snapshot, group_exists)
+            if kind not in ("nonmember", "outside"):
+                return False
+            if kind == "outside" and group_exists \
+                    and identity is not None \
+                    and ident[1] < identity[1]:
+                # Pre-leader outside member with the group
+                # present in the witness-validated snapshot:
+                # it can setpgid back into the surviving
+                # group, so clear is not proven (R20 (a)).
+                # The freeze watches it regardless of the
+                # sampled anchor (R21A-6); the decision uses
+                # the validated snapshot anchor.
+                return False
+        if time.monotonic() >= deadline:
+            return False
+        # Final revalidation (R21A-1/A-2): the decision reads
+        # above run after the snapshot's witness checks, so a
+        # member that ran, forked, or traded during the
+        # decision itself must invalidate the proof. A second
+        # witness-validated snapshot must classify clear too.
+        snapshot, ok = _frozen_snapshot(
+            frozen, session, deadline, latched_at_start,
+            group=pgid, classify=freeze_classify)
+        if not ok:
+            return False
+        group_exists = any(
+            ident[3] == pgid for ident, _s, _p in snapshot.values())
+        for member_pid, (ident, state, ppid) in snapshot.items():
+            if _member_dead(member_pid, state, deadline,
+                            latched_at_start):
+                continue
+            kind = classify(ident, ppid, snapshot, group_exists)
+            if kind not in ("nonmember", "outside"):
+                return False
+            if kind == "outside" and group_exists \
+                    and identity is not None \
+                    and ident[1] < identity[1]:
+                # Pre-leader outside member with the group
+                # present in the witness-validated snapshot:
+                # it can setpgid back into the surviving
+                # group, so clear is not proven (R20 (a)).
+                # The freeze watches it regardless of the
+                # sampled anchor (R21A-6); the decision uses
+                # the validated snapshot anchor.
                 return False
         if time.monotonic() >= deadline:
             return False
@@ -28055,8 +28537,12 @@ def _kill_worker_pidfd(proc, identity=None, deadline=None):
         except OSError:
             return False
         try:
-            if not _verify_pidfd_incarnation(
-                    work_fd, proc.pid, expected):
+            # Pipe-bound dup verification (R21B-3): tuple
+            # agreement on the dup cannot distinguish a
+            # same-tuple replacement swapped in before the
+            # dup; the pipe binding can.
+            if not _pipe_bound_proof(
+                    proc, work_fd, proc.pid, expected):
                 return False
             if expired():
                 return False
@@ -28286,13 +28772,35 @@ def _leader_unreaped(proc, identity, pidfd=None, deadline=None):
     reads around a numeric waitid) is not proof — a same-tick
     replacement shares the tuple — so without a held pidfd
     the leader is unprovable and live scans must not trust it.
+    A registry-held number is never trusted directly
+    (R21B-4): proof runs through its verified dup, so a
+    swapped-in same-tuple replacement cannot license the
+    freeze and kill scan even when kcmp works.
     """
     if identity is None or proc is None:
         return False
+    held = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
+    if held is not None and held >= 0:
+        work_fd, status = _verified_registry_dup(
+            proc, deadline=deadline, identity=identity)
+        if status != "ok":
+            return False
+        try:
+            # The dup is description-proven; the leader must
+            # additionally still be unreaped (a verified dup
+            # also accepts our reaped incarnation on ECHILD,
+            # which must not license a live scan).
+            return _verify_pidfd_incarnation(
+                work_fd, proc.pid, identity)
+        finally:
+            _close_fd_once(work_fd)
     fd = pidfd
-    if fd is None or fd < 0:
-        fd = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
     if fd is not None and fd >= 0:
+        # Caller-held launch pin: bound to the incarnation by
+        # the pipe proof when pipes exist, else by the
+        # incarnation proof on the held descriptor itself.
+        if _pipe_bound_proof(proc, fd, proc.pid, identity):
+            return True
         return _verify_pidfd_incarnation(fd, proc.pid, identity)
     captured, fd = _capture_entry_proof(proc, deadline=deadline)
     if fd < 0:
@@ -28300,9 +28808,23 @@ def _leader_unreaped(proc, identity, pidfd=None, deadline=None):
     if captured != identity or _expired(deadline):
         _close_fd_once(fd)
         return False
-    _store_registry_pidfd(proc, fd)
-    _WORKER_ORPHAN_REAP_IDENTITIES.setdefault(proc, captured)
-    return _verify_pidfd_incarnation(fd, proc.pid, identity)
+    try:
+        work_fd = os.dup(fd)
+    except OSError:
+        _close_fd_once(fd)
+        return False
+    try:
+        if not _pipe_bound_proof(proc, work_fd, proc.pid, captured):
+            return False
+        if _store_verified_fresh(
+                proc, fd, work_fd, captured,
+                deadline=deadline) < 0:
+            return False
+        return True
+    finally:
+        _close_fd_once(work_fd)
+        if _WORKER_ORPHAN_PIDFDS.get(proc, -1) != fd:
+            _close_fd_once(fd)
 
 
 def _proc_ppid(pid):
@@ -28326,7 +28848,12 @@ def _pin_member_fd(pid, deadline=None):
     A Thread.start() that raises after native creation is
     settled like the acquisition helper's (R20 N8): the live
     helper is reclaimed and its published fd collected, never
-    abandoned. Returns the fd or -1.
+    abandoned. Startup and publication are deadline-gated
+    (R21B-15): an expired budget never starts the helper and
+    never returns a late-published fd. Any interruption
+    during settlement, wait, or join abandons the slot and
+    discharges a published fd before propagating (R21B-16).
+    Returns the fd or -1.
     """
     state = {"abandoned": False, "fd": -1}
     lock = threading.Lock()
@@ -28350,11 +28877,22 @@ def _pin_member_fd(pid, deadline=None):
             return 2.0
         return max(0.0, deadline - time.monotonic())
 
+    def abandon_and_close():
+        """Abandon the slot; close any published fd once."""
+        with lock:
+            state["abandoned"] = True
+            published = state["fd"]
+            state["fd"] = -1
+        if published is not None and published >= 0:
+            _close_fd_once(published)
+
     if _expired(deadline):
         return -1
     helper = threading.Thread(target=work, name="opg-member-pin",
                               daemon=True)
     try:
+        if _expired(deadline):
+            return -1
         helper.start()
     except BaseException:
         # start() can raise after the native thread is running
@@ -28362,34 +28900,54 @@ def _pin_member_fd(pid, deadline=None):
         # caller's budget: a started helper publishes ident or
         # finishes immediately; reclaim it instead of
         # returning -1 while it can still publish an fd
-        # nobody collects.
+        # nobody collects. An interruption during the settle
+        # abandons the slot (R21B-16) so a late publication
+        # closes itself.
         settle_deadline = time.monotonic() + min(1.0, remaining())
         started = False
-        while time.monotonic() < settle_deadline:
-            if done.is_set() or helper.ident is not None:
-                started = True
-                break
-            time.sleep(0.001)
+        try:
+            while time.monotonic() < settle_deadline:
+                if done.is_set() or helper.ident is not None:
+                    started = True
+                    break
+                time.sleep(0.001)
+        except BaseException:
+            abandon_and_close()
+            raise
         if not started and not done.is_set():
             # Settle window spent (e.g. budget already at
             # expiry): a native thread may still exist and
             # publish after this return, so abandon the slot
-            # exactly like the timeout path — the helper then
-            # closes its own descriptor, or the published fd
-            # is collected here. Returning -1 without
-            # abandoning would strand a live helper's fd.
-            with lock:
-                state["abandoned"] = True
-                return state["fd"]
-    if not done.wait(remaining()):
-        with lock:
-            state["abandoned"] = True
-            return state["fd"]
+            # exactly like the timeout path. A fd published
+            # after expiry is discharged, never returned
+            # (R21B-15).
+            abandon_and_close()
+            return -1
+    try:
+        if not done.wait(remaining()):
+            abandon_and_close()
+            return -1
+    except BaseException:
+        abandon_and_close()
+        raise
+    if _expired(deadline):
+        abandon_and_close()
+        return -1
     # The helper publishes then exits; join within the
     # remaining budget so a completed pin leaves no live
     # helper thread behind and never adds time past expiry.
-    helper.join(min(0.05, remaining()))
-    return state["fd"]
+    # A zero-time join is never attempted after expiry.
+    try:
+        if remaining() > 0:
+            helper.join(min(0.05, remaining()))
+    except BaseException:
+        abandon_and_close()
+        raise
+    if _expired(deadline):
+        abandon_and_close()
+        return -1
+    with lock:
+        return state["fd"]
 
 
 def _captured_wait_status(proc):
@@ -28496,11 +29054,15 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
         if ident[2] != identity[2]:
             return "nonmember"
         if ident[1] < identity[1]:
-            # Pre-leader member (R20 (a)): classified, never
-            # skipped before the anchor rule.
-            if ident[3] == pgid or group_exists:
+            # Pre-leader member (R20 (a), R21A-6): classified,
+            # never skipped. A sampled group_exists=False can
+            # miss the anchor during a membership trade, so
+            # an outside pre-leader member is witness-tracked
+            # ("outside") rather than proven nonmember; only
+            # the witness-validated snapshot may clear it.
+            if ident[3] == pgid:
                 return "ambiguous"
-            return "nonmember"
+            return "outside"
         if ident[3] != pgid:
             if not group_exists:
                 return "outside"
@@ -28537,6 +29099,11 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
     def freeze_classify(ident, ppid, members, group_exists):
         kind = classify(ident, ppid, members, group_exists)
         if kind == "outside":
+            # Bound outside members are stopped, not merely
+            # watched (R21A-2): a stopped member cannot trade
+            # groups or fork during the proof window.
+            if ident[1] >= identity[1] and stop_bound(ident):
+                return "stop"
             return "watch"
         if kind == "admissible":
             return "stop"
@@ -28579,12 +29146,15 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
             admissible = []
             ambiguous_live = False
             for pid, (ident, state, ppid) in snapshot.items():
-                if _member_dead(pid, state):
+                if _member_dead(pid, state, _deadline,
+                                latched_at_start):
                     continue
                 kind = classify(ident, ppid, snapshot, group_exists)
                 if kind == "admissible":
                     admissible.append(pid)
-                elif kind == "ambiguous":
+                elif kind == "ambiguous" or (
+                        kind == "outside" and group_exists
+                        and ident[1] < identity[1]):
                     ambiguous_live = True
             if (proc is not None and not allow_reaped
                     and not leader_unreaped()):
@@ -28606,6 +29176,43 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
                         and not leader_unreaped()):
                     leader_lost = True
                     break
+                # Delivery-moment revalidation (R21A-7): the
+                # snapshot classification must still hold at
+                # signal time. A member resumed and moved to
+                # another group after the witness read is no
+                # longer admissible; skip the kill and let the
+                # next snapshot re-decide.
+                entry = frozen.get(pid)
+                if entry is None or entry[2] != "live":
+                    continue
+                try:
+                    fresh_ident, fresh_state = _proc_stat(pid)
+                except FileNotFoundError:
+                    if _pidfd_gone(entry[0]):
+                        entry[2] = "gone"
+                        dead.add(pid)
+                        continue
+                    send_failed = True
+                    failed.add(pid)
+                    continue
+                except (OSError, ValueError, IndexError):
+                    send_failed = True
+                    failed.add(pid)
+                    continue
+                if fresh_ident != snapshot[pid][0] \
+                        or fresh_ident[3] != pgid \
+                        or classify(fresh_ident, snapshot[pid][2],
+                                    snapshot, group_exists) \
+                        != "admissible" \
+                        or _member_stopped(
+                            pid, fresh_state, _deadline,
+                            latched_at_start) is not True \
+                        or _proc_run_witness(
+                            pid, _deadline, latched_at_start) \
+                        != entry[5]:
+                    send_failed = True
+                    failed.add(pid)
+                    continue
                 try:
                     signal.pidfd_send_signal(
                         frozen[pid][0], signal.SIGKILL)
@@ -28649,7 +29256,8 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
                         except (OSError, ValueError, IndexError):
                             alive = True
                             continue
-                        if _member_dead(pid, state):
+                        if _member_dead(pid, state, _deadline,
+                                        latched_at_start):
                             dead.add(pid)
                         else:
                             alive = True
@@ -28672,15 +29280,43 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
             residual_admissible = False
             ambiguous_live = False
             for pid, (ident, state, ppid) in snapshot.items():
-                if _member_dead(pid, state):
+                if _member_dead(pid, state, _deadline,
+                                latched_at_start):
                     continue
                 kind = classify(ident, ppid, snapshot, group_exists)
                 if kind == "admissible":
                     residual_admissible = True
-                elif kind == "ambiguous":
+                elif kind == "ambiguous" or (
+                        kind == "outside" and group_exists
+                        and ident[1] < identity[1]):
                     ambiguous_live = True
             if not residual_admissible and not ambiguous_live:
-                if (_deadline is None
+                # Final revalidation (R21A-1/A-2): re-prove
+                # with a fresh witness-validated snapshot so
+                # activity during the decision reads cannot
+                # slip a live member past the clear proof.
+                snapshot, ok = _frozen_snapshot(
+                    frozen, identity[2], _deadline,
+                    latched_at_start, group=pgid,
+                    classify=freeze_classify)
+                if not ok:
+                    break
+                group_exists = any(
+                    ident[3] == pgid
+                    for ident, _s, _p in snapshot.values())
+                still_clear = True
+                for pid, (ident, state, ppid) in snapshot.items():
+                    if _member_dead(pid, state, _deadline,
+                                    latched_at_start):
+                        continue
+                    kind = classify(ident, ppid, snapshot,
+                                    group_exists)
+                    if kind in ("admissible", "ambiguous") or (
+                            kind == "outside" and group_exists
+                            and ident[1] < identity[1]):
+                        still_clear = False
+                        break
+                if still_clear and (_deadline is None
                         or time.monotonic() < _deadline):
                     proven_clear = True
                 break

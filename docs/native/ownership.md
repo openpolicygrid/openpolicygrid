@@ -130,11 +130,28 @@ group, and blocks clear. Stability requires the classified
 stop/watch sets to match the frozen sets across a fresh complete
 enumeration with identities unchanged, and the snapshot brackets
 its two enumerations with run-witness checks — per-thread
-context-switch and CPU totals that change whenever a thread runs —
-so a member resumed by an external helper to trade groups or fork
+context-switch totals, CPU totals, and nanosecond schedstat
+runtime that change whenever a thread runs, including a run
+that neither switches out nor crosses a clock tick — so a
+member resumed by an external helper to trade groups or fork
 inside the window fails the proof closed even when every state
-sample reads stopped. SIGCONT is owed only to members the freeze
-actually stopped, never to pre-stopped processes or unverified
+sample reads stopped. A member that died inside the window is
+witness-checked like any other: its changed witness invalidates
+the proof, because it may have forked after the saved listing.
+Thread and witness walks require a stable task list; a thread
+that vanishes mid-walk makes the result unknown, never dead.
+Bound outside members are stopped, not merely watched, and
+pre-leader members outside the group are witness-tracked even
+when a scan samples the group empty — only the
+witness-validated snapshot may clear them, and a pre-leader
+member outside a group the snapshot proves present blocks
+clear. Kill authorization is revalidated at delivery time, and
+the clear decision is re-proven by a final witness-validated
+snapshot before it is accepted. SIGCONT is owed only to members
+the freeze actually stopped — the debt is recorded before the
+stop is delivered and only after a fresh stopped recheck, so
+an external stop is never undone and an interrupted stop is
+never stranded — never to pre-stopped processes or unverified
 pins; resumes and descriptor closes are sliced on the same
 deadline/latch discipline as every other walk, with ownership of
 the remainder retained in pending lists drained by later slices.
@@ -145,13 +162,28 @@ cleanup, whose commit rechecks the deadline — retains the entry.
 Registry pidfd ownership is description-bound: a store-time
 witness duplicate lets `kcmp` prove a later dup still names the
 recorded open file description (immune to anonymous-inode
-`(st_dev, st_ino)` collisions and to same-tuple pidfd swaps), the
-close path re-proves the number names that description
-immediately before its single close attempt, and missing
-description evidence is repaired when the descriptor can prove
-itself again. Handoffs are acknowledged exactly once, so a merge
-that reaps and closes before the producer resumes cannot leave
-the producer registering a recycled number.
+`(st_dev, st_ino)` collisions and to same-tuple pidfd swaps).
+Tuple and fdinfo agreement alone never authorizes a kill, reap,
+or bound refresh: without a witness proof, authorization
+requires the pipe-bound incarnation proof a same-tuple
+replacement cannot satisfy, and when `kcmp` is unavailable the
+pin is retained unclosed rather than orphaned. Fresh captures
+publish evidence taken from the verified dup, never from the
+original slot, and publication is deadline-rechecked after
+evidence capture. The close path uses at most one free
+descriptor slot at a time and re-proves the number names the
+verified description — deadline check, then `kcmp`, then the
+single close attempt with no seam between proof and close —
+and missing description evidence is repaired whenever the
+descriptor can prove itself again, fingerprint or not.
+Handoffs are acknowledged exactly once (the callback runs
+before the fired mark, so an interrupted callback is retried),
+parked handoffs carry park-time description evidence re-bound
+by `kcmp` at merge, and merge restoration is commit-aware: an
+item whose fd already transferred is never restored for a
+stale second publication. A merge that reaps and closes before
+the producer resumes therefore cannot leave the producer
+registering a recycled number.
 An ambiguous member — present but not admitted for signaling — is never
 signaled and blocks retirement.
 The entry persists, with bounded retries, until the group is proven
