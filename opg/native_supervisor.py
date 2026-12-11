@@ -24927,8 +24927,11 @@ def _verify_launch_child_provenance(child, binding):
 def _pin_worker_launch_child(child, launch_pin):
     """Bind a newly spawned Popen child to its pidfd and proc identity."""
     import ctypes
+    launch_pin.setdefault("reap_only", False)
+    launch_pin.setdefault("bound_until", None)
     try:
-        slot = {"pidfd": ctypes.c_int(-1)}
+        slot = {"pidfd": ctypes.c_int(-1), "lock": threading.Lock(),
+                "abandoned": False}
         launch_pin["pidfd"] = _pidfd_open_owned(child.pid, slot)
         with open(f"/proc/self/fdinfo/{launch_pin['pidfd']}",
                   encoding="ascii") as handle:
@@ -24960,8 +24963,37 @@ def _pin_worker_launch_child(child, launch_pin):
         if _proc_identity(child.pid) != pinned_identity:
             raise OSError("launch proc identity changed across pin proof")
         _verify_launch_child_provenance(child, binding)
+        # Capture the incarnation tick bound while the launch
+        # pidfd still proves the leader unreaped (R17B-4), so a
+        # later competing reap cannot strand descendant cleanup
+        # without saved proof.
+        launch_pin["bound_until"] = _capture_bound_with_pidfd(
+            child, pinned_identity, launch_pin["pidfd"])
         launch_pin["identity"] = pinned_identity
     except BaseException:
+        # Pin failure with an exited worker (R17B-2): the pidfd
+        # opened at launch pins the genuine zombie, whose PID
+        # cannot be reused while unreaped. Keep the pidfd and
+        # register a reap-only obligation so sweeps reap the
+        # zombie through P_PIDFD without needing the pipe
+        # binding a zombie can no longer prove. A live worker
+        # whose proof failed (replacement suspect) or an
+        # already-reaped incarnation keeps no pidfd.
+        keep_for_reap = False
+        if launch_pin["pidfd"] >= 0:
+            try:
+                status = _pidfd_exit_status(
+                    launch_pin["pidfd"], child.pid)
+                keep_for_reap = status is not None
+            except (ChildProcessError, OSError):
+                keep_for_reap = False
+        if keep_for_reap:
+            launch_pin["reap_only"] = True
+            try:
+                launch_pin["identity"] = _proc_identity(child.pid)
+            except (OSError, ValueError, IndexError):
+                launch_pin["identity"] = None
+            return
         if launch_pin["pidfd"] >= 0:
             try:
                 os.close(launch_pin["pidfd"])
@@ -25036,11 +25068,24 @@ def _launch_worker(request, *, timeout_seconds=None):
         launch_interrupt = {"seen": False}
         proc = _acquire_in_helper(launch_pinned,
             raise_interrupt=False, interrupt_state=launch_interrupt)
-        if launch_pin["pidfd"] < 0 or launch_pin["identity"] is None:
-            # No owned, identity-verified pidfd means no safe signal path.
-            # Keep the child reap obligation and return promptly.
-            _bounded_worker_wait(proc, identity=None)
-            close_launch_pin()
+        if launch_pin["pidfd"] < 0 or launch_pin["identity"] is None \
+                or launch_pin.get("reap_only"):
+            # No owned, identity-verified pidfd means no safe
+            # signal path. Keep the child reap obligation and
+            # return promptly. A pin-failed exited worker keeps
+            # its launch pidfd as a reap-only obligation so the
+            # genuine zombie is reaped through P_PIDFD (R17B-2).
+            if launch_pin.get("reap_only") and launch_pin["pidfd"] >= 0:
+                _bounded_worker_wait(
+                    proc, identity=launch_pin["identity"],
+                    identity_proven=False,
+                    pidfd=launch_pin["pidfd"],
+                    reap_identity=launch_pin["identity"],
+                    bound_until=launch_pin.get("bound_until"))
+                launch_pin["pidfd"] = -1
+            else:
+                _bounded_worker_wait(proc, identity=None)
+                close_launch_pin()
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 try: stream.close()
                 except BaseException: pass
@@ -25066,8 +25111,11 @@ def _launch_worker(request, *, timeout_seconds=None):
             proc, payload, timeout_seconds, deadline_ns=launch_deadline_ns,
             leader_identity=launch_pin["identity"], identity_bound=True,
             launch_pidfd=launch_pin["pidfd"],
-            launch_pidfd_holder=launch_pin)
-        launch_pin["pidfd"] = -1  # collector owns the exact launch handle
+            launch_pidfd_holder=launch_pin,
+            bound_until=launch_pin.get("bound_until"))
+        # The collector clears the holder only once its cleanup
+        # finally is armed (R17B-6); a holder still holding the
+        # pidfd here means ownership never transferred.
         close_launch_pin()
     except BaseException:
         # Collection handles its own failures; this belt keeps
@@ -25089,11 +25137,17 @@ def _launch_worker(request, *, timeout_seconds=None):
                     pass
             # Without the launch-owned pidfd there is no safe signal path.
         except BaseException: pass
-        close_launch_pin()
         try: _bounded_worker_wait(
             proc, identity=launch_pin["identity"],
-            identity_proven=launch_pin["identity"] is not None)
+            identity_proven=launch_pin["identity"] is not None
+            and not launch_pin.get("reap_only"),
+            pidfd=launch_pin["pidfd"] if launch_pin["pidfd"] >= 0 else None,
+            reap_identity=launch_pin["identity"]
+            if launch_pin.get("reap_only") else None,
+            bound_until=launch_pin.get("bound_until"))
         except BaseException: pass
+        launch_pin["pidfd"] = -1
+        close_launch_pin()
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             try: stream.close()
             except BaseException: pass
@@ -25121,10 +25175,15 @@ def _launch_worker(request, *, timeout_seconds=None):
             detail=(collected.get("detail") or
                     "worker reply collection was interrupted; inspect "
                     "durable state before any retry"))
-    if proc.returncode != 0:
+    # Acceptance reads only the collector-verified immutable
+    # exit-status snapshot (R17B-9): the mutable Popen.returncode
+    # can be overwritten by a concurrent poll() whose ECHILD
+    # handler synthesizes zero after verification.
+    exit_status = collected.get("exit_status")
+    if exit_status != 0:
         return _worker_result(
             req.op, "unknown",
-            detail=f"worker exited with status {proc.returncode}; "
+            detail=f"worker exited with status {exit_status}; "
                    "inspect durable state before any retry")
     try:
         data = _strict_json_loads(collected["stdout"].decode("utf-8"))
@@ -25174,6 +25233,26 @@ _WORKER_ORPHAN_REAP_IDENTITIES = {}
 # (R16B-5). The obligation is never dropped.
 _WORKER_ORPHAN_PENDING = []
 _WORKER_ORPHAN_PENDING_LOCK = threading.Lock()
+# Held leader pidfds (R17B-1): the only leader incarnation proof
+# is a pidfd opened at launch (or established by Popen pipe
+# binding) and held continuously. A reopened (pid, starttime,
+# sid, pgid) tuple is not proof — a same-tick replacement shares
+# it — so entries without a held pidfd never reap, refresh
+# bounds, or trust live scans from a tuple reopen.
+_WORKER_ORPHAN_PIDFDS = {}
+# Entries whose leader is known reaped (by this supervisor or a
+# competing reaper): sweeps retry descendant cleanup in
+# reaped mode from saved proof only (R17B-3).
+_WORKER_ORPHAN_REAPED_MODE = set()
+# Immutable verified exit-status snapshots (R17B-9): acceptance
+# reads these, never the mutable Popen.returncode a concurrent
+# poll() can overwrite with a synthesized zero.
+_WORKER_ORPHAN_EXIT_STATUS = {}
+# O(1) registry membership mirror of _WORKER_ORPHANS (R17A-2):
+# rebuilt whenever its size disagrees with the list (direct
+# list appends by tests), so membership checks under the
+# registry lock are never linear scans.
+_WORKER_ORPHAN_SET = set()
 _WORKER_ORPHAN_SWEEPING = set()
 _WORKER_ORPHAN_SWEEP_HOOK = None
 _WORKER_ACQUIRE_BEFORE_STORE_HOOK = None
@@ -25256,16 +25335,73 @@ def _establish_supervisor_signal_contract():
     return _SUPERVISOR_CANCEL
 
 
+def _orphan_set_sync_locked():
+    """Rebuild the O(1) membership mirror when it disagrees.
+
+    Caller holds the registry lock. Direct list appends (tests)
+    desynchronize the mirror; a size check detects that and one
+    rebuild restores O(1) membership for the merge/sweep loops.
+    """
+    if len(_WORKER_ORPHAN_SET) != len(_WORKER_ORPHANS):
+        _WORKER_ORPHAN_SET.clear()
+        _WORKER_ORPHAN_SET.update(_WORKER_ORPHANS)
+    return _WORKER_ORPHAN_SET
+
+
+def _orphan_registered_locked(proc):
+    return proc in _orphan_set_sync_locked()
+
+
+def _pidfd_still_pins(fd, pid):
+    """True when fd is still our pidfd for pid (fdinfo check).
+
+    A pidfd whose pinned incarnation was reaped reports
+    ``Pid: -1``: the descriptor is still ours (a recycled
+    number would report a different live Pid or no Pid line),
+    and its ECHILD is the proof that selects reaped-mode
+    retry (R17B-3).
+    """
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as handle:
+            fdinfo = handle.read()
+    except (OSError, ValueError):
+        return False
+    fd_pid = next((line.split(":", 1)[1].strip()
+                   for line in fdinfo.splitlines()
+                   if line.startswith("Pid:")), None)
+    return fd_pid == str(pid) or fd_pid == "-1"
+
+
+def _close_held_pidfd(proc):
+    fd = _WORKER_ORPHAN_PIDFDS.pop(proc, -1)
+    if fd is not None and fd >= 0:
+        # Close only while the descriptor still pins this
+        # entry's leader: a number recycled after an external
+        # close must never be closed again (R17B-8 discipline).
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0 \
+                and not _pidfd_still_pins(fd, pid):
+            return
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _retire_worker_orphan(proc):
     """Drop a retained worker entry and its incarnation bound data."""
     if proc in _WORKER_ORPHANS:
         _WORKER_ORPHANS.remove(proc)
+    _WORKER_ORPHAN_SET.discard(proc)
+    _close_held_pidfd(proc)
     _WORKER_ORPHAN_IDENTITIES.pop(proc, None)
     _WORKER_ORPHAN_CEILINGS.pop(proc, None)
     _WORKER_ORPHAN_MEMBERS.pop(proc, None)
     _WORKER_ORPHAN_BOUND_UNTIL.pop(proc, None)
     _WORKER_ORPHAN_UNPROVEN.discard(proc)
     _WORKER_ORPHAN_REAP_IDENTITIES.pop(proc, None)
+    _WORKER_ORPHAN_REAPED_MODE.discard(proc)
+    _WORKER_ORPHAN_EXIT_STATUS.pop(proc, None)
     _WORKER_ORPHAN_SWEEPING.discard(proc)
 
 
@@ -25284,55 +25420,137 @@ def _registry_lock_acquire(deadline=None):
     return _WORKER_ORPHANS_LOCK.acquire(timeout=remaining)
 
 
+def _apply_registration_locked(proc, identity, identity_proven,
+                               pidfd=None, reap_identity=None,
+                               bound_until=None, exit_status=None,
+                               reaped_mode=False):
+    """Apply one registration; caller holds the registry lock.
+
+    Takes ownership of ``pidfd`` when given: the descriptor is
+    held by the registry until the entry retires or its leader
+    is reaped, and is never closed by the caller afterwards.
+    """
+    if not _orphan_registered_locked(proc):
+        _WORKER_ORPHANS.append(proc)
+        _WORKER_ORPHAN_SET.add(proc)
+    if identity is not None:
+        _WORKER_ORPHAN_IDENTITIES[proc] = identity
+        if identity_proven:
+            _WORKER_ORPHAN_UNPROVEN.discard(proc)
+        else:
+            _WORKER_ORPHAN_UNPROVEN.add(proc)
+    if reap_identity is not None:
+        _WORKER_ORPHAN_REAP_IDENTITIES[proc] = reap_identity
+    if pidfd is not None and pidfd >= 0:
+        held = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
+        if held is not None and held >= 0 and held != pidfd:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+        else:
+            _WORKER_ORPHAN_PIDFDS[proc] = pidfd
+    if bound_until is not None:
+        existing = _WORKER_ORPHAN_BOUND_UNTIL.get(proc)
+        if existing is None or bound_until > existing:
+            _WORKER_ORPHAN_BOUND_UNTIL[proc] = bound_until
+    if exit_status is not None:
+        _WORKER_ORPHAN_EXIT_STATUS.setdefault(proc, exit_status)
+    if reaped_mode:
+        _WORKER_ORPHAN_REAPED_MODE.add(proc)
+
+
+def _pending_lock_acquire(deadline):
+    if deadline is None:
+        return _WORKER_ORPHAN_PENDING_LOCK.acquire(timeout=1.0)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return _WORKER_ORPHAN_PENDING_LOCK.acquire(blocking=False)
+    return _WORKER_ORPHAN_PENDING_LOCK.acquire(timeout=remaining)
+
+
 def _register_worker_orphan(proc, identity=None, identity_proven=True,
-                            deadline=None):
+                            deadline=None, pidfd=None,
+                            reap_identity=None, bound_until=None,
+                            exit_status=None, reaped_mode=False):
     """Register a reap obligation without blocking past deadline.
 
     On registry-lock timeout the obligation is parked in the
     pending slot and merged by the next sweep; it is never lost
-    and the caller never blocks past its deadline (R16B-5).
+    and the caller never blocks past its deadline (R16B-5,
+    R17B-5). The pending lock is acquired with a timeout tied
+    to the same budget; if even that expires the obligation is
+    appended directly (list append is atomic under the GIL) so
+    registration always defers within budget. Takes ownership
+    of ``pidfd`` when given, on both the direct and deferred
+    paths.
     """
     if _registry_lock_acquire(deadline):
         try:
-            if proc not in _WORKER_ORPHANS:
-                _WORKER_ORPHANS.append(proc)
-            if identity is not None:
-                _WORKER_ORPHAN_IDENTITIES[proc] = identity
-                if identity_proven:
-                    _WORKER_ORPHAN_UNPROVEN.discard(proc)
-                else:
-                    _WORKER_ORPHAN_UNPROVEN.add(proc)
+            _apply_registration_locked(
+                proc, identity, identity_proven, pidfd=pidfd,
+                reap_identity=reap_identity, bound_until=bound_until,
+                exit_status=exit_status, reaped_mode=reaped_mode)
             return True
         finally:
             _WORKER_ORPHANS_LOCK.release()
-    with _WORKER_ORPHAN_PENDING_LOCK:
-        _WORKER_ORPHAN_PENDING.append((proc, identity, identity_proven))
+    item = (proc, identity, identity_proven, pidfd, reap_identity,
+            bound_until, exit_status, reaped_mode)
+    if _pending_lock_acquire(deadline):
+        try:
+            _WORKER_ORPHAN_PENDING.append(item)
+        finally:
+            _WORKER_ORPHAN_PENDING_LOCK.release()
+    else:
+        _WORKER_ORPHAN_PENDING.append(item)
     return False
 
 
-def _merge_pending_orphans(deadline=None):
-    """Merge deferred registrations into the registry."""
-    with _WORKER_ORPHAN_PENDING_LOCK:
-        if not _WORKER_ORPHAN_PENDING:
+def _merge_pending_orphans(deadline=None, latched_at_start=False):
+    """Merge deferred registrations in deadline-bounded slices.
+
+    Items are merged one at a time (R17A-2): each item checks
+    the sweep deadline and the cancellation latch (a latch set
+    during the merge breaks the slice so the collector observes
+    it promptly; a latch already set at entry does not disable
+    merging, so reaping continues under cancellation). Lock
+    acquisitions are timed by the remaining budget and registry
+    membership is O(1) via the mirror set; unmerged items stay
+    pending for the next sweep.
+    """
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
             return
-        pending = list(_WORKER_ORPHAN_PENDING)
-    if not _registry_lock_acquire(deadline):
-        return
-    try:
-        with _WORKER_ORPHAN_PENDING_LOCK:
-            merged = list(_WORKER_ORPHAN_PENDING)
-            del _WORKER_ORPHAN_PENDING[:len(merged)]
-        for proc, identity, proven in merged:
-            if proc not in _WORKER_ORPHANS:
-                _WORKER_ORPHANS.append(proc)
-            if identity is not None:
-                _WORKER_ORPHAN_IDENTITIES[proc] = identity
-                if proven:
-                    _WORKER_ORPHAN_UNPROVEN.discard(proc)
-                else:
-                    _WORKER_ORPHAN_UNPROVEN.add(proc)
-    finally:
-        _WORKER_ORPHANS_LOCK.release()
+        if not latched_at_start and _SUPERVISOR_CANCEL.is_set():
+            return
+        if not _pending_lock_acquire(deadline):
+            return
+        try:
+            if not _WORKER_ORPHAN_PENDING:
+                return
+            item = _WORKER_ORPHAN_PENDING.pop()
+        finally:
+            _WORKER_ORPHAN_PENDING_LOCK.release()
+        if not _registry_lock_acquire(deadline):
+            # Put the item back and stop: the budget is spent.
+            if _pending_lock_acquire(deadline):
+                try:
+                    _WORKER_ORPHAN_PENDING.append(item)
+                finally:
+                    _WORKER_ORPHAN_PENDING_LOCK.release()
+            else:
+                _WORKER_ORPHAN_PENDING.append(item)
+            return
+        try:
+            (proc, identity, proven, pidfd, reap_identity,
+             bound_until, exit_status, reaped_mode) = (
+                item + (None,) * 8)[:8] if len(item) < 8 else item
+            _apply_registration_locked(
+                proc, identity, proven, pidfd=pidfd,
+                reap_identity=reap_identity, bound_until=bound_until,
+                exit_status=exit_status, reaped_mode=reaped_mode)
+        finally:
+            _WORKER_ORPHANS_LOCK.release()
 
 
 def _tick_now():
@@ -25369,24 +25587,34 @@ def _verify_pidfd_incarnation(fd, pid, identity):
         return False
 
 
-def _pidfd_for_identity(proc, identity):
-    """Open a pidfd proven to pin identity's incarnation, or -1."""
+def _pidfd_for_identity(proc, identity, deadline=None):
+    """Return a held pidfd proven to pin identity, or -1.
+
+    The descriptor is registry-held and must not be closed by
+    the caller. A fresh tuple reopen is never proof (R17B-1):
+    proof comes only from a pidfd already held for this entry,
+    or from a Popen pipe-binding capture that opens a pidfd
+    and holds it from that moment on. When neither exists the
+    incarnation is unprovable and -1 is returned.
+    """
     pid = getattr(proc, "pid", None)
     if not isinstance(pid, int) or pid <= 0 or identity is None:
         return -1
-    if not hasattr(os, "pidfd_open") or not hasattr(os, "P_PIDFD"):
+    held = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
+    if held is not None and held >= 0:
+        return held if _verify_pidfd_incarnation(held, pid, identity) else -1
+    captured, fd = _capture_entry_proof(proc, deadline=deadline)
+    if fd < 0:
         return -1
-    try:
-        fd = os.pidfd_open(pid, 0)
-    except (OSError, ValueError):
+    if captured != identity:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         return -1
-    if _verify_pidfd_incarnation(fd, pid, identity):
-        return fd
-    try:
-        os.close(fd)
-    except OSError:
-        pass
-    return -1
+    _WORKER_ORPHAN_PIDFDS[proc] = fd
+    _WORKER_ORPHAN_REAP_IDENTITIES.setdefault(proc, captured)
+    return fd
 
 
 def _pidfd_exit_status(fd, pid):
@@ -25417,162 +25645,247 @@ def _pidfd_reap(fd, pid):
     return -int(info.si_status)
 
 
-def _capture_entry_identity(proc):
-    """Capture a reap identity for a Popen child by launch proof.
+def _capture_entry_proof(proc, deadline=None):
+    """Establish leader proof by Popen pipe binding; hold the pidfd.
 
-    Mirrors the launch pin proof (R16B-1): a pidfd whose fdinfo
-    matches, the Popen pipe binding when streams exist, this
-    process's unreaped-child proof, and a starttime stable
-    across the proof. A zombie or a same-parent replacement
-    fails the pipe/child proof and yields no identity, so the
-    entry stays reap-blocked rather than adopting a stranger.
-    Returns the identity or None.
+    Mirrors the launch pin proof (R16B-1, R17B-1): a pidfd
+    whose fdinfo matches, the Popen pipe binding, this
+    process's unreaped-child proof through the pidfd, and a
+    starttime stable across the proof. The pipe binding is
+    what distinguishes the original child from a same-tick
+    replacement sharing the identity tuple. Children without
+    pipes get no fresh identity from parentage and live state
+    alone (R17B-1): they stay unproven. A zombie fails the
+    pipe proof; zombie reaping runs only through a pidfd held
+    since launch (R17B-2). Returns (identity, fd) with the
+    caller owning fd, or (None, -1).
     """
     pid = getattr(proc, "pid", None)
     if not isinstance(pid, int) or pid <= 0:
-        return None
+        return None, -1
     if not hasattr(os, "pidfd_open") or not hasattr(os, "P_PIDFD"):
-        return None
+        return None, -1
+    streams = [getattr(proc, name, None)
+               for name in ("stdin", "stdout", "stderr")]
+    if not all(stream is not None for stream in streams):
+        return None, -1
+    import ctypes
+    slot = {"pidfd": ctypes.c_int(-1), "lock": threading.Lock(),
+            "abandoned": False}
     fd = -1
+    transferred = False
     try:
-        fd = os.pidfd_open(pid, 0)
+        fd = _acquire_in_helper(
+            lambda: _pidfd_open_owned(pid, slot),
+            raise_interrupt=False, deadline=deadline)
         with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as handle:
             fdinfo = handle.read()
         fd_pid = next((line.split(":", 1)[1].strip()
                        for line in fdinfo.splitlines()
                        if line.startswith("Pid:")), None)
         if fd_pid != str(pid):
-            return None
+            return None, -1
         identity = _proc_identity(pid)
         if identity[0] != pid:
-            return None
-        streams = [getattr(proc, name, None)
-                   for name in ("stdin", "stdout", "stderr")]
-        if all(stream is not None for stream in streams):
-            binding = _launch_pipe_binding(proc)
-            _verify_launch_child_provenance(proc, binding)
-        else:
-            # Compat children without pipes: child proof plus a
-            # live (non-zombie) state is the available proof.
-            ppid, state = _proc_parent_and_state(pid)
-            if ppid != os.getpid() or state == "Z":
-                return None
+            return None, -1
+        binding = _launch_pipe_binding(proc)
+        _verify_launch_child_provenance(proc, binding)
         info = os.waitid(os.P_PIDFD, fd,
                          os.WEXITED | os.WNOHANG | os.WNOWAIT)
         if info is not None and getattr(info, "si_pid", 0) != pid:
-            return None
+            return None, -1
         if _proc_identity(pid) != identity:
-            return None
-        if all(stream is not None for stream in streams):
-            _verify_launch_child_provenance(proc, binding)
-        return identity
-    except (ChildProcessError, OSError, ValueError, IndexError,
-            AttributeError):
-        return None
+            return None, -1
+        _verify_launch_child_provenance(proc, binding)
+        transferred = True
+        return identity, fd
+    except BaseException:
+        # Any proof failure — including an interrupt injected
+        # between pidfd_open and ownership publication — fails
+        # closed with no identity adopted; the finally below
+        # closes any descriptor the attempt produced.
+        return None, -1
     finally:
-        if fd >= 0:
+        if not transferred:
+            with slot["lock"]:
+                slot["abandoned"] = True
+                owned = slot["pidfd"].value
+                slot["pidfd"].value = -1
+            if fd >= 0:
+                owned = fd
+            if owned is not None and owned >= 0:
+                try:
+                    os.close(owned)
+                except OSError:
+                    pass
+
+
+def _capture_entry_identity(proc):
+    """Capture a reap identity by pipe-binding proof, or None.
+
+    Compatibility wrapper: the proof's pidfd is held by the
+    registry so the identity stays incarnation-bound (R17B-1).
+    """
+    identity, fd = _capture_entry_proof(proc)
+    if fd >= 0:
+        held = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
+        if held is not None and held >= 0 and held != fd:
             try:
                 os.close(fd)
             except OSError:
                 pass
+        else:
+            _WORKER_ORPHAN_PIDFDS[proc] = fd
+    return identity
 
 
-def _capture_reap_bound(proc):
+def _capture_bound_with_pidfd(proc, identity, fd):
+    """Sample the tick bound while a held pidfd proves the leader.
+
+    The incarnation is verified through the held pidfd, the
+    tick sampled, and the incarnation verified again; the
+    bound is returned only when both verifications pass, so it
+    can never be captured against a replacement (R17B-4).
+    """
+    if fd is None or fd < 0 or identity is None:
+        return None
+    if not _verify_pidfd_incarnation(fd, proc.pid, identity):
+        return None
+    try:
+        tick = _tick_now()
+    except (OSError, ValueError, IndexError):
+        return None
+    if not _verify_pidfd_incarnation(fd, proc.pid, identity):
+        return None
+    return tick
+
+
+def _capture_reap_bound(proc, deadline=None):
     """Record the incarnation tick bound for a retained entry.
 
-    Sound capture (R16B-2): the recorded leader incarnation is
-    verified through a pidfd (starttime match plus unreaped-
-    child proof), the tick is sampled, and the incarnation is
-    verified again. The bound is stored only when both
-    verifications pass, so a bound can never be refreshed
-    against a replacement incarnation. Members started
-    strictly before the bound tick started while the original
-    incarnation provably held the PID; a same-tick start is
-    ambiguous and is never admitted.
+    Sound capture (R16B-2, R17B-1/B-4): the bound is sampled
+    only while a held pidfd proves the recorded incarnation
+    unreaped, verified on both sides of the tick sample. An
+    entry whose leader is already reaped keeps its saved
+    bound; a bound is never refreshed from a tuple reopen.
+    Members started strictly before the bound tick started
+    while the original incarnation provably held the PID; a
+    same-tick start is ambiguous and is never admitted.
     """
+    if proc in _WORKER_ORPHAN_REAPED_MODE:
+        return
+    if getattr(proc, "returncode", None) is not None:
+        return
     identity = _WORKER_ORPHAN_IDENTITIES.get(proc)
     if identity is None or proc in _WORKER_ORPHAN_UNPROVEN:
-        identity = _WORKER_ORPHAN_REAP_IDENTITIES.get(proc)
-    if identity is None:
-        return
-    fd = _pidfd_for_identity(proc, identity)
-    if fd < 0:
-        return
-    try:
-        try:
-            tick = _tick_now()
-        except (OSError, ValueError, IndexError):
-            return
-        if not _verify_pidfd_incarnation(fd, proc.pid, identity):
-            return
-        existing = _WORKER_ORPHAN_BOUND_UNTIL.get(proc)
-        if existing is None or tick > existing:
-            _WORKER_ORPHAN_BOUND_UNTIL[proc] = tick
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
-def _entry_reaped(proc):
-    return getattr(proc, "returncode", None) is not None
-
-
-def _reap_entry(proc):
-    """Reap a retained entry only through a proven incarnation.
-
-    A stale Popen whose incarnation is unproven is never polled
-    (numeric waitpid could consume a replacement child's status,
-    R16B-1): the obligation is retained instead. Reaping runs
-    through a pidfd verified against the recorded starttime.
-    Pid-less test doubles keep their poll() API.
-    """
-    if _entry_reaped(proc):
-        return True
-    if not isinstance(proc, _POPEN_TYPE):
-        try:
-            return proc.poll() is not None
-        except BaseException:
-            return _entry_reaped(proc)
-    identity = _WORKER_ORPHAN_IDENTITIES.get(proc)
-    if identity is not None and proc in _WORKER_ORPHAN_UNPROVEN:
-        identity = None
-    if identity is None:
         identity = _WORKER_ORPHAN_REAP_IDENTITIES.get(proc)
     if identity is None:
         identity = _capture_entry_identity(proc)
         if identity is not None:
             _WORKER_ORPHAN_REAP_IDENTITIES[proc] = identity
     if identity is None:
-        return False
-    # Capture the tick bound while the incarnation is still
-    # provably unreaped, before the reap frees the PID.
-    _capture_reap_bound(proc)
-    fd = _pidfd_for_identity(proc, identity)
+        return
+    fd = _pidfd_for_identity(proc, identity, deadline=deadline)
     if fd < 0:
-        return False
+        return
+    tick = _capture_bound_with_pidfd(proc, identity, fd)
+    if tick is None:
+        return
+    existing = _WORKER_ORPHAN_BOUND_UNTIL.get(proc)
+    if existing is None or tick > existing:
+        _WORKER_ORPHAN_BOUND_UNTIL[proc] = tick
+
+
+def _entry_reaped(proc):
+    return (getattr(proc, "returncode", None) is not None
+            or proc in _WORKER_ORPHAN_REAPED_MODE)
+
+
+def _mark_reaped_mode(proc):
+    """Record that the leader incarnation is reaped (R17B-3).
+
+    The held pidfd has done its work: the pinned incarnation
+    is reaped, so the descriptor is closed and later sweeps
+    retry descendant cleanup from saved proof only.
+    """
+    _WORKER_ORPHAN_REAPED_MODE.add(proc)
+    _close_held_pidfd(proc)
+
+
+def _reap_entry(proc, deadline=None):
+    """Reap a retained entry only through a held pidfd.
+
+    A stale Popen whose incarnation is unproven is never polled
+    (numeric waitpid could consume a replacement child's
+    status, R16B-1) and never reaped through a tuple reopen
+    (R17B-1): the obligation is retained instead. Reaping
+    runs through the registry-held pidfd; ECHILD through that
+    pidfd proves a competing reaper consumed the pinned
+    incarnation and selects reaped-mode retry from saved
+    proof (R17B-3). Pid-less test doubles keep their poll()
+    API.
+    """
+    if proc in _WORKER_ORPHAN_REAPED_MODE:
+        return True
+    if getattr(proc, "returncode", None) is not None:
+        _mark_reaped_mode(proc)
+        return True
+    if not isinstance(proc, _POPEN_TYPE):
+        try:
+            reaped = proc.poll() is not None
+        except BaseException:
+            reaped = getattr(proc, "returncode", None) is not None
+        if reaped:
+            _mark_reaped_mode(proc)
+        return reaped
+    identity = _WORKER_ORPHAN_IDENTITIES.get(proc)
+    if identity is not None and proc in _WORKER_ORPHAN_UNPROVEN:
+        identity = None
+    if identity is None:
+        identity = _WORKER_ORPHAN_REAP_IDENTITIES.get(proc)
+    fd = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
+    if fd is not None and fd >= 0 and not _pidfd_still_pins(fd, proc.pid):
+        # The held number was closed externally and possibly
+        # recycled; it no longer pins this incarnation.
+        _WORKER_ORPHAN_PIDFDS.pop(proc, None)
+        fd = -1
+    if fd is None or fd < 0:
+        captured, fd = _capture_entry_proof(proc, deadline=deadline)
+        if fd < 0:
+            return False
+        _WORKER_ORPHAN_PIDFDS[proc] = fd
+        _WORKER_ORPHAN_REAP_IDENTITIES[proc] = captured
+        if identity is None:
+            identity = captured
+    # Capture the tick bound while the held pidfd still proves
+    # the incarnation unreaped, before the reap frees the PID
+    # (R17B-4).
+    _capture_reap_bound(proc, deadline=deadline)
     try:
         status = _pidfd_reap(fd, proc.pid)
-    except (ChildProcessError, OSError):
+    except ChildProcessError:
+        _mark_reaped_mode(proc)
+        return True
+    except OSError:
         return False
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
     if status is None:
         return False
     proc.returncode = status
+    _WORKER_ORPHAN_EXIT_STATUS.setdefault(proc, status)
+    _mark_reaped_mode(proc)
     return True
 
 
-def _group_clear_unproven(proc):
+def _group_clear_unproven(proc, deadline=None):
     """Proven-clear check for a reap-only entry (no signaling).
 
-    Clear requires a complete enumeration finding no live
-    process in the recorded session/group. A pid-less double
-    has no kernel group and is clear by construction.
+    Clear requires two consecutive complete empty passes
+    (R17A-1): every enumerated PID is successfully stat-read,
+    a PID that vanishes or is a group zombie at its stat read
+    invalidates the pass (it may have forked a successor
+    before exiting), and the confirming pass enumerates no
+    new PIDs. A pid-less double has no kernel group and is
+    clear by construction.
     """
     pid = getattr(proc, "pid", None)
     if not isinstance(pid, int) or pid <= 0:
@@ -25581,26 +25894,59 @@ def _group_clear_unproven(proc):
                 or _WORKER_ORPHAN_IDENTITIES.get(proc))
     session = identity[2] if identity is not None else pid
     pgid = identity[3] if identity is not None else pid
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        return False
-    for name in names:
-        if not name.isdigit():
-            continue
+    if deadline is None:
+        deadline = time.monotonic() + 1.0
+
+    def one_pass():
+        """Return (empty, complete, seen) for one enumeration."""
         try:
-            ident, state = _proc_stat(int(name))
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError, IndexError):
-            return False
-        if state == "Z":
-            continue
-        if ident[2] == session and ident[3] == pgid:
+            names = os.listdir("/proc")
+        except OSError:
+            return False, False, set()
+        seen = set()
+        complete = True
+        empty = True
+        checked = 0
+        for name in names:
+            if not name.isdigit():
+                continue
+            checked += 1
+            if checked % 64 == 0 and time.monotonic() >= deadline:
+                return False, False, seen
+            member_pid = int(name)
+            seen.add(member_pid)
+            try:
+                ident, state = _proc_stat(member_pid)
+            except FileNotFoundError:
+                complete = False
+                continue
+            except (OSError, ValueError, IndexError):
+                complete = False
+                continue
+            if ident[2] != session or ident[3] != pgid:
+                continue
             if identity is not None and ident[1] < identity[1]:
                 continue
+            if state == "Z":
+                complete = False
+                continue
+            empty = False
+        return empty, complete, seen
+
+    previous_seen = None
+    while True:
+        empty, complete, seen = one_pass()
+        if not empty:
             return False
-    return True
+        if complete:
+            if previous_seen is not None and seen <= previous_seen:
+                return True
+            previous_seen = seen
+        else:
+            previous_seen = None
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.001)
 
 
 def _sweep_worker_orphans(deadline=None):
@@ -25620,7 +25966,8 @@ def _sweep_worker_orphans(deadline=None):
     """
     if deadline is None:
         deadline = time.monotonic() + 8.0
-    _merge_pending_orphans(deadline)
+    latched_at_start = _SUPERVISOR_CANCEL.is_set()
+    _merge_pending_orphans(deadline, latched_at_start=latched_at_start)
     if not _registry_lock_acquire(deadline):
         return
     try:
@@ -25632,10 +25979,17 @@ def _sweep_worker_orphans(deadline=None):
     for proc in entries:
         if time.monotonic() >= deadline:
             break
+        if not latched_at_start and _SUPERVISOR_CANCEL.is_set():
+            # Cancellation arrived during the sweep: yield so
+            # the caller observes the latch within its bound
+            # (R17A-2). A latch already set at entry does not
+            # disable reaping (R15A-2).
+            break
         if not _registry_lock_acquire(deadline):
             break
         try:
-            if proc not in _WORKER_ORPHANS or proc in _WORKER_ORPHAN_SWEEPING:
+            if not _orphan_registered_locked(proc) \
+                    or proc in _WORKER_ORPHAN_SWEEPING:
                 continue
             _WORKER_ORPHAN_SWEEPING.add(proc)
         finally:
@@ -25643,23 +25997,27 @@ def _sweep_worker_orphans(deadline=None):
         try:
             identity = _WORKER_ORPHAN_IDENTITIES.get(proc)
             proven = identity is not None and proc not in _WORKER_ORPHAN_UNPROVEN
-            reaped = _reap_entry(proc)
+            reaped = _reap_entry(proc, deadline=deadline)
             group_clear = False
             if proven:
+                held_fd = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
                 _sent, group_clear = _signal_worker_members(
                     proc.pid, identity, proc=proc,
-                    allow_reaped=reaped, _deadline=deadline)
-                if group_clear and not reaped:
-                    # The live scan killed the leader; confirm the
-                    # reap and re-prove clear in reaped mode before
-                    # retiring.
-                    reaped = _reap_entry(proc)
+                    allow_reaped=reaped, _deadline=deadline,
+                    leader_pidfd=held_fd if held_fd is not None
+                    and held_fd >= 0 else None)
+                if not reaped:
+                    # The live scan may have killed the leader;
+                    # reap it and re-prove clear in reaped mode
+                    # (a zombie leader invalidates live clear
+                    # passes, R17A-1).
+                    reaped = _reap_entry(proc, deadline=deadline)
                     if reaped:
                         _sent, group_clear = _signal_worker_members(
                             proc.pid, identity, proc=proc,
                             allow_reaped=True, _deadline=deadline)
             elif reaped:
-                group_clear = _group_clear_unproven(proc)
+                group_clear = _group_clear_unproven(proc, deadline=deadline)
             if group_clear and reaped and _registry_lock_acquire(deadline):
                 try:
                     _retire_worker_orphan(proc)
@@ -25672,25 +26030,36 @@ def _sweep_worker_orphans(deadline=None):
 
 
 def _bounded_worker_wait(proc, timeout=0.2, identity=None,
-                         identity_proven=None):
+                         identity_proven=None, pidfd=None,
+                         reap_identity=None, bound_until=None,
+                         exit_status=None, reaped_mode=False):
     """Bound post-kill waiting; retain unreaped Popen objects safely.
 
     The deadline starts at caller entry, before any lock
-    acquisition (R16B-5): registration, the registry sweep, the
-    reap loop, and the final group scan all share bounded
-    budgets derived from it, and registration defers to the
-    pending slot rather than blocking past the deadline.
+    acquisition (R16B-5): registration, the registry sweep,
+    the reap loop, and the final group scan all share bounded
+    budgets derived from it, registration defers to the
+    pending slot rather than blocking past the deadline, and
+    the reap loop checks the remaining budget before any
+    synchronous reap attempt (R17B-5). Takes ownership of
+    ``pidfd`` when given.
     """
     end = time.monotonic() + timeout
     if identity_proven is None:
         identity_proven = identity is not None
     _register_worker_orphan(proc, identity=identity,
                             identity_proven=identity_proven,
-                            deadline=end)
+                            deadline=end, pidfd=pidfd,
+                            reap_identity=reap_identity,
+                            bound_until=bound_until,
+                            exit_status=exit_status,
+                            reaped_mode=reaped_mode)
     _sweep_worker_orphans(deadline=end)
     try:
         while True:
-            if _reap_entry(proc):
+            if time.monotonic() >= end:
+                break
+            if _reap_entry(proc, deadline=end):
                 break
             if time.monotonic() >= end:
                 break
@@ -25708,7 +26077,8 @@ def _bounded_worker_wait(proc, timeout=0.2, identity=None,
                 proc.pid, identity, proc=proc, allow_reaped=True,
                 _deadline=scan_deadline)
         else:
-            group_clear = _group_clear_unproven(proc)
+            group_clear = _group_clear_unproven(
+                proc, deadline=time.monotonic() + timeout)
         if not group_clear:
             return False
         if _registry_lock_acquire(time.monotonic() + timeout):
@@ -25727,48 +26097,59 @@ def _kill_worker_pidfd(proc, identity=None, deadline=None):
 
     A fallback pidfd opened by numeric PID can pin a replacement child
     if a competing reaper consumed the original and the PID was reused
-    (R12 B8). Signaling is therefore allowed only when the pinned
-    incarnation is bound to a trustworthy original-child identity:
-    the caller's launch/collector-captured identity when supplied,
-    verified through the pidfd (fdinfo, starttime, and unreaped-child
-    proof) after the open. Any mismatch refuses the signal. The fd
-    is acquired through the helper-owned slot so an interrupt
-    cannot strand it between pidfd_open and ownership (R12 A5/B7),
-    and the helper wait is deadline-bound when a deadline is given.
+    (R12 B8). Signaling is therefore allowed only through a held
+    pidfd or a Popen pipe-binding capture matching the caller's
+    original-child identity (R17B-1); a tuple reopen never licenses
+    the signal. Acquisition is deadline-bound and abandonment-safe:
+    a descriptor acquired after the deadline is closed by the
+    helper, never published into an abandoned slot (R17B-7).
     """
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         return False
-    import ctypes
     # A numeric PID is not provenance. Missing original-child identity
     # means a replacement process could be adopted by the fallback.
     expected = identity
     if expected is None:
         return False
-    slot = {"pidfd": ctypes.c_int(-1)}
-    fd = -1
-    try:
+    # Proof is a held pidfd or a pipe-binding capture, never a
+    # tuple reopen (R17B-1). Acquisition is deadline-bounded
+    # and abandonment-safe (R17B-7).
+    held = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
+    if held is not None and held >= 0:
+        if not _verify_pidfd_incarnation(held, proc.pid, expected):
+            return False
         try:
-            fd = _acquire_in_helper(
-                lambda: _pidfd_open_owned(proc.pid, slot),
-                raise_interrupt=False, deadline=deadline)
-        except BaseException:
-            fd = slot["pidfd"].value
+            signal.pidfd_send_signal(held, signal.SIGKILL)
+        except OSError:
+            return False
+        return True
+    captured, fd = _capture_entry_proof(proc, deadline=deadline)
+    if fd < 0:
+        return False
+    try:
+        if captured != expected:
             return False
         if not _verify_pidfd_incarnation(fd, proc.pid, expected):
             return False
         signal.pidfd_send_signal(fd, signal.SIGKILL)
         return True
+    except OSError:
+        return False
     finally:
-        owned_fd = fd if fd >= 0 else slot["pidfd"].value
-        if owned_fd >= 0:
-            try:
-                os.close(owned_fd)
-            except OSError:
-                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _pidfd_open_owned(pid, slot):
-    """Acquire and immediately publish a pidfd in the helper thread."""
+    """Acquire and publish a pidfd in the helper thread.
+
+    Abandonment-safe (R17B-7): when the slot carries a lock
+    and an abandoned flag, publication happens under the lock;
+    a descriptor acquired after the caller abandoned the slot
+    is closed by the helper and never published.
+    """
     fd = os.pidfd_open(pid, 0)
     if _WORKER_ACQUIRE_BEFORE_STORE_HOOK is not None:
         try:
@@ -25776,7 +26157,15 @@ def _pidfd_open_owned(pid, slot):
         except BaseException:
             os.close(fd)
             raise
-    slot["pidfd"].value = fd
+    lock = slot.get("lock") if isinstance(slot, dict) else None
+    if lock is not None:
+        with lock:
+            if slot.get("abandoned"):
+                os.close(fd)
+                raise TimeoutError("pidfd acquisition abandoned")
+            slot["pidfd"].value = fd
+    else:
+        slot["pidfd"].value = fd
     return fd
 
 
@@ -25921,20 +26310,35 @@ def _procfs_matches_caller(pid=None):
         return False
 
 
-def _leader_unreaped(proc, identity):
-    # Identity is read on both sides of the child proof so a
-    # reap-and-reuse between the reads cannot certify a
-    # replacement incarnation (R16B-2).
-    try:
-        if _proc_identity(proc.pid) != identity:
-            return False
-        info = os.waitid(os.P_PID, proc.pid,
-                         os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        if info is not None and getattr(info, "si_pid", 0) != proc.pid:
-            return False
-        return _proc_identity(proc.pid) == identity
-    except (ChildProcessError, OSError, ValueError, IndexError):
+def _leader_unreaped(proc, identity, pidfd=None, deadline=None):
+    """Prove the leader incarnation is still unreaped (R17B-1).
+
+    Proof runs through a held pidfd: the caller's, the
+    registry's, or one established by Popen pipe-binding
+    capture and held from then on. A tuple reopen (identity
+    reads around a numeric waitid) is not proof — a same-tick
+    replacement shares the tuple — so without a held pidfd
+    the leader is unprovable and live scans must not trust it.
+    """
+    if identity is None or proc is None:
         return False
+    fd = pidfd
+    if fd is None or fd < 0:
+        fd = _WORKER_ORPHAN_PIDFDS.get(proc, -1)
+    if fd is not None and fd >= 0:
+        return _verify_pidfd_incarnation(fd, proc.pid, identity)
+    captured, fd = _capture_entry_proof(proc, deadline=deadline)
+    if fd < 0:
+        return False
+    if captured != identity:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return False
+    _WORKER_ORPHAN_PIDFDS[proc] = fd
+    _WORKER_ORPHAN_REAP_IDENTITIES.setdefault(proc, captured)
+    return _verify_pidfd_incarnation(fd, proc.pid, identity)
 
 
 def _proc_ppid(pid):
@@ -26007,7 +26411,7 @@ def _captured_wait_status(proc):
 
 def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
                            allow_reaped=False, _deadline=None,
-                           identity_proven=True):
+                           identity_proven=True, leader_pidfd=None):
     """Stop, rescan and kill verified members while leader identity is pinned.
 
     Returns (sent, complete). ``complete`` is proven-clear
@@ -26023,6 +26427,13 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
         return sent, False
     if identity is None or not identity_proven:
         return sent, False
+
+    def leader_unreaped():
+        try:
+            return _leader_unreaped(
+                proc, identity, leader_pidfd, deadline=_deadline)
+        except TypeError:
+            return _leader_unreaped(proc, identity)
     if allow_reaped:
         # The leader is reaped, so /proc/<leader>/ns/pid no longer
         # exists. Namespace proof comes from the caller plus the
@@ -26033,7 +26444,7 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
     elif not _procfs_matches_caller(pgid):
         return sent, False
     if identity[0] != pgid or (proc is not None and not allow_reaped
-                                and not _leader_unreaped(proc, identity)):
+                                and not leader_unreaped()):
         return sent, False
     # Replacement ceiling for reaped-leader membership (R14 B6):
     # a new session leader reusing the dead leader's PID/SID/PGID
@@ -26104,18 +26515,25 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
     def enumerate_group():
         """Enumerate live session/group members.
 
-        Returns (members, complete): members maps pid to
+        Returns (members, complete, seen): members maps pid to
         (ident, state, ppid) for non-zombie processes in the
-        recorded session/group; complete is False when the
-        enumeration itself is unproven (listdir failure or a
-        non-vanished stat failure), which blocks proven-clear.
+        recorded session/group; seen is every enumerated PID.
+        A pass is complete only when every enumerated PID was
+        successfully stat-read (R17A-1): a PID that vanishes
+        before its stat read, a stat failure, or a group zombie
+        at its stat read invalidates the pass, because the
+        exited process may have forked a successor the pass
+        never visited. A non-group zombie is stat-proven
+        outside the group and cannot fork into it after death.
         """
         members = {}
+        seen = set()
         try:
             names = os.listdir("/proc")
         except OSError:
-            return members, False
+            return members, False, seen, False
         complete = True
+        zombie_only = True
         checked = 0
         for name in names:
             if not name.isdigit():
@@ -26123,21 +26541,26 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
             checked += 1
             if (_deadline is not None and checked % 64 == 0
                     and time.monotonic() >= _deadline):
-                return members, False
+                return members, False, seen, False
             pid = int(name)
+            seen.add(pid)
             try:
                 ident, state = _proc_stat(pid)
             except FileNotFoundError:
+                complete = False
+                zombie_only = False
                 continue
             except (OSError, ValueError, IndexError):
                 complete = False
-                continue
-            if state == "Z":
+                zombie_only = False
                 continue
             if ident[2] != identity[2] or ident[3] != pgid:
                 continue
+            if state == "Z":
+                complete = False
+                continue
             members[pid] = (ident, state, _proc_ppid(pid))
-        return members, complete
+        return members, complete, seen, zombie_only and not complete
 
     def ceiling_still_valid():
         if ceiling is None or ceiling_leader is None:
@@ -26218,13 +26641,12 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
                 if not _procfs_matches_caller():
                     break
             elif not _procfs_matches_caller(pgid) or (
-                    proc is not None and not _leader_unreaped(proc, identity)):
+                    proc is not None and not leader_unreaped()):
                 leader_lost = True
                 break
-            members, complete = enumerate_group()
+            members, complete, _seen, _zombie_only = enumerate_group()
             enumeration_complete = enumeration_complete and complete
-            if not allow_reaped and proc is not None and not _leader_unreaped(
-                    proc, identity):
+            if not allow_reaped and proc is not None and not leader_unreaped():
                 # The leader incarnation was lost across the
                 # member read (R16B-3): discard this pass's
                 # recordings and signal nothing from it.
@@ -26290,7 +26712,7 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
                     continue
                 try:
                     if (proc is not None and not allow_reaped
-                            and not _leader_unreaped(proc, identity)):
+                            and not leader_unreaped()):
                         leader_lost = True
                         break
                     if _proc_identity(pid) != ident:
@@ -26327,7 +26749,7 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
                 fd, ident = pinned[pid]
                 try:
                     if (proc is not None and not allow_reaped
-                            and not _leader_unreaped(proc, identity)):
+                            and not leader_unreaped()):
                         leader_lost = True
                         break
                     if _proc_identity(pid) != ident:
@@ -26336,22 +26758,26 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
                     sent.append(pid)
                 except OSError:
                     send_failed = True
-        # Residual decision: proven-clear requires a complete
-        # enumeration with no live admissible or ambiguous
-        # member. SIGKILL delivery is asynchronous: a just-killed
-        # admissible member can still read as live for a few
-        # milliseconds, so rescan within a bounded window before
-        # declaring a residual. Ambiguous members are not dying
-        # (they were never signaled), so they block clear
-        # immediately without consuming the window.
+        # Residual decision: proven-clear requires two
+        # consecutive complete empty passes, the confirming
+        # pass enumerating no new PIDs (R17A-1). SIGKILL
+        # delivery is asynchronous: a just-killed admissible
+        # member can still read as live for a few milliseconds,
+        # so rescan within a bounded window before declaring a
+        # residual. Ambiguous members are not dying (they were
+        # never signaled), so they block clear immediately
+        # without consuming the window. A pass invalidated by a
+        # vanished or zombie group PID is retried within the
+        # window; it never proves clear.
         residual_admissible = False
         ambiguous_live = False
+        proven_clear = False
+        previous_seen = None
         residual_deadline = time.monotonic() + 1.0
         if _deadline is not None:
             residual_deadline = min(residual_deadline, _deadline)
         while True:
-            members, complete = enumerate_group()
-            enumeration_complete = enumeration_complete and complete
+            members, complete, seen, zombie_only = enumerate_group()
             ceiling_valid = ceiling_still_valid()
             residual_admissible = False
             ambiguous_live = False
@@ -26361,12 +26787,30 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
                     residual_admissible = True
                 elif kind == "ambiguous":
                     ambiguous_live = True
-            if not residual_admissible:
+            if not residual_admissible and not ambiguous_live:
+                if complete:
+                    if previous_seen is not None and seen <= previous_seen:
+                        proven_clear = True
+                        break
+                    previous_seen = seen
+                else:
+                    previous_seen = None
+            else:
+                previous_seen = None
+            if ambiguous_live:
+                break
+            if zombie_only and not allow_reaped \
+                    and not residual_admissible:
+                # Only group zombies invalidate the pass: the
+                # leader must be reaped before clear can be
+                # proven, so yield to the caller's reap and
+                # reaped-mode rescan instead of consuming the
+                # residual window (R17A-1).
                 break
             # The latch aborts further residual rounds promptly, but
             # only after a scan: a group proven clear by that scan is
             # complete even under cancellation (R14 A4/B3).
-            if _SUPERVISOR_CANCEL.is_set():
+            if residual_admissible and _SUPERVISOR_CANCEL.is_set():
                 cancelled = True
                 break
             if time.monotonic() >= residual_deadline:
@@ -26378,16 +26822,16 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
             more_sent, more_complete = _signal_worker_members(
                 pgid, identity, proc=proc, _round=_round + 1,
                 allow_reaped=allow_reaped, _deadline=_deadline,
-                identity_proven=identity_proven)
+                identity_proven=identity_proven,
+                leader_pidfd=leader_pidfd)
             sent.extend(more_sent)
             return sent, (stabilized and more_complete and not failed
                           and not send_failed and not cancelled
-                          and not leader_lost and enumeration_complete
+                          and not leader_lost
                           and not ambiguous_live)
-        return sent, (stabilized and not residual_admissible
-                      and not ambiguous_live and not failed
+        return sent, (stabilized and proven_clear and not failed
                       and not send_failed and not cancelled
-                      and not leader_lost and enumeration_complete)
+                      and not leader_lost)
     finally:
         # Every pinned/pending descriptor gets a close attempt even if
         # one close is interrupted; the interruption is re-raised only
@@ -26408,17 +26852,9 @@ def _signal_worker_members(pgid, identity=None, *, proc=None, _round=0,
 def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                           _clock_ns=None, _selector_factory=None,
                           leader_identity=None, identity_bound=False,
-                          launch_pidfd=None, launch_pidfd_holder=None):
+                          launch_pidfd=None, launch_pidfd_holder=None,
+                          bound_until=None):
     """Collect a reply only after parent-observed timely pidfd readiness."""
-    # Single-owner handoff (R16B-6): the collector takes ownership
-    # of the launch pidfd by clearing the launcher's holder at
-    # entry, before any close. The launcher's exception path
-    # consults the holder: an empty holder means the collector
-    # owned (and may have closed/recycled) the descriptor, so the
-    # launcher must neither signal through it nor close it.
-    if launch_pidfd_holder is not None:
-        launch_pidfd_holder["pidfd"] = -1
-    _establish_supervisor_signal_contract()
     import ctypes
     import selectors
     import struct
@@ -26432,38 +26868,72 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
     cleanup_detail = None
     selector = None
     owner = {"pidfd": ctypes.c_int(-1 if launch_pidfd is None else launch_pidfd),
-             "timerfd": -1, "reaped": False}
+             "timerfd": -1, "reaped": False,
+             "lock": threading.Lock(), "abandoned": False}
     owner["exit_status"] = None
+    owner["bound_until"] = bound_until
     identity_proven = False
-    if leader_identity is not None and identity_bound:
-        # Production: the launcher pinned this identity to the
-        # launch pidfd. Re-verify against that pidfd when present
-        # so a stale caller identity cannot license signaling.
-        if launch_pidfd is not None:
-            identity_proven = _verify_pidfd_incarnation(
-                launch_pidfd, proc.pid, leader_identity)
-        else:
-            identity_proven = True
-    if leader_identity is None and not identity_bound:
-        # Compatibility callers may collect an independently managed Popen;
-        # the production launcher always supplies its Popen-bound identity.
-        # Capture by launch proof (pipe binding + child proof) so
-        # the identity is incarnation-proven; fall back to a bare
-        # procfs read, which never licenses member signaling.
-        leader_identity = _capture_entry_identity(proc)
-        if leader_identity is not None:
-            identity_proven = True
-        else:
-            try:
-                leader_identity = _proc_identity(proc.pid)
-            except (OSError, ValueError, IndexError):
-                leader_identity = None
-    procfs_ok = _procfs_matches_caller()
+    pidfd_trusted = launch_pidfd is not None
+    procfs_ok = False
     pidfd = launch_pidfd
     timerfd = -1
     view = memoryview(payload)
-    stdin_fd = proc.stdin.fileno()
+    stdin_fd = -1
     try:
+        # Armed handoff (R17B-6): ownership of the launch pidfd
+        # transfers only now that this try's finally cleanup is
+        # armed. Until the holder is cleared the launcher
+        # retains ownership and teardown duty; a setup failure
+        # before this point leaves the pidfd with the launcher,
+        # and a failure after it closes the pidfd exactly once
+        # in the finally below.
+        if launch_pidfd_holder is not None:
+            launch_pidfd_holder["pidfd"] = -1
+        _establish_supervisor_signal_contract()
+        stdin_fd = proc.stdin.fileno()
+        if leader_identity is not None and identity_bound:
+            # Production: the launcher pinned this identity to
+            # the launch pidfd. Re-verify against that pidfd so
+            # a stale caller identity cannot license signaling.
+            # Without a launch pidfd, proof must come from a
+            # pipe-binding capture matching the identity; a
+            # bare tuple is not proof (R17B-1).
+            if launch_pidfd is not None:
+                identity_proven = _verify_pidfd_incarnation(
+                    launch_pidfd, proc.pid, leader_identity)
+            else:
+                captured, proof_fd = _capture_entry_proof(proc)
+                if proof_fd >= 0:
+                    pidfd = proof_fd
+                    owner["pidfd"].value = proof_fd
+                    pidfd_trusted = True
+                    identity_proven = captured == leader_identity
+        if leader_identity is None and not identity_bound:
+            # Compatibility callers may collect an independently
+            # managed Popen; the production launcher always
+            # supplies its Popen-bound identity. Capture by
+            # pipe-binding proof so the identity is
+            # incarnation-proven and its pidfd held; fall back
+            # to a bare procfs read, which never licenses
+            # member signaling.
+            captured, proof_fd = _capture_entry_proof(proc)
+            if proof_fd >= 0:
+                leader_identity = captured
+                identity_proven = True
+                pidfd = proof_fd
+                owner["pidfd"].value = proof_fd
+                pidfd_trusted = True
+            else:
+                try:
+                    leader_identity = _proc_identity(proc.pid)
+                except (OSError, ValueError, IndexError):
+                    leader_identity = None
+        if identity_proven and pidfd is not None and pidfd >= 0:
+            captured_bound = _capture_bound_with_pidfd(
+                proc, leader_identity, pidfd)
+            if captured_bound is not None:
+                owner["bound_until"] = captured_bound
+        procfs_ok = _procfs_matches_caller()
         # Cancellation is observed before and bounded through the
         # entry sweep (R16A-3): a latched collector takes its
         # teardown branch immediately, and the sweep itself runs
@@ -26509,10 +26979,12 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
         spec = Itimerspec(Timespec(0, 0), Timespec(deadline_ns // 1_000_000_000, deadline_ns % 1_000_000_000))
         if libc.timerfd_settime(tfd, 1, ctypes.byref(spec), None) != 0:
             raise OSError(ctypes.get_errno(), "timerfd_settime")
-        if launch_pidfd is None:
+        if pidfd is None:
+            # No proven pidfd: open one for exit readiness only.
+            # It pins an unproven incarnation, so it never
+            # licenses signaling or reaping (R17B-1).
             pidfd = _acquire_in_helper(lambda: _pidfd_open_owned(proc.pid, owner))
-        else:
-            pidfd = launch_pidfd
+            pidfd_trusted = False
         selector = (selector_factory or selectors.DefaultSelector)()
         if _SUPERVISOR_WAKE_READ is not None:
             selector.register(_SUPERVISOR_WAKE_READ, selectors.EVENT_READ,
@@ -26532,6 +27004,15 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                 status = "interrupted"
                 cleanup_detail = "supervisor cancellation requested"
                 break
+            if identity_proven and pidfd_trusted and pidfd is not None:
+                # Keep the incarnation bound fresh while the
+                # held pidfd proves the leader unreaped, so a
+                # competing reap at any later moment leaves
+                # saved proof for descendant cleanup (R17B-4).
+                captured_bound = _capture_bound_with_pidfd(
+                    proc, leader_identity, pidfd)
+                if captured_bound is not None:
+                    owner["bound_until"] = captured_bound
             events = selector.select(min(0.1, max(0.0, (deadline_ns-clock_ns())/1e9)))
             kinds = {key.data for key, _ in events}
             if "cancel" in kinds:
@@ -26557,7 +27038,19 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                 try: selector.unregister(pidfd)
                 except BaseException: pass
                 timely = True
-                if pidfd is not None and hasattr(os, "P_PIDFD"):
+                if identity_proven and pidfd_trusted \
+                        and pidfd is not None:
+                    # Capture the bound first, while the held
+                    # pidfd still proves the unreaped zombie: a
+                    # competing reap landing between the status
+                    # capture and a later bound capture would
+                    # strand descendant cleanup (R17B-3/B-4).
+                    captured_bound = _capture_bound_with_pidfd(
+                        proc, leader_identity, pidfd)
+                    if captured_bound is not None:
+                        owner["bound_until"] = captured_bound
+                if pidfd_trusted and pidfd is not None \
+                        and hasattr(os, "P_PIDFD"):
                     try:
                         owner["exit_status"] = _pidfd_exit_status(
                             pidfd, proc.pid)
@@ -26565,6 +27058,16 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                         owner["exit_status"] = None
                 else:
                     owner["exit_status"] = _captured_wait_status(proc)
+                if owner["exit_status"] is not None \
+                        and identity_proven and pidfd_trusted \
+                        and pidfd is not None:
+                    # Capture the bound while the held pidfd
+                    # still proves the unreaped (zombie) leader,
+                    # before any reap frees the PID (R17B-4).
+                    captured_bound = _capture_bound_with_pidfd(
+                        proc, leader_identity, pidfd)
+                    if captured_bound is not None:
+                        owner["bound_until"] = captured_bound
                 if owner["exit_status"] is None:
                     status = "interrupted"
                     cleanup_detail = "worker exit status could not be captured"
@@ -26675,7 +27178,8 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                     elif procfs_ok and leader_identity is not None \
                             and identity_proven:
                         _sent, complete = _signal_worker_members(
-                            proc.pid, leader_identity, proc=proc)
+                            proc.pid, leader_identity, proc=proc,
+                            leader_pidfd=pidfd if pidfd_trusted else None)
                         # A latched deadline is definite once the pinned
                         # leader itself received SIGKILL. Group incompleteness
                         # still makes other outcomes non-granting/unknown.
@@ -26692,18 +27196,22 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                         if not complete and not (status == "timeout" and leader_signaled):
                             status = "interrupted"
                             cleanup_detail = "worker group cleanup could not be verified"
-                    elif pidfd is not None and hasattr(signal, "pidfd_send_signal"):
-                        # An owned pidfd pins the leader incarnation, so
-                        # signaling it is safe even when collection was
-                        # interrupted; skipping it would leave the worker
-                        # alive with only a bounded wait (R12 A6/B9).
+                    elif pidfd_trusted and pidfd is not None \
+                            and hasattr(signal, "pidfd_send_signal"):
+                        # A trusted owned pidfd pins the leader
+                        # incarnation, so signaling it is safe even
+                        # when collection was interrupted; skipping
+                        # it would leave the worker alive with only
+                        # a bounded wait (R12 A6/B9). An untrusted
+                        # readiness pidfd never licenses a signal
+                        # (R17B-1).
                         signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                         status = "interrupted"
                         cleanup_detail = "procfs namespace or leader identity mismatch; signaled leader only"
                     else:
                         status = "interrupted"
                         cleanup_detail = "leader identity could not be verified"
-                        if pidfd is None:
+                        if not pidfd_trusted:
                             # Setup failed before the collector owned a
                             # pidfd. Attempt the identity-bound fallback
                             # reopen; it refuses unless the pinned
@@ -26714,12 +27222,13 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                                     deadline=time.monotonic() + 0.5)
                             except BaseException:
                                 pass
-                elif pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+                elif pidfd_trusted and pidfd is not None \
+                        and hasattr(signal, "pidfd_send_signal"):
                     signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                 else:
                     status = "interrupted"
                     cleanup_detail = "no verified pidfd signaling path"
-                    if pidfd is None:
+                    if not pidfd_trusted:
                         # Setup can fail before the collector owns a pidfd.
                         # Reopen one for this child and signal through that
                         # stable handle; never use Popen.kill().
@@ -26747,7 +27256,9 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                 _ident, _state = _proc_stat(proc.pid)
                 if (_state == "Z" and leader_identity is not None
                         and _ident == leader_identity
-                        and _leader_unreaped(proc, leader_identity)):
+                        and _leader_unreaped(
+                            proc, leader_identity,
+                            pidfd if pidfd_trusted else None)):
                     leader_deadline_signaled = True
             except (OSError, ValueError, IndexError):
                 pass
@@ -26757,20 +27268,113 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
         # Decide and perform the reap while the pidfd remains owned. An
         # interruption inside the reap (e.g. while acquiring the orphan
         # lock) must not escape this finally before the descriptor
-        # close passes below run (R12 B6).
+        # close below runs (R12 B6). The verified exit-status
+        # snapshot is immutable (R17B-9): verification compares
+        # the pidfd reap result against the snapshot, never the
+        # mutable Popen.returncode.
+        pidfd_transferred = False
         try:
             captured = owner["exit_status"]
+            # Capture the bound while the trusted pidfd still
+            # proves an unreaped leader, before any reap by
+            # this collector (R17B-4).
+            if identity_proven and pidfd_trusted and pidfd is not None:
+                captured_bound = _capture_bound_with_pidfd(
+                    proc, leader_identity, pidfd)
+                if captured_bound is not None:
+                    owner["bound_until"] = captured_bound
             observed_returncode = proc.returncode
-            if (captured is not None and observed_returncode is not None
-                    and observed_returncode != captured):
-                status = "interrupted"
-                cleanup_detail = "worker exit status was not verified"
-            if observed_returncode is None and status != "exited":
-                # Reap through the collector-owned pidfd first:
-                # it already pins the verified incarnation, so
-                # the reap needs no reopen (which a fault could
-                # block) and can never consume a replacement.
-                if pidfd is not None and hasattr(os, "P_PIDFD"):
+            if captured is not None:
+                # Verified snapshot exists. A competing reap
+                # (populated returncode, possibly a synthesized
+                # zero) never overrides it; the group obligation
+                # is registered in reaped mode from saved proof
+                # regardless of who reaped (R17B-3).
+                if observed_returncode is not None:
+                    proc.returncode = captured
+                    owner["reaped"] = True
+                    _bounded_worker_wait(
+                        proc, identity=leader_identity,
+                        identity_proven=identity_proven,
+                        bound_until=owner["bound_until"],
+                        exit_status=captured, reaped_mode=True)
+                elif status == "exited":
+                    reaped_status = None
+                    if pidfd_trusted and pidfd is not None \
+                            and hasattr(os, "P_PIDFD"):
+                        reaped_status = _pidfd_reap(pidfd, proc.pid)
+                    if reaped_status is None \
+                            and not isinstance(proc, _POPEN_TYPE):
+                        proc.wait()
+                        reaped_status = proc.returncode
+                    if reaped_status is not None:
+                        proc.returncode = reaped_status
+                        owner["reaped"] = True
+                        if reaped_status != captured:
+                            status = "interrupted"
+                            cleanup_detail = (
+                                "worker exit status was not verified")
+                    else:
+                        _register_worker_orphan(
+                            proc, identity=leader_identity,
+                            identity_proven=identity_proven,
+                            deadline=time.monotonic() + 0.25,
+                            pidfd=pidfd if pidfd_trusted else None,
+                            bound_until=owner["bound_until"],
+                            exit_status=captured)
+                        pidfd_transferred = pidfd_trusted
+                        status = "interrupted"
+                        cleanup_detail = (
+                            "worker exit status was not verified")
+                else:
+                    reaped_status = None
+                    if pidfd_trusted and pidfd is not None \
+                            and hasattr(os, "P_PIDFD"):
+                        reap_deadline = time.monotonic() + 0.2
+                        while True:
+                            try:
+                                reaped_status = _pidfd_reap(
+                                    pidfd, proc.pid)
+                            except (ChildProcessError, OSError):
+                                reaped_status = None
+                                break
+                            if reaped_status is not None:
+                                proc.returncode = reaped_status
+                                owner["reaped"] = True
+                                break
+                            if time.monotonic() >= reap_deadline:
+                                break
+                            time.sleep(0.005)
+                    _bounded_worker_wait(
+                        proc, identity=leader_identity,
+                        identity_proven=identity_proven,
+                        pidfd=pidfd if pidfd_trusted
+                        and not owner["reaped"] else None,
+                        bound_until=owner["bound_until"],
+                        exit_status=captured,
+                        reaped_mode=bool(owner["reaped"]))
+                    pidfd_transferred = pidfd_trusted \
+                        and not owner["reaped"]
+            elif observed_returncode is not None:
+                # A competing reaper consumed the leader before
+                # any verified snapshot: register the group
+                # obligation in reaped mode from saved proof
+                # (R17B-3); the exit status stays unverified.
+                if status == "exited":
+                    status = "interrupted"
+                    cleanup_detail = "worker exit status was not verified"
+                _bounded_worker_wait(
+                    proc, identity=leader_identity,
+                    identity_proven=identity_proven,
+                    bound_until=owner["bound_until"],
+                    reaped_mode=True)
+            elif status != "exited":
+                # Reap through the collector-owned trusted pidfd
+                # first: it already pins the verified
+                # incarnation, so the reap needs no reopen and
+                # can never consume a replacement.
+                if pidfd_trusted and pidfd is not None \
+                        and hasattr(os, "P_PIDFD"):
                     reap_deadline = time.monotonic() + 0.2
                     while True:
                         try:
@@ -26787,33 +27391,24 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                         time.sleep(0.005)
                 _bounded_worker_wait(
                     proc, identity=leader_identity,
-                    identity_proven=identity_proven)
-            elif observed_returncode is None:
-                try:
-                    # Reap through the owned pidfd on the verified
-                    # incarnation (R16B-1): a numeric wait could
-                    # consume a replacement child's status.
-                    reaped_status = None
-                    if pidfd is not None and hasattr(os, "P_PIDFD"):
-                        reaped_status = _pidfd_reap(pidfd, proc.pid)
-                        if reaped_status is not None:
-                            proc.returncode = reaped_status
-                    if reaped_status is None:
-                        if isinstance(proc, _POPEN_TYPE):
-                            raise OSError(
-                                "pidfd reap did not settle the worker")
-                        proc.wait()
-                    owner["reaped"] = proc.returncode is not None
-                    captured = owner["exit_status"]
-                    if captured is None or proc.returncode != captured:
-                        status = "interrupted"
-                        cleanup_detail = "worker exit status was not verified"
-                except BaseException:
-                    _register_worker_orphan(
-                        proc, identity=leader_identity,
-                        identity_proven=identity_proven,
-                        deadline=time.monotonic() + 0.25)
-                    status = "interrupted"
+                    identity_proven=identity_proven,
+                    pidfd=pidfd if pidfd_trusted
+                    and not owner["reaped"] else None,
+                    bound_until=owner["bound_until"],
+                    reaped_mode=bool(owner["reaped"]))
+                pidfd_transferred = pidfd_trusted \
+                    and not owner["reaped"]
+            else:
+                # Exited without a verified snapshot: fail closed.
+                _register_worker_orphan(
+                    proc, identity=leader_identity,
+                    identity_proven=identity_proven,
+                    deadline=time.monotonic() + 0.25,
+                    pidfd=pidfd if pidfd_trusted else None,
+                    bound_until=owner["bound_until"])
+                pidfd_transferred = pidfd_trusted
+                status = "interrupted"
+                cleanup_detail = "worker exit status was not verified"
         except BaseException:
             status = "interrupted"
             cleanup_detail = cleanup_detail or "worker reap was interrupted"
@@ -26821,7 +27416,12 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                 _register_worker_orphan(
                     proc, identity=leader_identity,
                     identity_proven=identity_proven,
-                    deadline=time.monotonic() + 0.25)
+                    deadline=time.monotonic() + 0.25,
+                    pidfd=pidfd if pidfd_trusted
+                    and not pidfd_transferred else None,
+                    bound_until=owner["bound_until"],
+                    exit_status=owner["exit_status"])
+                pidfd_transferred = pidfd_trusted
             except BaseException:
                 pass
         if selector is not None:
@@ -26829,65 +27429,43 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                 selector.close()
             except BaseException:
                 pass
-        owned = (("pidfd", owner["pidfd"].value), ("timerfd", owner["timerfd"]))
-        owned_identity = {}
-        prepass_error = None
-        for _kind, fd in owned:
-            if fd >= 0:
-                try:
-                    st = os.fstat(fd)
-                    owned_identity[fd] = (st.st_dev, st.st_ino, st.st_mode)
-                except BaseException as exc:
-                    owned_identity[fd] = None
-                    if prepass_error is None:
-                        prepass_error = exc
-        close_error = prepass_error
-        closed = set()
+        # Single-owner clear-before-close (R17B-8): each owned
+        # descriptor is claimed by clearing its owner slot, then
+        # closed exactly once. Metadata such as
+        # (st_dev, st_ino, st_mode) is not ownership proof —
+        # timerfds share anonymous-inode metadata — so there is
+        # no retry-close: Linux close releases the descriptor
+        # even when it reports an error, and a failed attempt is
+        # treated as closed. A pidfd transferred to the orphan
+        # registry is no longer owned here.
+        close_error = None
+        with owner["lock"]:
+            owner["abandoned"] = True
+            owned_pidfd = -1 if pidfd_transferred else owner["pidfd"].value
+            owner["pidfd"].value = -1
+        owned_timerfd = owner["timerfd"]
+        owner["timerfd"] = -1
+        owned = (owned_pidfd, owned_timerfd)
         def close_pass():
             nonlocal close_error
-            for _kind, fd in owned:
-                if fd < 0 or fd in closed:
+            for fd in owned:
+                if fd is None or fd < 0:
                     continue
                 try:
                     os.close(fd)
-                    closed.add(fd)
                 except OSError as exc:
-                    if exc.errno == errno.EBADF:
-                        closed.add(fd)
-                    elif close_error is None:
-                        close_error = exc
-                except BaseException as exc:
-                    if close_error is None: close_error = exc
-        # A helper cannot receive CPython's main-thread signal exception
-        # between close() and publishing the completed descriptor set.
-        _acquire_in_helper(close_pass, raise_interrupt=False)
-        def close_remaining():
-            nonlocal close_error
-            for _kind, fd in owned:
-                if fd < 0 or fd in closed:
-                    continue
-                try:
-                    import fcntl
-                    fcntl.fcntl(fd, fcntl.F_GETFD)
-                    st = os.fstat(fd)
-                    if owned_identity.get(fd) not in (None, (st.st_dev, st.st_ino, st.st_mode)):
-                        raise OSError(errno.EBADF, "owned descriptor number was reused")
-                    os.close(fd)
-                    closed.add(fd)
-                except OSError as exc:
-                    if exc.errno == errno.EBADF:
-                        closed.add(fd)
-                    elif close_error is None:
+                    if exc.errno != errno.EBADF and close_error is None:
                         close_error = exc
                 except BaseException as exc:
                     if close_error is None:
                         close_error = exc
-        for _attempt in range(2):
-            try:
-                _acquire_in_helper(close_remaining, raise_interrupt=False)
-            except BaseException as exc:
-                if close_error is None:
-                    close_error = exc
+        # A helper cannot receive CPython's main-thread signal
+        # exception between close() and publishing completion.
+        try:
+            _acquire_in_helper(close_pass, raise_interrupt=False)
+        except BaseException as exc:
+            if close_error is None:
+                close_error = exc
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             try:
                 stream.close()
@@ -26901,7 +27479,8 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
         status = "interrupted"
         cleanup_detail = "supervisor cancellation requested"
     return {"status": status, "stdout": b"".join(chunks),
-            "detail": cleanup_detail}
+            "detail": cleanup_detail,
+            "exit_status": owner["exit_status"]}
 
 
 def _timely_exit_latched(deadline_ns, sample_ns, timer_ready):

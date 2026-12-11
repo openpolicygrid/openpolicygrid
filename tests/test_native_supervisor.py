@@ -34187,9 +34187,14 @@ class WorkerSolR9CompletionTest(WorkerSubstrateTestBase):
             owned.add(fd)
             return fd
         def interrupt_after_close(fd):
+            # R17B-8: the close releases the descriptor but
+            # reports an error; single-owner close treats it as
+            # closed and never retries against a recycled
+            # number.
             if fd in owned and fd not in closed:
                 closed.append(fd)
-                raise KeyboardInterrupt("before kernel close")
+                real_close(fd)
+                raise OSError(5, "close reported EIO after release")
             if fd in owned:
                 closed.append(fd)
             return real_close(fd)
@@ -34222,7 +34227,10 @@ class WorkerSolR9CompletionTest(WorkerSubstrateTestBase):
             os.close(foreign_r); os.close(foreign_w)
 
     def test_orphan_sweep_reaps_child_after_interrupted_bounded_wait(self):
-        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
         with mock.patch("opg.native_supervisor.time.sleep",
                         side_effect=KeyboardInterrupt("injected wait interruption")):
             self.assertFalse(native_supervisor_module._bounded_worker_wait(proc, 1.0))
@@ -34309,7 +34317,7 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
             # once (R15B-4).
             closed_pidfds.append(_close_transferred_launch_pidfd(_kwargs))
             proc_arg.wait()
-            return {"status": "exited",
+            return {"status": "exited", "exit_status": 0,
                     "stdout": json.dumps(reply).encode()}
 
         with mock.patch("opg.native_supervisor.subprocess.Popen") as popen, \
@@ -34347,7 +34355,7 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
         def collect_and_reap(proc_arg, _payload, _timeout, **_kwargs):
             closed_pidfds.append(_close_transferred_launch_pidfd(_kwargs))
             proc_arg.wait()
-            return {"status": "exited", "stdout": b"null"}
+            return {"status": "exited", "exit_status": 0, "stdout": b"null"}
 
         try:
             with mock.patch("opg.native_supervisor.subprocess.Popen", return_value=proc), \
@@ -34430,13 +34438,10 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
             result = real_latch(deadline, sample, timer_ready)
             latch.append((sample, deadline, result))
             return result
-        def record_signal(pgid, identity=None, proc=None):
+        def record_signal(pgid, identity=None, proc=None, **kwargs):
             signal_calls.append(pgid)
-            try:
-                sent, _complete = real_signal(pgid, identity, proc=proc)
-            except TypeError:
-                # Pre-R10 signature: _signal_worker_members(pgid) -> sent
-                sent, _complete = real_signal(pgid), None
+            sent, _complete = real_signal(
+                pgid, identity, proc=proc, **kwargs)
             signaled.extend(sent)
             return sent, _complete
         with mock.patch("opg.native_supervisor._timely_exit_latched",
@@ -34966,6 +34971,15 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             self.assertGreater(
                 first_a_send, a_fdinfo_events[1],
                 "member A was signaled before its verification succeeded")
+            # R17A-1: the live scan killed the leader, whose
+            # zombie invalidates live clear passes; the caller
+            # reaps it and proves clear in reaped mode.
+            self.assertFalse(complete)
+            leader.wait()
+            _sent2, complete = (
+                native_supervisor_module._signal_worker_members(
+                    leader.pid, identity, proc=leader,
+                    allow_reaped=True))
             self.assertTrue(complete)
         finally:
             for pid in (member_a, member_b):
@@ -35145,6 +35159,14 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                     self.fail("reap interrupt escaped before descriptor closes")
             self.assertEqual(got["status"], "interrupted")
             self.assertTrue(opened)
+            # R17B-2/B-3: the reap interrupt transfers the
+            # trusted pidfd to the orphan registry instead of
+            # stranding it; once the entry settles, every
+            # opened descriptor is closed exactly once.
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            native_supervisor_module._sweep_worker_orphans()
             for fd in opened:
                 with self.assertRaises(OSError):
                     real_fstat(fd)
@@ -35224,28 +35246,30 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             [sys.executable, "-c", "import sys; print('{}'); sys.exit(7)"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True)
-        real_capture = native_supervisor_module._captured_wait_status
+        real_capture = native_supervisor_module._pidfd_exit_status
         raced = {}
-        def capture_then_competing_reap(target):
-            captured = real_capture(target)
+        def capture_then_competing_reap(fd, target_pid):
+            captured = real_capture(fd, target_pid)
             raced["captured"] = captured
             if captured is not None and "reaped" not in raced:
-                _pid, status = os.waitpid(target.pid, 0)
+                _pid, status = os.waitpid(target_pid, 0)
                 raced["reaped"] = os.waitstatus_to_exitcode(status)
-                raced["polled"] = target.poll()
+                raced["polled"] = proc.poll()
             return captured
         try:
             with mock.patch(
-                    "opg.native_supervisor._captured_wait_status",
+                    "opg.native_supervisor._pidfd_exit_status",
                     side_effect=capture_then_competing_reap):
                 got = _collect_worker_reply(proc, b"", 2.0)
             self.assertEqual(raced["captured"], 7)
             self.assertEqual(raced["reaped"], 7)
             self.assertEqual(raced["polled"], 0)
-            self.assertEqual(proc.returncode, 0)
-            self.assertEqual(got["status"], "interrupted")
-            self.assertEqual(got["detail"],
-                             "worker exit status was not verified")
+            # R17B-9: the verified snapshot is authoritative; a
+            # competing poll's synthesized zero never overwrites
+            # it, and acceptance discards the reply on exit 7.
+            self.assertEqual(proc.returncode, 7)
+            self.assertEqual(got["status"], "exited")
+            self.assertEqual(got["exit_status"], 7)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -35263,7 +35287,10 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             [sys.executable, "-c", "import time; time.sleep(5)"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True)
-        original = native_supervisor_module._proc_identity(proc.pid)
+        # This container exposes child PIDs to waitid but not their /proc
+        # entries. Keep the identity synthetic and drive the replacement
+        # transition through the patched procfs seam below.
+        original = (proc.pid, 100, proc.pid, proc.pid)
         replacement = (original[0], original[1] + 5000,
                        original[2], original[3])
         identities = iter([original, original])
@@ -35306,9 +35333,10 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                                side_effect=lambda fd, sig: sent.append((fd, sig))):
                 got = _collect_worker_reply(proc, b"", 2.0)
             self.assertEqual(got["status"], "interrupted")
-            self.assertEqual(opened, [91])
+            self.assertTrue(opened)
+            self.assertEqual(set(opened), {91})
             self.assertEqual(sent, [])
-            self.assertIn(91, closed)
+            self.assertEqual(closed, opened)
             self.assertIsNone(proc.poll())
         finally:
             if proc.poll() is None:
@@ -35455,7 +35483,7 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                 mock.patch("opg.native_supervisor.os.listdir", return_value=[str(identity[0])]), \
                 mock.patch("opg.native_supervisor._proc_stat", return_value=(identity, "R")), \
                 mock.patch("opg.native_supervisor.os.pidfd_open", return_value=74), \
-                mock.patch("builtins.open", return_value=__import__("io").StringIO("Pid:\t424245\n")), \
+                mock.patch("builtins.open", side_effect=lambda *_a, **_k: __import__("io").StringIO("Pid:\t424245\n")), \
                 mock.patch("opg.native_supervisor.os.close"), \
                 mock.patch("opg.native_supervisor.signal.pidfd_send_signal",
                            side_effect=lambda _fd, sig: sent.append(sig)), \
@@ -35487,22 +35515,27 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             stderr=subprocess.PIPE, start_new_session=True)
         real_open = os.pidfd_open
         real_fstat = os.fstat
+        real_close = os.close
         opened = []
         injected = {"done": False}
         def tracked_open(pid, flags=0):
             fd = real_open(pid, flags)
             opened.append(fd)
             return fd
-        def interrupt_first_fstat(fd):
+        def close_then_error(fd):
+            # R17B-8: no identity prepass remains; a close that
+            # releases the descriptor but reports an error is
+            # treated as closed and never retried.
+            result = real_close(fd)
             if opened and fd == opened[0] and not injected["done"]:
                 injected["done"] = True
-                raise KeyboardInterrupt("close prepass interruption")
-            return real_fstat(fd)
+                raise OSError(5, "close reported EIO after release")
+            return result
         try:
             with mock.patch("opg.native_supervisor.os.pidfd_open",
                             side_effect=tracked_open), \
-                    mock.patch("opg.native_supervisor.os.fstat",
-                               side_effect=interrupt_first_fstat):
+                    mock.patch("opg.native_supervisor.os.close",
+                               side_effect=close_then_error):
                 got = _collect_worker_reply(proc, b"", 0.02)
             self.assertEqual(got["status"], "interrupted")
             self.assertTrue(injected["done"])
@@ -35656,12 +35689,24 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                 mock.patch("opg.native_supervisor.os.listdir", return_value=[str(identity[0])]), \
                 mock.patch("opg.native_supervisor._proc_stat", side_effect=fake_stat), \
                 mock.patch("opg.native_supervisor.os.pidfd_open", return_value=71), \
-                mock.patch("builtins.open", return_value=__import__("io").StringIO("Pid:\t424242\n")), \
+                mock.patch("builtins.open", side_effect=lambda *_a, **_k: __import__("io").StringIO("Pid:\t424242\n")), \
                 mock.patch("opg.native_supervisor.os.close"), \
                 mock.patch("opg.native_supervisor.signal.pidfd_send_signal",
                            side_effect=signal_member):
             sent, complete = native_supervisor_module._signal_worker_members(
                 identity[0], identity, proc=mock.Mock(pid=identity[0]))
+            # R17A-1: a zombie leader invalidates live clear
+            # passes (it may have forked a successor before
+            # exiting); clear is proven only after the caller
+            # reaps it and rescans in reaped mode.
+            self.assertFalse(complete)
+            with mock.patch("opg.native_supervisor.os.listdir",
+                            return_value=[]):
+                _sent2, complete = (
+                    native_supervisor_module._signal_worker_members(
+                        identity[0], identity,
+                        proc=mock.Mock(pid=identity[0]),
+                        allow_reaped=True))
         self.assertTrue(complete)
         self.assertIn(identity[0], sent)
 
@@ -35765,7 +35810,15 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             got = _collect_worker_reply(proc, b"", 0.02)
         self.assertEqual(got["status"], "interrupted")
         self.assertIn("identity", got.get("detail", "") + " namespace")
-        self.assertIsNotNone(proc.returncode)
+        # R17B-1: with procfs identity unverifiable, no held
+        # pidfd proof exists, so the collector neither signals
+        # nor reaps the child; the obligation is retained.
+        self.assertIsNone(proc.returncode)
+        self.assertIn(proc, native_supervisor_module._WORKER_ORPHANS)
+        proc.kill()
+        proc.wait()
+        native_supervisor_module._sweep_worker_orphans()
+        self.assertNotIn(proc, native_supervisor_module._WORKER_ORPHANS)
 
     def test_r10_helper_fault_between_fd_return_and_slot_store_closes_fd(self):
         slot = {"pidfd": __import__("ctypes").c_int(-1)}
@@ -36300,8 +36353,16 @@ def sender():
     os.kill(os.getpid(), signal.SIGTERM)
 threading.Thread(target=sender).start()
 started = time.monotonic()
+# R17B-1: leader proof itself needs one pidfd (held from
+# capture); fail only the member pins (opg-member-pin
+# threads) so the residual rounds are what the latch aborts.
+real_pidfd_open = os.pidfd_open
+def pin_fails_after_proof(pid, flags=0):
+    if threading.current_thread().name == "opg-member-pin":
+        raise OSError("pin unavailable")
+    return real_pidfd_open(pid, flags)
 with mock.patch.object(m.os, "pidfd_open",
-                       side_effect=OSError("pin unavailable")):
+                       side_effect=pin_fails_after_proof):
     _sent, complete = m._signal_worker_members(
         leader.pid, identity, proc=leader)
 returned = time.monotonic()
@@ -36511,23 +36572,36 @@ os.kill(child_pid, signal.SIGKILL)
         import signal as signal_module
 
         leader_src = (
-            "import os, sys\n"
+            "import os, sys, time\n"
             "child = os.fork()\n"
             "if child == 0:\n"
-            "    import time; time.sleep(30); os._exit(0)\n"
-            "sys.stdout.write(str(child) + '\\n'); sys.stdout.flush()\n")
+            "    time.sleep(30); os._exit(0)\n"
+            "sys.stdout.write(str(child) + '\\n'); sys.stdout.flush()\n"
+            "time.sleep(30)\n")
         leader = subprocess.Popen(
             [sys.executable, "-c", leader_src],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True)
         descendant = int(leader.stdout.readline().decode().strip())
         identity = native_supervisor_module._proc_identity(leader.pid)
-        # The leader exits and stays an unreaped zombie (its PID
-        # still held) while the descendant lives. R15B-2: the
-        # sweep's zombie observation incarnation-binds the
-        # descendant before the poll reaps the leader; a leader
-        # already reaped with no bound data is the fail-closed
-        # replacement case covered by the R15 regression.
+        # R17B-1/B-4: production entries hold the leader pidfd
+        # and capture the tick bound while it proves the leader
+        # unreaped. Establish that proof, then kill the leader
+        # so it stays an unreaped zombie (its PID still held by
+        # the pinned incarnation) while the descendant lives; a
+        # leader already reaped with no bound data is the
+        # fail-closed replacement case covered by R15.
+        saved_setup = self._save_registries()
+        native_supervisor_module._WORKER_ORPHANS.append(leader)
+        native_supervisor_module._WORKER_ORPHAN_IDENTITIES[leader] = identity
+        time.sleep(0.05)
+        native_supervisor_module._capture_reap_bound(leader)
+        _pidfds = getattr(
+            native_supervisor_module, "_WORKER_ORPHAN_PIDFDS", None)
+        self.assertTrue(
+            _pidfds is None or _pidfds.get(leader, -1) >= 0,
+            "no held pidfd")
+        leader.kill()
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             try:
@@ -36539,10 +36613,8 @@ os.kill(child_pid, signal.SIGKILL)
             except OSError:
                 break
             time.sleep(0.01)
-        saved = self._save_registries()
+        saved = saved_setup
         try:
-            native_supervisor_module._WORKER_ORPHANS.append(leader)
-            native_supervisor_module._WORKER_ORPHAN_IDENTITIES[leader] = identity
             for _attempt in range(3):
                 native_supervisor_module._sweep_worker_orphans()
                 if leader not in native_supervisor_module._WORKER_ORPHANS:
@@ -36862,6 +36934,11 @@ identity = m._proc_identity(worker.pid)
 # out with the group unproven leaves it).
 m._WORKER_ORPHANS.append(worker)
 m._WORKER_ORPHAN_IDENTITIES[worker] = identity
+# R17B-1: production entries hold the leader pidfd from proof
+# capture; establish that held proof while the worker lives.
+m._capture_reap_bound(worker)
+_pidfds = getattr(m, "_WORKER_ORPHAN_PIDFDS", None)
+assert _pidfds is None or _pidfds.get(worker, -1) >= 0, "no held pidfd"
 assert worker.returncode is None
 # Latch cancellation, then let the worker exit while the host lives.
 os.kill(os.getpid(), signal.SIGTERM)
@@ -37320,7 +37397,7 @@ class WorkerR16FixTest(WorkerSubstrateTestBase):
         try:
             def collect(*_args, **kwargs):
                 _close_transferred_launch_pidfd(kwargs)
-                return {"status": "exited", "stdout": reply}
+                return {"status": "exited", "exit_status": 4, "stdout": reply}
 
             with mock.patch("opg.native_supervisor.subprocess.Popen",
                             return_value=proc), \
@@ -37750,3 +37827,723 @@ for orphan in orphans:
                 other.kill()
                 other.wait()
             proc.close()
+
+
+class WorkerR17FixTest(WorkerSubstrateTestBase):
+    """Sol R17 fix round: one discriminating regression per item."""
+
+    def _run_script(self, script, timeout=30):
+        proc = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True,
+            timeout=timeout, env={**os.environ, "PYTHONPATH": os.getcwd()})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc
+
+    def _save_registries(self):
+        module = native_supervisor_module
+        saved = (
+            list(module._WORKER_ORPHANS),
+            dict(module._WORKER_ORPHAN_IDENTITIES),
+            dict(getattr(module, "_WORKER_ORPHAN_CEILINGS", {})),
+            {key: set(value) for key, value in
+             getattr(module, "_WORKER_ORPHAN_MEMBERS", {}).items()},
+            dict(getattr(module, "_WORKER_ORPHAN_BOUND_UNTIL", {})),
+            set(getattr(module, "_WORKER_ORPHAN_UNPROVEN", set())),
+            dict(getattr(module, "_WORKER_ORPHAN_REAP_IDENTITIES", {})),
+            list(getattr(module, "_WORKER_ORPHAN_PENDING", [])),
+            dict(getattr(module, "_WORKER_ORPHAN_PIDFDS", {})),
+            set(getattr(module, "_WORKER_ORPHAN_REAPED_MODE", set())),
+            dict(getattr(module, "_WORKER_ORPHAN_EXIT_STATUS", {})),
+        )
+        module._WORKER_ORPHANS.clear()
+        module._WORKER_ORPHAN_IDENTITIES.clear()
+        for name in ("_WORKER_ORPHAN_CEILINGS", "_WORKER_ORPHAN_MEMBERS",
+                     "_WORKER_ORPHAN_BOUND_UNTIL",
+                     "_WORKER_ORPHAN_REAP_IDENTITIES",
+                     "_WORKER_ORPHAN_PIDFDS",
+                     "_WORKER_ORPHAN_EXIT_STATUS"):
+            if hasattr(module, name):
+                getattr(module, name).clear()
+        for name in ("_WORKER_ORPHAN_UNPROVEN",
+                     "_WORKER_ORPHAN_REAPED_MODE"):
+            if hasattr(module, name):
+                getattr(module, name).clear()
+        if hasattr(module, "_WORKER_ORPHAN_PENDING"):
+            module._WORKER_ORPHAN_PENDING.clear()
+        if hasattr(module, "_WORKER_ORPHAN_SET"):
+            module._WORKER_ORPHAN_SET.clear()
+        return saved
+
+    def _restore_registries(self, saved):
+        module = native_supervisor_module
+        (orphans, identities, ceilings, members, bound_until,
+         unproven, reap_identities, pending, pidfds, reaped_mode,
+         exit_status) = saved
+        # Close held pidfds created during the test.
+        for proc, fd in list(getattr(
+                module, "_WORKER_ORPHAN_PIDFDS", {}).items()):
+            if pidfds.get(proc) != fd and fd is not None and fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        module._WORKER_ORPHANS[:] = orphans
+        for name, values in (
+                ("_WORKER_ORPHAN_IDENTITIES", identities),
+                ("_WORKER_ORPHAN_CEILINGS", ceilings),
+                ("_WORKER_ORPHAN_MEMBERS", members),
+                ("_WORKER_ORPHAN_BOUND_UNTIL", bound_until),
+                ("_WORKER_ORPHAN_REAP_IDENTITIES", reap_identities),
+                ("_WORKER_ORPHAN_PIDFDS", pidfds),
+                ("_WORKER_ORPHAN_EXIT_STATUS", exit_status)):
+            if hasattr(module, name):
+                getattr(module, name).clear()
+                getattr(module, name).update(values)
+        for name, values in (("_WORKER_ORPHAN_UNPROVEN", unproven),
+                             ("_WORKER_ORPHAN_REAPED_MODE", reaped_mode)):
+            if hasattr(module, name):
+                getattr(module, name).clear()
+                getattr(module, name).update(values)
+        if hasattr(module, "_WORKER_ORPHAN_PENDING"):
+            module._WORKER_ORPHAN_PENDING[:] = pending
+        if hasattr(module, "_WORKER_ORPHAN_SET"):
+            module._WORKER_ORPHAN_SET.clear()
+            module._WORKER_ORPHAN_SET.update(orphans)
+
+    def _spawn_leader_with_descendant(self, leader_sleep=30):
+        leader_src = (
+            "import os, sys, time\n"
+            "child = os.fork()\n"
+            "if child == 0:\n"
+            "    time.sleep(30); os._exit(0)\n"
+            "sys.stdout.write(str(child) + '\\n'); sys.stdout.flush()\n"
+            f"time.sleep({leader_sleep})\n")
+        leader = subprocess.Popen(
+            [sys.executable, "-c", leader_src],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        descendant = int(leader.stdout.readline().decode().strip())
+        return leader, descendant
+
+    def _kill_quietly(self, pid):
+        import signal as signal_module
+        try:
+            os.kill(pid, signal_module.SIGKILL)
+        except OSError:
+            pass
+
+    # R17A-1: a descendant that forks a successor and exits
+    # mid-scan (vanishing or zombie at its stat read) must keep
+    # the obligation: the pass is invalid, never proven clear.
+    def test_r17_clear_scan_invalidated_by_vanished_descendant(self):
+        identity = (424299, 100, 424299, 424299)
+        descendant_pid = 424300
+        successor_pid = 424301
+        successor = (successor_pid, 200, 424299, 424299)
+
+        class _Stub:
+            pid = 424299
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+        stub = _Stub()
+        for vanish in (True, False):
+            listdirs = {"n": 0}
+
+            def listdir(_path):
+                listdirs["n"] += 1
+                return ([str(descendant_pid)] if listdirs["n"] == 1
+                        else [str(successor_pid)])
+
+            def stat(pid):
+                if pid == descendant_pid:
+                    if vanish:
+                        raise FileNotFoundError("descendant vanished")
+                    return (descendant_pid, 150, 424299, 424299), "Z"
+                return successor, "R"
+
+            saved = self._save_registries()
+            try:
+                with mock.patch(
+                        "opg.native_supervisor._procfs_matches_caller",
+                        return_value=True), \
+                        mock.patch("opg.native_supervisor.os.listdir",
+                                   side_effect=listdir), \
+                        mock.patch("opg.native_supervisor._proc_stat",
+                                   side_effect=stat), \
+                        mock.patch("opg.native_supervisor._proc_ppid",
+                                   return_value=descendant_pid):
+                    _sent, complete = (
+                        native_supervisor_module._signal_worker_members(
+                            424299, identity, proc=stub,
+                            allow_reaped=True))
+                    self.assertFalse(
+                        complete,
+                        "fork-and-exit mid-scan retired as proven clear")
+                    # The reap-only clear check has the same
+                    # list-then-stat gap and the same rule.
+                    listdirs["n"] = 0
+                    native_supervisor_module._WORKER_ORPHAN_IDENTITIES[
+                        stub] = identity
+                    self.assertFalse(
+                        native_supervisor_module._group_clear_unproven(
+                            stub),
+                        "reap-only scan retired a forked successor")
+            finally:
+                self._restore_registries(saved)
+
+    # R17A-2/B5: a pending merge larger than the sweep budget
+    # yields at the deadline/latch instead of draining whole;
+    # registration defers within budget under lock contention;
+    # the reap loop checks budget before any reap attempt.
+    def test_r17_merge_slices_and_registration_defers(self):
+        self._run_script(r'''
+import os, signal, subprocess, sys, threading, time
+import opg.native_supervisor as m
+m._establish_supervisor_signal_contract()
+
+class Stub:
+    def __init__(self, pid):
+        self.pid = pid
+        self.returncode = 0
+    def poll(self):
+        return 0
+
+# A retained list large enough that a linear membership scan
+# per merged item blows the sweep budget several times over,
+# and a pending backlog whose merge alone exceeds the budget.
+for i in range(5000):
+    m._WORKER_ORPHANS.append(Stub(900000 + i))
+for i in range(200000):
+    m._WORKER_ORPHAN_PENDING.append((Stub(800000 + i), None, True))
+sent_at = {}
+def sender():
+    time.sleep(0.15)
+    sent_at["t"] = time.monotonic()
+    os.kill(os.getpid(), signal.SIGTERM)
+threading.Thread(target=sender).start()
+started = time.monotonic()
+m._sweep_worker_orphans(deadline=started + 0.25)
+returned = time.monotonic()
+assert returned - sent_at["t"] <= 1.0, returned - sent_at["t"]
+assert returned - started < 1.5, returned - started
+assert m._WORKER_ORPHAN_PENDING, "merge drained past its budget"
+''', timeout=60)
+        # Registration under full lock contention defers.
+        module = native_supervisor_module
+        saved = self._save_registries()
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            module._WORKER_ORPHANS_LOCK.acquire()
+            module._WORKER_ORPHAN_PENDING_LOCK.acquire()
+            outcome = {}
+
+            def register():
+                started = time.monotonic()
+                module._register_worker_orphan(
+                    proc, deadline=started + 0.2)
+                outcome["elapsed"] = time.monotonic() - started
+
+            thread = threading.Thread(target=register)
+            thread.start()
+            thread.join(2)
+            self.assertFalse(thread.is_alive(),
+                             "registration blocked past its budget")
+            self.assertLess(outcome["elapsed"], 1.0)
+            module._WORKER_ORPHAN_PENDING_LOCK.release()
+            module._WORKER_ORPHANS_LOCK.release()
+            module._sweep_worker_orphans(
+                deadline=time.monotonic() + 1.0)
+            self.assertIn(proc, module._WORKER_ORPHANS,
+                          "deferred registration was lost")
+            # Budget is checked before any synchronous reap.
+            reap_calls = []
+            with mock.patch(
+                    "opg.native_supervisor._reap_entry",
+                    side_effect=lambda *a, **k: reap_calls.append(1)
+                    or False):
+                module._bounded_worker_wait(proc, timeout=0)
+            self.assertEqual(reap_calls, [],
+                             "reap attempted with no budget remaining")
+        finally:
+            for lock in (module._WORKER_ORPHAN_PENDING_LOCK,
+                         module._WORKER_ORPHANS_LOCK):
+                try:
+                    lock.release()
+                except RuntimeError:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            self._restore_registries(saved)
+
+    # R17B-1: a same-tick replacement sharing the identity
+    # tuple is never adopted by a tuple reopen; no-pipe
+    # children get no fresh identity from parentage alone.
+    def test_r17_same_tick_replacement_never_adopted(self):
+        import signal as signal_module
+
+        module = native_supervisor_module
+        original = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        replacement = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        saved = self._save_registries()
+        try:
+            identity = (original.pid, 100, original.pid, original.pid)
+            os.kill(original.pid, signal_module.SIGKILL)
+            os.waitpid(original.pid, 0)
+            self.assertIsNone(original.returncode)
+            real_open = open
+            real_pidfd_open = os.pidfd_open
+
+            def fdinfo_open(path, *args, **kwargs):
+                if isinstance(path, str) and path.startswith(
+                        "/proc/self/fdinfo/"):
+                    return __import__("io").StringIO(
+                        f"Pid:\t{original.pid}\n")
+                return real_open(path, *args, **kwargs)
+
+            module._WORKER_ORPHANS.append(original)
+            module._WORKER_ORPHAN_IDENTITIES[original] = identity
+            with mock.patch("opg.native_supervisor.os.pidfd_open",
+                            side_effect=lambda pid, flags=0:
+                            real_pidfd_open(replacement.pid, flags)), \
+                    mock.patch("opg.native_supervisor._proc_identity",
+                               return_value=identity), \
+                    mock.patch("builtins.open", side_effect=fdinfo_open), \
+                    mock.patch("opg.native_supervisor.os.waitid",
+                               return_value=__import__("types").SimpleNamespace(
+                                   si_pid=original.pid)):
+                module._capture_reap_bound(original)
+                self.assertNotIn(
+                    original, module._WORKER_ORPHAN_BOUND_UNTIL,
+                    "bound refresh certified a same-tick replacement")
+                self.assertEqual(
+                    module._pidfd_for_identity(original, identity), -1,
+                    "tuple reopen adopted a same-tick replacement")
+                self.assertFalse(module._reap_entry(original))
+            self.assertIsNone(replacement.poll(),
+                              "replacement child was reaped or killed")
+            # No-pipe compatibility: parentage + live state is
+            # not an identity proof.
+            no_pipe = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True)
+            try:
+                self.assertIsNone(
+                    module._capture_entry_identity(no_pipe),
+                    "no-pipe child adopted from parentage alone")
+            finally:
+                no_pipe.kill()
+                no_pipe.wait()
+        finally:
+            if replacement.poll() is None:
+                replacement.kill()
+                replacement.wait()
+            for stream in (original.stdin, original.stdout,
+                           original.stderr, replacement.stdin,
+                           replacement.stdout, replacement.stderr):
+                try:
+                    stream.close()
+                except BaseException:
+                    pass
+            self._restore_registries(saved)
+
+    # R17B-2: a worker that exits before its pin is proven
+    # keeps its launch pidfd as a reap obligation; the genuine
+    # zombie is reaped through P_PIDFD, never stranded.
+    def test_r17_pin_failed_zombie_is_reaped(self):
+        module = native_supervisor_module
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.exit(3)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        saved = self._save_registries()
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    _ident, state = module._proc_stat(child.pid)
+                    if state == "Z":
+                        break
+                except OSError:
+                    break
+                time.sleep(0.01)
+            pin = {"pidfd": -1, "identity": None}
+            module._pin_worker_launch_child(child, pin)
+            self.assertTrue(pin.get("reap_only"),
+                            "pin-failed zombie kept no reap pidfd")
+            self.assertGreaterEqual(pin["pidfd"], 0)
+            settled = module._bounded_worker_wait(
+                child, timeout=1.0, identity=pin["identity"],
+                identity_proven=False, pidfd=pin["pidfd"],
+                reap_identity=pin["identity"])
+            self.assertEqual(child.returncode, 3,
+                             "genuine zombie was stranded unreaped")
+            self.assertTrue(settled)
+            self.assertNotIn(child, module._WORKER_ORPHANS)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            self._restore_registries(saved)
+
+    # R17B-3: a competing reap (populated returncode or raw
+    # waitpid ECHILD) keeps the group obligation and retries
+    # descendant cleanup from saved proof.
+    def test_r17_competing_reap_retains_and_retries(self):
+        # Collector path: competing poll() reaps the leader
+        # during collection; the bound descendant is still
+        # cleaned up and the entry retired.
+        leader, descendant = self._spawn_leader_with_descendant(
+            leader_sleep=0.05)
+        saved = self._save_registries()
+        try:
+            real_status = native_supervisor_module._pidfd_exit_status
+
+            def status_then_poll(fd, pid):
+                captured = real_status(fd, pid)
+                if captured is not None:
+                    leader.poll()
+                return captured
+
+            with mock.patch(
+                    "opg.native_supervisor._pidfd_exit_status",
+                    side_effect=status_then_poll):
+                got = _collect_worker_reply(leader, b"{}", 5.0)
+            self.assertEqual(leader.returncode, 0)
+            deadline = time.monotonic() + 3
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    _ident, state = (
+                        native_supervisor_module._proc_stat(descendant))
+                    alive = state != "Z"
+                except OSError:
+                    alive = False
+                if not alive:
+                    break
+                time.sleep(0.01)
+            self.assertFalse(
+                alive, "bound descendant survived competing reap")
+            self.assertNotIn(leader, native_supervisor_module._WORKER_ORPHANS)
+        finally:
+            self._kill_quietly(descendant)
+            if leader.poll() is None:
+                leader.kill()
+                leader.wait()
+            self._restore_registries(saved)
+
+        # Sweep path: raw waitpid leaves returncode unset; the
+        # held pidfd's ECHILD selects reaped-mode retry.
+        leader, descendant = self._spawn_leader_with_descendant()
+        saved = self._save_registries()
+        try:
+            module = native_supervisor_module
+            identity = module._proc_identity(leader.pid)
+            module._WORKER_ORPHANS.append(leader)
+            module._WORKER_ORPHAN_IDENTITIES[leader] = identity
+            time.sleep(0.05)
+            module._capture_reap_bound(leader)
+            self.assertGreaterEqual(
+                module._WORKER_ORPHAN_PIDFDS.get(leader, -1), 0)
+            leader.kill()
+            os.waitpid(leader.pid, 0)
+            self.assertIsNone(leader.returncode)
+            module._sweep_worker_orphans()
+            deadline = time.monotonic() + 3
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    _ident, state = (
+                        native_supervisor_module._proc_stat(descendant))
+                    alive = state != "Z"
+                except OSError:
+                    alive = False
+                if not alive:
+                    break
+                time.sleep(0.01)
+            self.assertFalse(
+                alive, "ECHILD sweep never retried descendant cleanup")
+            self.assertNotIn(leader, module._WORKER_ORPHANS)
+        finally:
+            self._kill_quietly(descendant)
+            if leader.poll() is None:
+                leader.kill()
+                leader.wait()
+            self._restore_registries(saved)
+
+    # R17B-4: the bound is captured while the held pidfd
+    # still proves an unreaped leader, before the collector
+    # reaps — even when the live scan is unavailable.
+    def test_r17_bound_captured_before_collector_reap(self):
+        leader, descendant = self._spawn_leader_with_descendant()
+        saved = self._save_registries()
+        try:
+            real_listdir = os.listdir
+
+            def listdir(path):
+                if leader.returncode is None:
+                    raise OSError("live scan unavailable")
+                return real_listdir(path)
+
+            with mock.patch("opg.native_supervisor.os.listdir",
+                            side_effect=listdir):
+                got = _collect_worker_reply(leader, b"{}", 0.3)
+            self.assertEqual(got["status"], "timeout")
+            self.assertIsNotNone(leader.returncode)
+            deadline = time.monotonic() + 3
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    _ident, state = (
+                        native_supervisor_module._proc_stat(descendant))
+                    alive = state != "Z"
+                except OSError:
+                    alive = False
+                if not alive:
+                    break
+                time.sleep(0.01)
+            self.assertFalse(
+                alive,
+                "descendant stranded: bound captured after reap")
+        finally:
+            self._kill_quietly(descendant)
+            if leader.poll() is None:
+                leader.kill()
+                leader.wait()
+            self._restore_registries(saved)
+
+    # R17B-6: a collector setup failure closes the launch
+    # pidfd exactly once (armed handoff), never leaks it.
+    def test_r17_collector_setup_failure_closes_pidfd_once(self):
+        module = native_supervisor_module
+        proc = _FakeWorkerProc(b"{}", op="initialize")
+        real_owned = module._pidfd_open_owned
+        opened = []
+        closed = []
+        real_close = os.close
+
+        def track_owned(pid, slot):
+            fd = real_owned(pid, slot)
+            opened.append(fd)
+            return fd
+
+        def track_close(fd):
+            if fd in opened:
+                closed.append(fd)
+            return real_close(fd)
+
+        real_stdin = proc.stdin
+
+        class _BrokenStdin:
+            # The launch pin's pipe binding succeeds; the
+            # collector's own stdin setup then fails, after
+            # the handoff point (R17B-6).
+            def __init__(self):
+                self.calls = 0
+
+            def fileno(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return real_stdin.fileno()
+                raise OSError("stdin setup failed")
+
+            def close(self):
+                pass
+
+        proc.stdin = _BrokenStdin()
+        try:
+            with mock.patch("opg.native_supervisor.subprocess.Popen",
+                            return_value=proc), \
+                    mock.patch("opg.native_supervisor._pidfd_open_owned",
+                               side_effect=track_owned), \
+                    mock.patch("opg.native_supervisor.os.close",
+                               side_effect=track_close):
+                result = _launch_worker(self.driver_request("initialize"))
+            self.assertEqual(result["outcome"], "unknown")
+            self.assertEqual(len(opened), 1)
+            self.assertEqual(closed.count(opened[0]), 1,
+                             "launch pidfd not closed exactly once")
+            with self.assertRaises(OSError):
+                os.fstat(opened[0])
+        finally:
+            proc.stdin = real_stdin
+            proc.close()
+
+    # R17B-7: a pidfd acquired after the caller's deadline is
+    # closed by the helper, never published into the slot.
+    def test_r17_late_pidfd_is_closed_by_helper(self):
+        module = native_supervisor_module
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            identity = module._proc_identity(proc.pid)
+            real_open = os.pidfd_open
+            opened = []
+
+            def slow_open(pid, flags=0):
+                time.sleep(0.3)
+                fd = real_open(pid, flags)
+                opened.append(fd)
+                return fd
+
+            started = time.monotonic()
+            with mock.patch("opg.native_supervisor.os.pidfd_open",
+                            side_effect=slow_open):
+                killed = module._kill_worker_pidfd(
+                    proc, identity,
+                    deadline=time.monotonic() + 0.05)
+            elapsed = time.monotonic() - started
+            self.assertFalse(killed)
+            self.assertLess(elapsed, 0.25,
+                            "fallback kill waited past its deadline")
+            self.assertIsNone(proc.poll())
+            time.sleep(0.5)
+            self.assertTrue(opened)
+            for fd in opened:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    # R17B-8: the close retry never closes a recycled
+    # timerfd; one clear-before-close attempt only.
+    def test_r17_close_never_touches_recycled_timerfd(self):
+        import ctypes
+
+        module = native_supervisor_module
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; sys.stdin.read(); print('{}')"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        real_create_owned = module._timerfd_create_owned
+        real_close = os.close
+        real_fstat = os.fstat
+        timerfds = []
+        close_attempts = []
+        recycled = {}
+
+        def track_create(create, clock_id, flags, slot):
+            fd = real_create_owned(create, clock_id, flags, slot)
+            timerfds.append(fd)
+            recycled["stat"] = real_fstat(fd)
+            return fd
+
+        libc = ctypes.CDLL(None, use_errno=True)
+
+        def close_then_recycle(fd):
+            if timerfds and fd == timerfds[0]:
+                close_attempts.append(fd)
+                real_close(fd)
+                # Recycle the number for a fresh timerfd, then
+                # report the close as failed.
+                recycled["fd"] = libc.timerfd_create(
+                    time.CLOCK_MONOTONIC, os.O_CLOEXEC)
+                raise OSError(5, "close reported EIO after release")
+            return real_close(fd)
+
+        def fstat_matching(fd):
+            if recycled.get("fd") == fd and "stat" in recycled:
+                return recycled["stat"]
+            return real_fstat(fd)
+
+        try:
+            with mock.patch(
+                    "opg.native_supervisor._timerfd_create_owned",
+                    side_effect=track_create), \
+                    mock.patch("opg.native_supervisor.os.close",
+                               side_effect=close_then_recycle), \
+                    mock.patch("opg.native_supervisor.os.fstat",
+                               side_effect=fstat_matching):
+                got = _collect_worker_reply(proc, b"", 2.0)
+            self.assertEqual(got["status"], "interrupted")
+            self.assertEqual(len(close_attempts), 1,
+                             "owned timerfd close was retried")
+            self.assertIn("fd", recycled)
+            real_fstat(recycled["fd"])  # replacement still open
+        finally:
+            if recycled.get("fd") is not None:
+                try:
+                    real_close(recycled["fd"])
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    # R17B-9: acceptance uses the verified snapshot; a late
+    # poll() overwriting returncode with zero cannot flip an
+    # exit-4 worker into an accepted reply.
+    def test_r17_late_poll_cannot_overwrite_verified_status(self):
+        reply = json.dumps(
+            {"v": 1, "op": "initialize", "outcome": "initialized",
+             "state": "idle", "detail": "ok", "runner_invoked": False,
+             "result": None, "grantable": None}).encode()
+        import base64
+        encoded = base64.b64encode(reply).decode("ascii")
+        code = ("import base64,sys; sys.stdin.buffer.read(); "
+                "sys.stdout.buffer.write(base64.b64decode(%r)); "
+                "sys.stdout.buffer.flush(); sys.exit(4)" % encoded)
+
+        class _FlipPopen(_RealPopen):
+            def __init__(self, *args, **kwargs):
+                self._rc = None
+                self._rc_reads = 0
+                super().__init__(
+                    [sys.executable, "-c", code],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, close_fds=True,
+                    start_new_session=True)
+
+            @property
+            def returncode(self):
+                if self._rc is None:
+                    return None
+                self._rc_reads += 1
+                # A concurrent poll's ECHILD handler lands
+                # after the collector's verification reads.
+                return self._rc if self._rc_reads <= 2 else 0
+
+            @returncode.setter
+            def returncode(self, value):
+                self._rc = value
+                self._rc_reads = 0
+
+        proc = _FlipPopen()
+        try:
+            with mock.patch("opg.native_supervisor.subprocess.Popen",
+                            return_value=proc):
+                result = _launch_worker(
+                    self.driver_request("initialize"),
+                    timeout_seconds=5)
+            self.assertEqual(
+                result["outcome"], "unknown",
+                "reply accepted on a poll-synthesized zero")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except BaseException:
+                pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except BaseException:
+                    pass
