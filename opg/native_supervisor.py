@@ -24901,16 +24901,17 @@ def _launch_worker(request, *, timeout_seconds=None):
         launch_deadline_ns = now_ns + min(max_delta, max(0, requested))
     except (TypeError, ValueError, OverflowError, OSError):
         launch_deadline_ns = 0
+    proc = None
     try:
-        proc = subprocess.Popen(
+        launch_interrupt = {"seen": False}
+        proc = _acquire_in_helper(lambda: subprocess.Popen(
             [sys.executable, "-m", "opg.native_supervisor", "--worker"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, close_fds=True, pass_fds=(),
-            start_new_session=True, env=env)
-    except OSError as exc:
-        return _worker_result(req.op, "refused",
-                              detail=f"worker launch failed: {exc}")
-    try:
+            start_new_session=True, env=env),
+            raise_interrupt=False, interrupt_state=launch_interrupt)
+        if launch_interrupt["seen"]:
+            raise KeyboardInterrupt("interrupted during worker launch")
         if timeout_seconds is None:
             timeout_seconds = _WORKER_DEFAULT_TIMEOUT_SECONDS
         _sweep_worker_orphans()
@@ -24922,19 +24923,16 @@ def _launch_worker(request, *, timeout_seconds=None):
         # Collection handles its own failures; this belt keeps
         # any residual post-launch exception an unknown outcome
         # with the worker killed, never an escaped exception.
-        try:
-            proc.kill()
-        except BaseException:
-            pass
-        try:
-            _bounded_worker_wait(proc)
-        except BaseException:
-            pass
+        if proc is None:
+            return _worker_result(req.op, "refused",
+                                  detail="worker launch failed before start")
+        try: proc.kill()
+        except BaseException: pass
+        try: _bounded_worker_wait(proc)
+        except BaseException: pass
         for stream in (proc.stdin, proc.stdout, proc.stderr):
-            try:
-                stream.close()
-            except BaseException:
-                pass
+            try: stream.close()
+            except BaseException: pass
         return _worker_result(
             req.op, "unknown",
             detail="worker reply collection failed; inspect "
@@ -24942,8 +24940,9 @@ def _launch_worker(request, *, timeout_seconds=None):
     if collected["status"] == "timeout":
         return _worker_result(
             req.op, "unknown",
-            detail="worker exceeded its time budget and was killed; "
-                   "inspect durable state before any retry")
+            detail=(collected.get("detail") or
+                    "worker exceeded its time budget and was killed; "
+                    "inspect durable state before any retry"))
     if collected["status"] == "overflow":
         return _worker_result(
             req.op, "unknown",
@@ -24952,8 +24951,9 @@ def _launch_worker(request, *, timeout_seconds=None):
     if collected["status"] == "interrupted":
         return _worker_result(
             req.op, "unknown",
-            detail="worker reply collection was interrupted; inspect "
-                   "durable state before any retry")
+            detail=(collected.get("detail") or
+                    "worker reply collection was interrupted; inspect "
+                    "durable state before any retry"))
     if proc.returncode != 0:
         return _worker_result(
             req.op, "unknown",
@@ -24970,24 +24970,30 @@ def _launch_worker(request, *, timeout_seconds=None):
 
 
 _WORKER_ORPHANS = []
+_WORKER_ORPHANS_LOCK = threading.Lock()
+_WORKER_ORPHAN_SWEEP_HOOK = None
+_WORKER_ACQUIRE_BEFORE_STORE_HOOK = None
 
 
 def _sweep_worker_orphans():
     """Reap retained workers opportunistically using Popen's locked poll."""
-    alive = []
-    for proc in tuple(_WORKER_ORPHANS):
-        try:
-            if proc.poll() is None:
-                alive.append(proc)
-        except BaseException:
-            alive.append(proc)
-    _WORKER_ORPHANS[:] = alive
+    with _WORKER_ORPHANS_LOCK:
+        entries = tuple(_WORKER_ORPHANS)
+        if _WORKER_ORPHAN_SWEEP_HOOK is not None:
+            _WORKER_ORPHAN_SWEEP_HOOK()
+        for proc in entries:
+            try:
+                if proc.poll() is not None:
+                    _WORKER_ORPHANS.remove(proc)
+            except BaseException:
+                pass
 
 
 def _bounded_worker_wait(proc, timeout=0.2):
     """Bound post-kill waiting; retain unreaped Popen objects safely."""
-    if proc not in _WORKER_ORPHANS:
-        _WORKER_ORPHANS.append(proc)
+    with _WORKER_ORPHANS_LOCK:
+        if proc not in _WORKER_ORPHANS:
+            _WORKER_ORPHANS.append(proc)
     _sweep_worker_orphans()
     end = time.monotonic() + timeout
     try:
@@ -24995,81 +25001,241 @@ def _bounded_worker_wait(proc, timeout=0.2):
             time.sleep(min(0.01, max(0.0, end-time.monotonic())))
         if proc.poll() is None:
             return False
-        _WORKER_ORPHANS[:] = [item for item in _WORKER_ORPHANS if item is not proc]
+        with _WORKER_ORPHANS_LOCK:
+            if proc in _WORKER_ORPHANS:
+                _WORKER_ORPHANS.remove(proc)
         return True
     except BaseException:
         return False
 
 
 def _pidfd_open_owned(pid, slot):
-    """Acquire a pidfd with signal delivery blocked until its slot owns it."""
-    import ctypes
-    import signal
-    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
-    try:
-        fd = os.pidfd_open(pid, 0)
-        slot["pidfd"].value = fd
-        return fd
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+    """Acquire and immediately publish a pidfd in the helper thread."""
+    fd = os.pidfd_open(pid, 0)
+    if _WORKER_ACQUIRE_BEFORE_STORE_HOOK is not None:
+        try:
+            _WORKER_ACQUIRE_BEFORE_STORE_HOOK("pidfd", fd)
+        except BaseException:
+            os.close(fd)
+            raise
+    slot["pidfd"].value = fd
+    return fd
 
 
 def _timerfd_create_owned(create, clock_id, flags, slot):
-    """Create and record a timerfd before pending termination signals resume."""
+    """Create and immediately publish a timerfd in the helper thread."""
+    fd = create(clock_id, flags)
+    if fd >= 0:
+        if _WORKER_ACQUIRE_BEFORE_STORE_HOOK is not None:
+            try:
+                _WORKER_ACQUIRE_BEFORE_STORE_HOOK("timerfd", fd)
+            except BaseException:
+                os.close(fd)
+                raise
+        slot["timerfd"] = fd
+    return fd
+
+
+def _acquire_in_helper(operation, *, raise_interrupt=True, interrupt_state=None):
+    """Run bounded work off-main-thread and retry joins after interrupts."""
     import signal
-    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    slot = {"value": None, "error": None}
+    finished = threading.Event()
+    def acquire():
+        try:
+            slot["value"] = operation()
+        except BaseException as exc:
+            slot["error"] = exc
+        finally:
+            finished.set()
+    helper = threading.Thread(target=acquire, name="opg-worker-acquire")
+    interrupted = False
+    old_mask = None
+    # Enter try before changing the creator mask; the helper inherits the
+    # blocked mask, while the caller's original mask is always restored.
     try:
-        fd = create(clock_id, flags)
-        if fd >= 0:
-            slot["timerfd"] = fd
-        return fd
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+        helper.start()
+    except KeyboardInterrupt:
+        interrupted = True
+        if not helper.ident:
+            raise
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+        if old_mask is not None:
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+            except KeyboardInterrupt:
+                interrupted = True
+    # Wait on the completion event, not Thread.is_alive()/join(): an
+    # interrupted join() marks the thread stopped in CPython even
+    # while it is still running, which would abandon the acquisition
+    # (and leak e.g. a just-launched worker) with an empty slot.
+    while not finished.is_set():
+        try:
+            finished.wait()
+        except KeyboardInterrupt:
+            interrupted = True
+    helper.join()
+    if interrupt_state is not None:
+        interrupt_state["seen"] = interrupted
+    if slot["error"] is not None:
+        raise slot["error"]
+    if interrupted and raise_interrupt:
+        raise KeyboardInterrupt("interrupted during worker acquisition")
+    return slot["value"]
 
 
-def _signal_worker_members(pgid):
-    """Kill identities still in pgid using pidfds, never a reusable PGID."""
+def _proc_identity(pid):
+    """Return (pid, starttime, session, pgid) from procfs stat."""
+    with open(f"/proc/{pid}/stat", encoding="ascii") as handle:
+        stat = handle.read()
+    fields = stat[stat.rfind(")") + 2:].split()
+    return (int(stat[:stat.find(" (")]), int(fields[19]),
+            int(fields[3]), int(fields[2]))
+
+
+def _proc_stat(pid):
+    with open(f"/proc/{pid}/stat", encoding="ascii") as handle:
+        stat = handle.read()
+    fields = stat[stat.rfind(")") + 2:].split()
+    return ((int(stat[:stat.find(" (")]), int(fields[19]),
+             int(fields[3]), int(fields[2])),
+            fields[0])
+
+
+def _procfs_matches_caller():
+    try:
+        return (_proc_identity("self")[0] == os.getpid()
+                and _proc_identity("self")[3] == os.getpgrp())
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _leader_unreaped(proc, identity):
+    try:
+        if _proc_identity(proc.pid) != identity:
+            return False
+        info = os.waitid(os.P_PID, proc.pid,
+                         os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        return info is None or getattr(info, "si_pid", 0) == proc.pid
+    except (ChildProcessError, OSError, ValueError, IndexError):
+        return False
+
+
+def _signal_worker_members(pgid, identity=None, *, proc=None):
+    """Stop, rescan and kill verified members while leader identity is pinned."""
     import ctypes
     sent = []
-    if not hasattr(signal, "pidfd_send_signal"):
-        return sent
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        try:
-            with open(f"/proc/{pid}/stat", encoding="ascii") as handle:
-                stat = handle.read()
-            fields = stat[stat.rfind(")") + 2:].split()
-            member_pgid = int(fields[2])
-            if member_pgid != pgid:
-                continue
-            member_slot = {"pidfd": ctypes.c_int(-1)}
+    if not hasattr(signal, "pidfd_send_signal") or not _procfs_matches_caller():
+        return sent, False
+    try:
+        identity = identity or _proc_identity(pgid)
+    except (OSError, ValueError, IndexError):
+        return sent, False
+    if identity[0] != pgid or (proc is not None and not _leader_unreaped(proc, identity)):
+        return sent, False
+    pinned = {}
+    stopped = set()
+    incomplete = False
+    try:
+        stabilized = False
+        for _round in range(8):
+            if not _procfs_matches_caller() or (proc is not None and not _leader_unreaped(proc, identity)):
+                break
+            found = set()
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                pid = int(name)
+                ident = None
+                try:
+                    ident, state = _proc_stat(pid)
+                    if ident[3] != pgid or ident[2] != identity[2] or ident[1] < identity[1]:
+                        continue
+                    if state == "Z":
+                        continue
+                    found.add(pid)
+                    if pid in pinned:
+                        continue
+                    fd = os.pidfd_open(pid, 0)
+                    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as handle:
+                        fdinfo = handle.read()
+                    fd_pid = next((line.split(":", 1)[1].strip()
+                                   for line in fdinfo.splitlines()
+                                   if line.startswith("Pid:")), None)
+                    if fd_pid != str(pid):
+                        os.close(fd); incomplete = True; continue
+                    if _proc_identity(pid) != ident:
+                        os.close(fd); incomplete = True; continue
+                    pinned[pid] = (fd, ident)
+                except (OSError, ValueError, IndexError):
+                    # A matching live member which could not be pinned is
+                    # part of the cleanup set, even if signaling is unsafe.
+                    try:
+                        if ident is None:
+                            ident, _state = _proc_stat(pid)
+                        if ident[3] == pgid and ident[2] == identity[2]:
+                            incomplete = True
+                    except (OSError, ValueError, IndexError, TypeError):
+                        pass
+                    continue
+            new = False
+            for pid, (fd, ident) in tuple(pinned.items()):
+                if pid in stopped:
+                    continue
+                try:
+                    if proc is not None and not _leader_unreaped(proc, identity):
+                        break
+                    if _proc_identity(pid) != ident:
+                        incomplete = True
+                        continue
+                    signal.pidfd_send_signal(fd, signal.SIGSTOP)
+                    stopped.add(pid); new = True
+                except (OSError, ValueError, IndexError):
+                    incomplete = True
+                    continue
+            if not new:
+                stabilized = True
+                break
+        for pid in stopped:
+            fd, _ident = pinned[pid]
             try:
-                _pidfd_open_owned(pid, member_slot)
-            except BaseException:
-                fd = member_slot["pidfd"].value
-                if fd >= 0:
-                    try: os.close(fd)
-                    except BaseException: pass
-                raise
-            fd = member_slot["pidfd"].value
-        except (OSError, ValueError, IndexError):
-            continue
-        try:
-            with open(f"/proc/{pid}/stat", encoding="ascii") as handle:
-                verify = handle.read()
-            fields = verify[verify.rfind(")") + 2:].split()
-            if int(fields[2]) != pgid:
-                continue
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
-            sent.append(pid)
-        except (OSError, ValueError, IndexError):
-            pass
-        finally:
+                if proc is not None and not _leader_unreaped(proc, identity):
+                    break
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+                sent.append(pid)
+            except OSError:
+                incomplete = True
+        # Residual live members mean cleanup was not proven; caller maps this
+        # conservatively to unknown and retains the leader reap obligation.
+        # SIGKILL delivery is asynchronous: a just-killed member can still
+        # read as live for a few milliseconds, so rescan within a bounded
+        # window before declaring a residual (a member that is merely dying
+        # is not a cleanup escape).
+        residual = False
+        residual_deadline = time.monotonic() + 1.0
+        while True:
+            residual = False
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                try:
+                    ident, state = _proc_stat(int(name))
+                    if (state != "Z" and ident[3] == pgid and ident[2] == identity[2]
+                            and ident[1] >= identity[1]):
+                        residual = True
+                        break
+                except (OSError, ValueError, IndexError):
+                    continue
+            if not residual or time.monotonic() >= residual_deadline:
+                break
+            time.sleep(0.005)
+        return sent, stabilized and not residual and not incomplete
+    finally:
+        for fd, _ident in pinned.values():
             try: os.close(fd)
             except OSError: pass
-    return sent
+    return sent, False
 
 
 def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
@@ -25085,8 +25251,14 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
     cap = _WORKER_RESULT_MAX_BYTES
     chunks, out_total, err_total = [], 0, 0
     status = "exited"
+    cleanup_detail = None
     selector = None
     owner = {"pidfd": ctypes.c_int(-1), "timerfd": -1, "reaped": False}
+    try:
+        leader_identity = _proc_identity(proc.pid)
+    except (OSError, ValueError, IndexError):
+        leader_identity = None
+    procfs_ok = _procfs_matches_caller()
     pidfd = None
     timerfd = -1
     view = memoryview(payload)
@@ -25114,14 +25286,15 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
         libc.timerfd_create.restype = ctypes.c_int
         libc.timerfd_settime.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(Itimerspec), ctypes.c_void_p]
         libc.timerfd_settime.restype = ctypes.c_int
-        tfd = _timerfd_create_owned(libc.timerfd_create, time.CLOCK_MONOTONIC,
-                                    os.O_CLOEXEC | os.O_NONBLOCK, owner)
+        tfd = _acquire_in_helper(lambda: _timerfd_create_owned(
+            libc.timerfd_create, time.CLOCK_MONOTONIC,
+            os.O_CLOEXEC | os.O_NONBLOCK, owner))
         if tfd < 0:
             raise OSError(ctypes.get_errno(), "timerfd_create")
         spec = Itimerspec(Timespec(0, 0), Timespec(deadline_ns // 1_000_000_000, deadline_ns % 1_000_000_000))
         if libc.timerfd_settime(tfd, 1, ctypes.byref(spec), None) != 0:
             raise OSError(ctypes.get_errno(), "timerfd_settime")
-        pidfd = _pidfd_open_owned(proc.pid, owner)
+        pidfd = _acquire_in_helper(lambda: _pidfd_open_owned(proc.pid, owner))
         selector = (selector_factory or selectors.DefaultSelector)()
         os.set_blocking(stdin_fd, False)
         selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
@@ -25150,8 +25323,8 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
                     status = "timeout"
                     break
                 finalize_until_ns = min((2**63 - 1), sample + 2_000_000_000)
-                proc.wait()
-                owner["reaped"] = proc.returncode is not None
+                # WNOWAIT readiness preserves the leader PID/PGID until the
+                # cleanup and publication decision have been made.
                 try: selector.unregister(pidfd)
                 except BaseException: pass
                 timely = True
@@ -25223,22 +25396,66 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
     except BaseException:
         status = "interrupted"
     finally:
+        leader_deadline_signaled = False
         if status != "exited":
             try:
                 if os.name == "posix" and isinstance(proc, subprocess.Popen):
-                    _signal_worker_members(proc.pid)
+                    if procfs_ok and leader_identity is not None:
+                        _sent, complete = _signal_worker_members(
+                            proc.pid, leader_identity, proc=proc)
+                        # A latched deadline is definite once the pinned
+                        # leader itself received SIGKILL. Group incompleteness
+                        # still makes other outcomes non-granting/unknown.
+                        leader_signaled = proc.pid in _sent
+                        leader_deadline_signaled = leader_signaled
+                        if not complete and not (status == "timeout" and leader_signaled):
+                            status = "interrupted"
+                            cleanup_detail = "worker group cleanup could not be verified"
+                    elif pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                        status = "interrupted"
+                        cleanup_detail = "procfs namespace or leader identity mismatch; signaled leader only"
+                    else:
+                        status = "interrupted"
+                        cleanup_detail = "leader identity could not be verified"
                 elif pidfd is not None and hasattr(signal, "pidfd_send_signal"):
                     signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                 elif proc.returncode is None:
                     proc.kill()
             except BaseException:
+                if status == "timeout":
+                    status = "interrupted"
+                    cleanup_detail = "deadline worker could not be signaled through its pinned pidfd"
+        if status == "timeout" and not leader_deadline_signaled:
+            # A leader that already exited timely and is still pinned
+            # unreaped under its verified identity needs no signal: the
+            # timeout fact (e.g. finalization expiry while a descendant
+            # held stdout) is definite once group cleanup completed.
+            try:
+                _ident, _state = _proc_stat(proc.pid)
+                if (_state == "Z" and leader_identity is not None
+                        and _ident == leader_identity
+                        and _leader_unreaped(proc, leader_identity)):
+                    leader_deadline_signaled = True
+            except (OSError, ValueError, IndexError):
                 pass
+        if status == "timeout" and not leader_deadline_signaled:
+            status = "interrupted"
+            cleanup_detail = cleanup_detail or "deadline worker leader signal was not verified"
         if selector is not None:
             try:
                 selector.close()
             except BaseException:
                 pass
         owned = (("pidfd", owner["pidfd"].value), ("timerfd", owner["timerfd"]))
+        owned_identity = {}
+        for _kind, fd in owned:
+            if fd >= 0:
+                try:
+                    st = os.fstat(fd)
+                    owned_identity[fd] = (st.st_dev, st.st_ino, st.st_mode)
+                except OSError:
+                    owned_identity[fd] = None
         close_error = None
         closed = set()
         def close_pass():
@@ -25246,22 +25463,34 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
             for _kind, fd in owned:
                 if fd < 0 or fd in closed:
                     continue
-                closed.add(fd)
-                try: os.close(fd)
+                try:
+                    os.close(fd)
+                    closed.add(fd)
+                except OSError as exc:
+                    if exc.errno == errno.EBADF:
+                        closed.add(fd)
+                    elif close_error is None:
+                        close_error = exc
                 except BaseException as exc:
                     if close_error is None: close_error = exc
-        try:
-            close_pass()
-        except BaseException:
-            status = "interrupted"
-        finally:
-            # A signal may arrive between iterations, outside os.close's
-            # guard. Retry every not-yet-attempted slot in a second pass.
-            for _kind, fd in owned:
-                if fd < 0 or fd in closed:
-                    continue
-                closed.add(fd)
-                try: os.close(fd)
+        # A helper cannot receive CPython's main-thread signal exception
+        # between close() and publishing the completed descriptor set.
+        _acquire_in_helper(close_pass, raise_interrupt=False)
+        for fd in (item[1] for item in owned):
+            if fd >= 0 and fd not in closed:
+                try:
+                    import fcntl
+                    fcntl.fcntl(fd, fcntl.F_GETFD)
+                    st = os.fstat(fd)
+                    if owned_identity.get(fd) != (st.st_dev, st.st_ino, st.st_mode):
+                        raise OSError(errno.EBADF, "owned descriptor number was reused")
+                    os.close(fd)
+                    closed.add(fd)
+                except OSError as exc:
+                    if exc.errno == errno.EBADF:
+                        closed.add(fd)
+                    elif close_error is None:
+                        close_error = exc
                 except BaseException as exc:
                     if close_error is None: close_error = exc
         for stream in (proc.stdin, proc.stdout, proc.stderr):
@@ -25273,13 +25502,23 @@ def _collect_worker_reply(proc, payload, timeout_seconds, *, deadline_ns=None,
             status = "interrupted"
         # All owned descriptors and streams have had a close attempt before
         # surfacing an asynchronous interruption.
-    if proc.returncode is None:
+    if proc.returncode is None and status != "exited":
         try:
             proc.kill()
         except BaseException:
             pass
         _bounded_worker_wait(proc)
-    return {"status": status, "stdout": b"".join(chunks)}
+    elif proc.returncode is None:
+        try:
+            proc.wait()
+            owner["reaped"] = proc.returncode is not None
+        except BaseException:
+            with _WORKER_ORPHANS_LOCK:
+                if proc not in _WORKER_ORPHANS:
+                    _WORKER_ORPHANS.append(proc)
+            status = "interrupted"
+    return {"status": status, "stdout": b"".join(chunks),
+            "detail": cleanup_detail}
 
 
 def _timely_exit_latched(deadline_ns, sample_ns, timer_ready):
