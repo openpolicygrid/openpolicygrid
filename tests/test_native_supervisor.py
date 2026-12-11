@@ -42080,14 +42080,27 @@ class WorkerR21FixTest(WorkerSubstrateTestBase):
              "time.sleep(30)\n"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True)
+        def witness_when_not_running():
+            # R23A-1: a running-state sample is refused (None)
+            # by design, so poll until the child leaves R
+            # (blocked on stdin before "go", sleeping after
+            # "done"); the runtime comparison below is what
+            # this test actually asserts.
+            deadline = time.monotonic() + 5
+            while True:
+                witness = module._proc_run_witness(proc.pid)
+                if witness is not None or time.monotonic() > deadline:
+                    return witness
+                time.sleep(0.005)
+
         try:
             self.assertEqual(proc.stdout.readline(), b"ready\n")
-            before = module._proc_run_witness(proc.pid)
+            before = witness_when_not_running()
             self.assertIsNotNone(before)
             proc.stdin.write(b"go\n")
             proc.stdin.flush()
             self.assertEqual(proc.stdout.readline(), b"done\n")
-            after = module._proc_run_witness(proc.pid)
+            after = witness_when_not_running()
             self.assertIsNotNone(after)
             self.assertNotEqual(before, after)
             # The nanosecond runtime component increased: the
