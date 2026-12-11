@@ -11,6 +11,52 @@ This document defines how one native run owns the simulator clock, what
 the host lock does and does not prove, and how a world that may not have
 been restored is kept out of service until an operator reinspects it.
 
+## 0. Supervisor process and cancellation contract
+
+The fresh-process worker is the supported embedding boundary. Its entry
+point blocks `SIGINT` and `SIGTERM` before it creates helper threads or
+acquires collector resources, then starts one synchronous `sigwait`
+consumer. `run_once`, `initialize`, and `inspect_state` establish the same
+contract before launching a worker. Startup is ready once that consumer
+thread has started; callers must treat a worker launch as not ready until
+the request/reply protocol has completed its startup handshake (a valid
+terminal reply or a bounded worker failure).
+
+The mask stays in place for the supervisor process lifetime. Every thread
+created by the worker inherits it, including acquisition helpers and the
+signal consumer. The worker's Python `SIGINT` disposition and default
+`SIGTERM` disposition are retained, but both signals are blocked, so
+process-directed delivery cannot inject `KeyboardInterrupt` or terminate
+the supervisor. The fresh worker enters Python with the caller's blocked
+mask inherited across `exec`; it establishes the router before parsing or
+executing a workload. Workloads therefore run under this blocked signal
+contract and must use the supervisor cancellation path. An embedder that
+cannot guarantee the mask across all of its threads must run the supervisor
+in a separate process and forward cancellation explicitly.
+
+The consumer latches cancellation and writes to a nonblocking wake pipe
+watched by the collector. The collector checks that latch at its safe
+points and polls its selector at intervals no longer than 100 ms. The
+specified cancellation-request observation bound is **1 second** from
+process-directed signal delivery, allowing the selector interval plus
+scheduler delay. Repeated signals may coalesce. Once observed, shutdown
+uses the normal collector cleanup and outcome-publication path; that path
+must not restore the signal mask. This bound describes observation of the
+request, not a hard real-time bound on OS scheduling or on completion of
+kernel operations.
+
+Worker signaling follows the same ownership discipline. A pidfd may be
+signaled only when it is bound to a trustworthy original-child identity:
+the launch helper pins the child's pidfd and captures its procfs identity
+in the turn that creates it, and any fallback reopen must re-verify that
+identity (and unreaped-child status) before signaling, refusing a reused
+PID. A member descriptor becomes eligible for signaling only after its
+fdinfo identity and pid-namespace checks pass. If group cleanup is
+incomplete, the orphan registry entry and its identity are retained for a
+later sweep even after the leader is reaped. A captured `WNOWAIT` exit
+status vetoes acceptance whenever the status visible at cleanup differs,
+including a synthesized zero recorded by a competing reaper's `poll()`.
+
 ## 1. Ownership model
 
 There is exactly one tick owner per native episode: the gated run

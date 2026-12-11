@@ -32324,6 +32324,68 @@ if __name__ == "__main__":
 '''
 
 
+class WorkerSignalContractTest(unittest.TestCase):
+    def _real_signal_is_cooperative(self, signum):
+        script = r'''import os, signal, threading, time
+from opg.native_supervisor import _establish_supervisor_signal_contract
+cancel = _establish_supervisor_signal_contract()
+ready = threading.Event()
+def active_sibling():
+    ready.set()
+    time.sleep(.08)
+thread = threading.Thread(target=active_sibling)
+thread.start()
+assert ready.wait(1)
+started = time.monotonic()
+os.kill(os.getpid(), SIGNUM)
+os.kill(os.getpid(), SIGNUM)
+thread.join(1)
+assert cancel.wait(1), "signal consumer did not latch cancellation"
+assert time.monotonic() - started <= 1, "cancellation exceeded 1 second"
+mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+assert {signal.SIGINT, signal.SIGTERM} <= mask
+assert signal.getsignal(signal.SIGINT) == signal.default_int_handler
+assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+assert thread.is_alive() is False
+'''.replace("SIGNUM", str(int(signum)))
+        proc = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True,
+            timeout=3, env={**os.environ, "PYTHONPATH": os.getcwd()})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_sigint_during_active_sibling_is_cooperative(self):
+        self._real_signal_is_cooperative(__import__("signal").SIGINT)
+
+    def test_sigterm_during_active_sibling_is_cooperative(self):
+        self._real_signal_is_cooperative(__import__("signal").SIGTERM)
+
+    def test_r12_signal_during_acquire_window_keeps_mask(self):
+        # R12 B1/B3/B7 windows under real delivery: SIGINT lands while
+        # a helper acquisition is in flight. The acquisition must
+        # complete with its value, no KeyboardInterrupt may surface,
+        # and the supervisor mask must still be blocked afterwards
+        # (restoration is never owed under the lifetime contract).
+        script = r'''import os, signal, threading, time
+from opg.native_supervisor import _acquire_in_helper
+def sender():
+    time.sleep(.05)
+    os.kill(os.getpid(), signal.SIGINT)
+    os.kill(os.getpid(), signal.SIGINT)
+threading.Thread(target=sender).start()
+def slow_acquire():
+    time.sleep(.25)
+    return 42
+value = _acquire_in_helper(slow_acquire, raise_interrupt=False)
+assert value == 42, value
+mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+assert {signal.SIGINT, signal.SIGTERM} <= mask, mask
+'''
+        proc = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True,
+            timeout=5, env={**os.environ, "PYTHONPATH": os.getcwd()})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
 class WorkerSubstrateTestBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -34603,9 +34665,10 @@ class _FakeWorkerProc:
 
 
 class WorkerR10CompletionTest(WorkerSubstrateTestBase):
-    def test_r11_member_pidfd_closes_when_fdinfo_read_fails(self):
+    def test_r12_unverified_member_fd_is_never_signaled(self):
         identity = (424244, 100, 424244, 424244)
         closed = []
+        sent = []
         scans = {"count": 0}
         def listdir(_path):
             scans["count"] += 1
@@ -34618,11 +34681,228 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                 mock.patch("opg.native_supervisor.os.pidfd_open", return_value=73), \
                 mock.patch("builtins.open", side_effect=OSError("fdinfo unavailable")), \
                 mock.patch("opg.native_supervisor.os.close", side_effect=closed.append), \
+                mock.patch("opg.native_supervisor.signal.pidfd_send_signal",
+                           side_effect=lambda fd, sig: sent.append((fd, sig))), \
                 mock.patch("opg.native_supervisor.time.monotonic", side_effect=iter(range(1000))), \
                 mock.patch("opg.native_supervisor.time.sleep"):
             native_supervisor_module._signal_worker_members(
                 identity[0], identity, proc=mock.Mock(pid=identity[0]))
         self.assertIn(73, closed)
+        self.assertEqual(sent, [])
+
+    def test_r12_incomplete_group_cleanup_retains_orphan_obligation(self):
+        # R12 A2/B5: the leader is reaped while a descendant survives and
+        # group cleanup reports incomplete. The registry entry (and its
+        # identity) must be retained so a later sweep can retry; dropping
+        # it strands the descendant with no sweepable obligation.
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "pass"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        proc.wait()
+        identity = (proc.pid, 100, proc.pid, proc.pid)
+        saved_orphans = list(native_supervisor_module._WORKER_ORPHANS)
+        saved_identities = dict(
+            native_supervisor_module._WORKER_ORPHAN_IDENTITIES)
+        native_supervisor_module._WORKER_ORPHANS.clear()
+        native_supervisor_module._WORKER_ORPHAN_IDENTITIES.clear()
+        try:
+            with mock.patch(
+                    "opg.native_supervisor._signal_worker_members",
+                    return_value=([], False)):
+                settled = native_supervisor_module._bounded_worker_wait(
+                    proc, timeout=0.05, identity=identity)
+            self.assertFalse(settled)
+            self.assertIn(proc, native_supervisor_module._WORKER_ORPHANS)
+            self.assertEqual(
+                native_supervisor_module._WORKER_ORPHAN_IDENTITIES[proc],
+                identity)
+            # A later sweep that proves the group clear may retire it.
+            with mock.patch(
+                    "opg.native_supervisor._signal_worker_members",
+                    return_value=([proc.pid], True)):
+                native_supervisor_module._sweep_worker_orphans()
+            self.assertNotIn(proc, native_supervisor_module._WORKER_ORPHANS)
+            self.assertNotIn(
+                proc, native_supervisor_module._WORKER_ORPHAN_IDENTITIES)
+        finally:
+            native_supervisor_module._WORKER_ORPHANS[:] = saved_orphans
+            native_supervisor_module._WORKER_ORPHAN_IDENTITIES.clear()
+            native_supervisor_module._WORKER_ORPHAN_IDENTITIES.update(
+                saved_identities)
+
+    def test_r12_residual_retry_survives_eight_stabilization_passes(self):
+        # R12 A2: the stabilization scan overwrote the recursion counter,
+        # so a live residual after all eight passes skipped its retry.
+        # A member that never observes stopped must be retried through
+        # every recursion round (8 rounds x 8 passes of SIGSTOP).
+        import signal
+        identity = (424248, 100, 424248, 424248)
+        sent = []
+        with mock.patch("opg.native_supervisor._procfs_matches_caller", return_value=True), \
+                mock.patch("opg.native_supervisor._proc_identity", return_value=identity), \
+                mock.patch("opg.native_supervisor._leader_unreaped", return_value=True), \
+                mock.patch("opg.native_supervisor.os.listdir", return_value=[str(identity[0])]), \
+                mock.patch("opg.native_supervisor._proc_stat", return_value=(identity, "R")), \
+                mock.patch("opg.native_supervisor.os.pidfd_open", return_value=76), \
+                mock.patch("builtins.open", side_effect=lambda *a, **k: __import__("io").StringIO("Pid:\t424248\n")), \
+                mock.patch("opg.native_supervisor.os.close"), \
+                mock.patch("opg.native_supervisor.signal.pidfd_send_signal",
+                           side_effect=lambda _fd, sig: sent.append(sig)), \
+                mock.patch("opg.native_supervisor.time.monotonic", side_effect=iter(range(100000))), \
+                mock.patch("opg.native_supervisor.time.sleep"):
+            _members, complete = native_supervisor_module._signal_worker_members(
+                identity[0], identity, proc=mock.Mock(pid=identity[0]))
+        self.assertFalse(complete)
+        self.assertEqual(sent.count(signal.SIGSTOP), 64)
+        self.assertNotIn(signal.SIGKILL, sent)
+
+    def test_r12_thread_start_interrupt_before_native_start_settles(self):
+        # R12 A4/B3: interruption inside Thread.start() before any
+        # native thread exists must not wait forever on a completion
+        # event nobody will set.
+        real_start = threading.Thread.start
+        def start_raises(thread):
+            if thread.name == "opg-worker-acquire":
+                raise KeyboardInterrupt("before native start")
+            return real_start(thread)
+        outcome = {}
+        def run_acquire():
+            try:
+                outcome["value"] = native_supervisor_module._acquire_in_helper(
+                    lambda: 42, raise_interrupt=False)
+            except BaseException as exc:
+                outcome["error"] = exc
+        with mock.patch.object(threading.Thread, "start", start_raises):
+            runner = threading.Thread(target=run_acquire, daemon=True)
+            runner.start()
+            runner.join(5)
+        self.assertFalse(runner.is_alive(),
+                         "acquire hung after pre-start interruption")
+        self.assertEqual(outcome.get("value"), 42)
+
+    def test_r12_completion_check_interrupt_keeps_handoff(self):
+        # R12 B2: an interruption at the unguarded finished.is_set()
+        # check escaped after the helper stored its result, stranding
+        # e.g. a launched worker whose caller still held proc=None.
+        real_event = threading.Event
+        establish = getattr(
+            native_supervisor_module,
+            "_establish_supervisor_signal_contract", None)
+        if establish is not None:
+            establish()
+        class InterruptingEvent(real_event):
+            def __init__(self):
+                super().__init__()
+                self._interrupted = False
+            def is_set(self):
+                if not self._interrupted:
+                    self._interrupted = True
+                    raise KeyboardInterrupt("at completion check")
+                return super().is_set()
+        with mock.patch.object(threading, "Event", InterruptingEvent):
+            try:
+                value = native_supervisor_module._acquire_in_helper(
+                    lambda: "stored", raise_interrupt=False)
+            except KeyboardInterrupt:
+                self.fail("completion-check interrupt escaped the handoff")
+        self.assertEqual(value, "stored")
+
+    def test_r12_interrupted_collection_still_signals_owned_leader(self):
+        # R12 A6/B9: procfs verification unavailable and collection
+        # interrupted after pidfd acquisition; the owned leader pidfd
+        # must still be signaled instead of bounded-waiting a live
+        # worker.
+        import signal
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            with mock.patch("opg.native_supervisor._procfs_matches_caller",
+                            return_value=False), \
+                    mock.patch("opg.native_supervisor.os.set_blocking",
+                               side_effect=OSError("setup interrupted")):
+                got = _collect_worker_reply(proc, b"", 2.0)
+            self.assertEqual(got["status"], "interrupted")
+            self.assertEqual(proc.wait(timeout=2), -signal.SIGKILL)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def test_r12_reap_interrupt_still_closes_owned_descriptors(self):
+        # R12 B6: an interruption inside the reap (orphan-lock
+        # acquisition) escaped the collector finally before the
+        # pidfd/timerfd close passes.
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        real_open = os.pidfd_open
+        real_fstat = os.fstat
+        opened = []
+        def tracked_open(pid, flags=0):
+            fd = real_open(pid, flags)
+            opened.append(fd)
+            return fd
+        try:
+            with mock.patch("opg.native_supervisor.os.pidfd_open",
+                            side_effect=tracked_open), \
+                    mock.patch("opg.native_supervisor._bounded_worker_wait",
+                               side_effect=KeyboardInterrupt("orphan lock")):
+                try:
+                    got = _collect_worker_reply(proc, b"", 0.02)
+                except KeyboardInterrupt:
+                    self.fail("reap interrupt escaped before descriptor closes")
+            self.assertEqual(got["status"], "interrupted")
+            self.assertTrue(opened)
+            for fd in opened:
+                with self.assertRaises(OSError):
+                    real_fstat(fd)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def test_r12_member_close_interrupt_attempts_every_fd(self):
+        # R12 B10: an interruption during the first member close must
+        # not strand the remaining pinned/pending descriptors.
+        pid_a, pid_b = 424249, 424250
+        identities = {
+            pid_a: (pid_a, 100, pid_a, pid_a),
+            pid_b: (pid_b, 100, pid_a, pid_a),
+        }
+        leader = identities[pid_a]
+        closed = []
+        def listdir(_path):
+            return [str(pid_a), str(pid_b)]
+        def proc_stat(pid):
+            return identities[pid], "R"
+        def fdinfo(path, **_kwargs):
+            if path.endswith("/81"):
+                return __import__("io").StringIO(f"Pid:\t{pid_a}\n")
+            raise OSError("fdinfo unavailable")
+        def close(fd):
+            closed.append(fd)
+            if len(closed) == 1:
+                raise KeyboardInterrupt("during first close")
+        with mock.patch("opg.native_supervisor._procfs_matches_caller", return_value=True), \
+                mock.patch("opg.native_supervisor._proc_identity", side_effect=lambda pid: identities[pid]), \
+                mock.patch("opg.native_supervisor._leader_unreaped", return_value=True), \
+                mock.patch("opg.native_supervisor.os.listdir", side_effect=listdir), \
+                mock.patch("opg.native_supervisor._proc_stat", side_effect=proc_stat), \
+                mock.patch("opg.native_supervisor.os.pidfd_open", side_effect=lambda pid, flags=0: 81 if pid == pid_a else 82), \
+                mock.patch("builtins.open", side_effect=fdinfo), \
+                mock.patch("opg.native_supervisor.os.close", side_effect=close), \
+                mock.patch("opg.native_supervisor.signal.pidfd_send_signal"), \
+                mock.patch("opg.native_supervisor.time.monotonic", side_effect=iter(range(100000))), \
+                mock.patch("opg.native_supervisor.time.sleep"):
+            with self.assertRaises(KeyboardInterrupt):
+                native_supervisor_module._signal_worker_members(
+                    pid_a, leader, proc=mock.Mock(pid=pid_a))
+        self.assertEqual(closed[:2], [81, 82])
+        self.assertEqual(set(closed), {81, 82})
 
     def test_r11_thread_start_interrupt_after_native_start_settles_handoff(self):
         real_start = threading.Thread.start
@@ -34644,23 +34924,194 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
         self.assertTrue(injected["done"])
         self.assertTrue(finished.is_set())
 
-    def test_r11_captured_exit_status_mismatch_rejects_reply(self):
-        # Model a competing reaper changing the status visible at the final
-        # wait: the WNOWAIT latch says nonzero, while Popen later sees zero.
-        # A reply must become unknown instead of accepting the unverifiable
-        # synthesized status.
+    def test_r12_late_reaped_nonzero_exit_cannot_become_zero(self):
+        # R12 A3, the real competing-reaper scenario: the worker writes a
+        # valid reply and exits 7; the WNOWAIT latch captures 7; then a
+        # competing waitpid consumes the status and a concurrent
+        # proc.poll() records the synthesized ECHILD status 0 before
+        # collector cleanup. Because proc.returncode is already set, a
+        # collector that only compares inside its own wait branch accepts
+        # the reply. The captured 7 must still veto acceptance.
         proc = subprocess.Popen(
-            [sys.executable, "-c", "import sys; print('{}'); sys.exit(0)"],
+            [sys.executable, "-c", "import sys; print('{}'); sys.exit(7)"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True)
-        fake_status = __import__("types").SimpleNamespace(
-            si_pid=proc.pid, si_code=os.CLD_EXITED, si_status=7)
+        real_capture = native_supervisor_module._captured_wait_status
+        raced = {}
+        def capture_then_competing_reap(target):
+            captured = real_capture(target)
+            raced["captured"] = captured
+            if captured is not None and "reaped" not in raced:
+                _pid, status = os.waitpid(target.pid, 0)
+                raced["reaped"] = os.waitstatus_to_exitcode(status)
+                raced["polled"] = target.poll()
+            return captured
         try:
-            with mock.patch("opg.native_supervisor.os.waitid",
-                            return_value=fake_status):
+            with mock.patch(
+                    "opg.native_supervisor._captured_wait_status",
+                    side_effect=capture_then_competing_reap):
+                got = _collect_worker_reply(proc, b"", 2.0)
+            self.assertEqual(raced["captured"], 7)
+            self.assertEqual(raced["reaped"], 7)
+            self.assertEqual(raced["polled"], 0)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(got["status"], "interrupted")
+            self.assertEqual(got["detail"],
+                             "worker exit status was not verified")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def test_r12_fallback_pidfd_refuses_replacement_child(self):
+        # R12 B8: setup fails before the collector owns a pidfd, so the
+        # fallback reopens one by numeric PID. A competing reaper has
+        # consumed the original child and a concurrent launch reused
+        # its PID: waitid still sees a child of this parent, but the
+        # procfs start-time no longer matches the captured original
+        # identity. The fallback must refuse to signal the replacement.
+        import signal
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        original = native_supervisor_module._proc_identity(proc.pid)
+        replacement = (original[0], original[1] + 5000,
+                       original[2], original[3])
+        identities = iter([original, original])
+        sent = []
+        closed = []
+        opened = []
+        real_close = os.close
+        def identity_sequence(_pid):
+            return next(identities, replacement)
+        def tracked_open(pid, flags=0):
+            opened.append(91)
+            return 91
+        real_owned = native_supervisor_module._pidfd_open_owned
+        owned_calls = {"count": 0}
+        def fail_first_owned(pid, slot):
+            owned_calls["count"] += 1
+            if owned_calls["count"] == 1:
+                raise OSError("pidfd setup failed")
+            return real_owned(pid, slot)
+        def tracked_close(fd):
+            if fd == 91:
+                closed.append(fd)
+            else:
+                real_close(fd)
+        try:
+            with mock.patch("opg.native_supervisor._proc_identity",
+                            side_effect=identity_sequence), \
+                    mock.patch("opg.native_supervisor._procfs_matches_caller",
+                               return_value=False), \
+                    mock.patch("opg.native_supervisor._pidfd_open_owned",
+                               side_effect=fail_first_owned), \
+                    mock.patch("opg.native_supervisor.os.pidfd_open",
+                               side_effect=tracked_open), \
+                    mock.patch("opg.native_supervisor.os.waitid",
+                               return_value=__import__("types").SimpleNamespace(
+                                   si_pid=proc.pid)), \
+                    mock.patch("opg.native_supervisor.os.close",
+                               side_effect=tracked_close), \
+                    mock.patch("opg.native_supervisor.signal.pidfd_send_signal",
+                               side_effect=lambda fd, sig: sent.append((fd, sig))):
                 got = _collect_worker_reply(proc, b"", 2.0)
             self.assertEqual(got["status"], "interrupted")
+            self.assertEqual(opened, [91])
+            self.assertEqual(sent, [])
+            self.assertIn(91, closed)
+            self.assertIsNone(proc.poll())
         finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def test_r12_fallback_reopen_never_signals_reused_pid(self):
+        # Direct R12 B8 window: identity captured before the reopen
+        # says the original child; by the time the pidfd exists the
+        # PID names a replacement (different start-time) that waitid
+        # still reports as this parent's child. No signal may be sent.
+        import signal
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        original = native_supervisor_module._proc_identity(proc.pid)
+        replacement = (original[0], original[1] + 5000,
+                       original[2], original[3])
+        identities = iter([original])
+        sent = []
+        try:
+            with mock.patch("opg.native_supervisor._proc_identity",
+                            side_effect=lambda _pid: next(
+                                identities, replacement)), \
+                    mock.patch("opg.native_supervisor.os.pidfd_open",
+                               return_value=92), \
+                    mock.patch("opg.native_supervisor.os.waitid",
+                               return_value=__import__("types").SimpleNamespace(
+                                   si_pid=proc.pid)), \
+                    mock.patch("opg.native_supervisor.os.close"), \
+                    mock.patch("opg.native_supervisor.signal.pidfd_send_signal",
+                               side_effect=lambda fd, sig: sent.append((fd, sig))):
+                killed = native_supervisor_module._kill_worker_pidfd(proc)
+            self.assertFalse(killed)
+            self.assertEqual(sent, [])
+            self.assertIsNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def test_r12_fallback_pidfd_signals_identity_matched_child(self):
+        import signal
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        identity = native_supervisor_module._proc_identity(proc.pid)
+        try:
+            self.assertTrue(native_supervisor_module._kill_worker_pidfd(
+                proc, identity))
+            self.assertEqual(proc.wait(timeout=2), -signal.SIGKILL)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def test_r12_fallback_pidfd_acquire_interrupt_closes_fd(self):
+        # R12 A5/B7: an interrupt landing after pidfd_open but before
+        # ownership publication must not strand the descriptor. The
+        # acquire hook injects that interrupt at exactly that point.
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        identity = native_supervisor_module._proc_identity(proc.pid)
+        real_open = os.pidfd_open
+        real_fstat = os.fstat
+        opened = []
+        def tracked_open(pid, flags=0):
+            fd = real_open(pid, flags)
+            opened.append(fd)
+            return fd
+        def interrupt_before_store(_kind, _fd):
+            raise KeyboardInterrupt("after pidfd_open")
+        native_supervisor_module._WORKER_ACQUIRE_BEFORE_STORE_HOOK = (
+            interrupt_before_store)
+        try:
+            with mock.patch("opg.native_supervisor.os.pidfd_open",
+                            side_effect=tracked_open):
+                killed = native_supervisor_module._kill_worker_pidfd(
+                    proc, identity)
+            self.assertFalse(killed)
+            self.assertTrue(opened)
+            for fd in opened:
+                with self.assertRaises(OSError):
+                    real_fstat(fd)
+            self.assertIsNone(proc.poll())
+        finally:
+            native_supervisor_module._WORKER_ACQUIRE_BEFORE_STORE_HOOK = None
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
@@ -34686,20 +35137,18 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
         self.assertIn(__import__("signal").SIGSTOP, sent)
         self.assertNotIn(__import__("signal").SIGKILL, sent)
 
-    def test_r11_signal_mask_restored_if_block_call_raises_after_effect(self):
+    def test_r11_supervisor_mask_is_kept_for_helper_lifetime(self):
         import signal
         real_mask = signal.pthread_sigmask
-        before = real_mask(signal.SIG_BLOCK, set())
-        def block_then_interrupt(how, mask):
-            if not mask:
-                return real_mask(how, mask)
-            real_mask(how, mask)
-            raise KeyboardInterrupt("after signal mask took effect")
+        native_supervisor_module._establish_supervisor_signal_contract()
+        helper_ran = []
         with mock.patch("opg.native_supervisor.signal.pthread_sigmask",
-                        side_effect=block_then_interrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                native_supervisor_module._acquire_in_helper(lambda: None)
-        self.assertEqual(real_mask(signal.SIG_BLOCK, set()), before)
+                        side_effect=real_mask):
+            native_supervisor_module._acquire_in_helper(
+                lambda: helper_ran.append(True))
+        self.assertEqual(helper_ran, [True])
+        self.assertTrue({signal.SIGINT, signal.SIGTERM} <=
+                        real_mask(signal.SIG_BLOCK, set()))
 
     def test_r11_close_prepass_interrupt_still_closes_owned_pidfd(self):
         proc = subprocess.Popen(
@@ -34888,7 +35337,10 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
 
     def test_r10_residual_rescan_remains_incomplete_for_persistent_live_member(self):
         identity = (424243, 100, 424243, 424243)
-        clock = iter([0.0, 2.0])
+        tick = {"t": 0.0}
+        def clock():
+            tick["t"] += 2.0
+            return tick["t"]
         def stat(_pid): return identity, "R"
         with mock.patch("opg.native_supervisor._procfs_matches_caller", return_value=True), \
                 mock.patch("opg.native_supervisor._proc_identity", return_value=identity), \
@@ -34899,7 +35351,7 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
                 mock.patch("builtins.open", return_value=__import__("io").StringIO("Pid:\t424243\n")), \
                 mock.patch("opg.native_supervisor.os.close"), \
                 mock.patch("opg.native_supervisor.signal.pidfd_send_signal"), \
-                mock.patch("opg.native_supervisor.time.monotonic", side_effect=lambda: next(clock, 2.0)), \
+                mock.patch("opg.native_supervisor.time.monotonic", side_effect=clock), \
                 mock.patch("opg.native_supervisor.time.sleep"):
             _sent, complete = native_supervisor_module._signal_worker_members(
                 identity[0], identity, proc=mock.Mock(pid=identity[0]))
@@ -35010,8 +35462,9 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             native_supervisor_module._WORKER_ACQUIRE_BEFORE_STORE_HOOK = hook
             proc.kill(); proc.wait()
 
-    def test_r10_caller_signal_mask_unchanged_on_success_timeout_and_interrupt(self):
+    def test_r10_caller_signal_mask_stays_blocked_on_success_timeout_and_interrupt(self):
         import signal
+        native_supervisor_module._establish_supervisor_signal_contract()
         before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
         # Success path.
         good = subprocess.Popen([sys.executable, "-c",
@@ -35222,44 +35675,39 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             except OSError: pass
 
     def test_r10_launch_interrupt_after_popen_does_not_leak_worker(self):
-        import signal
-        # B7 launch handoff: an interrupt delivered to the launching
-        # thread after the worker process exists but before the
-        # launch completes must not leak the worker: the launch
-        # returns an unknown outcome with the worker killed and
-        # reaped (orphan-swept), never an escaped exception leaving
-        # a live, unowned child.
-        spawned = {}
-        real_popen = subprocess.Popen
-        def popen_then_interrupt(*args, **kwargs):
-            proc = real_popen(*args, **kwargs)
-            spawned["proc"] = proc
-            # Deliver the interrupt to the launching (main) thread
-            # while the launch is still in flight.
-            os.kill(os.getpid(), signal.SIGINT)
-            time.sleep(0.2)
-            return proc
-        request = {
-            "v": 1, "op": "initialize", "lock_path": self.lock_path,
-            "state_path": self.state_path, "factory": None,
-            "config": {}, "lease": None,
-        }
-        try:
-            with mock.patch("opg.native_supervisor.subprocess.Popen",
-                            side_effect=popen_then_interrupt):
-                try:
-                    result = _launch_worker(request, timeout_seconds=10)
-                except KeyboardInterrupt:
-                    self.fail("KeyboardInterrupt escaped _launch_worker "
-                              "after the worker process existed; the "
-                              "worker is leaked unowned")
-        finally:
-            proc = spawned.get("proc")
-            if proc is not None:
-                try: proc.kill()
-                except OSError: pass
-        self.assertIn("proc", spawned)
-        self.assertEqual(result["outcome"], "unknown")
-        native_supervisor_module._sweep_worker_orphans()
-        with self.assertRaises(ChildProcessError):
-            os.waitpid(spawned["proc"].pid, os.WNOHANG)
+        # A real process-directed signal latches shutdown for the process
+        # lifetime. Run this scenario in its own interpreter so it cannot
+        # cancel the unittest process that must continue running tests.
+        script = r'''import os, signal, subprocess, tempfile, time
+from unittest import mock
+import opg.native_supervisor as m
+real_popen = subprocess.Popen
+spawned = {}
+def popen_then_signal(*args, **kwargs):
+    proc = real_popen(*args, **kwargs)
+    spawned["proc"] = proc
+    os.kill(os.getpid(), signal.SIGINT)
+    time.sleep(.2)
+    return proc
+with tempfile.TemporaryDirectory() as root:
+    request = {"v": 1, "op": "initialize",
+               "lock_path": os.path.join(root, "lock"),
+               "state_path": os.path.join(root, "state"),
+               "factory": None, "config": {}, "lease": None}
+    with mock.patch("opg.native_supervisor.subprocess.Popen",
+                    side_effect=popen_then_signal):
+        result = m._launch_worker(request, timeout_seconds=10)
+    assert result["outcome"] == "unknown", result
+    assert "proc" in spawned
+    m._sweep_worker_orphans()
+    try:
+        os.waitpid(spawned["proc"].pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    else:
+        raise AssertionError("worker child was not reaped")
+'''
+        proc = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True,
+            timeout=15, env={**os.environ, "PYTHONPATH": os.getcwd()})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
