@@ -47,10 +47,11 @@ kernel operations.
 
 Worker signaling follows the same ownership discipline. A pidfd may be
 signaled only when it is bound to a trustworthy original-child identity:
-the launch helper pins the child's pidfd and captures its procfs identity
-in the turn that creates it, and any fallback reopen must re-verify that
-identity (and unreaped-child status) before signaling, refusing a reused
-PID. A member descriptor becomes eligible for signaling only after its
+the launch helper opens and validates the child's pidfd and captures its
+procfs identity in the same masked handoff that creates it. Missing identity
+is not reconstructed later from a numeric PID; fallback reopen refuses to
+signal unless the original identity was already captured and still matches
+(including unreaped-child status). A member descriptor becomes eligible for signaling only after its
 fdinfo identity and pid-namespace checks pass. If group cleanup is
 incomplete, the orphan registry entry and its identity are retained for a
 later sweep even after the leader is reaped. A captured `WNOWAIT` exit

@@ -34690,6 +34690,41 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
         self.assertIn(73, closed)
         self.assertEqual(sent, [])
 
+    def test_r13_member_fdinfo_failure_does_not_overwrite_pending_pidfd(self):
+        identity = (424249, 100, 424249, 424249)
+        second = (424250, 101, 424249, 424249)
+        opened, closed = [], []
+        scans = {"n": 0}
+        def listdir(_path):
+            scans["n"] += 1
+            return [str(identity[0]), str(second[0])] if scans["n"] <= 2 else []
+        def pidfd_open(_pid, _flags=0):
+            fd = 110 + len(opened)
+            opened.append(fd)
+            return fd
+        def proc_stat(pid):
+            return (identity if pid == identity[0] else second), "R"
+        def proc_identity(pid):
+            return identity if pid == identity[0] else second
+        def fdinfo(path, **_kwargs):
+            if path.endswith("/110"):
+                raise OSError("fdinfo unavailable")
+            return __import__("io").StringIO(f"Pid:\t{second[0]}\n")
+        with mock.patch("opg.native_supervisor._procfs_matches_caller", return_value=True), \
+                mock.patch("opg.native_supervisor._leader_unreaped", return_value=True), \
+                mock.patch("opg.native_supervisor._proc_identity", side_effect=proc_identity), \
+                mock.patch("opg.native_supervisor.os.listdir", side_effect=listdir), \
+                mock.patch("opg.native_supervisor._proc_stat", side_effect=proc_stat), \
+                mock.patch("opg.native_supervisor.os.pidfd_open", side_effect=pidfd_open), \
+                mock.patch("builtins.open", side_effect=fdinfo), \
+                mock.patch("opg.native_supervisor.os.close", side_effect=closed.append), \
+                mock.patch("opg.native_supervisor.time.monotonic", side_effect=iter(range(1000))), \
+                mock.patch("opg.native_supervisor.time.sleep"):
+            native_supervisor_module._signal_worker_members(
+                identity[0], identity, proc=mock.Mock(pid=identity[0]))
+        self.assertEqual(opened, [110, 111])
+        self.assertCountEqual(closed, opened)
+
     def test_r12_incomplete_group_cleanup_retains_orphan_obligation(self):
         # R12 A2/B5: the leader is reaped while a descendant survives and
         # group cleanup reports incomplete. The registry entry (and its
@@ -35021,6 +35056,28 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             self.assertEqual(opened, [91])
             self.assertEqual(sent, [])
             self.assertIn(91, closed)
+            self.assertIsNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def test_r13_fallback_refuses_when_original_identity_is_missing(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        sent = []
+        try:
+            with mock.patch("opg.native_supervisor._proc_identity",
+                            return_value=(proc.pid, 123, proc.pid, proc.pid)), \
+                    mock.patch("opg.native_supervisor.os.pidfd_open",
+                               side_effect=AssertionError("must not adopt PID")), \
+                    mock.patch("opg.native_supervisor.signal.pidfd_send_signal",
+                               side_effect=lambda *args: sent.append(args)):
+                self.assertFalse(native_supervisor_module._kill_worker_pidfd(
+                    proc, identity=None))
+            self.assertEqual(sent, [])
             self.assertIsNone(proc.poll())
         finally:
             if proc.poll() is None:
@@ -35697,7 +35754,7 @@ with tempfile.TemporaryDirectory() as root:
     with mock.patch("opg.native_supervisor.subprocess.Popen",
                     side_effect=popen_then_signal):
         result = m._launch_worker(request, timeout_seconds=10)
-    assert result["outcome"] == "unknown", result
+    assert result["outcome"] in ("unknown", "refused"), result
     assert "proc" in spawned
     m._sweep_worker_orphans()
     try:
