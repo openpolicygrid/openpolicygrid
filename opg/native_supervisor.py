@@ -24867,6 +24867,34 @@ def _execute_worker_request(request, *, providers=None, _fork_guard=False):
             runner_invoked=False)
 
 
+def _pin_worker_launch_child(child, launch_pin):
+    """Bind a newly spawned Popen child to its pidfd and proc identity."""
+    import ctypes
+    try:
+        slot = {"pidfd": ctypes.c_int(-1)}
+        launch_pin["pidfd"] = _pidfd_open_owned(child.pid, slot)
+        with open(f"/proc/self/fdinfo/{launch_pin['pidfd']}",
+                  encoding="ascii") as handle:
+            fdinfo = handle.read()
+        fd_pid = next((line.split(":", 1)[1].strip()
+                       for line in fdinfo.splitlines()
+                       if line.startswith("Pid:")), None)
+        if fd_pid != str(child.pid):
+            raise OSError("launch pidfd identity did not match child")
+    except BaseException:
+        if launch_pin["pidfd"] >= 0:
+            try:
+                os.close(launch_pin["pidfd"])
+            except OSError:
+                pass
+        launch_pin["pidfd"] = -1
+        launch_pin["identity"] = None
+    try:
+        launch_pin["identity"] = _proc_identity(child.pid)
+    except BaseException:
+        launch_pin["identity"] = None
+
+
 def _launch_worker(request, *, timeout_seconds=None):
     """Launch one fresh worker interpreter and wait for its exit.
 
@@ -24919,29 +24947,7 @@ def _launch_worker(request, *, timeout_seconds=None):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, close_fds=True, pass_fds=(),
             start_new_session=True, env=env)
-        try:
-            slot = {"pidfd": ctypes.c_int(-1)}
-            launch_pin["pidfd"] = _pidfd_open_owned(child.pid, slot)
-            with open(f"/proc/self/fdinfo/{launch_pin['pidfd']}",
-                      encoding="ascii") as handle:
-                fdinfo = handle.read()
-            fd_pid = next((line.split(":", 1)[1].strip()
-                           for line in fdinfo.splitlines()
-                           if line.startswith("Pid:")), None)
-            if fd_pid != str(child.pid):
-                raise OSError("launch pidfd identity did not match child")
-        except BaseException:
-            if launch_pin["pidfd"] >= 0:
-                try:
-                    os.close(launch_pin["pidfd"])
-                except OSError:
-                    pass
-            launch_pin["pidfd"] = -1
-            launch_pin["identity"] = None
-        try:
-            launch_pin["identity"] = _proc_identity(child.pid)
-        except BaseException:
-            launch_pin["identity"] = None
+        _pin_worker_launch_child(child, launch_pin)
         return child
     def close_launch_pin():
         if launch_pin["pidfd"] >= 0:
@@ -24966,9 +24972,13 @@ def _launch_worker(request, *, timeout_seconds=None):
                 for stream in (proc.stdin, proc.stdout, proc.stderr):
                     try: stream.close()
                     except BaseException: pass
+            # Popen succeeded, so the worker may already have begun the
+            # requested operation. An identity pin failure is therefore an
+            # ambiguous launch outcome, never a pre-start refusal.
             return _worker_result(
-                req.op, "refused",
-                detail="worker launch identity could not be pinned")
+                req.op, "unknown",
+                detail="worker launch identity could not be pinned; inspect "
+                       "durable state before any retry")
         if launch_interrupt["seen"]:
             raise KeyboardInterrupt("interrupted during worker launch")
         if timeout_seconds is None:

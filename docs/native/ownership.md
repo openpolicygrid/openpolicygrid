@@ -2015,6 +2015,15 @@ reuse waits for operator reinspection. A hard timeout therefore never
 silently returns a possibly-dirty world to service, and no code path
 retries the episode automatically.
 
+The launcher binds the worker's pidfd and procfs identity in the masked
+handoff that creates the `Popen` child. If either proof is unavailable,
+launch fails closed: the private child is killed and reaped, its pending
+pidfd is closed, and no reply can be accepted. Collection receives this
+captured identity and cannot replace a missing launch identity with a
+later lookup by numeric PID. Tests that replace `Popen` must therefore
+provide a real identity-bearing child (or explicitly exercise the refusal
+path); a PID-less mock does not model a worker eligible for collection.
+
 ## 6. Verification status
 
 Verified with fakes (`tests/test_native_supervisor.py`, 139 tests):

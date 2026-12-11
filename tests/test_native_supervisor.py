@@ -33874,12 +33874,17 @@ class WorkerSolR3FixTest(WorkerSubstrateTestBase):
 
     def test_r3_3_collection_setup_failure_closes_all_pipes(self):
         # B-fail-closed: a worker that cannot be pidfd/timerfd-armed
-        # (here a fake with no pid) fails collection setup, yields
-        # outcome unknown, is killed by the single cleanup owner,
-        # and every parent pipe is closed.
+        # fails collection setup, yields outcome unknown, is killed
+        # by the single cleanup owner, and every parent pipe is
+        # closed. The fake now carries a real pinnable PID (launch
+        # identity contract), so arm failure is injected at the
+        # collector's timerfd acquisition instead of via a pid-less
+        # double.
         proc = _FakeWorkerProc(b"{}", op="initialize")
         with mock.patch("opg.native_supervisor.subprocess.Popen",
-                        return_value=proc):
+                        return_value=proc), \
+                mock.patch("opg.native_supervisor._timerfd_create_owned",
+                           side_effect=OSError("injected timerfd failure")):
             result = _launch_worker(self.driver_request("initialize"))
         self.assertEqual(result["outcome"], "unknown")
         self.assertEqual(proc.returncode, -9)
@@ -34206,7 +34211,7 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
         def spawn(*args, **kwargs):
             Clock.value = 10_000_000_100
             return proc
-        def collect(_proc, _payload, _timeout, *, deadline_ns=None):
+        def collect(_proc, _payload, _timeout, *, deadline_ns=None, **_kwargs):
             seen["deadline"] = deadline_ns
             return {"status": "interrupted", "stdout": b""}
         with mock.patch("opg.native_supervisor.time.clock_gettime_ns", Clock.clock_gettime_ns), \
@@ -34623,45 +34628,73 @@ class WorkerSolR4FixTest(WorkerSubstrateTestBase):
             self.assertTrue(stream.closed)
 
 
+# Captured before any test patches subprocess.Popen: the fake below is
+# constructed inside those patches and must still spawn its real child.
+_RealPopen = subprocess.Popen
+
+
 class _FakeWorkerProc:
-    """Minimal Popen stand-in serving a canned reply on real pipes."""
+    """Popen-compatible canned worker with a real, identity-pinnable PID.
+
+    Launch tests replace Popen to control the reply, but production now binds
+    identity at Popen return. Keep that contract in the seam by backing this
+    fake with a tiny real child rather than omitting its PID.
+    """
 
     def __init__(self, reply, *, op="initialize", interrupt_read=False):
         self._reply = reply
         self._interrupt_read = interrupt_read
-        self.returncode = None
-        out_r, out_w = os.pipe()
-        err_r, err_w = os.pipe()
-        in_r, in_w = os.pipe()
-        os.write(out_w, reply)
-        os.close(out_w)
-        os.close(err_w)
-        os.close(in_r)
-        self.stdout = os.fdopen(out_r, "rb")
-        self.stderr = os.fdopen(err_r, "rb")
-        self.stdin = os.fdopen(in_w, "wb")
+        self._returncode_override = None
+        import base64
+        encoded = base64.b64encode(reply).decode("ascii")
+        code = ("import base64,sys; sys.stdin.buffer.read(); "
+                "sys.stdout.buffer.write(base64.b64decode(%r)); "
+                "sys.stdout.buffer.flush()" % encoded)
+        self._proc = _RealPopen(
+            [sys.executable, "-c", code], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            close_fds=True, start_new_session=True)
+        self.pid = self._proc.pid
+        self.stdin, self.stdout, self.stderr = (
+            self._proc.stdin, self._proc.stdout, self._proc.stderr)
+
+    @property
+    def returncode(self):
+        return (self._returncode_override if self._returncode_override is not None
+                else self._proc.returncode)
+
+    @returncode.setter
+    def returncode(self, value):
+        self._returncode_override = value
+        if value is not None and self._proc.poll() is None:
+            # Kill without reaping: production pins the child's proc
+            # identity at Popen return, and a reaped child has no
+            # /proc entry left to pin. The zombie keeps the identity
+            # pinnable; wait() below performs the reap.
+            self._proc.kill()
 
     def communicate(self, payload=None, timeout=None):
         if self._interrupt_read:
             raise InterruptedError("injected reply interruption")
-        self.returncode = 0
-        return self._reply, b""
+        return self._proc.communicate(payload, timeout=timeout)
 
     def poll(self):
-        return self.returncode
+        return self.returncode if self._returncode_override is not None else self._proc.poll()
 
     def wait(self, timeout=None):
         # R2 defect 8: model real Popen — wait after kill
         # reports the kill status, never overwrites it with 0.
-        if self.returncode is None:
-            self.returncode = 0
-        return self.returncode
+        # A preset returncode models a worker that already exited
+        # with that status before launch returned; reap the backing
+        # child but report the preset status.
+        reaped = self._proc.wait(timeout=timeout)
+        return self._returncode_override if self._returncode_override is not None else reaped
 
     def kill(self):
-        self.returncode = -9
+        self._proc.kill()
 
     def terminate(self):
-        self.returncode = -15
+        self._proc.terminate()
 
 
 class WorkerR10CompletionTest(WorkerSubstrateTestBase):
@@ -35083,6 +35116,26 @@ class WorkerR10CompletionTest(WorkerSubstrateTestBase):
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
+
+    def test_r13_launch_pin_failure_is_unknown_not_refused(self):
+        # Popen succeeded, so the worker may already have begun the
+        # requested operation; failing to pin its launch identity is
+        # an ambiguous outcome, never a pre-start refusal.
+        proc = _FakeWorkerProc(b"{}", op="initialize")
+        def fail_pin(_child, launch_pin):
+            launch_pin["pidfd"] = -1
+            launch_pin["identity"] = None
+        with mock.patch("opg.native_supervisor.subprocess.Popen",
+                        return_value=proc), \
+                mock.patch("opg.native_supervisor._pin_worker_launch_child",
+                           side_effect=fail_pin):
+            result = _launch_worker(self.driver_request("initialize"))
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertIn("inspect durable state", result["detail"])
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            self.assertTrue(stream.closed)
+        proc.kill()
+        proc.wait()
 
     def test_r12_fallback_reopen_never_signals_reused_pid(self):
         # Direct R12 B8 window: identity captured before the reopen
