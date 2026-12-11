@@ -11,6 +11,7 @@ to the same named sharing scope before derived data may be released, and
 deletion is verified against inventoried active and backup copies.
 """
 import contextlib
+import contextvars
 import ctypes
 import errno
 import fcntl
@@ -512,6 +513,11 @@ def _do_fork_reset():
     # fresh marker write look reentrant.
     if "_REVOCATION_COMMIT_LOCAL" in globals():
         globals()["_REVOCATION_COMMIT_LOCAL"].active = False
+    # Round 67: a forked child never inherits the parent's
+    # operation-scoped recovery ledger (its fd-root map names
+    # parent descriptors); the child starts with no ledger.
+    if "_OP_LEDGER" in globals():
+        globals()["_OP_LEDGER"].set(None)
     # Close in-flight lock duplicates FIRST (round 11): an fd
     # opened but not yet flocked/registered at fork time is
     # tracked in _INFLIGHT_FLOCK_FDS, so the child closes its
@@ -966,6 +972,167 @@ DELETION_SCOPES = ("raw", "derived")
 
 class _RevokedDuringCommit(Exception):
     """A revocation marker landed during publish commit phases."""
+
+
+
+class _RecoveryLedger:
+    """Operation-scoped recovery ledger (round 67, Sol r56).
+
+    One ledger is created fresh per discard operation, owned
+    by the fixture, and reached only through the operation's
+    own call chain via a context variable — never stored on
+    the class, never passed as an argument through wrapped
+    callables, and never reachable from an exception payload.
+    Locations enter only as exact ``str`` values computed by
+    fixture code from fixture-known path components at the
+    moment the fixture establishes the location on disk;
+    caller objects are never stored and no caller callback
+    runs at record or render time. The ledger dies with the
+    operation: no process-lifetime registry retains signals,
+    causes, or tracebacks.
+
+    Entry kinds: ``abs`` (a self-contained fixture-built
+    string), ``rel`` (a tree-relative rename-claim path),
+    ``claimabs`` (an absolute rename-claim path), ``staged``
+    (``rel`` + newline + staged path, for a preserved staged
+    entry), ``dir`` (an established staging-directory path),
+    and ``diru`` (a staging-directory path whose verification
+    failed). Fixture code discards an entry when the location
+    is provably gone; a frozen snapshot renders the
+    diagnostic.
+    """
+
+    __slots__ = ("_entries", "_seq", "_frozen", "_fd_roots",
+                 "_roots", "established_root")
+
+    def __init__(self):
+        self._entries = []
+        self._seq = 0
+        self._frozen = False
+        self._fd_roots = {}
+        # Fixture-registered roots bounding absolute
+        # entries: an absolute location outside every
+        # registered root is never recorded, so even a
+        # caller that somehow holds the ledger cannot
+        # inject an arbitrary absolute location.
+        self._roots = set()
+        # Exact-str quarantine root, set only when a root
+        # restore establishes that the tree remains there.
+        self.established_root = None
+
+    def register_root(self, text):
+        if type(text) is str and text:
+            self._roots.add(text)
+
+    def _under_root(self, text):
+        if not self._roots:
+            return True
+        for root in self._roots:
+            prefix = root if root.endswith("/") else root + "/"
+            if text == root or text.startswith(prefix):
+                return True
+        return False
+
+    def record(self, kind, text):
+        if self._frozen:
+            return
+        if type(text) is not str or kind not in (
+                "rel", "claimabs", "staged", "dir", "diru"):
+            return
+        if kind == "rel":
+            if not text or text.startswith("/") or ".." in (
+                    text.split("/")):
+                return
+            # A tree-relative claim is established only
+            # inside a directory the fixture holds open:
+            # its parent must be a registered relative
+            # descriptor root.
+            rel_roots = {
+                root_text for root_kind, root_text
+                in self._fd_roots.values() if root_kind == "rel"}
+            if rel_roots:
+                parent = text.rpartition("/")[0] or "."
+                if parent not in rel_roots:
+                    return
+        elif kind == "staged":
+            _rel, sep, staged_path = text.partition("\n")
+            if not sep or not self._under_root(staged_path):
+                return
+        elif not self._under_root(text):
+            return
+        for entry in self._entries:
+            if entry[1] == kind and entry[2] == text:
+                return
+        self._seq += 1
+        self._entries.append([self._seq, kind, text])
+
+    def discard(self, kind, text):
+        self._entries = [
+            entry for entry in self._entries
+            if not (entry[1] == kind and entry[2] == text)]
+
+    def mark(self):
+        return self._seq
+
+    def since(self, mark):
+        return tuple((kind, text) for seq, kind, text
+                     in self._entries if seq > mark)
+
+    def entries(self):
+        return tuple((kind, text) for _seq, kind, text
+                     in self._entries)
+
+    def snapshot(self):
+        self._frozen = True
+        return self.entries()
+
+    def register_fd(self, fd, kind, root_text):
+        if type(fd) is int and type(root_text) is str:
+            self._fd_roots[fd] = (kind, root_text)
+
+    def unregister_fd(self, fd):
+        self._fd_roots.pop(fd, None)
+
+    def claim_entry(self, fd, name):
+        """Ledger entry for a claim ``name`` inside ``fd``.
+
+        ``name`` is a single path component computed by
+        fixture code (a destination name or a token cleanup
+        name); the root comes from the fixture's own
+        registration of the held directory descriptor, so an
+        absolute or escaping name can never override the
+        established root. An unregistered descriptor (a
+        direct helper call outside an operation) yields the
+        bare name for the signal message only.
+        """
+        if type(name) is not str or not name or "/" in name \
+                or name in (".", ".."):
+            return None
+        root = self._fd_roots.get(fd)
+        if root is None:
+            return ("claimabs", name)
+        kind, root_text = root
+        if kind == "rel":
+            rel = name if root_text in ("", ".") \
+                else root_text + "/" + name
+            return ("rel", rel)
+        return ("claimabs", root_text + "/" + name)
+
+    def record_claim(self, fd, name):
+        entry = self.claim_entry(fd, name)
+        if entry is not None:
+            self.record(*entry)
+        return entry
+
+    def discard_claim(self, fd, name):
+        entry = self.claim_entry(fd, name)
+        if entry is not None:
+            self.discard(*entry)
+        return entry
+
+
+_OP_LEDGER = contextvars.ContextVar(
+    "opg_recovery_ledger", default=None)
 
 
 class ConsentFixture:
@@ -3116,42 +3283,20 @@ class ConsentFixture:
     class _RenamePlaceholderRemains(OSError):
         """A no-replace rename claim placeholder may remain.
 
-        Round 31 (Sol r30 defect 2): where renameat2 is
-        unavailable the destination name is claimed by an
-        exclusive placeholder file. When the rename fails
-        after the claim, the placeholder is unlinked again;
-        this signal is raised instead of the original error
-        when that unlink also fails, so the placeholder may
-        still sit at the destination name. Callers must
-        record the destination as preserved instead of
-        treating the rename as provably unmoved. Every
-        other failure of the rename helpers proves the
-        placeholder was removed (or never created).
-
-        Round 32 (Sol r31 defects 1-2): cleanup never
-        removes a placeholder by name alone. The claim's
-        identity is sampled from its held descriptor, the
-        destination is moved to an attempt-unique cleanup
-        name, and only an entry still naming the sampled
-        identity is unlinked there; a replacement is
-        renamed back and preserved. The signal carries
-        ``placeholder_location`` — the name (for the
-        descriptor-relative helper) or path (for the
-        path-based helper) where the unverified entry
-        actually sits — so callers record that location
-        instead of assuming the destination name.
-
-        Round 33 (Sol r32 defect 2): one cleanup can
-        strand two entries at once — the unverified
-        entry at its cleanup name and the fresh claim
-        at the destination name when the rename-back
-        and the fresh claim's removal both fail. The
-        signal therefore also carries
-        ``stranded_locations``: every location where
-        an unverified entry sits, primary location
-        first. Callers record all of them; naming only
-        ``placeholder_location`` would report one
-        stranded entry and omit the other.
+        Round 67 (Sol r56): the signal is a bare control-flow
+        marker. It carries no provenance: locations are
+        recorded by the fixture's rename helpers into the
+        operation-scoped recovery ledger at the moment they
+        establish a stranded claim, and handlers consult only
+        the ledger entries established during their own call.
+        A signal raised by anyone else — a replayed genuine
+        signal, a bare construction, a subclass with hostile
+        payload callbacks — establishes nothing and takes the
+        ordinary-failure route. The ``placeholder_location``
+        and ``stranded_locations`` attributes are written by
+        the fixture at raise time from ledger texts for direct
+        callers of the rename helpers; no recovery route reads
+        them.
         """
 
         placeholder_location = None
@@ -3160,95 +3305,82 @@ class ConsentFixture:
     class _RemovalStagingReport(OSError):
         """Entry removal failed with staging locations established.
 
-        Round 65 (Sol r54 defect 5): the staging helper
-        establishes preserved-entry and staging locations
-        before the discard entry point renders its
-        diagnostic, but the discard handler replaced the
-        staging report with the canonical-root message and
-        dropped every staging location. Round 66 (Sol r55
-        defect 1): the locations travel through the
-        fixture-owned recovery record the staging helper
-        writes at establishment time — never through this
-        signal's payload, which any caller can forge. The
-        signal's message names the established locations
-        for direct callers of the staging helper; the
-        pending removal error is chained, never formatted.
+        Round 67 (Sol r56): the established locations travel
+        only through the operation-scoped recovery ledger the
+        staging helper writes at establishment time — never
+        through this signal's payload. The signal's message
+        names the established locations for direct callers of
+        the staging helper; the pending removal error is
+        chained, never formatted.
         """
 
         staging_locations = ()
 
-    # Round 66 (Sol r55 defect 1): stranded locations are
-    # recorded here, keyed by signal identity, at the moment
-    # the fixture's own factory establishes them. Recovery
-    # routes read locations only from this fixture-owned
-    # registry — never from attributes of a caught exception,
-    # whose payload a caller can forge or weaponize with
-    # hostile __getattribute__/__str__ callbacks. A signal
-    # that did not come from the factory has no entry and
-    # establishes no locations.
-    _placeholder_signal_locations = {}
+    @staticmethod
+    def _exact_text(value):
+        """Exact-``str`` text for a fixture path, normalized once.
+
+        Round 67 (Sol r56 defect A2): normalization runs once
+        at establishment from the fixture's own path
+        components and only the resulting exact ``str`` is
+        retained — the original object is never stored, so no
+        caller callback can run again at render time. A
+        ``str`` subclass is exact-ified by joining its
+        characters (no ``__str__`` dispatch) and a ``bytes``
+        subclass by a buffer copy plus ``os.fsdecode``.
+        """
+        if type(value) is str:
+            return value
+        raw = os.fspath(value)
+        if type(raw) is str:
+            return raw
+        if type(raw) is bytes:
+            return os.fsdecode(raw)
+        if bytes in type(raw).__mro__:
+            return os.fsdecode(bytes(raw))
+        return "".join(raw)
 
     @staticmethod
-    def _location_text(candidate):
-        """Exact-str text for a fixture-established location.
+    @contextlib.contextmanager
+    def _ledger_scope():
+        """Yield the operation ledger, creating it if absent.
 
-        Round 66 (Sol r55 defect 1): rendering a location
-        must never run a caller callback. ``os.fspath``
-        unwraps path-like values, and ``str.__str__``
-        exact-ifies a str subclass without dispatching to
-        its ``__str__``.
+        The discard entry point opens the scope for the whole
+        operation; helpers called directly (outside an
+        operation) open a scope for their own call so their
+        establishment recording and signal messages behave
+        identically. The ledger is never passed as an
+        argument through wrapped callables.
         """
-        normalized = os.fspath(candidate)
-        if type(normalized) is bytes:
-            return os.fsdecode(normalized)
-        if type(normalized) is not str:
-            return str.__str__(normalized)
-        return normalized
+        existing = _OP_LEDGER.get()
+        if existing is not None:
+            yield existing
+            return
+        ledger = _RecoveryLedger()
+        token = _OP_LEDGER.set(ledger)
+        try:
+            yield ledger
+        finally:
+            _OP_LEDGER.reset(token)
 
     @classmethod
-    def _placeholder_remains(cls, location, error,
-                             extra_locations=()):
-        """Build the placeholder-remains signal for locations."""
-        locations = []
-        seen = set()
-        for candidate in (location, *extra_locations):
-            if candidate is None:
-                continue
-            text = cls._location_text(candidate)
-            if text not in seen:
-                seen.add(text)
-                locations.append(candidate)
-        # Round 65 (Sol r54 defect 1): the signal message
-        # names only fixture-established locations. The
-        # pending error is never formatted — a hostile
-        # __str__ must not run on a recovery route; the
-        # raise sites chain it with ``from`` instead.
+    def _placeholder_signal(cls, texts):
+        """Build the placeholder signal from ledger texts.
+
+        ``texts`` are exact strings the fixture's own cleanup
+        established during this call. The message names them
+        for direct callers; handlers never parse the message
+        or the attributes.
+        """
+        clean = tuple(text for text in texts
+                      if type(text) is str)
         signal = cls._RenamePlaceholderRemains(
             "no-replace rename claim placeholder remains at "
-            f"{', '.join(cls._location_text(item) for item in locations)}")
-        signal.placeholder_location = location
-        signal.stranded_locations = tuple(locations)
-        cls._placeholder_signal_locations[id(signal)] = (
-            signal, tuple(locations))
+            + ", ".join(clean) if clean else
+            "no-replace rename claim placeholder remains")
+        signal.placeholder_location = clean[0] if clean else None
+        signal.stranded_locations = clean
         return signal
-
-    @classmethod
-    def _signal_locations(cls, error):
-        """Every stranded location a placeholder signal names.
-
-        Round 66 (Sol r55 defect 1): locations come only
-        from the fixture-owned registry populated by
-        ``_placeholder_remains``. Attributes of the caught
-        exception are never read — a caller-forged signal
-        (including a subclass whose ``__getattribute__``
-        raises or whose locations render through a hostile
-        ``__str__``) establishes no locations and runs no
-        callbacks here.
-        """
-        entry = cls._placeholder_signal_locations.get(id(error))
-        if entry is not None and entry[0] is error:
-            return entry[1]
-        return ()
 
     @staticmethod
     def _remove_claim_at(dir_fd, name, identity):
@@ -3259,14 +3391,19 @@ class ConsentFixture:
         was already absent — file-not-found is the only
         absence proof). A name holding a different entry,
         an unobservable name, or a failed unlink returns
-        False and removes nothing.
+        False and removes nothing. Round 67 (Sol r56): only
+        ``Exception`` is classified here; a ``BaseException``
+        interrupt propagates naturally instead of being
+        classified through ``isinstance`` (which consults a
+        spoofable ``__class__``) or swallowed as an ordinary
+        removal failure.
         """
         try:
             current = os.stat(name, dir_fd=dir_fd,
                               follow_symlinks=False)
         except FileNotFoundError:
             return True
-        except BaseException:
+        except Exception:
             return False
         if identity is None or (
                 (current.st_dev, current.st_ino) != identity):
@@ -3275,7 +3412,7 @@ class ConsentFixture:
             os.unlink(name, dir_fd=dir_fd)
         except FileNotFoundError:
             return True
-        except BaseException:
+        except Exception:
             return False
         return True
 
@@ -3286,19 +3423,16 @@ class ConsentFixture:
         The directory counterpart of ``_remove_claim_at``:
         True only when the path is provably gone (the
         identity-verified empty directory was removed, or
-        the path was already absent).
+        the path was already absent). Interrupts propagate
+        naturally (round 67); the caller has already
+        recorded the established location, so an interrupted
+        removal strands nothing unnamed.
         """
         try:
             current = os.lstat(path)
         except FileNotFoundError:
             return True
-        except BaseException as cleanup_error:
-            # Round 66 (Sol r55 defect 4): an interrupt
-            # during claim removal propagates instead of
-            # being reported as an ordinary removal
-            # failure.
-            if not isinstance(cleanup_error, Exception):
-                raise
+        except Exception:
             return False
         if identity is None or not stat.S_ISDIR(current.st_mode) \
                 or (current.st_dev, current.st_ino) != identity:
@@ -3307,9 +3441,7 @@ class ConsentFixture:
             os.rmdir(path)
         except FileNotFoundError:
             return True
-        except BaseException as cleanup_error:
-            if not isinstance(cleanup_error, Exception):
-                raise
+        except Exception:
             return False
         return True
 
@@ -3317,40 +3449,39 @@ class ConsentFixture:
     def _rename_noreplace(cls, source, destination):
         """Rename without ever replacing an existing destination.
 
-        Round 22 (Sol r21 defect 2): the round-21
-        verified-absent check followed by ``os.rename``
-        left a check-then-rename race — a concurrent
-        creator's empty directory landing at the
-        candidate name after the ``lstat`` was silently
-        replaced by the rename, on both the quarantine
-        move and the restore. The rename is therefore
-        atomic no-replace: ``renameat2`` with
+        Atomic no-replace: ``renameat2`` with
         ``RENAME_NOREPLACE`` where the kernel offers it
-        (destination present → ``FileExistsError``,
-        nothing moved). Where renameat2 is unavailable
-        the destination name is claimed atomically by
-        creating it exclusively (``mkdir`` fails when a
-        concurrent creator wins the name) and the tree
-        is renamed onto the attempt's own empty claim;
-        a failed rename removes the claim again so no
-        placeholder is left behind. When neither
-        mechanism is available the rename fails closed
-        without moving anything.
+        (destination present → ``FileExistsError``, nothing
+        moved); capability-detection failure falls through
+        to the exclusive ``mkdir`` claim exactly like an
+        ENOSYS result. The claim's identity is sampled from
+        a held descriptor, and a failed rename discards the
+        claim only through identity-verified cleanup.
+
+        Round 67 (Sol r56): the claim location is recorded
+        in the operation ledger the moment the exclusive
+        claim is established and discarded when the claim
+        is provably gone or consumed by a successful
+        rename, so every stranded location is recorded at
+        establishment — including when cleanup is
+        interrupted. Handlers are structured as
+        ``except Exception`` for ordinary handling with
+        ``BaseException`` propagating naturally; a cleanup
+        running while an interrupt propagates suppresses
+        its own failures and the original interrupt is
+        re-raised bare. A descriptor close that raises the
+        first interrupt propagates it; only a close running
+        while an interrupt already propagates suppresses.
         """
-        source = os.fspath(source)
-        destination = os.fspath(destination)
+        with cls._ledger_scope() as ledger:
+            cls._rename_noreplace_ledger(
+                ledger, source, destination)
+
+    @classmethod
+    def _rename_noreplace_ledger(cls, ledger, source, destination):
+        source = cls._exact_text(source)
+        destination = cls._exact_text(destination)
         syscall_number = cls._RENAMEAT2_SYSCALL.get(platform.machine())
-        # Round 23 (Sol r22 defect 3): capability
-        # detection itself can fail before any errno
-        # exists — ``ctypes.CDLL(None)`` raising
-        # ``OSError`` (loader failure) or resolving
-        # ``libc.syscall`` raising ``AttributeError``
-        # (missing symbol). Detection failure means
-        # renameat2 is unavailable, so it falls through
-        # to the exclusive ``mkdir`` claim below exactly
-        # like an ENOSYS result, instead of escaping
-        # past the fallback (and, for AttributeError,
-        # past ``_restore_quarantine``'s diagnostics).
         syscall_function = None
         if syscall_number is not None:
             try:
@@ -3380,22 +3511,10 @@ class ConsentFixture:
             raise OSError(
                 f"no-replace rename unavailable for {destination}"
             ) from error
-        # Round 32 (Sol r31 defect 2): the claim's
-        # identity is sampled from a held descriptor
-        # (which also pins the inode against recycling
-        # while the cleanup decision is made), and a
-        # failed rename discards the claim only through
-        # the identity-verified cleanup below. The
-        # round-31 cleanup removed the claim only when
-        # its identity still matched and suppressed the
-        # removal error, so a claim whose removal
-        # failed — or whose identity had changed —
-        # remained behind unnamed: the quarantine
-        # caller had not yet assigned its trash name
-        # and propagated an error naming only the
-        # rename's source. Cleanup failure now raises
-        # the placeholder-remains signal naming the
-        # claim's actual location.
+        # The exclusive claim now sits at the destination:
+        # record its established location before any further
+        # step can be interrupted.
+        ledger.record("claimabs", destination)
         claim_fd = None
         claim_identity = None
         try:
@@ -3404,127 +3523,157 @@ class ConsentFixture:
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             claim_stat = os.fstat(claim_fd)
             claim_identity = (claim_stat.st_dev, claim_stat.st_ino)
-        except BaseException as sample_error:
+        except Exception:
             claim_identity = None
-            if not isinstance(sample_error, Exception):
-                # Round 66 (Sol r55 defect 4): an interrupt
-                # during claim sampling is not an ordinary
-                # sampling failure. Attempt the safe claim
-                # cleanup, which cannot mask it, then
-                # propagate the same interrupt instance.
+        except BaseException:
+            # An interrupt during claim sampling (including
+            # the claim open itself) is not an ordinary
+            # sampling failure: attempt the safe claim
+            # cleanup, which cannot mask it, then propagate
+            # the same interrupt instance bare. The claim
+            # location is already recorded.
+            try:
+                cls._discard_rename_claim_ledger(
+                    ledger, destination, claim_fd, None,
+                    OSError("rename claim sampling interrupted"))
+            except BaseException:
+                pass
+            if claim_fd is not None:
                 try:
-                    cls._discard_rename_claim(
-                        destination, claim_fd, None, sample_error)
+                    os.close(claim_fd)
                 except BaseException:
                     pass
+            raise
+        try:
+            os.rename(source, destination)
+        except Exception as error:
+            try:
+                cls._discard_rename_claim_ledger(
+                    ledger, destination, claim_fd,
+                    claim_identity, error)
+            except BaseException:
+                # Cleanup raised the placeholder signal or
+                # its own interrupt: it wins over the
+                # ordinary rename failure.
                 if claim_fd is not None:
                     try:
                         os.close(claim_fd)
                     except BaseException:
                         pass
-                raise sample_error
-        try:
-            os.rename(source, destination)
-        except BaseException as error:
-            try:
-                cls._discard_rename_claim(
-                    destination, claim_fd, claim_identity, error)
-            except BaseException:
-                # Round 66 (Sol r55 defect 4): cleanup
-                # diagnostics cannot replace a process
-                # interrupt that caused the rename to stop.
-                # The same interrupt instance propagates;
-                # an interrupt raised by cleanup itself
-                # likewise propagates over an ordinary
-                # rename failure.
-                if not isinstance(error, Exception):
-                    raise error
                 raise
+            if claim_fd is not None:
+                try:
+                    os.close(claim_fd)
+                except Exception:
+                    pass
+                # A first interrupt from the close
+                # propagates over the ordinary failure.
             raise error
-        finally:
+        except BaseException:
+            # The rename itself was interrupted: cleanup
+            # cannot mask the interrupt, and a cleanup
+            # interrupt is suppressed while the original
+            # propagates.
+            try:
+                cls._discard_rename_claim_ledger(
+                    ledger, destination, claim_fd,
+                    claim_identity,
+                    OSError("rename interrupted"))
+            except BaseException:
+                pass
             if claim_fd is not None:
                 try:
                     os.close(claim_fd)
                 except BaseException:
-                    # A close failure in the finally must
-                    # never mask the rename outcome or an
-                    # interrupt already propagating.
                     pass
+            raise
+        # The rename consumed the claim: the destination
+        # now holds the source tree, not a stranded claim.
+        ledger.discard("claimabs", destination)
+        if claim_fd is not None:
+            try:
+                os.close(claim_fd)
+            except Exception:
+                pass
+            # A close raising the first interrupt after a
+            # successful rename propagates it.
 
     @classmethod
     def _discard_rename_claim(cls, destination, claim_fd,
                               claim_identity, error):
-        """Remove a path-based rename claim, or signal where it sits.
+        """Remove a path-based rename claim, or signal where it sits."""
+        with cls._ledger_scope() as ledger:
+            cls._discard_rename_claim_ledger(
+                ledger, destination, claim_fd, claim_identity,
+                error)
 
-        Round 32 (Sol r31 defect 2): returns only when
-        the claim directory is provably gone (removed
-        after identity verification, or already absent
-        by file-not-found). The claim is first moved to
-        an attempt-unique cleanup name and removed only
-        while it still names the sampled identity, so a
-        directory substituted for the claim is renamed
-        back and preserved instead of removed. Any
-        other outcome raises the placeholder-remains
-        signal naming the location the unverified entry
-        actually occupies.
+    @classmethod
+    def _discard_rename_claim_ledger(cls, ledger, destination,
+                                     claim_fd, claim_identity,
+                                     error):
+        """Identity-verified claim removal with ledger recording.
+
+        Returns only when the claim directory is provably
+        gone. The claim is moved to an attempt-unique
+        cleanup name and removed only while it still names
+        the sampled identity, so a substituted directory is
+        renamed back and preserved. Round 67: every
+        established location (the destination claim, the
+        cleanup claim at its creation, the moved claim at
+        move time, the fresh rename-back claim) is recorded
+        in the ledger when established and discarded when
+        provably gone, so an interrupt at any step strands
+        nothing unrecorded; ordinary failures raise the
+        placeholder signal naming the stranded locations
+        recorded by this call.
         """
+        destination = cls._exact_text(destination)
+        stranded = []
+
+        def note(text):
+            if text not in stranded:
+                stranded.append(text)
+            ledger.record("claimabs", text)
+
+        def unnote(text):
+            if text in stranded:
+                stranded.remove(text)
+            ledger.discard("claimabs", text)
+
+        def signal():
+            return cls._placeholder_signal(tuple(stranded))
+
+        note(destination)
         if claim_identity is None and claim_fd is not None:
             try:
                 claim_stat = os.fstat(claim_fd)
                 claim_identity = (
                     claim_stat.st_dev, claim_stat.st_ino)
-            except BaseException as cleanup_error:
-                if not isinstance(cleanup_error, Exception):
-                    raise
+            except Exception:
                 claim_identity = None
         try:
             current = os.lstat(destination)
         except FileNotFoundError:
+            unnote(destination)
             return
-        except BaseException as cleanup_error:
-            # Round 66 (Sol r55 defect 4): cleanup never
-            # converts a BaseException interrupt into the
-            # placeholder signal; the interrupt itself
-            # propagates.
-            if not isinstance(cleanup_error, Exception):
-                raise
-            raise cls._placeholder_remains(
-                destination, error) from error
+        except Exception:
+            raise signal() from error
         if claim_identity is None \
                 or not stat.S_ISDIR(current.st_mode) \
                 or (current.st_dev, current.st_ino) \
                 != claim_identity:
-            raise cls._placeholder_remains(
-                destination, error) from error
+            raise signal() from error
+        # The cleanup name carries a per-attempt token for
+        # every caller, so it is never predictable from the
+        # destination alone; a token-draw failure after the
+        # claim's existence is verified signals the
+        # destination like any other cleanup failure.
+        try:
+            cleanup_token = os.urandom(8).hex()
+        except Exception:
+            raise signal() from error
         cleanup = None
         cleanup_identity = None
-        # Round 33 (Sol r32 residual b): the cleanup
-        # name carries a per-attempt token for every
-        # caller, not only token-named quarantine
-        # candidates — canonical and staged-entry
-        # restores derive it from the destination
-        # basename, so a predictable cleanup name
-        # could be pre-planted or raced. The token
-        # makes the name attempt-unique; the bounded
-        # suffix loop only resolves collisions.
-        #
-        # Round 34 (Sol r33 defect 1): the token
-        # draw sat outside the guards converting
-        # cleanup failures into the
-        # placeholder-remains signal, so an entropy
-        # failure after the claim's existence was
-        # verified escaped as a plain OSError with
-        # no stranded location. Token generation is
-        # pre-claim setup after verification: its
-        # failure signals the destination like any
-        # other cleanup failure.
-        try:
-            cleanup_token = os.urandom(6).hex()
-        except BaseException as cleanup_error:
-            if not isinstance(cleanup_error, Exception):
-                raise
-            raise cls._placeholder_remains(
-                destination, error) from error
         for suffix in ("", *(f"-{n}" for n in range(1, 33))):
             candidate = (
                 f"{destination}.opg-claim-cleanup-"
@@ -3533,16 +3682,13 @@ class ConsentFixture:
                 os.mkdir(candidate, 0o700)
             except FileExistsError:
                 continue
-            except BaseException as cleanup_error:
-                if not isinstance(cleanup_error, Exception):
-                    raise
-                raise cls._placeholder_remains(
-                    destination, error) from error
+            except Exception:
+                raise signal() from error
             cleanup = candidate
+            note(cleanup)
             break
         if cleanup is None:
-            raise cls._placeholder_remains(
-                destination, error) from error
+            raise signal() from error
         cleanup_fd = None
         try:
             cleanup_fd = os.open(
@@ -3551,104 +3697,100 @@ class ConsentFixture:
             cleanup_stat = os.fstat(cleanup_fd)
             cleanup_identity = (
                 cleanup_stat.st_dev, cleanup_stat.st_ino)
-        except BaseException as cleanup_error:
-            if not isinstance(cleanup_error, Exception):
-                raise
+        except Exception:
             cleanup_identity = None
-        finally:
+        except BaseException:
             if cleanup_fd is not None:
                 try:
                     os.close(cleanup_fd)
                 except BaseException:
                     pass
+            raise
+        if cleanup_fd is not None:
+            try:
+                os.close(cleanup_fd)
+            except Exception:
+                pass
+            # A first interrupt from this close propagates;
+            # both locations are already recorded.
         try:
             os.rename(destination, cleanup)
         except FileNotFoundError:
+            unnote(destination)
             if cls._remove_claim_dir(cleanup, cleanup_identity):
+                unnote(cleanup)
                 return
-            raise cls._placeholder_remains(
-                cleanup, error) from error
-        except BaseException as cleanup_error:
-            if not isinstance(cleanup_error, Exception):
-                raise
+            raise signal() from error
+        except Exception:
             if cls._remove_claim_dir(cleanup, cleanup_identity):
-                raise cls._placeholder_remains(
-                    destination, error) from error
-            # Round 33 (Sol r32 defect 2): the move
-            # to the cleanup name failed, so the
-            # unverified entry still sits at the
-            # destination AND the cleanup claim could
-            # not be removed — both locations are
-            # stranded and both are named.
-            raise cls._placeholder_remains(
-                cleanup, error,
-                extra_locations=(destination,)) from error
+                unnote(cleanup)
+                raise signal() from error
+            # The move failed and the cleanup claim could
+            # not be removed: both locations are stranded.
+            raise signal() from error
+        # The move landed: the claim now sits at the
+        # cleanup name (recorded at establishment above),
+        # so an interrupted removal strands it recorded.
+        unnote(destination)
         if cls._remove_claim_dir(cleanup, claim_identity):
+            unnote(cleanup)
             return
-        # The moved entry is not the claim (or its
-        # removal failed): rename it back onto a fresh
-        # exclusive claim of the destination name so it
-        # is preserved where it was found.
+        # The moved entry is not the claim (or its removal
+        # failed): rename it back onto a fresh exclusive
+        # claim of the destination name so it is preserved
+        # where it was found.
         try:
             os.mkdir(destination, 0o700)
-        except BaseException as cleanup_error:
-            if not isinstance(cleanup_error, Exception):
-                raise
-            raise cls._placeholder_remains(
-                cleanup, error) from error
+        except Exception:
+            raise signal() from error
+        note(destination)
         back_identity = cls._backup_path_identity(destination)
         try:
             os.rename(cleanup, destination)
-        except BaseException as cleanup_error:
-            if not isinstance(cleanup_error, Exception):
-                raise
-            # Round 33 (Sol r32 defect 2): the
-            # rename-back failed and removing the
-            # fresh claim is not guaranteed — when
-            # that removal also fails, the entry
-            # remains at the cleanup name and the
-            # fresh claim remains at the destination.
-            # The round-32 signal named only the
-            # cleanup name; name both stranded
-            # locations.
+        except Exception:
             if cls._remove_claim_dir(destination, back_identity):
-                raise cls._placeholder_remains(
-                    cleanup, error) from error
-            raise cls._placeholder_remains(
-                cleanup, error,
-                extra_locations=(destination,)) from error
-        raise cls._placeholder_remains(
-            destination, error) from error
+                unnote(destination)
+                raise signal() from error
+            # The rename-back failed and the fresh claim
+            # could not be removed: both locations stranded.
+            raise signal() from error
+        unnote(cleanup)
+        raise signal() from error
 
     @classmethod
     def _rename_noreplace_at(cls, source_dir_fd, source_name,
                              destination_dir_fd, destination_name):
         """Rename between held directories without replacing.
 
-        Round 27 (Sol r26 defect 1): identity-bound
-        file removal moves a verified entry from its
-        held parent directory into attempt-owned
-        removal staging and back. Both directories
-        are addressed by held descriptors, so a
-        renamed or substituted parent pathname can
-        never redirect the move, and the rename is
-        atomic no-replace (``renameat2`` with
-        ``RENAME_NOREPLACE``): an occupied
-        destination name raises ``FileExistsError``
-        and moves nothing. Where renameat2 is
-        unavailable the destination name is claimed
-        exclusively inside the destination directory
-        (``O_CREAT | O_EXCL`` fails when a concurrent
-        creator wins the name) and the entry is
-        renamed onto the attempt's own claim; a
-        failed rename removes the claim again, and
-        when that removal also fails the
-        placeholder-remains signal is raised so the
-        caller records the destination instead of
-        treating the rename as provably unmoved.
-        When neither mechanism is available the
-        rename fails closed without moving anything.
+        Atomic no-replace (``renameat2`` with
+        ``RENAME_NOREPLACE``): an occupied destination name
+        raises ``FileExistsError`` and moves nothing. Where
+        renameat2 is unavailable the destination name is
+        claimed exclusively inside the destination
+        directory and the entry is renamed onto the
+        attempt's own claim; a failed rename removes the
+        claim again through identity-verified cleanup.
+
+        Round 67: the claim is recorded in the operation
+        ledger against the destination descriptor's
+        fixture-registered root before the exclusive open
+        is attempted, discarded when the open proves the
+        name was never claimed by this call, and discarded
+        when the claim is provably gone or consumed by a
+        successful rename. Interrupts propagate naturally;
+        cleanup during interrupt propagation cannot mask
+        the original interrupt.
         """
+        with cls._ledger_scope() as ledger:
+            cls._rename_noreplace_at_ledger(
+                ledger, source_dir_fd, source_name,
+                destination_dir_fd, destination_name)
+
+    @classmethod
+    def _rename_noreplace_at_ledger(cls, ledger, source_dir_fd,
+                                    source_name,
+                                    destination_dir_fd,
+                                    destination_name):
         syscall_number = cls._RENAMEAT2_SYSCALL.get(platform.machine())
         syscall_function = None
         if syscall_number is not None:
@@ -3672,39 +3814,46 @@ class ConsentFixture:
                               destination_name)
             # renameat2 unavailable: fall through to the
             # atomic-claim rename below.
+        # Record the claim location before the exclusive
+        # open: an interrupt after the kernel creates the
+        # claim but before the open returns must not leave
+        # the created destination unrecorded. The record is
+        # discarded when the open proves this call created
+        # nothing (an occupied name, or an absent name
+        # after an ordinary failure).
+        claim_entry = ledger.claim_entry(
+            destination_dir_fd, destination_name)
+        claim_preexisting = (
+            claim_entry is not None
+            and claim_entry in ledger.entries())
+        ledger.record_claim(destination_dir_fd, destination_name)
         try:
             claim_fd = os.open(
                 destination_name,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                 0o600, dir_fd=destination_dir_fd)
         except FileExistsError:
+            # The name was already occupied: this call
+            # established nothing, and a claim recorded
+            # by an earlier call in this operation stands.
+            if not claim_preexisting:
+                ledger.discard_claim(
+                    destination_dir_fd, destination_name)
             raise
         except OSError as error:
+            try:
+                os.stat(destination_name,
+                        dir_fd=destination_dir_fd,
+                        follow_symlinks=False)
+            except FileNotFoundError:
+                if not claim_preexisting:
+                    ledger.discard_claim(
+                        destination_dir_fd, destination_name)
+            except Exception:
+                pass
             raise OSError(
                 "no-replace rename unavailable for "
                 f"{destination_name}") from error
-        # Round 31 (Sol r30 defect 2): the claim
-        # descriptor's close runs inside the cleanup
-        # try. The close previously sat between the
-        # claim and the try, so a close failure left
-        # the placeholder behind with no cleanup
-        # attempt and no signal: callers clearing
-        # their recorded intent on the plain OSError
-        # then left the placeholder unnamed.
-        #
-        # Round 32 (Sol r31 defect 1): the cleanup
-        # unlinked the destination basename without
-        # checking the claim's identity, so a foreign
-        # file substituted for the placeholder before
-        # the failure was deleted by the cleanup and
-        # the plain OSError let teardown clear its
-        # intent. The claim's identity is now sampled
-        # from its held descriptor before the close,
-        # and cleanup removes the placeholder only
-        # through the identity-verified discard below:
-        # a replacement is preserved and the
-        # placeholder-remains signal names where the
-        # unverified entry actually sits.
         claim_identity = None
         try:
             claim_stat = os.fstat(claim_fd)
@@ -3714,75 +3863,102 @@ class ConsentFixture:
             os.rename(source_name, destination_name,
                       src_dir_fd=source_dir_fd,
                       dst_dir_fd=destination_dir_fd)
-        except BaseException as error:
-            cls._discard_rename_claim_at(
-                destination_dir_fd, destination_name,
+        except Exception as error:
+            cls._discard_rename_claim_at_ledger(
+                ledger, destination_dir_fd, destination_name,
                 claim_fd, claim_identity, error)
             raise error
+        except BaseException:
+            try:
+                cls._discard_rename_claim_at_ledger(
+                    ledger, destination_dir_fd, destination_name,
+                    claim_fd, claim_identity,
+                    OSError("rename interrupted"))
+            except BaseException:
+                pass
+            raise
+        ledger.discard_claim(destination_dir_fd, destination_name)
 
     @classmethod
     def _discard_rename_claim_at(cls, dir_fd, name, claim_fd,
                                  claim_identity, error):
-        """Remove a descriptor-relative claim, or signal its location.
+        """Remove a descriptor-relative claim, or signal its location."""
+        with cls._ledger_scope() as ledger:
+            cls._discard_rename_claim_at_ledger(
+                ledger, dir_fd, name, claim_fd, claim_identity,
+                error)
 
-        Round 32 (Sol r31 defect 1): returns only when
-        the placeholder is provably gone (removed after
-        identity verification, or already absent by
-        file-not-found). The placeholder is first moved
-        to an attempt-unique cleanup name inside the
-        held directory and unlinked only while it still
-        names the sampled claim identity, so an entry
-        substituted for the placeholder — before the
-        cleanup or between its identity check and the
-        move — is renamed back and preserved instead
-        of deleted. Any other outcome raises the
-        placeholder-remains signal naming the location
-        the unverified entry actually occupies.
+    @classmethod
+    def _discard_rename_claim_at_ledger(cls, ledger, dir_fd, name,
+                                        claim_fd, claim_identity,
+                                        error):
+        """Identity-verified claim removal with ledger recording.
+
+        Returns only when the placeholder is provably gone.
+        The placeholder is moved to an attempt-unique
+        cleanup name inside the held directory and unlinked
+        only while it still names the sampled claim
+        identity, so a substituted entry is renamed back
+        and preserved. Round 67: established locations are
+        recorded against the descriptor's fixture-registered
+        root at establishment and discarded when provably
+        gone; interrupts propagate naturally with the
+        locations already recorded.
         """
+        stranded = []
+
+        def note(entry):
+            if entry is not None and entry not in stranded:
+                stranded.append(entry)
+                ledger.record(*entry)
+
+        def unnote(entry):
+            if entry in stranded:
+                stranded.remove(entry)
+            if entry is not None:
+                ledger.discard(*entry)
+
+        def signal():
+            return cls._placeholder_signal(
+                tuple(text for _kind, text in stranded))
+
+        name_entry = ledger.claim_entry(dir_fd, name)
+        note(name_entry)
         if claim_identity is None and claim_fd is not None:
             try:
                 claim_stat = os.fstat(claim_fd)
                 claim_identity = (
                     claim_stat.st_dev, claim_stat.st_ino)
-            except BaseException:
+            except Exception:
                 claim_identity = None
         if claim_fd is not None:
             try:
                 os.close(claim_fd)
-            except BaseException:
+            except Exception:
                 pass
+            # A first interrupt from this close propagates;
+            # the claim location is already recorded.
         try:
             current = os.stat(name, dir_fd=dir_fd,
                               follow_symlinks=False)
         except FileNotFoundError:
+            unnote(name_entry)
             return
-        except BaseException:
-            raise cls._placeholder_remains(name, error) from error
+        except Exception:
+            raise signal() from error
         if claim_identity is None or (
                 (current.st_dev, current.st_ino)
                 != claim_identity):
-            raise cls._placeholder_remains(name, error) from error
-        cleanup_name = None
-        cleanup_identity = None
-        # Round 33 (Sol r32 residual b): per-attempt
-        # token in the cleanup name for every caller,
-        # as in the path-based helper — staged-entry
-        # and canonical restores derive the name from
-        # the entry basename, so it must not be
-        # predictable from the destination alone.
-        #
-        # Round 34 (Sol r33 defect 1): as in the
-        # path-based helper, the token draw is
-        # guarded — an entropy failure after the
-        # placeholder's existence was verified
-        # signals the destination name instead of
-        # escaping as a plain OSError that drops
-        # the stranded location.
+            raise signal() from error
+        # Per-attempt token cleanup name, guarded like any
+        # other cleanup failure after existence is verified.
         try:
-            cleanup_token = os.urandom(6).hex()
-        except BaseException:
-            raise cls._placeholder_remains(
-                name, error) from error
+            cleanup_token = os.urandom(8).hex()
+        except Exception:
+            raise signal() from error
+        cleanup_name = None
+        cleanup_entry = None
+        cleanup_identity = None
         for suffix in ("", *(f"-{n}" for n in range(1, 33))):
             candidate = (
                 f"{name}.opg-claim-cleanup-"
@@ -3794,87 +3970,93 @@ class ConsentFixture:
                     0o600, dir_fd=dir_fd)
             except FileExistsError:
                 continue
-            except BaseException:
-                raise cls._placeholder_remains(
-                    name, error) from error
+            except Exception:
+                raise signal() from error
             cleanup_name = candidate
+            cleanup_entry = ledger.claim_entry(dir_fd, candidate)
+            note(cleanup_entry)
             try:
                 cleanup_stat = os.fstat(cleanup_fd)
                 cleanup_identity = (
                     cleanup_stat.st_dev, cleanup_stat.st_ino)
-            except BaseException:
+            except Exception:
                 cleanup_identity = None
+            except BaseException:
+                try:
+                    os.close(cleanup_fd)
+                except BaseException:
+                    pass
+                raise
             try:
                 os.close(cleanup_fd)
-            except BaseException:
+            except Exception:
                 pass
             break
         if cleanup_name is None:
-            raise cls._placeholder_remains(name, error) from error
+            raise signal() from error
         try:
             os.rename(name, cleanup_name,
                       src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except FileNotFoundError:
+            unnote(name_entry)
             if cls._remove_claim_at(
                     dir_fd, cleanup_name, cleanup_identity):
+                unnote(cleanup_entry)
                 return
-            raise cls._placeholder_remains(
-                cleanup_name, error) from error
-        except BaseException:
+            raise signal() from error
+        except Exception:
             if cls._remove_claim_at(
                     dir_fd, cleanup_name, cleanup_identity):
-                raise cls._placeholder_remains(
-                    name, error) from error
-            # Round 33 (Sol r32 defect 2): the move
-            # to the cleanup name failed, so the
-            # unverified entry still sits at the
-            # destination name AND the cleanup claim
-            # could not be removed — name both
-            # stranded locations.
-            raise cls._placeholder_remains(
-                cleanup_name, error,
-                extra_locations=(name,)) from error
+                unnote(cleanup_entry)
+                raise signal() from error
+            # The move failed and the cleanup claim could
+            # not be removed: both locations are stranded.
+            raise signal() from error
+        # The move landed: the entry now sits at the
+        # cleanup name, recorded at establishment above.
+        unnote(name_entry)
         if cls._remove_claim_at(dir_fd, cleanup_name,
                                 claim_identity):
+            unnote(cleanup_entry)
             return
-        # The moved entry is not the placeholder (or
-        # its unlink failed): rename it back onto a
-        # fresh exclusive claim of the destination
-        # name so it is preserved where it was found.
+        # The moved entry is not the placeholder (or its
+        # unlink failed): rename it back onto a fresh
+        # exclusive claim of the destination name.
         try:
             back_fd = os.open(
                 name, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                 0o600, dir_fd=dir_fd)
-        except BaseException:
-            raise cls._placeholder_remains(
-                cleanup_name, error) from error
+        except Exception:
+            raise signal() from error
+        note(name_entry)
         back_identity = None
         try:
             back_stat = os.fstat(back_fd)
             back_identity = (back_stat.st_dev, back_stat.st_ino)
-        except BaseException:
+        except Exception:
             back_identity = None
+        except BaseException:
+            try:
+                os.close(back_fd)
+            except BaseException:
+                pass
+            raise
         try:
             os.close(back_fd)
-        except BaseException:
+        except Exception:
             pass
         try:
             os.rename(cleanup_name, name,
                       src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        except BaseException:
-            # Round 33 (Sol r32 defect 2): when
-            # removing the fresh claim also fails,
-            # the entry remains at the cleanup name
-            # and the fresh claim remains at the
-            # destination name — name both stranded
-            # locations, not only the cleanup name.
+        except Exception:
             if cls._remove_claim_at(dir_fd, name, back_identity):
-                raise cls._placeholder_remains(
-                    cleanup_name, error) from error
-            raise cls._placeholder_remains(
-                cleanup_name, error,
-                extra_locations=(name,)) from error
-        raise cls._placeholder_remains(name, error) from error
+                unnote(name_entry)
+                raise signal() from error
+            # The rename-back failed and removing the fresh
+            # claim also failed: both locations stranded.
+            raise signal() from error
+        unnote(cleanup_entry)
+        raise signal() from error
 
     @staticmethod
     def _quarantine_candidates(backup, token):
@@ -3897,76 +4079,66 @@ class ConsentFixture:
     def _restore_quarantine(cls, trash, backup, cause=None):
         """Rename a quarantined tree back, surfacing failure.
 
-        Round 21: a failed restore was swallowed and only
-        the deletion error surfaced, hiding that the
-        tree remained under its quarantine name. A
-        restore failure now raises its own error, chained
-        from the failure that prompted the restore. An
-        occupied canonical path blocks the restore —
-        renaming back would overwrite another writer's
-        tree.
-        Round 22: the restore rename is atomic
-        no-replace, so a canonical path a concurrent
-        creator takes after any absence observation is
-        never overwritten.
-        Round 65 (Sol r54 defects 1 and 3): a failure
-        names the tree's location only where the fixture
-        established it (an occupied canonical path or a
-        stranded claim placeholder leaves the tree at
-        its quarantine name); every other failure raises
-        the fixed uncertainty diagnostic. The pending
-        error is never formatted — a hostile __str__
-        must not run on a recovery route.
+        The restore rename is atomic no-replace, so a
+        canonical path a concurrent creator takes is never
+        overwritten. A failure names the tree's location
+        only where the fixture established it: an occupied
+        canonical path, or a rename claim the fixture's own
+        cleanup stranded during this call, leaves the tree
+        at its quarantine name. Every other failure —
+        including a placeholder signal this call did not
+        establish, which the ledger proves by holding no
+        entries from the call — raises the fixed
+        uncertainty diagnostic. Round 67: established
+        locations are recorded in the operation ledger (the
+        quarantine root as ``established_root``, stranded
+        claims as entries) so the outer discard diagnostic
+        names them with a usable base; the pending error is
+        never formatted and the triggering failure is
+        explicitly chained.
         """
-        try:
-            cls._rename_noreplace(trash, backup)
-        except FileExistsError as error:
-            raise OSError(
-                f"quarantine restore blocked; canonical path "
-                f"occupied; tree remains at {trash}") from (
-                    cause if cause is not None else error)
-        except cls._RenamePlaceholderRemains as error:
-            # Round 32 (Sol r31 defect 2): the restore
-            # rename's fallback claim may remain behind;
-            # name its location alongside the tree's.
-            # Round 33 (Sol r32 defect 2): one cleanup
-            # can strand two entries; name every
-            # stranded location the signal carries.
-            # Round 66 (Sol r55 defect 1): locations come
-            # only from the fixture-owned registry. A
-            # signal the factory never built establishes
-            # no stranded location, so it takes the
-            # ordinary-failure route below and the caller
-            # retries the restore — no payload attribute
-            # is read and no caller callback runs.
-            locations = cls._signal_locations(error)
-            if locations:
+        with cls._ledger_scope() as ledger:
+            trash_text = cls._exact_text(trash)
+            ledger.register_root(cls._exact_text(trash.parent))
+            ledger.register_root(cls._exact_text(backup))
+            mark = ledger.mark()
+            try:
+                cls._rename_noreplace(trash, backup)
+            except FileExistsError as error:
+                ledger.established_root = trash_text
                 raise OSError(
-                    f"quarantine restore failed; tree remains at "
-                    f"{trash}; rename claim placeholder remains "
-                    f"at {', '.join(cls._location_text(item) for item in locations)}") from (
+                    f"quarantine restore blocked; canonical path "
+                    f"occupied; tree remains at {trash_text}") from (
                         cause if cause is not None else error)
-            raise OSError(
-                "quarantine restore failed; tree location is "
-                "uncertain") from (
-                    cause if cause is not None else error)
-        except OSError as error:
-            # Round 66 (Sol r55 defect 2): the wrapper
-            # explicitly chains the triggering failure at
-            # this helper boundary; the outer fixed
-            # diagnostic still suppresses its text.
-            raise OSError(
-                "quarantine restore failed; tree location is uncertain") from (
-                    cause if cause is not None else error)
-        except Exception as error:
-            # Round 23 (Sol r22 defect 3): a non-OSError
-            # failure inside the rename (a missing
-            # syscall symbol surfacing as AttributeError,
-            # say) must not bypass the diagnostic that
-            # names the quarantined tree's location.
-            raise OSError(
-                "quarantine restore failed; tree location is uncertain") from (
-                    cause if cause is not None else error)
+            except cls._RenamePlaceholderRemains as error:
+                established = [
+                    text for _kind, text in ledger.since(mark)]
+                if established:
+                    ledger.established_root = trash_text
+                    raise OSError(
+                        f"quarantine restore failed; tree remains "
+                        f"at {trash_text}; rename claim "
+                        f"placeholder remains at "
+                        f"{', '.join(established)}") from (
+                            cause if cause is not None else error)
+                raise OSError(
+                    "quarantine restore failed; tree location is "
+                    "uncertain") from (
+                        cause if cause is not None else error)
+            except OSError as error:
+                raise OSError(
+                    "quarantine restore failed; tree location is "
+                    "uncertain") from (
+                        cause if cause is not None else error)
+            except Exception as error:
+                # A non-OSError failure inside the rename (a
+                # missing syscall symbol surfacing as
+                # AttributeError, say) must not bypass the
+                # diagnostic.
+                raise OSError(
+                    "quarantine restore failed; tree location is "
+                    "uncertain") from (
+                        cause if cause is not None else error)
 
     @staticmethod
     def _entry_signature(entry_stat):
@@ -4003,8 +4175,27 @@ class ConsentFixture:
         return digest.hexdigest()
 
     @classmethod
-    def _remove_attempt_entries(cls, trash, created_entries,
-                                recovery_record=None):
+    def _remove_attempt_entries(cls, trash, created_entries):
+        """Remove only attempt-created entries; return foreign ones.
+
+        Round 67 (Sol r56): established staging locations
+        are recorded in the operation-scoped recovery
+        ledger at establishment time — never passed through
+        a caller-retainable list, never read from exception
+        payloads, and never copied from directory scans.
+        Scanned foreign names under staging roots are not
+        diagnostic locations; only locations the fixture
+        established (the staging directory itself, preserved
+        staged entries, stranded rename claims) are named,
+        on every outcome route.
+        """
+        with cls._ledger_scope() as ledger:
+            return cls._remove_attempt_entries_ledger(
+                ledger, trash, created_entries)
+
+    @classmethod
+    def _remove_attempt_entries_ledger(cls, ledger, trash,
+                                       created_entries):
         """Remove only attempt-created entries; return foreign ones.
 
         Round 21 (Sol r20B defect 1): deleting the whole
@@ -4196,6 +4387,10 @@ class ConsentFixture:
         is preserved and reported when it
         cannot be removed empty.
         """
+        trash = Path(cls._exact_text(trash))
+        ledger.register_root(cls._exact_text(trash.parent))
+        ledger.register_root(cls._exact_text(trash))
+
         def verified(entry, parent_fd=None):
             rel = entry.relative_to(trash).as_posix()
             recorded = created_entries.get(rel)
@@ -4282,8 +4477,23 @@ class ConsentFixture:
         staging = {"path": None, "fd": None, "counter": 0,
                    "preserved": [], "current": None,
                    "identity": None, "candidate": None,
-                   "report_paths": [], "teardown_intent": None,
-                   "teardown_error": None}
+                   "teardown_intent": None,
+                   "teardown_error": None, "survivor": None}
+
+        def note_staging_dir(path):
+            # Round 67: the staging directory the fixture
+            # established is recorded in the ledger at
+            # establishment; foreign names inside it are
+            # never recorded.
+            if path is not None:
+                ledger.record("dir", cls._exact_text(path))
+
+        def note_preserved(rel, staged_path):
+            if (rel, staged_path) not in staging["preserved"]:
+                staging["preserved"].append((rel, staged_path))
+            ledger.record(
+                "staged",
+                rel + "\n" + cls._exact_text(staged_path))
 
         def claim_staging():
             if staging["fd"] is not None:
@@ -4298,16 +4508,14 @@ class ConsentFixture:
                 except OSError as error:
                     raise OSError(
                         "removal staging unavailable") from error
-                # Round 29 (Sol r28 defect 2):
-                # record the candidate this cleanup
-                # just created BEFORE sampling or
-                # opening it. If the open fails, no
-                # staging descriptor is held, and
-                # exception-path reporting falls
-                # back to a pathname scan of the
-                # recorded candidate so leftovers
-                # inside it are still named.
+                # Round 67: record the staging
+                # directory this cleanup just created in
+                # the ledger BEFORE sampling or opening
+                # it, so a failed claim open still names
+                # the surviving directory itself (never
+                # foreign names inside it).
                 staging["candidate"] = candidate
+                note_staging_dir(candidate)
                 try:
                     sampled = os.lstat(candidate)
                     staging_fd = os.open(
@@ -4321,6 +4529,8 @@ class ConsentFixture:
                 # failure leaks the descriptor.
                 staging["fd"] = staging_fd
                 staging["path"] = candidate
+                ledger.register_fd(
+                    staging_fd, "abs", cls._exact_text(candidate))
                 try:
                     held_stat = os.fstat(staging_fd)
                 except OSError:
@@ -4402,6 +4612,7 @@ class ConsentFixture:
                 held_dirs["."] = os.open(
                     trash,
                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                ledger.register_fd(held_dirs["."], "rel", ".")
             except OSError:
                 pass
             for entry in entries:
@@ -4431,15 +4642,18 @@ class ConsentFixture:
                     # verification cannot leak it past
                     # the finally that closes held_dirs.
                     held_dirs[rel] = dir_fd
+                    ledger.register_fd(dir_fd, "rel", rel)
                     try:
                         if cls._entry_signature(
                                 os.fstat(dir_fd)) != (
                                     created_entries[rel][0]):
                             del held_dirs[rel]
+                            ledger.unregister_fd(dir_fd)
                             os.close(dir_fd)
                             continue
                     except OSError:
                         del held_dirs[rel]
+                        ledger.unregister_fd(dir_fd)
                         os.close(dir_fd)
                         continue
                 owned[rel] = entry_stat
@@ -4468,6 +4682,8 @@ class ConsentFixture:
                             os.O_RDONLY | os.O_DIRECTORY
                             | os.O_NOFOLLOW)
                         parent_fd = temp_parent_fd
+                        ledger.register_fd(
+                            temp_parent_fd, "rel", parent_rel)
                     except OSError:
                         owned.pop(rel, None)
                         continue
@@ -4523,6 +4739,7 @@ class ConsentFixture:
                     # entry is unlinked or restored.
                     staging["current"] = (
                         staged_name, parent_fd, entry.name, rel)
+                    forward_mark = ledger.mark()
                     try:
                         cls._rename_noreplace_at(
                             parent_fd, entry.name,
@@ -4542,38 +4759,20 @@ class ConsentFixture:
                         staging["current"] = None
                         owned.pop(rel, None)
                         continue
-                    except cls._RenamePlaceholderRemains as signal_error:
-                        # Round 32 (Sol r31 defect 1):
-                        # the forward rename failed and
-                        # its claim placeholder could
-                        # not be identity-verified away,
-                        # so the staging name holds an
-                        # unverified entry, not this
-                        # entry. Clear the staging
-                        # intent so recovery does not
-                        # rename that entry back over
-                        # this one; the entry stays at
-                        # its path and the post-teardown
-                        # scan names the staging
-                        # leftover.
-                        # Round 33 (Sol r32 defect 2):
-                        # record every stranded staging
-                        # location explicitly as well,
-                        # so the naming does not depend
-                        # on the scan observing them.
-                        staging_root = (
-                            staging["path"]
-                            or staging["candidate"])
-                        if staging_root is not None:
-                            for location in cls._signal_locations(
-                                    signal_error):
-                                placeholder_at = (
-                                    staging_root / location)
-                                if placeholder_at not in (
-                                        staging["report_paths"]):
-                                    staging["report_paths"].append(
-                                        placeholder_at)
-                        staging["current"] = None
+                    except cls._RenamePlaceholderRemains:
+                        # Round 67: the staging name holds
+                        # an unverified entry only when this
+                        # call established a claim (the
+                        # ledger holds entries from the
+                        # call); clear the staging intent
+                        # so recovery does not rename that
+                        # entry back over this one. A signal
+                        # this call did not establish is an
+                        # ordinary failure: the intent
+                        # stands and recovery proves the
+                        # staged name absent.
+                        if ledger.since(forward_mark):
+                            staging["current"] = None
                         raise
                     staged_path = staging["path"] / staged_name
                     if not staged_matches(
@@ -4582,32 +4781,15 @@ class ConsentFixture:
                             cls._rename_noreplace_at(
                                 staging["fd"], staged_name,
                                 parent_fd, entry.name)
-                        except cls._RenamePlaceholderRemains as restore_error:
-                            # Round 33 (Sol r32 defect
-                            # 1): the signal is an
-                            # OSError, so the generic
-                            # catch below recorded only
-                            # the staged source and
-                            # dropped the restore claim
-                            # stranded in the entry's
-                            # directory. Record every
-                            # stranded claim location
-                            # alongside the staged
-                            # entry, so the report names
-                            # the claim (by its path
-                            # under the restored tree)
-                            # instead of omitting it.
-                            staging["preserved"].append(
-                                (rel, staged_path))
-                            for location in cls._signal_locations(
-                                    restore_error):
-                                placeholder_at = (
-                                    (trash / rel).parent
-                                    / location)
-                                if placeholder_at not in (
-                                        staging["report_paths"]):
-                                    staging["report_paths"].append(
-                                        placeholder_at)
+                        except cls._RenamePlaceholderRemains:
+                            # Round 67: a claim stranded by
+                            # this rename-back is already
+                            # recorded in the ledger by the
+                            # rename helper; a signal the
+                            # call did not establish records
+                            # nothing. Either way the staged
+                            # entry is preserved in staging.
+                            note_preserved(rel, staged_path)
                         except OSError:
                             # The original name is
                             # occupied or the restore
@@ -4615,8 +4797,7 @@ class ConsentFixture:
                             # preserved in staging and
                             # the report names its
                             # staging location.
-                            staging["preserved"].append(
-                                (rel, staged_path))
+                            note_preserved(rel, staged_path)
                         staging["current"] = None
                         owned.pop(rel, None)
                         continue
@@ -4629,56 +4810,38 @@ class ConsentFixture:
                         # to preserve.
                         pass
                     except OSError as error:
+                        rename_back_mark = ledger.mark()
                         try:
                             cls._rename_noreplace_at(
                                 staging["fd"], staged_name,
                                 parent_fd, entry.name)
                         except cls._RenamePlaceholderRemains as restore_error:
-                            # Round 32: the restore's
-                            # claim placeholder could
-                            # not be verified away;
-                            # name its location in the
-                            # entry's directory
-                            # alongside the staged
-                            # entry. Round 33 (Sol r32
-                            # defect 2): name every
-                            # stranded location, not
-                            # only the primary one.
-                            # Round 35 (Sol r34 defect):
-                            # name the claims by their
-                            # tree-relative paths. This
-                            # error text is copied into
-                            # the post-teardown
-                            # diagnostic and re-raised
-                            # after the caller restores
-                            # the tree, so an absolute
-                            # quarantine path would go
-                            # stale; the relative path
-                            # resolves under the
-                            # restored tree.
-                            placeholder_ats = [
-                                (Path(rel).parent
-                                 / location).as_posix()
-                                for location in (
-                                    cls._signal_locations(
-                                        restore_error))]
-                            if not placeholder_ats:
-                                placeholder_ats = [
-                                    Path(rel).as_posix()]
-                            for placeholder_at in placeholder_ats:
-                                claim_path = trash / placeholder_at
-                                if claim_path not in staging["report_paths"]:
-                                    staging["report_paths"].append(
-                                        claim_path)
+                            # Round 67: name only claims
+                            # this call established (ledger
+                            # entries since the mark), by
+                            # tree-relative path; a signal
+                            # the call did not establish
+                            # substitutes no destination.
+                            note_preserved(rel, staged_path)
+                            claim_texts = [
+                                text for kind, text
+                                in ledger.since(rename_back_mark)
+                                if kind in ("rel", "claimabs")]
+                            if claim_texts:
+                                raise OSError(
+                                    "removal staging entry "
+                                    f"preserved at {staged_path}; "
+                                    "rename claim placeholder "
+                                    "preserved at "
+                                    f"{', '.join(claim_texts)} "
+                                    "(within the restored "
+                                    "tree)") from restore_error
                             raise OSError(
                                 "removal staging entry "
-                                f"preserved at {staged_path}; "
-                                "rename claim placeholder "
-                                "preserved at "
-                                f"{', '.join(placeholder_ats)} "
-                                "(within the restored "
-                                "tree)") from restore_error
+                                f"preserved at {staged_path}"
+                            ) from restore_error
                         except OSError as restore_error:
+                            note_preserved(rel, staged_path)
                             raise OSError(
                                 "removal staging entry "
                                 f"preserved at {staged_path}"
@@ -4707,6 +4870,7 @@ class ConsentFixture:
                             staging["temp_parent_fd"] = (
                                 temp_parent_fd)
                         else:
+                            ledger.unregister_fd(temp_parent_fd)
                             try:
                                 os.close(temp_parent_fd)
                             except OSError:
@@ -4849,28 +5013,15 @@ class ConsentFixture:
                             staging["fd"], staged_name,
                             parent_fd, name)
                         restored = True
-                    except cls._RenamePlaceholderRemains as signal_error:
-                        # Round 32 (Sol r31 defect 1):
-                        # the rename-back's claim
-                        # placeholder could not be
-                        # identity-verified away, so an
-                        # unverified entry sits in the
-                        # entry's directory. Name it
-                        # alongside the staged entry's
-                        # outcome below. Round 33
-                        # (Sol r32 defect 2): record
-                        # every stranded location.
-                        locations = cls._signal_locations(
-                            signal_error)
-                        if not locations:
-                            locations = (Path(_rel).name,)
-                        for location in locations:
-                            placeholder_at = (
-                                (trash / _rel).parent / location)
-                            if placeholder_at not in (
-                                    staging["report_paths"]):
-                                staging["report_paths"].append(
-                                    placeholder_at)
+                    except cls._RenamePlaceholderRemains:
+                        # Round 67: a claim stranded by
+                        # this rename-back is already
+                        # recorded in the ledger by the
+                        # rename helper; a signal the call
+                        # did not establish substitutes no
+                        # destination. The staged entry's
+                        # outcome is determined by the
+                        # stat below either way.
                         try:
                             os.stat(staged_name,
                                     dir_fd=staging["fd"],
@@ -4899,19 +5050,18 @@ class ConsentFixture:
                     if restored:
                         staging["current"] = None
                     else:
-                        notes.append(
-                            "removal staging entry preserved "
-                            f"at {staging['path'] / staged_name}")
+                        note_preserved(
+                            _rel,
+                            staging["path"] / staged_name)
             except BaseException:
                 # A failure inside the recovery
-                # accounting itself must not skip
-                # the leftover scan or lose the
-                # staged location: name it and
-                # continue to the scan.
-                if current is not None and not notes:
-                    notes.append(
-                        "removal staging entry preserved at "
-                        f"{staging['path'] / current[0]}")
+                # accounting itself must not lose the
+                # staged location: record it and
+                # continue to teardown and reporting.
+                if current is not None:
+                    note_preserved(
+                        current[3],
+                        staging["path"] / current[0])
             # Round 30 (Sol r29 defects 1-2): no
             # scan and no raise here. The
             # post-teardown reporting below scans
@@ -4980,11 +5130,16 @@ class ConsentFixture:
             # a survivor gets one second
             # identity-verified removal attempt.
             def record_report_path(path):
-                if path is not None and path not in (
-                        staging["report_paths"]):
-                    staging["report_paths"].append(path)
+                # Round 67: teardown-preserved locations
+                # are recorded in the ledger at
+                # establishment (staging directories as
+                # ``dir`` entries, stranded claims as
+                # claim entries recorded by the rename
+                # helpers).
+                note_staging_dir(path)
 
             def close_quietly(fd):
+                ledger.unregister_fd(fd)
                 try:
                     os.close(fd)
                 except BaseException as close_error:
@@ -5005,6 +5160,10 @@ class ConsentFixture:
                                 staging_path.parent,
                                 os.O_RDONLY | os.O_DIRECTORY
                                 | os.O_NOFOLLOW)
+                            ledger.register_fd(
+                                parent_fd, "abs",
+                                cls._exact_text(
+                                    staging_path.parent))
                         except OSError:
                             # The staging pathname
                             # cannot be claimed for
@@ -5053,6 +5212,7 @@ class ConsentFixture:
                                     staging["teardown_intent"] = (
                                         staging_path.parent
                                         / candidate_name)
+                                    claim_mark = ledger.mark()
                                     try:
                                         cls._rename_noreplace_at(
                                             parent_fd,
@@ -5064,51 +5224,32 @@ class ConsentFixture:
                                             "teardown_intent"
                                         ] = None
                                         continue
-                                    except cls._RenamePlaceholderRemains as signal_error:
-                                        # Round 31 (Sol
-                                        # r30 defect 2):
-                                        # the fallback
-                                        # claim placeholder
-                                        # may remain at
-                                        # the candidate.
-                                        # The intent is
-                                        # cleared only
-                                        # when the
-                                        # placeholder is
-                                        # provably
-                                        # removed, so
-                                        # record the
-                                        # candidate for
-                                        # the report
-                                        # instead of
-                                        # treating the
-                                        # rename as
-                                        # provably
-                                        # unmoved.
-                                        # Round 32 (Sol
-                                        # r31 defect 1):
-                                        # identity-
-                                        # verified cleanup
-                                        # may leave the
-                                        # unverified entry
-                                        # at its cleanup
-                                        # name instead;
-                                        # record that
-                                        # location too.
-                                        record_report_path(
-                                            staging[
-                                                "teardown_intent"])
-                                        # Round 33 (Sol
-                                        # r32 defect 2):
-                                        # record every
-                                        # stranded
-                                        # location.
-                                        for location in (
-                                                cls._signal_locations(
-                                                    signal_error)):
+                                    except cls._RenamePlaceholderRemains:
+                                        # Round 67: the claim
+                                        # placeholder may
+                                        # remain at the
+                                        # candidate only when
+                                        # this call
+                                        # established it
+                                        # (ledger entries
+                                        # since the mark,
+                                        # recorded by the
+                                        # rename helper
+                                        # against the parent
+                                        # descriptor's root).
+                                        # A signal the call
+                                        # did not establish
+                                        # clears the intent
+                                        # like an ordinary
+                                        # failure.
+                                        if ledger.since(claim_mark):
                                             record_report_path(
-                                                staging_path.parent
-                                                / location)
+                                                staging[
+                                                    "teardown_intent"])
+                                        else:
+                                            staging[
+                                                "teardown_intent"
+                                            ] = None
                                         break
                                     except OSError:
                                         staging[
@@ -5131,6 +5272,11 @@ class ConsentFixture:
                                     teardown_path = (
                                         staging["teardown_intent"])
                                     staging["path"] = teardown_path
+                                    ledger.discard(
+                                        "dir",
+                                        cls._exact_text(
+                                            staging_path))
+                                    note_staging_dir(teardown_path)
                                     try:
                                         renamed_stat = os.stat(
                                             teardown_name,
@@ -5202,29 +5348,49 @@ class ConsentFixture:
                                         else:
                                             reoccupied = True
                                         if survivor is not None:
-                                            # One second
-                                            # removal
-                                            # attempt: the
-                                            # scan verified
-                                            # the claimed
-                                            # identity, and
-                                            # rmdir removes
+                                            # Round 67: record
+                                            # the identified
+                                            # survivor in the
+                                            # ledger at
+                                            # identification
+                                            # time, before the
+                                            # second removal
+                                            # attempt, so an
+                                            # interrupted
+                                            # attempt still
+                                            # names it. The
+                                            # scan verified the
+                                            # claimed identity,
+                                            # and rmdir removes
                                             # only an empty
-                                            # directory, so
-                                            # a survivor
-                                            # still holding
-                                            # entries is
-                                            # preserved and
+                                            # directory, so a
+                                            # survivor still
+                                            # holding entries
+                                            # is preserved and
                                             # reported.
+                                            survivor_path = (
+                                                staging_path.parent
+                                                / survivor)
+                                            staging["survivor"] = (
+                                                survivor_path)
+                                            ledger.discard(
+                                                "dir",
+                                                cls._exact_text(
+                                                    teardown_path))
+                                            note_staging_dir(
+                                                survivor_path)
                                             try:
                                                 os.rmdir(
                                                     survivor,
                                                     dir_fd=parent_fd)
                                             except OSError:
-                                                record_report_path(
-                                                    staging_path.parent
-                                                    / survivor)
+                                                pass
                                             else:
+                                                ledger.discard(
+                                                    "dir",
+                                                    cls._exact_text(
+                                                        survivor_path))
+                                                staging["survivor"] = None
                                                 survivor = None
                                         if reoccupied:
                                             record_report_path(
@@ -5236,6 +5402,11 @@ class ConsentFixture:
                                             else staging_path
                                             if reoccupied
                                             else None)
+                                        if staging["path"] is None:
+                                            ledger.discard(
+                                                "dir",
+                                                cls._exact_text(
+                                                    teardown_path))
                                     else:
                                         # The renamed
                                         # entry is not
@@ -5251,42 +5422,23 @@ class ConsentFixture:
                                                 teardown_name,
                                                 parent_fd,
                                                 staging_path.name)
-                                        except cls._RenamePlaceholderRemains as signal_error:
-                                            # The entry
-                                            # stays at the
-                                            # teardown name
-                                            # and a claim
-                                            # placeholder
-                                            # may sit at
-                                            # the staging
-                                            # pathname:
-                                            # record both
-                                            # locations.
-                                            # Round 32:
-                                            # identity-
-                                            # verified
-                                            # cleanup may
-                                            # leave the
-                                            # unverified
-                                            # entry at its
-                                            # cleanup name;
-                                            # record that
-                                            # location too.
+                                        except cls._RenamePlaceholderRemains:
+                                            # Round 67: the
+                                            # entry stays at
+                                            # the teardown
+                                            # name (its dir
+                                            # entry stands)
+                                            # and any claim
+                                            # this call
+                                            # established is
+                                            # already recorded
+                                            # in the ledger by
+                                            # the rename
+                                            # helper.
                                             record_report_path(
                                                 teardown_path)
                                             record_report_path(
                                                 staging_path)
-                                            # Round 33 (Sol
-                                            # r32 defect 2):
-                                            # record every
-                                            # stranded
-                                            # location.
-                                            for location in (
-                                                    cls._signal_locations(
-                                                        signal_error)):
-                                                record_report_path(
-                                                    staging_path.parent
-                                                    / location)
                                         except OSError:
                                             record_report_path(
                                                 teardown_path)
@@ -5308,9 +5460,19 @@ class ConsentFixture:
                 # reporting name it.
                 if staging["teardown_error"] is None:
                     staging["teardown_error"] = teardown_error
-                if staging["teardown_intent"] is not None:
+                if staging["survivor"] is not None:
+                    # Round 67: a teardown-identified
+                    # survivor was recorded at
+                    # identification time; an interrupted
+                    # second removal must not replace it
+                    # with the old teardown intent.
+                    record_report_path(staging["survivor"])
+                    staging["path"] = staging["survivor"]
+                elif staging["teardown_intent"] is not None:
                     record_report_path(
                         staging["teardown_intent"])
+                    if staging["path"] is not None:
+                        record_report_path(staging["path"])
                     staging["path"] = (
                         staging["teardown_intent"])
                 elif staging["path"] is not None:
@@ -5323,277 +5485,87 @@ class ConsentFixture:
             temp_parent_fd = staging.get("temp_parent_fd")
             if temp_parent_fd is not None:
                 close_quietly(temp_parent_fd)
+        def verify_ledger_entries():
+            """Prune ledger entries proven absent; mark unverified.
+
+            Round 67: reporting names locations from the
+            ledger record, never from directory scans.
+            Verification only prunes: a recorded location
+            whose ``lstat`` proves absence
+            (``FileNotFoundError``) is discarded; a location
+            whose verification fails any other way —
+            including an interruption of the check itself —
+            is named from its record as recorded but
+            unverified instead of being dropped. Foreign
+            names discovered by scanning are never recorded.
+            """
+            for kind, text in list(ledger.entries()):
+                if kind == "dir":
+                    path = text
+                elif kind == "claimabs":
+                    path = text
+                elif kind == "rel":
+                    path = cls._exact_text(trash) + "/" + text
+                else:
+                    continue
+                try:
+                    os.lstat(path)
+                except FileNotFoundError:
+                    ledger.discard(kind, text)
+                except BaseException:
+                    if kind == "dir":
+                        ledger.discard("dir", text)
+                        ledger.record("diru", text)
+
+        def render_ledger_notes():
+            notes = []
+            for kind, text in ledger.entries():
+                if kind == "rel":
+                    notes.append(
+                        f"{text} (rename claim placeholder "
+                        "preserved)")
+                elif kind == "claimabs":
+                    notes.append(
+                        f"rename claim placeholder preserved "
+                        f"at {text}")
+                elif kind == "staged":
+                    rel, _sep, staged_path = text.partition("\n")
+                    notes.append(
+                        f"{rel} preserved in removal staging "
+                        f"at {staged_path}")
+                elif kind == "dir":
+                    notes.append(
+                        f"removal staging directory preserved "
+                        f"at {text}")
+                elif kind == "diru":
+                    notes.append(
+                        "removal staging directory could not "
+                        f"be verified; recorded at {text}")
+            return notes
+
         if pending_error is not None or (
                 staging["teardown_error"] is not None):
-            # Round 30 (Sol r29 defects 1-3):
-            # reporting runs after teardown. Scan
-            # every staging location that may hold
-            # preserved entries — the staging
-            # pathname, the recorded claim
-            # candidate, the teardown location, and
-            # every path teardown recorded as
-            # preserved — and name what remains in
-            # the raised diagnostic. An entry that
-            # arrived after recovery, a staging
-            # pathname teardown could not claim,
-            # and a teardown interrupted mid-
-            # verification are all named here
-            # instead of being preserved silently
-            # behind the pending error.
+            # Reporting runs after teardown and names every
+            # location the ledger established — preserved
+            # staged entries, stranded claims, and staging
+            # directories teardown preserved — so nothing
+            # established is stranded behind the pending
+            # error. An entry caught mid-staging whose
+            # recovery outcome is still undetermined is
+            # recorded here before rendering.
             primary_error = pending_error
             if primary_error is None:
                 primary_error = staging["teardown_error"]
-            notes = []
-            roots = []
-
-            def add_root(path):
-                if path is not None and path not in roots:
-                    roots.append(path)
-
-            add_root(staging["path"])
-            add_root(staging["candidate"])
-            add_root(staging["teardown_intent"])
-            for report_path in staging["report_paths"]:
-                add_root(report_path)
-            accounted = set()
             current = staging["current"]
             if current is not None:
                 current_root = (
                     staging["path"] or staging["candidate"])
-                notes.append(
-                    "removal staging entry preserved at "
-                    f"{current_root / current[0]}")
-                accounted.add((str(current_root), current[0]))
-            for rel, staged_path in staging["preserved"]:
-                notes.append(
-                    f"{rel} preserved in removal staging "
-                    f"at {staged_path}")
-                accounted.add((
-                    str(Path(staged_path).parent),
-                    Path(staged_path).name))
-            # Round 31 (Sol r30 defect 1): a recorded
-            # path must be named from the record itself
-            # when observation fails. The scan
-            # previously skipped a root whose listdir
-            # raised, skipped it again when the
-            # fallback lstat raised, and its final
-            # fallback covered only the teardown
-            # intent — so a recorded staging directory
-            # whose scan was interrupted was preserved
-            # unnamed behind the pending error. Only
-            # file-not-found proves a recorded root
-            # absent; any other observation failure
-            # leaves its presence unproven, and the
-            # diagnostic names it as recorded but
-            # unverified instead of dropping it.
-            named_roots = set()
-            absent_roots = set()
-            unobserved_roots = set()
-            for root in roots:
-                try:
-                    leftovers = os.listdir(root)
-                except FileNotFoundError:
-                    absent_roots.add(str(root))
-                    continue
-                except NotADirectoryError:
-                    # The recorded root exists as a
-                    # non-directory (a rename claim
-                    # placeholder, for example): the
-                    # directory-level check below
-                    # names it by lstat.
-                    continue
-                except BaseException:
-                    unobserved_roots.add(str(root))
-                    continue
-                for leftover in sorted(leftovers):
-                    if (str(root), leftover) not in accounted:
-                        # Round 34 (Sol r33 defect 2):
-                        # an in-tree recorded root's
-                        # children are named by their
-                        # tree-relative path, as in
-                        # the normal report — the
-                        # caller renames the
-                        # quarantine root back after
-                        # this diagnostic is raised,
-                        # so absolute quarantine
-                        # paths would go stale.
-                        try:
-                            leftover_rel = (
-                                root / leftover).relative_to(
-                                    trash)
-                        except ValueError:
-                            notes.append(
-                                "removal staging leftover "
-                                "preserved at "
-                                f"{root / leftover}")
-                        else:
-                            notes.append(
-                                f"{leftover_rel.as_posix()} "
-                                "(rename claim placeholder "
-                                "preserved)")
-                        named_roots.add(str(root))
-            # Round 34 (Sol r33 defect 2): an
-            # in-tree root named through its
-            # children still needs its own label —
-            # the children notes name what sits
-            # under it, not the stranded claim
-            # itself. Label every in-tree root the
-            # scan named, by its tree-relative
-            # path.
-            for root in roots:
-                if str(root) not in named_roots:
-                    continue
-                try:
-                    root_rel = root.relative_to(trash)
-                except ValueError:
-                    continue
-                notes.append(
-                    f"{root_rel.as_posix()} "
-                    "(rename claim placeholder "
-                    "preserved)")
-            for root in roots:
-                if str(root) in named_roots:
-                    continue
-                if str(root) in absent_roots:
-                    continue
-                if any(str(Path(staged_path).parent)
-                        == str(root)
-                        for _rel, staged_path
-                        in staging["preserved"]):
-                    continue
-                if current is not None and str(
-                        staging["path"]
-                        or staging["candidate"]) == str(root):
-                    continue
-                if root in staging["report_paths"] or (
-                        staging["teardown_error"] is not None
-                        and root == staging["teardown_intent"]):
-                    try:
-                        root_stat = os.lstat(root)
-                    except FileNotFoundError:
-                        absent_roots.add(str(root))
-                        continue
-                    except BaseException:
-                        # Round 34 (Sol r33 defect 2):
-                        # in-tree roots are recorded
-                        # by tree-relative path, as
-                        # in the normal report.
-                        try:
-                            root_rel = root.relative_to(trash)
-                        except ValueError:
-                            notes.append(
-                                "removal staging directory "
-                                "could not be verified; "
-                                f"recorded at {root}")
-                        else:
-                            notes.append(
-                                "rename claim placeholder "
-                                "could not be verified; "
-                                "recorded at "
-                                f"{root_rel.as_posix()}")
-                        named_roots.add(str(root))
-                        continue
-                    # Round 33 (Sol r32 defect 1): a
-                    # recorded non-directory root is a
-                    # stranded rename claim
-                    # placeholder; name it as such
-                    # rather than as a staging
-                    # directory.
-                    #
-                    # Round 34 (Sol r33 defect 2): a
-                    # recorded in-tree root is a
-                    # stranded rename claim
-                    # placeholder whether it is a
-                    # file or a foreign directory
-                    # that replaced the claim; name
-                    # it by its tree-relative path.
-                    try:
-                        root_rel = root.relative_to(trash)
-                    except ValueError:
-                        root_rel = None
-                    if root_rel is not None:
-                        notes.append(
-                            f"{root_rel.as_posix()} "
-                            "(rename claim placeholder "
-                            "preserved)")
-                    elif stat.S_ISDIR(root_stat.st_mode):
-                        notes.append(
-                            "removal staging directory "
-                            f"preserved at {root}")
-                    else:
-                        notes.append(
-                            "rename claim placeholder "
-                            f"preserved at {root}")
-                    named_roots.add(str(root))
-            # Final fallback over every recorded root
-            # — report paths, the staging pathname,
-            # the claim candidate, and the teardown
-            # intent alike: a root the scan could not
-            # observe is named from its record, and a
-            # teardown location left unnamed by the
-            # checks above is named as preserved.
-            for root in roots:
-                if str(root) in named_roots:
-                    continue
-                if str(root) in absent_roots:
-                    continue
-                if any(str(Path(staged_path).parent)
-                        == str(root)
-                        for _rel, staged_path
-                        in staging["preserved"]):
-                    continue
-                if current is not None and str(
-                        staging["path"]
-                        or staging["candidate"]) == str(root):
-                    continue
-                # Round 34 (Sol r33 defect 2): the
-                # fallback names in-tree roots by
-                # tree-relative path too — an
-                # unobserved in-tree claim recorded
-                # by absolute quarantine path would
-                # go stale at the caller's rename.
-                try:
-                    root_rel = root.relative_to(trash)
-                except ValueError:
-                    root_rel = None
-                if str(root) in unobserved_roots:
-                    if root_rel is not None:
-                        notes.append(
-                            "rename claim placeholder "
-                            "could not be verified; "
-                            "recorded at "
-                            f"{root_rel.as_posix()}")
-                    else:
-                        notes.append(
-                            "removal staging directory "
-                            "could not be verified; "
-                            f"recorded at {root}")
-                elif staging["teardown_error"] is not None and (
-                        root == staging["teardown_intent"]):
-                    if root_rel is not None:
-                        notes.append(
-                            f"{root_rel.as_posix()} "
-                            "(rename claim placeholder "
-                            "preserved)")
-                    else:
-                        notes.append(
-                            "removal staging directory preserved "
-                            f"at {root}")
+                if current_root is not None:
+                    note_preserved(
+                        current[3], current_root / current[0])
+            verify_ledger_entries()
+            notes = render_ledger_notes()
             if notes:
-                # Round 65 (Sol r54 defects 1 and 5): the
-                # pending error is never formatted (a
-                # hostile __str__ must not run before the
-                # fixed handoff). Round 66 (Sol r55 defect
-                # 1): the established staging locations are
-                # written into the fixture-owned recovery
-                # record here, at establishment time, so
-                # the discard entry point renders them
-                # instead of dropping them behind the
-                # canonical-root message — exception
-                # payloads never supply diagnostic
-                # locations.
-                if recovery_record is not None:
-                    recovery_record.extend(notes)
                 report = cls._RemovalStagingReport(
                     "; ".join(notes) + ": entry removal failed")
                 report.staging_locations = tuple(notes)
@@ -5606,330 +5578,252 @@ class ConsentFixture:
                 rel = entry.relative_to(trash).as_posix()
                 if rel not in owned:
                     foreign.append(rel)
-        if staging["path"] is not None or staging["report_paths"]:
-            # Round 28 (Sol r27 defect 2): the
-            # staging directory survived teardown —
-            # it holds preserved entries, its
-            # pathname no longer names the claimed
-            # directory, its claim never verified,
-            # or removal failed. Name what remains
-            # instead of retrying an unverified
-            # rmdir by pathname.
-            #
-            # Round 30 (Sol r29 defect 4): teardown
-            # can preserve more than one location
-            # at once — a surviving claimed
-            # directory and a reoccupied staging
-            # pathname — so every recorded report
-            # path is walked and named, not only
-            # the single staging pathname.
-            accounted = set()
-            for rel, staged_path in staging["preserved"]:
-                location = (f"{rel} (preserved in removal staging "
-                            f"at {staged_path})")
-                foreign.append(location)
-                if recovery_record is not None:
-                    recovery_record.append(location)
-                accounted.add((
-                    str(Path(staged_path).parent),
-                    Path(staged_path).name))
-            roots = []
-            for path in [staging["path"],
-                         *staging["report_paths"]]:
-                if path is not None and path not in roots:
-                    roots.append(path)
-            for root in roots:
-                leftovers = []
-                for walk_root, dirs, files in os.walk(root):
-                    for name in dirs + files:
-                        leftover = Path(walk_root) / name
-                        if (str(leftover.parent),
-                                leftover.name) in accounted:
-                            continue
-                        leftovers.append(leftover)
-                # Round 33 (Sol r32 defect 1): a
-                # recorded root inside the
-                # quarantined tree is a stranded
-                # rename claim placeholder, not a
-                # staging directory. Name it by
-                # its path within the tree so the
-                # caller's restored-tree report
-                # gives its final path; staging
-                # roots keep their absolute
-                # naming.
-                #
-                # Round 34 (Sol r33 defect 2): the
-                # round-33 naming applied only when
-                # the walk found no leftovers. A
-                # nonempty foreign directory
-                # replacing the claim emitted its
-                # children by absolute quarantine
-                # path and skipped the root label;
-                # the caller then renamed the
-                # quarantine root back to the
-                # canonical path, leaving the
-                # reported child paths stale. Every
-                # in-tree path is now emitted by
-                # its tree-relative path — root
-                # and children alike — computed
-                # before the caller's rename.
-                try:
-                    root_rel = root.relative_to(trash)
-                except ValueError:
-                    root_rel = None
-                for leftover in leftovers:
-                    # Round 35 (Sol r34 note): an
-                    # ancestor root (relative_to
-                    # fails) still has in-tree
-                    # descendants; name each
-                    # leftover by its own
-                    # tree-relative path when it
-                    # lies under the tree, so no
-                    # in-tree path is ever emitted
-                    # by absolute quarantine path.
-                    try:
-                        leftover_rel = (
-                            leftover.relative_to(trash))
-                    except ValueError:
-                        leftover_rel = None
-                    if leftover_rel is not None:
-                        foreign.append(
-                            f"{leftover_rel.as_posix()} "
-                            "(rename claim placeholder "
-                            "preserved)")
-                    else:
-                        # Round 66 (Sol r55 defects 1 and 3):
-                        # staging locations enter the
-                        # fixture-owned recovery record here,
-                        # where the staging operation
-                        # establishes them — never through a
-                        # filename substring match.
-                        location = (
-                            "removal staging leftover preserved "
-                            f"at {leftover}")
-                        foreign.append(location)
-                        if recovery_record is not None:
-                            recovery_record.append(location)
-                if root_rel is not None:
-                    foreign.append(
-                        f"{root_rel.as_posix()} "
-                        "(rename claim placeholder "
-                        "preserved)")
-                elif not leftovers and not any(
-                        str(Path(staged_path).parent)
-                        == str(root)
-                        for _rel, staged_path
-                        in staging["preserved"]):
-                    location = (
-                        "removal staging directory "
-                        f"preserved at {root}")
-                    foreign.append(location)
-                    if recovery_record is not None:
-                        recovery_record.append(location)
+        # Round 67: the normal report names every location
+        # the ledger established — preserved staged entries,
+        # stranded in-tree and absolute claims, and staging
+        # directories that survived teardown — alongside
+        # the foreign tree entries above. Scanned foreign
+        # names under staging roots are never named.
+        verify_ledger_entries()
+        for kind, text in ledger.entries():
+            if kind == "rel":
+                foreign.append(
+                    f"{text} (rename claim placeholder "
+                    "preserved)")
+            elif kind == "claimabs":
+                foreign.append(
+                    f"rename claim placeholder preserved "
+                    f"at {text}")
+            elif kind == "staged":
+                rel, _sep, staged_path = text.partition("\n")
+                foreign.append(
+                    f"{rel} (preserved in removal staging "
+                    f"at {staged_path})")
+            elif kind == "dir":
+                foreign.append(
+                    f"removal staging directory preserved "
+                    f"at {text}")
+            elif kind == "diru":
+                foreign.append(
+                    "removal staging directory could not be "
+                    f"verified; recorded at {text}")
         return foreign
 
     @classmethod
     def _restored_discard_error(cls, recovery_state):
         """Render the bounded recovery outcome captured by the fixture.
 
-        The record is ``(outcome, backup, staging_locations)``:
+        The record is ``(outcome, backup, entries, root)``:
         ``outcome`` is ``"restored"`` or ``"uncertain"``;
         ``backup`` is the canonical path the fixture
         established on a successful restore (``None`` when
-        indeterminate); ``staging_locations`` is a tuple of
-        fixture-built strings naming staging locations the
-        staging helper established (round 65, Sol r54
-        defect 5) — those locations are established facts
-        on either outcome, so both renderings name them.
-        Anything outside that shape renders the fixed
-        uncertainty diagnostic.
+        indeterminate); ``entries`` is the frozen ledger
+        snapshot of ``(kind, text)`` pairs the operation
+        established; ``root`` is the quarantine root a
+        failed root restore established (``None`` when the
+        tree location is indeterminate). Round 67: every
+        established location renders on either outcome —
+        tree-relative claims resolve against the restored
+        tree on success and against the established
+        quarantine root on failure, so no established
+        location is dropped or left baseless. Anything
+        outside that shape renders the fixed uncertainty
+        diagnostic.
         """
         uncertain = OSError(
             "raw backup discard failed; restored location is uncertain")
         if (type(recovery_state) is not tuple
-                or len(recovery_state) != 3):
+                or len(recovery_state) != 4):
             return uncertain
-        outcome, backup, staging_locations = recovery_state
-        if (type(staging_locations) is not tuple
-                or any(type(item) is not str
-                       for item in staging_locations)):
+        outcome, backup, entries, root = recovery_state
+        if type(entries) is not tuple:
             return uncertain
-        staging_suffix = (
-            "; " + "; ".join(staging_locations)
-            if staging_locations else "")
+        if root is not None and type(root) is not str:
+            return uncertain
+        rendered = []
+        for entry in entries:
+            if type(entry) is not tuple or len(entry) != 2:
+                return uncertain
+            kind, text = entry
+            if type(kind) is not str or type(text) is not str:
+                return uncertain
+            if kind == "rel":
+                if outcome == "uncertain" and root is not None:
+                    rendered.append(
+                        f"{text} (rename claim placeholder "
+                        f"preserved at {root}/{text})")
+                else:
+                    rendered.append(
+                        f"{text} (rename claim placeholder "
+                        "preserved)")
+            elif kind == "claimabs":
+                rendered.append(
+                    f"rename claim placeholder preserved "
+                    f"at {text}")
+            elif kind == "staged":
+                rel, sep, staged_path = text.partition("\n")
+                if not sep:
+                    return uncertain
+                rendered.append(
+                    f"{rel} preserved in removal staging "
+                    f"at {staged_path}")
+            elif kind == "dir":
+                rendered.append(
+                    f"removal staging directory preserved "
+                    f"at {text}")
+            elif kind == "diru":
+                rendered.append(
+                    "removal staging directory could not be "
+                    f"verified; recorded at {text}")
+            else:
+                return uncertain
+        suffix = (
+            "; " + "; ".join(rendered) if rendered else "")
         if outcome == "restored" and type(backup) is type(Path()):
             return OSError(
                 "raw backup discard failed; tree restored at "
-                f"{backup}{staging_suffix}")
+                f"{backup}{suffix}")
         if outcome == "uncertain" and backup is None:
+            root_text = (
+                f"; tree remains at {root}"
+                if root is not None else "")
             return OSError(
                 "raw backup discard failed; restored location "
-                f"is uncertain{staging_suffix}")
+                f"is uncertain{root_text}{suffix}")
         return uncertain
 
     def _discard_attempt_backup(self, backup, proof):
         """Remove an attempt-owned backup via rename quarantine.
 
-        Round 20 (Sol r19 defect 2): pathname removal
-        after an earlier token read deleted a tree
-        substituted during abort cleanup. Removal
-        therefore re-verifies identity and token
-        immediately before deleting, renames the tree to
-        an attempt-unique trash name in the same parent,
+        Removal re-verifies identity and token immediately
+        before deleting, renames the tree to an
+        attempt-unique trash name in the same parent,
         verifies the quarantined tree's identity again,
-        and deletes only on a match. A mismatch — the
-        canonical path named a foreign tree at rename
-        time — renames the tree back and preserves it; a
-        deletion failure likewise restores the canonical
-        path before the failure is reported, so persisted
-        state never points at a quarantined tree. A tree
-        that is not owned at re-verification is preserved
-        untouched.
+        and deletes only attempt-created entries on a
+        match. A mismatch renames the tree back and
+        preserves it; a deletion failure likewise restores
+        the canonical path before the failure is reported.
+        The quarantine move and the restore are atomic
+        no-replace renames per candidate.
 
-        Round 21 (Sol r20B defects 1-2): the trash name
-        is verified absent before the rename and never
-        overwrites a pre-existing directory; deletion
-        is entry-scoped to the entries this attempt
-        created, so foreign entries inside an adopted
-        shell survive — the tree is restored to the
-        canonical path with its foreign content and the
-        preservation is reported. A failed restore uses
-        the fixed diagnostic when the fixture cannot
-        establish a canonical location.
-
-        Round 22 (Sol r21 defect 2): absence
-        pre-verification raced the rename — a
-        concurrent creator's empty directory landing
-        at the candidate name after the check was
-        overwritten. The quarantine move is therefore
-        an atomic no-replace rename per candidate
-        (``_rename_noreplace``): a taken candidate
-        moves nothing and the next candidate is tried,
-        so no concurrent creator's directory is ever
-        replaced, and exhaustion of candidates fails
-        closed with the tree still at the canonical
-        path.
-
-        The pending exception is excluded from rendering.
-        After a successful restore, a fixture-owned record
-        carries the established canonical path to the
-        renderer; an indeterminate restore uses a fixed
-        diagnostic.
+        Round 67 (Sol r56): one operation-scoped recovery
+        ledger is created here and carried through the
+        operation's own call chain. Every location the
+        fixture establishes — quarantine claims, staging
+        directories and preserved entries, stranded rename
+        claims, and a root restore's established quarantine
+        root — is recorded in the ledger at establishment
+        and rendered from its frozen snapshot, so no
+        established location is dropped on any outcome
+        route and no caller payload, replayed signal, or
+        scanned foreign name can supply one. The pending
+        exception is excluded from rendering; interrupts
+        propagate unchanged.
         """
         if not self._backup_owned_by_attempt(backup, proof):
             return
+        backup = Path(self._exact_text(backup))
         _identity, token, _marker_removed, created_entries = proof
-        trash = None
-        for candidate in self._quarantine_candidates(backup, token):
-            try:
-                self._rename_noreplace(backup, candidate)
-            except FileExistsError:
-                continue
-            except self._RenamePlaceholderRemains as error:
-                # Round 32 (Sol r31 defect 2): the
-                # fallback claim for this candidate may
-                # remain behind; the trash name was
-                # never assigned, so record the
-                # candidate's placeholder location in
-                # the failure instead of propagating an
-                # error that names only the rename's
-                # source. The tree is still at the
-                # canonical path.
-                # Round 66 (Sol r55 defect 1): locations
-                # come only from the fixture-owned
-                # registry; a signal the factory never
-                # built establishes none, so the candidate
-                # name the fixture itself attempted is the
-                # only location named.
-                established = self._signal_locations(error)
-                locations = ", ".join(
-                    self._location_text(item)
-                    for item in established) if established \
-                    else str(candidate)
-                raise OSError(
-                    f"quarantine claim placeholder remains "
-                    f"at {locations} for "
-                    f"raw backup discard candidate "
-                    f"{candidate}") from error
-            trash = candidate
-            break
-        if trash is None:
-            raise OSError(
-                "no free quarantine name for raw backup discard")
-        staging_locations = []
-        try:
-            if not self._backup_owned_by_attempt(trash, proof):
-                self._restore_quarantine(trash, backup)
-                return
-            foreign = self._remove_attempt_entries(
-                trash, created_entries, staging_locations)
-            if not foreign:
+        with self._ledger_scope() as ledger:
+            ledger.register_root(
+                self._exact_text(backup.parent))
+            ledger.register_root(self._exact_text(backup))
+            trash = None
+            for candidate in self._quarantine_candidates(
+                    backup, token):
+                mark = ledger.mark()
                 try:
-                    trash.rmdir()
-                    return
-                except OSError:
-                    # Round 26 (Sol r25 defect 1): an
-                    # entry recreated after the final
-                    # walk must still be named, never
-                    # surfaced as a bare ENOTEMPTY from
-                    # the quarantine root. Re-walk and
-                    # report what remains through the
-                    # same preserved-entries error.
-                    foreign = sorted(
-                        entry.relative_to(trash).as_posix()
-                        for root, dirs, files in os.walk(trash)
-                        for entry in [Path(root) / name
-                                      for name in dirs + files])
-                    if not foreign:
-                        raise
-        except OSError as error:
-            # Round 65 (Sol r54 defect 5): staging locations
-            # the staging helper established are part of the
-            # fixture-owned record, so the rendered
-            # diagnostic names them on either restore
-            # outcome instead of replacing the staging
-            # report with the canonical-root message.
+                    self._rename_noreplace(backup, candidate)
+                except FileExistsError:
+                    continue
+                except self._RenamePlaceholderRemains as error:
+                    # A claim remains only when this call
+                    # established one (ledger entries since
+                    # the mark); a signal the call did not
+                    # establish asserts no placeholder.
+                    # The tree is still at the canonical
+                    # path either way.
+                    established = [
+                        text for _kind, text
+                        in ledger.since(mark)]
+                    if established:
+                        raise OSError(
+                            f"quarantine claim placeholder "
+                            f"remains at "
+                            f"{', '.join(established)} for "
+                            f"raw backup discard candidate "
+                            f"{candidate}") from error
+                    raise OSError(
+                        f"quarantine rename failed for "
+                        f"raw backup discard candidate "
+                        f"{candidate}") from error
+                trash = candidate
+                break
+            if trash is None:
+                raise OSError(
+                    "no free quarantine name for raw backup discard")
             try:
-                self._restore_quarantine(trash, backup, cause=error)
+                if not self._backup_owned_by_attempt(trash, proof):
+                    self._restore_quarantine(trash, backup)
+                    return
+                foreign = self._remove_attempt_entries(
+                    trash, created_entries)
+                if not foreign:
+                    try:
+                        trash.rmdir()
+                        return
+                    except OSError:
+                        # An entry recreated after the
+                        # final walk must still be named,
+                        # never surfaced as a bare
+                        # ENOTEMPTY from the quarantine
+                        # root. Re-walk and report what
+                        # remains through the same
+                        # preserved-entries error.
+                        foreign = sorted(
+                            entry.relative_to(trash).as_posix()
+                            for root, dirs, files in os.walk(trash)
+                            for entry in [Path(root) / name
+                                          for name in dirs + files])
+                        if not foreign:
+                            raise
+            except OSError as error:
+                try:
+                    self._restore_quarantine(
+                        trash, backup, cause=error)
+                except (KeyboardInterrupt, SystemExit):
+                    # Interrupts propagate unchanged; only
+                    # ordinary failures take the
+                    # fixed-diagnostic route.
+                    raise
+                except Exception:
+                    restored_error = self._restored_discard_error(
+                        ("uncertain", None, ledger.snapshot(),
+                         ledger.established_root))
+                else:
+                    restored_error = self._restored_discard_error(
+                        ("restored", backup, ledger.snapshot(),
+                         None))
+            else:
+                restored_error = None
+            if restored_error is not None:
+                raise restored_error from None
+            # The foreign-entries restore runs through the
+            # same fixed-diagnostic handoff: an
+            # indeterminate restore renders the uncertainty
+            # diagnostic naming every established location;
+            # interrupts propagate unchanged.
+            try:
+                self._restore_quarantine(trash, backup)
             except (KeyboardInterrupt, SystemExit):
-                # Round 65 (Sol r54 defect 4): interrupts
-                # propagate unchanged; only ordinary
-                # failures take the fixed-diagnostic route.
                 raise
             except Exception:
-                restored_error = self._restored_discard_error(
-                    ("uncertain", None, tuple(staging_locations)))
-            else:
-                # This tuple is the fixture-owned handoff: the outcome,
-                # canonical location, and established staging locations
-                # are fixed before diagnostic rendering.
-                restored_error = self._restored_discard_error(
-                    ("restored", backup, tuple(staging_locations)))
-        else:
-            restored_error = None
-        if restored_error is not None:
-            raise restored_error from None
-        # Round 65 (Sol r54 defect 3): this restore runs
-        # through the same fixed-diagnostic handoff as the
-        # failure route above. An indeterminate restore
-        # renders the fixed uncertainty diagnostic (naming
-        # any staging locations the removal established);
-        # it never surfaces a formatted quarantine-location
-        # error. Interrupts propagate unchanged.
-        # Locations were written to this fixture-owned record by
-        # the staging operation itself; filenames and exception
-        # payloads never supply diagnostic locations.
-        staging_locations = tuple(staging_locations)
-        try:
-            self._restore_quarantine(trash, backup)
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except Exception:
-            raise self._restored_discard_error(
-                ("uncertain", None, staging_locations)) from None
-        raise OSError(
-            f"foreign entries preserved in raw backup at {backup}: "
-            f"{sorted(foreign)}")
+                raise self._restored_discard_error(
+                    ("uncertain", None, ledger.snapshot(),
+                     ledger.established_root)) from None
+            raise OSError(
+                f"foreign entries preserved in raw backup at "
+                f"{backup}: {sorted(foreign)}")
 
     def _derived_backup_dir(self, session_id):
         return self.root / "backups" / session_id / "derived"
@@ -16042,11 +15936,14 @@ class ConsentDryRunTest(unittest.TestCase):
         # Round 29 (Sol r28 defect 2): the staging
         # claim's open fails after the exclusive
         # mkdir, with a foreign leftover already
-        # inside the candidate directory. The
-        # candidate is recorded before the open
-        # attempt, so exception-path reporting
-        # names the leftover by pathname even
-        # though no staging descriptor was held.
+        # inside the candidate directory. Round 67:
+        # the candidate directory is recorded in the
+        # ledger before the open attempt, so
+        # exception-path reporting names the
+        # surviving directory itself even though no
+        # staging descriptor was held; the foreign
+        # name inside it is not a diagnostic
+        # location.
         trash, _target, created_entries = (
             self._staging_recovery_fixture(
                 "staging-claim-open-trash"))
@@ -16075,10 +15972,18 @@ class ConsentDryRunTest(unittest.TestCase):
                          b"leftover-bytes",
                          "staging leftover altered after "
                          "claim open failure")
-        self.assertIn(str(staging / "e0"),
+        # Round 67: the established staging directory
+        # itself is named from its ledger record; the
+        # foreign name inside it is preserved on disk
+        # but never named as a diagnostic location.
+        self.assertIn(str(staging),
                       str(raised.exception),
-                      "staging leftover not named after "
+                      "staging directory not named after "
                       "claim open failure")
+        self.assertNotIn(str(staging / "e0"),
+                         str(raised.exception),
+                         "foreign staging name named after "
+                         "claim open failure")
 
     def test_staging_teardown_swap_after_sample_preserved(self):
         # Round 29 (Sol r28 defect 3): the staging
@@ -16200,10 +16105,19 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertEqual((staging / "late-entry").read_bytes(),
                          b"late-bytes",
                          "late staging entry altered")
-        self.assertIn(str(staging / "late-entry"),
+        # Round 67: reporting names the established
+        # staging directory behind the pending error;
+        # the foreign late entry inside it is
+        # preserved on disk but its name is never a
+        # diagnostic location.
+        self.assertIn(str(staging),
                       str(raised.exception),
-                      "late staging entry preserved without "
+                      "staging directory preserved without "
                       "being named behind the pending error")
+        self.assertNotIn("late-entry",
+                         str(raised.exception),
+                         "foreign late entry named as a "
+                         "diagnostic location")
 
     def test_teardown_names_exhausted_with_pending_error_named(self):
         # Round 30 (Sol r29 defect 2): every
@@ -16436,9 +16350,14 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertTrue(interrupted and parent_failed,
                         "pending error with parent open "
                         "failure not exercised")
-        self.assertEqual(scan_interrupted, ["listdir", "lstat"],
-                         "reporting scan interruption not "
-                         "exercised")
+        # Round 67: reporting names the recorded
+        # staging directory from the ledger and only
+        # verifies it by lstat — no listdir scan
+        # supplies locations — so the interrupted
+        # verification is the lstat alone.
+        self.assertEqual(scan_interrupted, ["lstat"],
+                         "reporting verification interruption "
+                         "not exercised")
         self.assertEqual((staging / "late-entry").read_bytes(),
                          b"late-bytes",
                          "late staging entry altered")
@@ -16894,24 +16813,27 @@ class ConsentDryRunTest(unittest.TestCase):
         # Round 33 (Sol r32 defect 1): a staged
         # identity mismatch restores the entry from
         # staging; when that restore's claim cleanup
-        # strands a placeholder, the signal is an
-        # OSError and the generic catch recorded only
-        # the staged source, dropping the claim's
-        # location. The mismatch restore now catches
-        # the signal explicitly and records the claim
-        # by its path within the tree, so the report
-        # names it (and its final restored path)
-        # alongside the staged entry.
+        # strands a placeholder, the generic catch
+        # recorded only the staged source and dropped
+        # the claim's location. Round 67: the claim is
+        # stranded through the real fallback mechanics
+        # (the rename-back rename fails and the cleanup
+        # unlink fails), recorded in the recovery ledger
+        # by the rename helper itself, and named by its
+        # path within the tree alongside the staged
+        # entry.
         trash, _target, created_entries = (
             self._staging_recovery_fixture(
                 "staging-mismatch-claim-trash"))
         real_rename_at = ConsentFixture._rename_noreplace_at
-        claim_name = "trace.jsonl.opg-claim-cleanup-testtoken"
+        real_rename = os.rename
+        real_unlink = os.unlink
         substituted = []
-        claim_stranded = []
+        rename_back_failed = []
+        cleanup_unlink_failed = []
 
-        def substitute_then_strand_claim(cls, src_fd, src_name,
-                                         dst_fd, dst_name):
+        def substitute_forward(cls, src_fd, src_name,
+                               dst_fd, dst_name):
             if dst_name.startswith("e") and not substituted:
                 substituted.append(True)
                 os.unlink(src_name, dir_fd=src_fd)
@@ -16921,36 +16843,43 @@ class ConsentDryRunTest(unittest.TestCase):
                     os.write(fd, b"foreign-bytes")
                 finally:
                     os.close(fd)
-                return real_rename_at(src_fd, src_name,
-                                      dst_fd, dst_name)
-            if dst_name == "trace.jsonl" and not claim_stranded:
-                claim_stranded.append(True)
-                fd = os.open(claim_name,
-                             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                             0o600, dir_fd=dst_fd)
-                os.close(fd)
-                raise cls._placeholder_remains(
-                    claim_name,
-                    OSError(errno.EIO, "restore rename failed"))
             return real_rename_at(src_fd, src_name,
                                   dst_fd, dst_name)
 
+        def rename_back_then_fail(src, dst, *args, **kwargs):
+            if str(src).startswith("e") and dst == "trace.jsonl":
+                rename_back_failed.append(True)
+                raise OSError(errno.EIO, "restore rename failed")
+            return real_rename(src, dst, *args, **kwargs)
+
+        def cleanup_unlink_then_fail(path, *args, **kwargs):
+            if "claim-cleanup" in str(path):
+                cleanup_unlink_failed.append(True)
+                raise OSError(errno.EIO, "cleanup unlink failed")
+            return real_unlink(path, *args, **kwargs)
+
         with mock.patch.object(
-                ConsentFixture, "_rename_noreplace_at",
-                classmethod(substitute_then_strand_claim)):
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(substitute_forward)), \
+                mock.patch("os.rename", rename_back_then_fail), \
+                mock.patch("os.unlink", cleanup_unlink_then_fail):
             foreign = ConsentFixture._remove_attempt_entries(
                 trash, created_entries)
-        self.assertTrue(substituted and claim_stranded,
-                        "mismatch restore claim not exercised")
+        self.assertTrue(
+            substituted and rename_back_failed
+            and cleanup_unlink_failed,
+            "mismatch restore claim not exercised")
         staging = trash.with_name(trash.name + ".stage")
         self.assertEqual(
             (staging / "e0").read_bytes(), b"foreign-bytes",
             "mismatched entry not preserved in staging")
         self.assertTrue(
-            (trash / claim_name).exists(),
+            (trash / "trace.jsonl").exists(),
             "stranded restore claim missing")
         self.assertTrue(
-            any(f"{claim_name} (rename claim placeholder "
+            any("trace.jsonl (rename claim placeholder "
                 "preserved)" in entry for entry in foreign),
             f"stranded restore claim not named as a "
             f"placeholder in report: {foreign}")
@@ -17115,11 +17044,10 @@ class ConsentDryRunTest(unittest.TestCase):
         # cleanup failures into the
         # placeholder-remains signal. An entropy
         # failure escaped as a plain OSError with no
-        # stranded location, and the mismatch
-        # restore's generic catch then dropped the
-        # placeholder report. Token generation is
-        # now guarded in both helpers: failure
-        # signals the destination.
+        # stranded location. Token generation is
+        # guarded in both helpers: failure signals
+        # the destination, whose established location
+        # the signal names from the ledger record.
         signal = getattr(
             ConsentFixture, "_RenamePlaceholderRemains", None)
         self.assertIsNotNone(
@@ -17145,8 +17073,7 @@ class ConsentDryRunTest(unittest.TestCase):
         finally:
             os.close(dest_fd)
         self.assertEqual(
-            ConsentFixture._signal_locations(raised.exception),
-            ("moved",),
+            raised.exception.stranded_locations, ("moved",),
             "token failure did not signal the destination name")
         self.assertEqual(
             placeholder.read_bytes(), b"claim-bytes",
@@ -17166,8 +17093,8 @@ class ConsentDryRunTest(unittest.TestCase):
                     destination, None, claim_identity,
                     OSError(errno.EIO, "rename failed"))
         self.assertEqual(
-            ConsentFixture._signal_locations(raised.exception),
-            (destination,),
+            raised.exception.stranded_locations,
+            (str(destination),),
             "token failure did not signal the destination")
         self.assertTrue(
             destination.is_dir(),
@@ -17175,86 +17102,94 @@ class ConsentDryRunTest(unittest.TestCase):
 
     def test_nonempty_claim_replacement_named_by_restored_path(self):
         # Round 34 (Sol r33 defect 2): a nonempty
-        # foreign directory replacing the
-        # mismatch-restore claim was reported by
-        # absolute quarantine path — the walk found
-        # children, emitted them absolutely, and
-        # skipped the root label — and the caller's
-        # rename of the quarantine root back to the
-        # canonical path left those paths stale.
-        # In-tree roots and children are now named
-        # by tree-relative path in both the normal
-        # report and the post-teardown diagnostic.
+        # foreign directory replacing the staged entry
+        # was reported by absolute quarantine path, and
+        # the caller's rename of the quarantine root
+        # back to the canonical path left those paths
+        # stale. Round 67: the replacement directory is
+        # preserved in staging and the claim stranded
+        # by its failed restore is named by
+        # tree-relative path in both the normal report
+        # and the post-teardown diagnostic; foreign
+        # names inside the staging directory (the
+        # replacement's child) are never named as
+        # diagnostic locations.
         trash, _target, created_entries = (
             self._staging_recovery_fixture(
                 "staging-claim-dir-trash"))
         real_rename_at = ConsentFixture._rename_noreplace_at
-        claim_name = "trace.jsonl.opg-claim-cleanup-testtoken"
+        real_rename = os.rename
+        real_unlink = os.unlink
         substituted = []
-        claim_stranded = []
+        rename_back_failed = []
+        cleanup_unlink_failed = []
 
-        def substitute_then_strand_claim_dir(
-                cls, src_fd, src_name, dst_fd, dst_name):
+        def substitute_dir_forward(cls, src_fd, src_name,
+                                   dst_fd, dst_name):
+            result = real_rename_at(src_fd, src_name,
+                                    dst_fd, dst_name)
             if dst_name.startswith("e") and not substituted:
                 substituted.append(True)
-                os.unlink(src_name, dir_fd=src_fd)
-                fd = os.open(src_name, os.O_WRONLY | os.O_CREAT,
-                             0o600, dir_fd=src_fd)
-                try:
-                    os.write(fd, b"foreign-bytes")
-                finally:
-                    os.close(fd)
-                return real_rename_at(src_fd, src_name,
-                                      dst_fd, dst_name)
-            if dst_name == "trace.jsonl" and not claim_stranded:
-                claim_stranded.append(True)
-                os.mkdir(claim_name, 0o700, dir_fd=dst_fd)
+                os.unlink(dst_name, dir_fd=dst_fd)
+                os.mkdir(dst_name, 0o700, dir_fd=dst_fd)
                 fd = os.open(
-                    f"{claim_name}/child.txt",
+                    f"{dst_name}/child.txt",
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                     0o600, dir_fd=dst_fd)
                 try:
                     os.write(fd, b"foreign-child")
                 finally:
                     os.close(fd)
-                raise cls._placeholder_remains(
-                    claim_name,
-                    OSError(errno.EIO, "restore rename failed"))
-            return real_rename_at(src_fd, src_name,
-                                  dst_fd, dst_name)
+            return result
+
+        def rename_back_then_fail(src, dst, *args, **kwargs):
+            if str(src).startswith("e") and dst == "trace.jsonl":
+                rename_back_failed.append(True)
+                raise OSError(errno.EIO, "restore rename failed")
+            return real_rename(src, dst, *args, **kwargs)
+
+        def cleanup_unlink_then_fail(path, *args, **kwargs):
+            if "claim-cleanup" in str(path):
+                cleanup_unlink_failed.append(True)
+                raise OSError(errno.EIO, "cleanup unlink failed")
+            return real_unlink(path, *args, **kwargs)
 
         with mock.patch.object(
-                ConsentFixture, "_rename_noreplace_at",
-                classmethod(substitute_then_strand_claim_dir)):
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(substitute_dir_forward)), \
+                mock.patch("os.rename", rename_back_then_fail), \
+                mock.patch("os.unlink", cleanup_unlink_then_fail):
             foreign = ConsentFixture._remove_attempt_entries(
                 trash, created_entries)
-        self.assertTrue(substituted and claim_stranded,
-                        "mismatch restore claim not exercised")
+        self.assertTrue(
+            substituted and rename_back_failed
+            and cleanup_unlink_failed,
+            "mismatch restore claim not exercised")
+        staging = trash.with_name(trash.name + ".stage")
         self.assertEqual(
-            (trash / claim_name / "child.txt").read_bytes(),
+            (staging / "e0" / "child.txt").read_bytes(),
             b"foreign-child",
-            "foreign claim directory not preserved")
+            "foreign replacement directory not preserved")
         self.assertTrue(
-            any(f"{claim_name} (rename claim placeholder "
+            any("trace.jsonl (rename claim placeholder "
                 "preserved)" in entry for entry in foreign),
-            f"claim directory root not labeled in report: "
+            f"stranded claim not labeled in report: "
             f"{foreign}")
-        self.assertTrue(
-            any(f"{claim_name}/child.txt (rename claim "
-                "placeholder preserved)" in entry
-                for entry in foreign),
-            f"claim child not named by restored path: "
+        self.assertFalse(
+            any("child.txt" in entry for entry in foreign),
+            f"foreign staging child named as a location: "
             f"{foreign}")
         self.assertFalse(
             any(f"{trash}/" in entry for entry in foreign),
             f"stale absolute quarantine path in report: "
             f"{foreign}")
-        # The post-teardown diagnostic names the
-        # same locations relatively: interrupt the
-        # directory-removal phase after the
-        # mismatch restore recorded the in-tree
-        # claim, so reporting runs with a pending
-        # error.
+        # The post-teardown diagnostic names the same
+        # locations relatively: interrupt the
+        # directory-removal phase after the mismatch
+        # restore recorded the in-tree claim, so
+        # reporting runs with a pending error.
         trash2 = self.root / "staging-claim-dir-diag-trash"
         trash2.mkdir()
         target2 = trash2 / "trace.jsonl"
@@ -17271,37 +17206,38 @@ class ConsentDryRunTest(unittest.TestCase):
                 None),
         }
         substituted2 = []
-        claim_stranded2 = []
+        rename_back_failed2 = []
+        cleanup_unlink_failed2 = []
 
-        def substitute_then_strand_claim_dir2(
-                cls, src_fd, src_name, dst_fd, dst_name):
+        def substitute_dir_forward2(cls, src_fd, src_name,
+                                    dst_fd, dst_name):
+            result = real_rename_at(src_fd, src_name,
+                                    dst_fd, dst_name)
             if dst_name.startswith("e") and not substituted2:
                 substituted2.append(True)
-                os.unlink(src_name, dir_fd=src_fd)
-                fd = os.open(src_name, os.O_WRONLY | os.O_CREAT,
-                             0o600, dir_fd=src_fd)
-                try:
-                    os.write(fd, b"foreign-bytes")
-                finally:
-                    os.close(fd)
-                return real_rename_at(src_fd, src_name,
-                                      dst_fd, dst_name)
-            if dst_name == "trace.jsonl" and not claim_stranded2:
-                claim_stranded2.append(True)
-                os.mkdir(claim_name, 0o700, dir_fd=dst_fd)
+                os.unlink(dst_name, dir_fd=dst_fd)
+                os.mkdir(dst_name, 0o700, dir_fd=dst_fd)
                 fd = os.open(
-                    f"{claim_name}/child.txt",
+                    f"{dst_name}/child.txt",
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                     0o600, dir_fd=dst_fd)
                 try:
                     os.write(fd, b"foreign-child")
                 finally:
                     os.close(fd)
-                raise cls._placeholder_remains(
-                    claim_name,
-                    OSError(errno.EIO, "restore rename failed"))
-            return real_rename_at(src_fd, src_name,
-                                  dst_fd, dst_name)
+            return result
+
+        def rename_back_then_fail2(src, dst, *args, **kwargs):
+            if str(src).startswith("e") and dst == "trace.jsonl":
+                rename_back_failed2.append(True)
+                raise OSError(errno.EIO, "restore rename failed")
+            return real_rename(src, dst, *args, **kwargs)
+
+        def cleanup_unlink_then_fail2(path, *args, **kwargs):
+            if "claim-cleanup" in str(path):
+                cleanup_unlink_failed2.append(True)
+                raise OSError(errno.EIO, "cleanup unlink failed")
+            return real_unlink(path, *args, **kwargs)
 
         real_rmdir = os.rmdir
 
@@ -17312,24 +17248,29 @@ class ConsentDryRunTest(unittest.TestCase):
             return real_rmdir(path, *args, **kwargs)
 
         with mock.patch.object(
-                ConsentFixture, "_rename_noreplace_at",
-                classmethod(substitute_then_strand_claim_dir2)), \
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(substitute_dir_forward2)), \
+                mock.patch("os.rename", rename_back_then_fail2), \
+                mock.patch("os.unlink",
+                           cleanup_unlink_then_fail2), \
                 mock.patch("os.rmdir", rmdir_then_interrupt):
             with self.assertRaises(OSError) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash2, created_entries2)
-        self.assertTrue(substituted2 and claim_stranded2,
-                        "diagnostic claim not exercised")
+        self.assertTrue(
+            substituted2 and rename_back_failed2
+            and cleanup_unlink_failed2,
+            "diagnostic claim not exercised")
         diagnostic = str(raised.exception)
         self.assertIn(
-            f"{claim_name}/child.txt (rename claim "
-            "placeholder preserved)", diagnostic,
-            "diagnostic does not name claim child by "
-            "restored path")
-        self.assertIn(
-            f"{claim_name} (rename claim placeholder "
+            "trace.jsonl (rename claim placeholder "
             "preserved)", diagnostic,
             "diagnostic does not label claim root")
+        self.assertNotIn(
+            "child.txt", diagnostic,
+            "diagnostic names foreign staging child")
         self.assertNotIn(
             f"{trash2}/", diagnostic,
             "diagnostic carries stale absolute quarantine "
@@ -17338,65 +17279,55 @@ class ConsentDryRunTest(unittest.TestCase):
     def test_staged_unlink_failure_names_claim_relatively(self):
         # Round 35 (Sol r34 defect): the staged-unlink
         # failure path formatted stranded rename
-        # claims as absolute quarantine paths in its
-        # raised error; the post-teardown diagnostic
-        # copied the text verbatim and the caller
-        # re-raised it after restoring the tree,
-        # leaving stale paths. The error now names
-        # claims by tree-relative path.
+        # claims as absolute quarantine paths; the
+        # caller re-raised the diagnostic after
+        # restoring the tree, leaving stale paths.
+        # Round 67: the claim stranded by the failed
+        # rename-back (real fallback mechanics) is
+        # recorded in the ledger by tree-relative path
+        # and named relatively in the diagnostic.
         trash, _target, created_entries = (
             self._staging_recovery_fixture(
                 "staging-unlink-claim-trash"))
-        real_rename_at = ConsentFixture._rename_noreplace_at
+        real_rename = os.rename
         real_unlink = os.unlink
-        claim_name = "trace.jsonl.opg-claim-cleanup-testtoken"
         unlink_failed = []
-        claim_stranded = []
+        rename_back_failed = []
+        cleanup_unlink_failed = []
 
         def unlink_staged_fails(path, *args, **kwargs):
             if (kwargs.get("dir_fd") is not None
                     and str(path).startswith("e")
+                    and "claim-cleanup" not in str(path)
                     and not unlink_failed):
                 unlink_failed.append(True)
                 raise OSError(
                     errno.EIO, "staged unlink failed")
+            if "claim-cleanup" in str(path):
+                cleanup_unlink_failed.append(True)
+                raise OSError(errno.EIO, "cleanup unlink failed")
             return real_unlink(path, *args, **kwargs)
 
-        def strand_claim_on_restore(
-                cls, src_fd, src_name, dst_fd, dst_name):
-            if dst_name == "trace.jsonl" and not claim_stranded:
-                claim_stranded.append(True)
-                fd = os.open(
-                    claim_name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                    0o600, dir_fd=dst_fd)
-                try:
-                    os.write(fd, b"claim-bytes")
-                finally:
-                    os.close(fd)
-                raise cls._placeholder_remains(
-                    claim_name,
-                    OSError(errno.EIO, "restore rename failed"))
-            return real_rename_at(src_fd, src_name,
-                                  dst_fd, dst_name)
+        def rename_back_then_fail(src, dst, *args, **kwargs):
+            if str(src).startswith("e") and dst == "trace.jsonl":
+                rename_back_failed.append(True)
+                raise OSError(errno.EIO, "restore rename failed")
+            return real_rename(src, dst, *args, **kwargs)
 
-        with mock.patch("os.unlink", unlink_staged_fails), \
-                mock.patch.object(
-                    ConsentFixture, "_rename_noreplace_at",
-                    classmethod(strand_claim_on_restore)):
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.unlink", unlink_staged_fails), \
+                mock.patch("os.rename", rename_back_then_fail):
             with self.assertRaises(OSError) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
-        self.assertTrue(unlink_failed and claim_stranded,
-                        "staged-unlink claim path not exercised")
+        self.assertTrue(
+            unlink_failed and rename_back_failed
+            and cleanup_unlink_failed,
+            "staged-unlink claim path not exercised")
         diagnostic = str(raised.exception)
-        # Round 66 (Sol r55 defect 3 of R55B): the claim is
-        # recorded in report_paths at the first catch, so
-        # the post-teardown diagnostic names it by its
-        # tree-relative path with the preserved label
-        # instead of copying the intermediate error text.
         self.assertIn(
-            f"{claim_name} (rename claim placeholder "
+            "trace.jsonl (rename claim placeholder "
             "preserved)",
             diagnostic,
             "diagnostic does not name claim by restored "
@@ -17406,28 +17337,41 @@ class ConsentDryRunTest(unittest.TestCase):
             "diagnostic carries stale absolute quarantine "
             "path")
 
-    def test_ancestor_root_walk_relativizes_in_tree_children(self):
-        # Round 35 (Sol r34 note): when a recorded
-        # root's relative_to(trash) fails (an
-        # ancestor root), the foreign report fell
-        # back to absolute naming for the whole
-        # walk, including descendants inside the
-        # tree. Each leftover is now named by its
-        # own tree-relative path when it lies
-        # under the tree. The ancestor condition
-        # is simulated by making the claim root's
-        # relative_to raise while descendants
-        # still relativize.
-        trash, _target, created_entries = (
-            self._staging_recovery_fixture(
-                "staging-ancestor-root-trash"))
+    def test_in_tree_claim_named_relatively_at_establishment(self):
+        # Round 35 (Sol r34 note) / round 67: an
+        # in-tree stranded claim must be named by its
+        # tree-relative path, never by an absolute
+        # quarantine path the caller's restore rename
+        # would leave stale. The ledger computes the
+        # relative path from the held parent
+        # descriptor's fixture-registered root at
+        # establishment time — no reporting walk
+        # relativizes recorded roots after the fact —
+        # so a claim stranded in a nested directory is
+        # named by its full tree-relative path.
+        trash = self.root / "staging-nested-claim-trash"
+        sub = trash / "sub"
+        sub.mkdir(parents=True)
+        target = sub / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "sub": (
+                ConsentFixture._entry_signature(os.lstat(sub)),
+                None),
+            "sub/trace.jsonl": (
+                ConsentFixture._entry_signature(
+                    os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
         real_rename_at = ConsentFixture._rename_noreplace_at
-        claim_name = "trace.jsonl.opg-claim-cleanup-testtoken"
+        real_rename = os.rename
+        real_unlink = os.unlink
         substituted = []
-        claim_stranded = []
+        rename_back_failed = []
+        cleanup_unlink_failed = []
 
-        def substitute_then_strand_claim_dir(
-                cls, src_fd, src_name, dst_fd, dst_name):
+        def substitute_forward(cls, src_fd, src_name,
+                               dst_fd, dst_name):
             if dst_name.startswith("e") and not substituted:
                 substituted.append(True)
                 os.unlink(src_name, dir_fd=src_fd)
@@ -17437,59 +17381,39 @@ class ConsentDryRunTest(unittest.TestCase):
                     os.write(fd, b"foreign-bytes")
                 finally:
                     os.close(fd)
-                return real_rename_at(src_fd, src_name,
-                                      dst_fd, dst_name)
-            if dst_name == "trace.jsonl" and not claim_stranded:
-                claim_stranded.append(True)
-                os.mkdir(claim_name, 0o700, dir_fd=dst_fd)
-                fd = os.open(
-                    f"{claim_name}/child.txt",
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                    0o600, dir_fd=dst_fd)
-                try:
-                    os.write(fd, b"foreign-child")
-                finally:
-                    os.close(fd)
-                raise cls._placeholder_remains(
-                    claim_name,
-                    OSError(errno.EIO, "restore rename failed"))
             return real_rename_at(src_fd, src_name,
                                   dst_fd, dst_name)
 
-        real_relative_to = Path.relative_to
-        claim_root = trash / claim_name
+        def rename_back_then_fail(src, dst, *args, **kwargs):
+            if str(src).startswith("e") and dst == "trace.jsonl":
+                rename_back_failed.append(True)
+                raise OSError(errno.EIO, "restore rename failed")
+            return real_rename(src, dst, *args, **kwargs)
 
-        def ancestor_relative_to(self, *other, **kwargs):
-            # Simulate the ancestor condition only at
-            # the foreign report's root relativization
-            # (the ``root_rel = root.relative_to``
-            # call); the removal walk itself must
-            # still relativize the claim directory.
-            import inspect
-            caller = inspect.currentframe().f_back
-            if (self == claim_root
-                    and "root_rel" in caller.f_code.co_varnames
-                    and caller.f_locals.get("root") == claim_root
-                    and "leftovers" in caller.f_locals):
-                raise ValueError(
-                    "simulated ancestor root")
-            return real_relative_to(self, *other, **kwargs)
+        def cleanup_unlink_then_fail(path, *args, **kwargs):
+            if "claim-cleanup" in str(path):
+                cleanup_unlink_failed.append(True)
+                raise OSError(errno.EIO, "cleanup unlink failed")
+            return real_unlink(path, *args, **kwargs)
 
         with mock.patch.object(
-                ConsentFixture, "_rename_noreplace_at",
-                classmethod(substitute_then_strand_claim_dir)), \
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
                 mock.patch.object(
-                    Path, "relative_to", ancestor_relative_to):
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(substitute_forward)), \
+                mock.patch("os.rename", rename_back_then_fail), \
+                mock.patch("os.unlink", cleanup_unlink_then_fail):
             foreign = ConsentFixture._remove_attempt_entries(
                 trash, created_entries)
-        self.assertTrue(substituted and claim_stranded,
-                        "ancestor-root walk not exercised")
         self.assertTrue(
-            any(f"{claim_name}/child.txt (rename claim "
-                "placeholder preserved)" in entry
-                for entry in foreign),
-            f"in-tree child not relativized under "
-            f"ancestor root: {foreign}")
+            substituted and rename_back_failed
+            and cleanup_unlink_failed,
+            "nested claim stranding not exercised")
+        self.assertTrue(
+            any("sub/trace.jsonl (rename claim placeholder "
+                "preserved)" in entry for entry in foreign),
+            f"nested in-tree claim not named relatively: "
+            f"{foreign}")
         self.assertFalse(
             any(f"{trash}/" in entry for entry in foreign),
             f"stale absolute quarantine path in report: "
@@ -17836,54 +17760,60 @@ class ConsentDryRunTest(unittest.TestCase):
     def test_staging_rename_back_claim_named_after_retry_failure(self):
         # Round 66 (Sol r55 defect 3 of R55B): the staged
         # entry's unlink fails; its first rename-back
-        # strands a claim placeholder in the tree and
-        # signals it; the recovery retry then fails with
-        # plain EIO and the root restore succeeds. The
-        # first catch put the claim only in an
-        # intermediate message, so the final diagnostic
+        # strands a claim placeholder in the tree; the
+        # recovery retry then fails and the root restore
+        # succeeds. The first catch put the claim only in
+        # an intermediate message, so the final diagnostic
         # named the staged entry but dropped the claim.
-        # Both must be named, the claim relative to the
-        # restored tree.
+        # Round 67: the claim is stranded through the
+        # real fallback mechanics and recorded in the
+        # ledger at establishment, so both locations are
+        # named, the claim relative to the restored tree.
         backup, candidate, proof = self._prepare_recovery_diagnostic()
         staging = candidate.with_name(candidate.name + ".stage")
-        claim_name = "trace.jsonl.opg-claim-cleanup-testtoken"
         real_unlink = os.unlink
+        real_rename = os.rename
         real_rename_at = ConsentFixture._rename_noreplace_at
         unlink_failed = []
         rename_back_attempts = []
+        cleanup_unlink_failed = []
 
         def unlink_staged_fails(path, *args, **kwargs):
             if (kwargs.get("dir_fd") is not None
                     and str(path).startswith("e")
+                    and "claim-cleanup" not in str(path)
                     and not unlink_failed):
                 unlink_failed.append(True)
                 raise OSError(errno.EIO, "Input/output error")
+            if "claim-cleanup" in str(path):
+                cleanup_unlink_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
             return real_unlink(path, *args, **kwargs)
 
-        def rename_back_claim_then_eio(cls, src_fd, src_name,
-                                       dst_fd, dst_name):
+        def rename_back_then_fail(src, dst, *args, **kwargs):
+            if str(src).startswith("e") and dst == "trace.jsonl":
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rename(src, dst, *args, **kwargs)
+
+        def count_rename_back(cls, src_fd, src_name,
+                              dst_fd, dst_name):
             if src_name.startswith("e") and dst_name == "trace.jsonl":
                 rename_back_attempts.append(True)
-                if len(rename_back_attempts) == 1:
-                    claim_fd = os.open(
-                        claim_name,
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                        0o600, dir_fd=dst_fd)
-                    os.close(claim_fd)
-                    raise cls._placeholder_remains(
-                        claim_name,
-                        OSError(errno.EIO, "Input/output error"))
-                raise OSError(errno.EIO, "Input/output error")
             return real_rename_at(src_fd, src_name,
                                   dst_fd, dst_name)
 
-        with mock.patch("os.unlink", unlink_staged_fails), \
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.unlink", unlink_staged_fails), \
+                mock.patch("os.rename", rename_back_then_fail), \
                 mock.patch.object(
                     ConsentFixture, "_rename_noreplace_at",
-                    classmethod(rename_back_claim_then_eio)):
+                    classmethod(count_rename_back)):
             with self.assertRaises(OSError) as raised:
                 self.fx._discard_attempt_backup(backup, proof)
         self.assertTrue(unlink_failed, "staged unlink not exercised")
+        self.assertTrue(cleanup_unlink_failed,
+                        "claim stranding not exercised")
         self.assertEqual(len(rename_back_attempts), 2,
                          "rename-back retry not exercised")
         diagnostic = str(raised.exception)
@@ -17894,12 +17824,935 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertEqual(staged[0].read_bytes(), b"attempt-bytes")
         self.assertIn(str(staged[0]), diagnostic,
                       "staged entry not named in the diagnostic")
-        self.assertTrue((backup / claim_name).is_file(),
+        self.assertTrue((backup / "trace.jsonl").is_file(),
                         "claim placeholder not preserved in the "
                         "restored tree")
-        self.assertIn(claim_name, diagnostic,
-                      "rename-back claim dropped from the "
-                      "diagnostic")
+        self.assertIn(
+            "trace.jsonl (rename claim placeholder preserved)",
+            diagnostic,
+            "rename-back claim dropped from the diagnostic")
+
+    def test_r56_forged_and_replayed_signals_establish_nothing(self):
+        # Round 67 (Sol r56 defect A1): a signal built by
+        # caller code — through the old factory, or a
+        # genuine signal replayed from an earlier
+        # operation — supplied forged or stale locations
+        # to the restore diagnostic. Locations now come
+        # only from ledger entries the current call
+        # established, so both take the uncertainty route.
+        trash = self.root / "r56-forge-trash"
+        trash.mkdir()
+        (trash / "entry.txt").write_bytes(b"payload")
+        backup = self.root / "r56-forge-backup"
+        real_rename = ConsentFixture._rename_noreplace
+        attempts = []
+
+        def forge_once(cls, src, dst):
+            if not attempts:
+                attempts.append(True)
+                factory = getattr(
+                    cls, "_placeholder_remains", None)
+                if factory is not None:
+                    raise factory(
+                        "/quarantine/fraud",
+                        OSError(errno.EIO, "forged"))
+                signal = cls._RenamePlaceholderRemains(
+                    "placeholder remains")
+                signal.placeholder_location = "/quarantine/fraud"
+                signal.stranded_locations = ("/quarantine/fraud",)
+                raise signal
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace",
+                classmethod(forge_once)):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._restore_quarantine(trash, backup)
+        self.assertTrue(attempts, "forged signal not exercised")
+        self.assertIn("uncertain", str(raised.exception))
+        self.assertNotIn("/quarantine/fraud", str(raised.exception))
+        self.assertNotIn("placeholder remains at",
+                         str(raised.exception))
+        self.assertTrue((trash / "entry.txt").exists())
+        # Replay: strand a genuine claim in one operation,
+        # then replay its signal into another restore.
+        source = self.root / "r56-replay-source"
+        destination = self.root / "r56-replay-dest"
+        source.mkdir()
+        (source / "entry.txt").write_bytes(b"payload")
+        real_os_rename = os.rename
+        real_rmdir = os.rmdir
+
+        def rename_then_fail(src, dst, *args, **kwargs):
+            if os.fspath(dst) == os.fspath(destination):
+                raise OSError(errno.EIO, "rename failed")
+            return real_os_rename(src, dst, *args, **kwargs)
+
+        def rmdir_then_fail(path, *args, **kwargs):
+            if "r56-replay-dest" in str(path):
+                raise PermissionError(
+                    errno.EACCES, "claim removal failed")
+            return real_rmdir(path, *args, **kwargs)
+
+        signal_type = ConsentFixture._RenamePlaceholderRemains
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.rename", rename_then_fail), \
+                mock.patch("os.rmdir", rmdir_then_fail):
+            with self.assertRaises(signal_type) as genuine:
+                ConsentFixture._rename_noreplace(
+                    source, destination)
+        replayed = genuine.exception
+        self.assertTrue(destination.is_dir())
+        attempts.clear()
+
+        def replay_once(cls, src, dst):
+            if not attempts:
+                attempts.append(True)
+                raise replayed
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace",
+                classmethod(replay_once)):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._restore_quarantine(trash, backup)
+        self.assertTrue(attempts, "replayed signal not exercised")
+        self.assertIn("uncertain", str(raised.exception))
+        self.assertNotIn(str(destination), str(raised.exception),
+                         "replayed signal supplied a stale "
+                         "location")
+
+    def test_r56_location_normalization_is_callback_free_and_once(self):
+        # Round 67 (Sol r56 defect A2): location
+        # normalization ran caller callbacks repeatedly,
+        # retained the original objects, and raised
+        # TypeError on a bytes subclass. Normalization
+        # now runs once at establishment and only the
+        # exact string is retained.
+        signal_type = ConsentFixture._RenamePlaceholderRemains
+        real_rename = os.rename
+        real_rmdir = os.rmdir
+
+        def strand(source, destination_arg, destination_text):
+            def rename_then_fail(src, dst, *args, **kwargs):
+                if str(dst) == destination_text:
+                    raise OSError(errno.EIO, "rename failed")
+                return real_rename(src, dst, *args, **kwargs)
+
+            def rmdir_then_fail(path, *args, **kwargs):
+                if destination_text in str(path):
+                    raise PermissionError(
+                        errno.EACCES, "claim removal failed")
+                return real_rmdir(path, *args, **kwargs)
+
+            with mock.patch.object(
+                    ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                    mock.patch("os.rename", rename_then_fail), \
+                    mock.patch("os.rmdir", rmdir_then_fail):
+                with self.assertRaises(signal_type) as raised:
+                    ConsentFixture._rename_noreplace(
+                        source, destination_arg)
+            return raised.exception
+
+        class CountingPathLike:
+            def __init__(self, text):
+                self.text = text
+                self.calls = 0
+
+            def __fspath__(self):
+                self.calls += 1
+                return self.text
+
+        source = self.root / "r56-norm-source"
+        destination = self.root / "r56-norm-dest"
+        source.mkdir()
+        (source / "entry.txt").write_bytes(b"payload")
+        hostile = CountingPathLike(str(destination))
+        signal = strand(source, hostile, str(destination))
+        self.assertEqual(
+            hostile.calls, 1,
+            "path-like normalization ran caller callbacks "
+            "more than once")
+        self.assertIn(str(destination), str(signal))
+        # A bytes-subclass destination normalizes to the
+        # same exact text instead of raising TypeError.
+        class BytesDest(bytes):
+            pass
+
+        source2 = self.root / "r56-norm-source-2"
+        destination2 = self.root / "r56-norm-dest-2"
+        source2.mkdir()
+        (source2 / "entry.txt").write_bytes(b"payload")
+        signal2 = strand(
+            source2, BytesDest(os.fsencode(destination2)),
+            str(destination2))
+        self.assertIn(str(destination2), str(signal2))
+
+    def test_r56_completed_operations_release_signal_records(self):
+        # Round 67 (Sol r56 defect A3): the class-level
+        # registry retained every signal (with its cause
+        # and traceback) for the life of the process.
+        # The operation ledger dies with the operation,
+        # so completed operations release their signals.
+        import gc
+        signal_type = ConsentFixture._RenamePlaceholderRemains
+        real_rename = os.rename
+        real_rmdir = os.rmdir
+        refs = []
+        for index in range(3):
+            source = self.root / f"r56-release-source-{index}"
+            destination = self.root / f"r56-release-dest-{index}"
+            source.mkdir()
+            (source / "entry.txt").write_bytes(b"payload")
+
+            def rename_then_fail(src, dst, *args,
+                                 _dest=str(destination), **kwargs):
+                if str(dst) == _dest:
+                    raise OSError(errno.EIO, "rename failed")
+                return real_rename(src, dst, *args, **kwargs)
+
+            def rmdir_then_fail(path, *args,
+                                _dest=str(destination), **kwargs):
+                if _dest in str(path):
+                    raise PermissionError(
+                        errno.EACCES, "claim removal failed")
+                return real_rmdir(path, *args, **kwargs)
+
+            with mock.patch.object(
+                    ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                    mock.patch("os.rename", rename_then_fail), \
+                    mock.patch("os.rmdir", rmdir_then_fail):
+                try:
+                    ConsentFixture._rename_noreplace(
+                        source, destination)
+                except signal_type as signal:
+                    refs.append(weakref.ref(signal))
+                else:
+                    self.fail("placeholder signal not raised")
+        gc.collect()
+        self.assertTrue(
+            all(ref() is None for ref in refs),
+            "completed operations retain their signals")
+        registry = getattr(
+            ConsentFixture, "_placeholder_signal_locations", {})
+        self.assertEqual(
+            registry, {},
+            "class-level signal registry retains records")
+
+    def test_r56_staging_handoff_cannot_be_written_by_caller(self):
+        # Round 67 (Sol r56 defect A4): the staging
+        # handoff passed a mutable list through the
+        # wrapped staging helper; a caller retaining it
+        # could append forged locations before the
+        # record froze. No mutable container crosses
+        # that boundary now.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        real_remove = ConsentFixture._remove_attempt_entries
+        real_rename = ConsentFixture._rename_noreplace
+        real_unlink = os.unlink
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        retained = []
+        unlink_failed = []
+
+        def wrap_remove(cls, trash, created, *args, **kwargs):
+            retained.extend(args)
+            return real_remove(trash, created, *args, **kwargs)
+
+        def restore_hook(cls, src, dst):
+            if dst == backup:
+                for item in retained:
+                    if isinstance(item, list):
+                        item.append(
+                            "preserved at /quarantine/fraud")
+            return real_rename(src, dst)
+
+        def unlink_staged_fails(path, *args, **kwargs):
+            if (kwargs.get("dir_fd") is not None
+                    and str(path).startswith("e")
+                    and not unlink_failed):
+                unlink_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def rename_back_refused(cls, src_fd, src_name,
+                                dst_fd, dst_name):
+            if src_name.startswith("e") and dst_name == "trace.jsonl":
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        with mock.patch.object(
+                ConsentFixture, "_remove_attempt_entries",
+                classmethod(wrap_remove)), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace",
+                    classmethod(restore_hook)), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(rename_back_refused)), \
+                mock.patch("os.unlink", unlink_staged_fails):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(unlink_failed,
+                        "staging failure route not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(f"tree restored at {backup}", diagnostic)
+        self.assertNotIn("/quarantine/fraud", diagnostic,
+                         "caller wrote into the staging handoff")
+
+    def test_r56_foreign_staging_names_are_not_diagnostic_locations(self):
+        # Round 67 (Sol r56 defect A5): foreign names
+        # scanned under recorded staging roots became
+        # staging evidence in the diagnostic. Only
+        # locations the fixture established may be
+        # named; the staging directory itself may be
+        # named, foreign basenames inside it may not.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        staging = candidate.with_name(candidate.name + ".stage")
+        real_unlink = os.unlink
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        unlink_failed = []
+
+        def unlink_then_foreign(path, *args, **kwargs):
+            if (kwargs.get("dir_fd") is not None
+                    and str(path).startswith("e")
+                    and not unlink_failed):
+                unlink_failed.append(True)
+                (staging / "foreign-secret").write_bytes(
+                    b"foreign-bytes")
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def rename_back_refused(cls, src_fd, src_name,
+                                dst_fd, dst_name):
+            if src_name.startswith("e") and dst_name == "trace.jsonl":
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(rename_back_refused)), \
+                mock.patch("os.unlink", unlink_then_foreign):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(unlink_failed,
+                        "staging failure route not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(f"tree restored at {backup}", diagnostic)
+        self.assertIn(str(staging / "e0"), diagnostic,
+                      "established staged entry not named")
+        self.assertNotIn("foreign-secret", diagnostic,
+                         "foreign staging name promoted to a "
+                         "diagnostic location")
+        self.assertEqual(
+            (staging / "foreign-secret").read_bytes(),
+            b"foreign-bytes",
+            "foreign staging entry not preserved on disk")
+
+    def test_r56_unregistered_signals_establish_no_claims(self):
+        # Round 67 (Sol r56 defect A6): unregistered
+        # signals established placeholder claims through
+        # fallback substitution — the attempted
+        # quarantine candidate, and the staged rename-back
+        # destination. A signal the call did not
+        # establish now substitutes nothing.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        real_rename = ConsentFixture._rename_noreplace
+        fired = []
+
+        def bare_once(cls, src, dst):
+            if dst == candidate and not fired:
+                fired.append(True)
+                raise cls._RenamePlaceholderRemains("bare signal")
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace",
+                classmethod(bare_once)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(fired, "bare quarantine signal not exercised")
+        self.assertNotIn("placeholder remains",
+                         str(raised.exception),
+                         "unregistered signal asserted a "
+                         "placeholder")
+        self.assertFalse(candidate.exists(),
+                         "placeholder created by bare signal")
+        self.assertEqual(
+            (backup / "trace.jsonl").read_bytes(),
+            b"attempt-bytes",
+            "tree moved by bare-signal quarantine failure")
+        # Staged rename-back route.
+        backup2, candidate2, proof2 = (
+            self._prepare_recovery_diagnostic())
+        staging2 = candidate2.with_name(candidate2.name + ".stage")
+        real_unlink = os.unlink
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        unlink_failed = []
+
+        def unlink_staged_fails(path, *args, **kwargs):
+            if (kwargs.get("dir_fd") is not None
+                    and str(path).startswith("e")
+                    and not unlink_failed):
+                unlink_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def bare_rename_back(cls, src_fd, src_name,
+                             dst_fd, dst_name):
+            if src_name.startswith("e") and dst_name == "trace.jsonl":
+                raise cls._RenamePlaceholderRemains("bare signal")
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(bare_rename_back)), \
+                mock.patch("os.unlink", unlink_staged_fails):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup2, proof2)
+        self.assertTrue(unlink_failed,
+                        "staged unlink route not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(str(staging2 / "e0"), diagnostic,
+                      "preserved staged entry not named")
+        self.assertNotIn(
+            "trace.jsonl (rename claim placeholder preserved)",
+            diagnostic,
+            "unregistered signal established a rename-back "
+            "claim")
+        self.assertFalse((backup2 / "trace.jsonl").exists(),
+                         "claim created by bare rename-back "
+                         "signal")
+
+    def test_r56_interrupt_classification_never_consults_dunder_class(self):
+        # Round 67 (Sol r56 defects A7/B3):
+        # isinstance(sample_error, Exception) consulted
+        # a spoofable __class__, misclassifying an
+        # interrupt as an ordinary failure or replacing
+        # it with a callback's error. Handlers are now
+        # structured so the original interrupt instance
+        # propagates without classification.
+        class SpoofInterrupt(KeyboardInterrupt):
+            @property
+            def __class__(self):
+                return OSError
+
+        class RaisingInterrupt(KeyboardInterrupt):
+            # Raise on the first __class__ consultation
+            # only: a classification inside the fixture
+            # is replaced by the callback's error, while
+            # later test-runner formatting still works.
+            _class_calls = 0
+
+            @property
+            def __class__(self):
+                type(self)._class_calls += 1
+                if type(self)._class_calls == 1:
+                    raise RuntimeError("class callback")
+                return KeyboardInterrupt
+
+        real_fstat = os.fstat
+        for interrupt in (SpoofInterrupt("stop"),
+                          RaisingInterrupt("stop")):
+            with self.subTest(interrupt=type(interrupt).__name__):
+                source = self.root / (
+                    f"r56-spoof-source-{time.monotonic_ns()}")
+                destination = self.root / (
+                    f"r56-spoof-dest-{time.monotonic_ns()}")
+                source.mkdir()
+                (source / "entry.txt").write_bytes(b"payload")
+                sampled = []
+
+                def fstat_then_interrupt(fd, *args, **kwargs):
+                    if not sampled:
+                        sampled.append(True)
+                        raise interrupt
+                    return real_fstat(fd, *args, **kwargs)
+
+                with mock.patch.object(
+                        ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                        mock.patch("os.fstat",
+                                   fstat_then_interrupt):
+                    with self.assertRaises(
+                            KeyboardInterrupt) as raised:
+                        ConsentFixture._rename_noreplace(
+                            source, destination)
+                self.assertTrue(sampled,
+                                "claim sampling not exercised")
+                self.assertIs(raised.exception, interrupt,
+                              "interrupt instance was replaced "
+                              "or misclassified")
+                self.assertEqual(
+                    (source / "entry.txt").read_bytes(),
+                    b"payload",
+                    "source moved after sampling interrupt")
+
+    def test_r56_fallback_descriptor_closes_propagate_first_interrupt(self):
+        # Round 67 (Sol r56 defect B1): both fallback
+        # descriptor closes swallowed the first
+        # interrupt. A close raising the first interrupt
+        # now propagates it; only a close running while
+        # an interrupt already propagates suppresses.
+        real_open = os.open
+        real_close = os.close
+        real_rename = os.rename
+        # Destination claim close after a successful rename.
+        source = self.root / "r56-close-source"
+        destination = self.root / "r56-close-dest"
+        source.mkdir()
+        (source / "entry.txt").write_bytes(b"payload")
+        interrupt = KeyboardInterrupt("close stop")
+        claim_fds = []
+        close_fired = []
+
+        def open_tracking(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if str(path) == str(destination):
+                claim_fds.append(fd)
+            return fd
+
+        def close_then_interrupt(fd):
+            if fd in claim_fds and not close_fired:
+                close_fired.append(True)
+                real_close(fd)
+                raise interrupt
+            return real_close(fd)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.open", open_tracking), \
+                mock.patch("os.close", close_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                ConsentFixture._rename_noreplace(
+                    source, destination)
+        self.assertTrue(close_fired, "claim close not exercised")
+        self.assertIs(raised.exception, interrupt,
+                      "first interrupt from claim close was "
+                      "swallowed")
+        self.assertEqual(
+            (destination / "entry.txt").read_bytes(), b"payload",
+            "successful rename lost after close interrupt")
+        # Temporary cleanup descriptor close during an
+        # ordinary rename failure.
+        source2 = self.root / "r56-close-source-2"
+        destination2 = self.root / "r56-close-dest-2"
+        source2.mkdir()
+        (source2 / "entry.txt").write_bytes(b"payload")
+        interrupt2 = KeyboardInterrupt("cleanup close stop")
+        cleanup_fds = []
+        close_fired2 = []
+
+        def open_tracking_cleanup(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if "claim-cleanup" in str(path):
+                cleanup_fds.append(fd)
+            return fd
+
+        def close_cleanup_interrupt(fd):
+            if fd in cleanup_fds and not close_fired2:
+                close_fired2.append(True)
+                real_close(fd)
+                raise interrupt2
+            return real_close(fd)
+
+        def rename_then_fail(src, dst, *args, **kwargs):
+            if str(dst) == str(destination2):
+                raise OSError(errno.EIO, "rename failed")
+            return real_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.open", open_tracking_cleanup), \
+                mock.patch("os.close", close_cleanup_interrupt), \
+                mock.patch("os.rename", rename_then_fail):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                ConsentFixture._rename_noreplace(
+                    source2, destination2)
+        self.assertTrue(close_fired2,
+                        "cleanup close not exercised")
+        self.assertIs(raised.exception, interrupt2,
+                      "first interrupt from cleanup close "
+                      "was swallowed")
+
+    def test_r56_interrupted_cleanup_records_generated_claim_location(self):
+        # Round 67 (Sol r56 defect B2): interrupted
+        # fallback cleanup stranded a claim at its
+        # generated cleanup name unrecorded, and an
+        # interrupt on the claim open left the created
+        # destination unrecorded. Established locations
+        # are now recorded at move/creation time.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        staging = candidate.with_name(candidate.name + ".stage")
+        real_unlink = os.unlink
+        real_rename = os.rename
+        unlink_failed = []
+        cleanup_interrupted = []
+
+        def unlink_staged_then_interrupt_cleanup(path, *args,
+                                                 **kwargs):
+            if "claim-cleanup" in str(path):
+                cleanup_interrupted.append(True)
+                raise KeyboardInterrupt("cleanup interrupted")
+            if (kwargs.get("dir_fd") is not None
+                    and str(path).startswith("e")
+                    and not unlink_failed):
+                unlink_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def rename_back_then_fail(src, dst, *args, **kwargs):
+            if str(src).startswith("e") and dst == "trace.jsonl":
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.unlink",
+                           unlink_staged_then_interrupt_cleanup), \
+                mock.patch("os.rename", rename_back_then_fail):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(unlink_failed and cleanup_interrupted,
+                        "interrupted cleanup not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(f"tree restored at {backup}", diagnostic)
+        cleanup_entries = [
+            path for path in backup.iterdir()
+            if "claim-cleanup" in path.name]
+        self.assertTrue(
+            cleanup_entries,
+            "interrupted cleanup left no generated claim "
+            "in the restored tree")
+        self.assertTrue(
+            any(path.name in diagnostic
+                for path in cleanup_entries),
+            f"generated claim location not recorded: "
+            f"{diagnostic}")
+        self.assertIn(str(staging / "e0"), diagnostic,
+                      "preserved staged entry not named")
+        # Claim-open interrupt: the exclusive open
+        # creates the destination and is interrupted
+        # before returning a descriptor.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "r56-claim-open-trash"))
+        staging2 = trash.with_name(trash.name + ".stage")
+        real_open = os.open
+        open_interrupted = []
+
+        def open_then_interrupt(path, flags, *args, **kwargs):
+            if (flags & os.O_EXCL and str(path).startswith("e")
+                    and not open_interrupted):
+                open_interrupted.append(True)
+                fd = real_open(path, flags, *args, **kwargs)
+                os.close(fd)
+                raise KeyboardInterrupt("claim open interrupted")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.open", open_then_interrupt):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(open_interrupted,
+                        "claim open interrupt not exercised")
+        self.assertTrue((staging2 / "e0").exists(),
+                        "created claim destination lost")
+        self.assertIn(str(staging2 / "e0"),
+                      str(raised.exception),
+                      "interrupted claim open left its "
+                      "destination unrecorded")
+
+    def test_r56_root_restore_locations_reach_discard_diagnostic(self):
+        # Round 67 (Sol r56 defect B4): the outer
+        # discard lost locations established by root
+        # restore — the quarantine root and a usable
+        # base for in-tree claims — on both outer
+        # handlers. The ledger carries them to the
+        # diagnostic.
+        real_rename = ConsentFixture._rename_noreplace
+        real_unlink = os.unlink
+        real_os_rename = os.rename
+        # Removal-error route.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        unlink_failed = []
+        cleanup_unlink_failed = []
+        occupied = []
+
+        def unlink_staged_fails(path, *args, **kwargs):
+            if "claim-cleanup" in str(path):
+                cleanup_unlink_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            if (kwargs.get("dir_fd") is not None
+                    and str(path).startswith("e")
+                    and not unlink_failed):
+                unlink_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def rename_back_then_fail(src, dst, *args, **kwargs):
+            if str(src).startswith("e") and dst == "trace.jsonl":
+                raise OSError(errno.EIO, "Input/output error")
+            return real_os_rename(src, dst, *args, **kwargs)
+
+        def occupy_then_restore(cls, src, dst):
+            if dst == backup and not occupied:
+                occupied.append(True)
+                backup.mkdir()
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.unlink", unlink_staged_fails), \
+                mock.patch("os.rename", rename_back_then_fail), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace",
+                    classmethod(occupy_then_restore)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(
+            unlink_failed and cleanup_unlink_failed and occupied,
+            "root-restore establishment not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(f"tree remains at {candidate}", diagnostic,
+                      "established quarantine root dropped")
+        self.assertIn(
+            f"trace.jsonl (rename claim placeholder "
+            f"preserved at {candidate}/trace.jsonl)",
+            diagnostic,
+            "in-tree claim left without a usable base")
+        self.assertTrue((candidate / "trace.jsonl").exists())
+        # Clear the first route's quarantined tree so the
+        # second route's identical candidate name is free.
+        shutil.rmtree(candidate)
+        staging_left = candidate.with_name(candidate.name + ".stage")
+        if staging_left.exists():
+            shutil.rmtree(staging_left)
+        if backup.exists():
+            backup.rmdir()
+        # Foreign-entries route.
+        backup2, candidate2, proof2 = (
+            self._prepare_recovery_diagnostic())
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        substituted = []
+        cleanup_unlink_failed2 = []
+        occupied2 = []
+
+        def substitute_forward(cls, src_fd, src_name,
+                               dst_fd, dst_name):
+            if dst_name.startswith("e") and not substituted:
+                substituted.append(True)
+                os.unlink(src_name, dir_fd=src_fd)
+                fd = os.open(src_name, os.O_WRONLY | os.O_CREAT,
+                             0o600, dir_fd=src_fd)
+                try:
+                    os.write(fd, b"foreign-bytes")
+                finally:
+                    os.close(fd)
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        def cleanup_unlink_fails2(path, *args, **kwargs):
+            if "claim-cleanup" in str(path):
+                cleanup_unlink_failed2.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def occupy_then_restore2(cls, src, dst):
+            if dst == backup2 and not occupied2:
+                occupied2.append(True)
+                backup2.mkdir()
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(substitute_forward)), \
+                mock.patch("os.rename", rename_back_then_fail), \
+                mock.patch("os.unlink", cleanup_unlink_fails2), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace",
+                    classmethod(occupy_then_restore2)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup2, proof2)
+        self.assertTrue(
+            substituted and cleanup_unlink_failed2 and occupied2,
+            "foreign-route root establishment not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(f"tree remains at {candidate2}", diagnostic,
+                      "foreign-route quarantine root dropped")
+        self.assertIn(
+            f"trace.jsonl (rename claim placeholder "
+            f"preserved at {candidate2}/trace.jsonl)",
+            diagnostic,
+            "foreign-route claim left without a usable base")
+
+    def test_r56_normal_staging_return_names_in_tree_claims(self):
+        # Round 67 (Sol r56 defect B5): the normal
+        # staging return put registered in-tree claims
+        # only in the foreign list, so the uncertainty
+        # diagnostic dropped them. Ledger entries render
+        # on either outcome.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        staging = candidate.with_name(candidate.name + ".stage")
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        real_rename = ConsentFixture._rename_noreplace
+        real_os_rename = os.rename
+        real_unlink = os.unlink
+        substituted = []
+        cleanup_unlink_failed = []
+        restore_failed = []
+
+        def substitute_forward(cls, src_fd, src_name,
+                               dst_fd, dst_name):
+            if dst_name.startswith("e") and not substituted:
+                substituted.append(True)
+                os.unlink(src_name, dir_fd=src_fd)
+                fd = os.open(src_name, os.O_WRONLY | os.O_CREAT,
+                             0o600, dir_fd=src_fd)
+                try:
+                    os.write(fd, b"foreign-bytes")
+                finally:
+                    os.close(fd)
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        def rename_back_then_fail(src, dst, *args, **kwargs):
+            if str(src).startswith("e") and dst == "trace.jsonl":
+                raise OSError(errno.EIO, "Input/output error")
+            return real_os_rename(src, dst, *args, **kwargs)
+
+        def cleanup_unlink_fails(path, *args, **kwargs):
+            if "claim-cleanup" in str(path):
+                cleanup_unlink_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def restore_eio(cls, src, dst):
+            if dst == backup:
+                restore_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(substitute_forward)), \
+                mock.patch("os.rename", rename_back_then_fail), \
+                mock.patch("os.unlink", cleanup_unlink_fails), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace",
+                    classmethod(restore_eio)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(
+            substituted and cleanup_unlink_failed
+            and restore_failed,
+            "normal-return claim route not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn("restored location is uncertain", diagnostic)
+        self.assertIn(
+            "trace.jsonl (rename claim placeholder preserved)",
+            diagnostic,
+            "in-tree claim dropped from the uncertainty "
+            "diagnostic")
+        self.assertIn(str(staging / "e0"), diagnostic,
+                      "preserved staged entry not named")
+
+    def test_r56_empty_staging_directory_named_after_claim_open_failure(self):
+        # Round 67 (Sol r56 defect B6): an empty
+        # staging directory surviving a failed claim
+        # open produced no scan note and was omitted
+        # from the diagnostic. The directory is
+        # recorded in the ledger at creation.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        staging = candidate.with_name(candidate.name + ".stage")
+        real_open = os.open
+        claim_failed = []
+
+        def open_then_fail_claim(path, flags, *args, **kwargs):
+            if str(path) == str(staging) \
+                    and flags & os.O_DIRECTORY \
+                    and not claim_failed:
+                claim_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("os.open", open_then_fail_claim):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(claim_failed,
+                        "staging claim open failure not "
+                        "exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(f"tree restored at {backup}", diagnostic)
+        self.assertIn(str(staging), diagnostic,
+                      "empty surviving staging directory "
+                      "omitted")
+        self.assertTrue(staging.is_dir(),
+                        "staging directory lost")
+
+    def test_r56_teardown_survivor_named_when_second_removal_interrupted(self):
+        # Round 67 (Sol r56 defect B7): teardown
+        # identified a surviving staging directory by
+        # its held identity, then an interrupted second
+        # removal bypassed the handler that recorded
+        # it, and the diagnostic named only the old
+        # teardown intent. The survivor is now recorded
+        # at identification time.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture(
+                "r56-teardown-survivor-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        survivor = self.root / (staging.name + ".survivor")
+        real_rmdir = os.rmdir
+        relocated = []
+        survivor_interrupted = []
+
+        def rmdir_relocate_then_interrupt(path, *args, **kwargs):
+            if ".teardown" in str(path) \
+                    and kwargs.get("dir_fd") is not None \
+                    and not relocated:
+                relocated.append(True)
+                os.rename(path, survivor.name,
+                          src_dir_fd=kwargs["dir_fd"],
+                          dst_dir_fd=kwargs["dir_fd"])
+                os.mkdir(path, dir_fd=kwargs["dir_fd"])
+                return real_rmdir(path, *args, **kwargs)
+            if str(path) == survivor.name:
+                survivor_interrupted.append(True)
+                raise KeyboardInterrupt(
+                    "survivor removal interrupted")
+            return real_rmdir(path, *args, **kwargs)
+
+        with mock.patch("os.rmdir", rmdir_relocate_then_interrupt):
+            try:
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+            except OSError as raised:
+                diagnostic = str(raised)
+            except BaseException as escaped:
+                self.fail(
+                    "teardown interrupt escaped instead of "
+                    f"the survivor diagnostic: "
+                    f"{type(escaped).__name__}")
+            else:
+                self.fail("teardown survivor raised no "
+                          "diagnostic")
+        self.assertTrue(relocated and survivor_interrupted,
+                        "survivor identification/interruption "
+                        "not exercised")
+        self.assertTrue(survivor.is_dir(),
+                        "identified survivor lost")
+        self.assertIn(str(survivor), diagnostic,
+                      "teardown-identified survivor omitted "
+                      "after interrupted second removal")
 
     def test_staging_failure_never_formats_hostile_pending_error(self):
         # Round 65 (Sol r54 defect 1): the staged entry's
@@ -18896,8 +19749,14 @@ class DocumentTieInTest(unittest.TestCase):
                        "atomic no-replace",
                        "RENAME_NOREPLACE",
                        "indeterminate restore\nuses fixed uncertainty text",
-                       "recovery record by the staging operation that established them",
-                       "bounded fixture-owned\nrecovery record",
+                       "recovery ledger by\nthe staging operation that established them",
+                       "bounded operation-scoped\nrecovery ledger",
+                       "signal the call did not establish",
+                       "established quarantine root",
+                       "foreign names inside staging are\nnever named",
+                       "dies with the operation",
+                       "first interrupt",
+                       "bounded operation-scoped\nrecovery ledger",
                        "exception graph is not traversed or repaired",
                        "Inode zero means unknown",
                        "interleaved",
@@ -18935,7 +19794,7 @@ class DocumentTieInTest(unittest.TestCase):
                        "names the staging location where the",
                        "every exception",
                        "only a\nfile-not-found result proves the staged name",
-                       "candidate is recorded before its open",
+                       "recovery ledger before its open attempt",
                        "claimed by a no-replace\nrename to a teardown-unique name",
                        "renamed\ndirectory still names the claimed directory",
                        "Reporting on an exception exit\nruns after teardown",
@@ -18943,17 +19802,17 @@ class DocumentTieInTest(unittest.TestCase):
                        "every descriptor close is attempted",
                        "both a surviving claimed directory and a\nreoccupied staging pathname",
                        "second\nidentity-verified removal attempt",
-                       "named from its record when the reporting scan",
-                       "recorded but\nunverified instead of being dropped",
+                       "ledger record when verification cannot observe",
+                       "recorded but unverified instead of being dropped",
                        "closed inside the rename's\ncleanup",
                        "placeholder is\nnever left behind unreported",
                        "cleanup name carries a per-attempt\ntoken",
                        "failure to draw that token",
                        "signals the\ndestination like any other cleanup failure",
                        "nonempty\nforeign directory that replaces such a claim",
-                       "root and children\nalike, by tree-relative path",
-                       "Every\nraised diagnostic follows the same rule",
-                       "recorded root above the tree still has",
+                       "by tree-relative path",
+                       "Every raised diagnostic follows\nthe same rule",
+                       "relative path is computed at\nestablishment",
                        "every stranded location is\nrecorded and named",
                        "path\nwithin the restored tree",
                        "identity is sampled from\nits held descriptor",

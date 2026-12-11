@@ -304,11 +304,13 @@ file-not-found result proves the staged name
 absent: a recovery check failing any other way —
 including an interruption of the check itself —
 names the staging location instead of treating
-the entry as restored, and the leftover scan runs
-even when recovery is itself interrupted. The
-staging candidate is recorded before its open
-attempt, so a failed claim open still names
-leftovers inside the candidate by pathname. The
+the entry as restored, and reporting from the
+recovery ledger runs even when recovery is itself
+interrupted. The staging directory is recorded in
+the recovery ledger before its open attempt, so a
+failed claim open still names the surviving
+directory itself; foreign names inside staging are
+never named as diagnostic locations. The
 staging directory is removed at teardown only
 after its pathname is claimed by a no-replace
 rename to a teardown-unique name and the renamed
@@ -338,13 +340,18 @@ reoccupied staging pathname are probed and
 named; a survivor gets one second
 identity-verified removal attempt and is
 preserved and reported when it cannot be
-removed empty. A recorded staging location is
-named from its record when the reporting scan
-itself cannot observe it: only a file-not-found
-result proves a recorded location absent, and a
-location whose listing and fallback check both
-fail is named in the diagnostic as recorded but
-unverified instead of being dropped. Where the
+removed empty, and a survivor is recorded in the
+ledger at identification time, before that second
+attempt, so an interrupted attempt still names it.
+A recorded staging location is named from its
+ledger record when verification cannot observe
+it: only a file-not-found result proves a recorded
+location absent, and a location whose verification
+fails any other way is named in the diagnostic as
+recorded but unverified instead of being dropped.
+Directory scans never supply diagnostic
+locations; only locations the fixture established
+are named. Where the
 atomic rename is unavailable, the destination
 name is claimed by an exclusive placeholder
 whose descriptor is closed inside the rename's
@@ -373,17 +380,20 @@ mismatch restore, which is named by its path
 within the restored tree — so a placeholder is
 never left behind unreported. A nonempty
 foreign directory that replaces such a claim
-is named the same way, root and children
-alike, by tree-relative path in both the
-normal report and the post-teardown
-diagnostic, never by a quarantine path the
-caller's restore rename would leave stale. Every
-raised diagnostic follows the same rule —
-including the staged-unlink failure error,
-whose stranded claims are named by
-tree-relative path within the restored tree —
-and a recorded root above the tree still has
-its in-tree descendants named relatively. The same
+is preserved in staging with its staging
+location named, and the stranded claim is named
+by tree-relative path in both the normal report
+and the post-teardown diagnostic, never by a
+quarantine path the caller's restore rename
+would leave stale; foreign names inside staging
+are never named. Every raised diagnostic follows
+the same rule — including the staged-unlink
+failure error, whose stranded claims are named
+by tree-relative path within the restored tree —
+and each relative path is computed at
+establishment from the held descriptor's
+fixture-registered root, never relativized by a
+reporting walk after the fact. The same
 identity-verified cleanup governs the
 quarantine claim directory: a failed
 quarantine rename whose claim cannot be
@@ -456,13 +466,32 @@ uses fixed uncertainty text and makes no quarantine-location
 claim. An occupied canonical path — including one taken
 after any absence observation — blocks the restore rather
 than overwriting another writer's tree. The outcome
-and any established location are recorded in a bounded fixture-owned
-recovery record. Diagnostics render from that record directly: a successful
-restore names the canonical backup path, while an indeterminate recovery
-uses a fixed diagnostic. Staging locations are copied into the bounded
-recovery record by the staging operation that established them, then named
-in the discard diagnostic on either outcome. Exception payloads and foreign
-filenames cannot supply staging locations. A failed restore wrapper
+and every established location are recorded in a bounded operation-scoped
+recovery ledger: one ledger is created fresh per discard operation, owned
+by the fixture, and carried only through the operation's own call chain —
+never stored on the class, never passed as a mutable container through
+wrapped callables, and never reachable from an exception payload. Locations
+enter the ledger only as exact strings computed by fixture code from
+fixture-known path components at the moment the fixture establishes the
+location on disk, normalized once at establishment, and are discarded when
+provably gone; the ledger dies with the operation, so no process-lifetime
+registry retains signals, causes, or tracebacks. Placeholder signals carry
+no provenance: handlers consult only ledger entries established during
+their own call, so a signal the call did not establish — forged, replayed,
+or bare — establishes nothing and takes the ordinary-failure route, with no
+fallback location substituted. Diagnostics render from the ledger's frozen
+snapshot directly: a successful restore names the canonical backup path,
+while an indeterminate recovery uses a fixed diagnostic; a root restore
+that establishes the tree remains at its quarantine name records that
+established quarantine root, and tree-relative claims then render against
+it as their base. Staging locations are recorded in the recovery ledger by
+the staging operation that established them, then named in the discard
+diagnostic on either outcome. Exception payloads and foreign filenames
+cannot supply staging locations. Interrupts are never classified through
+``isinstance``: ordinary handling catches ``Exception`` and lets
+``BaseException`` propagate naturally, cleanup during interrupt
+propagation cannot mask the original interrupt, and a descriptor close
+that raises the first interrupt propagates it. A failed restore wrapper
 explicitly chains the triggering error while the outer diagnostic omits its
 text. The pending exception graph is not traversed or repaired;
 callbacks cannot alter which location the renderer reports
