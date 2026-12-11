@@ -711,8 +711,7 @@ def _uninstall_temp_routing():
         _ROUTE_STATE["installed"] = False
 
 
-@contextlib.contextmanager
-def _inventoried_tempdir(work_dir):
+class _InventoriedTempdir:
     """Route production temp directories into inventoried scratch.
 
     Production case verification (opg/captured_policy_case.py) copies
@@ -725,46 +724,68 @@ def _inventoried_tempdir(work_dir):
     ``TMPDIR`` stay untouched for every other thread. Sections nest
     (the innermost directory wins) and run concurrently on different
     threads without observing each other's scratch.
+
+    Round 69 (Sol r58 B1): class-based, never a generator
+    context manager — a generator exit throws into the
+    suspended frame and can assign the interrupt's
+    ``__traceback__``, letting a hostile setter replace
+    the first interrupt.
     """
-    _ensure_fork_fresh()
-    tmp_dir = Path(work_dir) / "tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    tmp_dir.chmod(0o700)
-    _install_temp_routing()
-    previous = getattr(_ROUTE, "dir", None)
-    _ROUTE.dir = str(tmp_dir)
-    # Capture the section token only once this process owns the
-    # section (after install): a fork during install resumes here
-    # in the child with the child's generation and a cleared
-    # ``previous``, while a fork during the yield leaves a stale
-    # token whose exit must be a no-op.
-    token = object()
-    stack = getattr(_ROUTE, "stack", None)
-    if stack is None:
-        stack = _ROUTE.stack = []
-    stack.append(token)
-    entry_gen = _ROUTE_STATE.get("fork_gen", 0)
-    entry_pid = os.getpid()
-    try:
-        yield tmp_dir
-    finally:
+
+    def __init__(self, work_dir):
+        self._work_dir = work_dir
+        self._token = None
+        self._previous = None
+        self._entry_gen = 0
+        self._entry_pid = None
+
+    def __enter__(self):
+        _ensure_fork_fresh()
+        tmp_dir = Path(self._work_dir) / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir.chmod(0o700)
+        _install_temp_routing()
+        previous = getattr(_ROUTE, "dir", None)
+        _ROUTE.dir = str(tmp_dir)
+        # Capture the section token only once this process owns the
+        # section (after install): a fork during install resumes here
+        # in the child with the child's generation and a cleared
+        # ``previous``, while a fork during the section leaves a stale
+        # token whose exit must be a no-op.
+        token = object()
+        stack = getattr(_ROUTE, "stack", None)
+        if stack is None:
+            stack = _ROUTE.stack = []
+        stack.append(token)
+        self._token = token
+        self._previous = previous
+        self._entry_gen = _ROUTE_STATE.get("fork_gen", 0)
+        self._entry_pid = os.getpid()
+        return tmp_dir
+
+    def __exit__(self, exc_type, exc, tb):
         stack = getattr(_ROUTE, "stack", None) or []
-        if token not in stack or entry_gen != _ROUTE_STATE.get("fork_gen", 0) \
-                or entry_pid != os.getpid():
+        if self._token not in stack or self._entry_gen != _ROUTE_STATE.get("fork_gen", 0) \
+                or self._entry_pid != os.getpid():
             # Inherited section in a forked child: routing was
             # already reset at fork. Never restore the parent's
             # saved target and never adjust the child's refcount.
-            pass
+            return False
+        stack.remove(self._token)
+        if self._previous is None:
+            try:
+                del _ROUTE.dir
+            except AttributeError:
+                pass
         else:
-            stack.remove(token)
-            if previous is None:
-                try:
-                    del _ROUTE.dir
-                except AttributeError:
-                    pass
-            else:
-                _ROUTE.dir = previous
-            _uninstall_temp_routing()
+            _ROUTE.dir = self._previous
+        _uninstall_temp_routing()
+        return False
+
+
+def _inventoried_tempdir(work_dir):
+    return _InventoriedTempdir(work_dir)
+
 
 
 def _build_case_and_handoff(sources, work_dir, handoff_dir, *, baseline_label, candidate_label):
@@ -907,17 +928,28 @@ _REVOCATION_LOCK_REGISTRY_LOCK = threading.Lock()
 _REVOCATION_COMMIT_LOCAL = threading.local()
 
 
-@contextlib.contextmanager
-def _revocation_commit_guard():
-    """Exclude same-thread reentrant marker writes during commit."""
-    if getattr(_REVOCATION_COMMIT_LOCAL, "active", False):
-        raise RuntimeError(
-            "reentrant revocation write during marker commit")
-    _REVOCATION_COMMIT_LOCAL.active = True
-    try:
-        yield
-    finally:
+class _RevocationCommitGuard:
+    """Exclude same-thread reentrant marker writes during commit.
+
+    Class-based (round 69, Sol r58 B1): no generator
+    context manager on an interrupt path.
+    """
+
+    def __enter__(self):
+        if getattr(_REVOCATION_COMMIT_LOCAL, "active", False):
+            raise RuntimeError(
+                "reentrant revocation write during marker commit")
+        _REVOCATION_COMMIT_LOCAL.active = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
         _REVOCATION_COMMIT_LOCAL.active = False
+        return False
+
+
+def _revocation_commit_guard():
+    return _RevocationCommitGuard()
+
 
 
 def _revocation_commit_active():
@@ -974,6 +1006,27 @@ class _RevokedDuringCommit(Exception):
 
 
 
+def _safe_mro(cls):
+    """The actual MRO tuple of ``cls``, metaclass-proof.
+
+    Round 69 (Sol r58 A1): ``cls.__mro__`` dispatches a
+    metaclass ``__getattribute__`` override. Reading the
+    tuple through ``type.__getattribute__`` directly
+    bypasses the metaclass override, so exact
+    normalization and interrupt classification run no
+    caller callback.
+    """
+    return type.__getattribute__(cls, "__mro__")
+
+
+def _mro_contains(cls, base):
+    """True when ``base`` is in ``cls``'s MRO, by identity."""
+    for klass in _safe_mro(cls):
+        if klass is base:
+            return True
+    return False
+
+
 def _is_interrupt(error):
     """True when ``error`` is a non-``Exception`` ``BaseException``.
 
@@ -981,9 +1034,10 @@ def _is_interrupt(error):
     consults the instance's ``__class__`` or any other
     instance callback, so a hostile exception subclass
     cannot spoof or replace the classification (round 68,
-    Sol r57 B1-B4).
+    Sol r57 B1-B4). The MRO is read metaclass-proof
+    (round 69, Sol r58 A1).
     """
-    return Exception not in type(error).__mro__
+    return not _mro_contains(type(error), Exception)
 
 
 def _close_fd(fd):
@@ -1008,11 +1062,15 @@ def _canonical_components(text):
     """Component-wise canonical form of a fixture path text.
 
     Returns ``(absolute, components)`` with ``.`` and empty
-    components dropped and ``..`` resolved lexically, or
-    ``None`` when a ``..`` would escape above the starting
-    point. No filesystem access and no caller callback
-    runs: ``text`` must already be an exact ``str`` (round
-    68, Sol r57 A4).
+    components dropped, or ``None`` when the text carries
+    a ``..`` component. Fixture locations are computed
+    from exact components under a registered root and
+    never contain ``..``; a text that does was not
+    fixture-computed, and resolving it lexically would
+    let an escaping destination canonicalize into an
+    authorized root (round 69, Sol r58 A4). No filesystem
+    access and no caller callback runs: ``text`` must
+    already be an exact ``str`` (round 68, Sol r57 A4).
     """
     if type(text) is not str or not text:
         return None
@@ -1022,12 +1080,23 @@ def _canonical_components(text):
         if part in ("", "."):
             continue
         if part == "..":
-            if not parts:
-                return None
-            parts.pop()
-        else:
-            parts.append(part)
+            return None
+        parts.append(part)
     return (absolute, tuple(parts))
+
+
+_STAT_ABSENT = object()
+_STAT_ERROR = object()
+
+# Round 69 (Sol r58 soundness ticket 1): wrapped
+# callables never receive the operation recorder or any
+# writable capability. Fixture-internal calls pass an
+# inert facade; only fixture wrapper code resolves the
+# facade's token back to the recorder through this
+# registry. A wrapper holding the facade can neither
+# widen roots, record intents, promote evidence, nor
+# read settled entries: every facade method is inert.
+_FACADE_REGISTRY = {}
 
 
 class _OpRecorder:
@@ -1039,8 +1108,11 @@ class _OpRecorder:
     fixture-internal call chain only. There is no ambient
     or context-variable channel: a nested discard creates
     its own recorder, and no wrapped callable can reach
-    the operation's recorder except by being handed it as
-    an explicit internal argument. The recorder closes at
+    the operation's recorder at all — wrapped callables
+    receive only its inert facade (round 69, Sol r58
+    soundness ticket 1), whose methods record nothing
+    and whose reads are neutral; only fixture wrapper
+    code resolves the facade token. The recorder closes at
     operation exit: closing clears every entry, root, and
     descriptor registration, and every mutator is inert
     afterward, so a recorder retained through a traceback
@@ -1084,7 +1156,9 @@ class _OpRecorder:
     __slots__ = ("_entries", "_seq", "_closed", "_fd_roots",
                  "_roots", "established_root", "_rel_base",
                  "_root_intent", "_tree_identity",
-                 "_quarantine_root")
+                 "_quarantine_root", "_roots_frozen",
+                 "_frozen_outcome", "_first_interrupt",
+                 "_root_suppressed", "_facade_token")
 
     _KINDS = ("rel", "claimabs", "staged", "dir")
 
@@ -1095,7 +1169,19 @@ class _OpRecorder:
         self._fd_roots = {}
         # Fixture-registered roots bounding absolute
         # entries, as canonical (absolute, components).
+        # Round 69 (Sol r58 soundness ticket 1): the
+        # operation owner registers its fixture-known
+        # roots at operation entry and freezes them;
+        # no later call — wrapped or internal — can
+        # widen the bounds.
         self._roots = set()
+        self._roots_frozen = False
+        self._frozen_outcome = None
+        # First interrupt latched at capture time
+        # (round 69, Sol r58 B3): chronology is
+        # structural — no handler ordering or discarded
+        # return value can reorder precedence.
+        self._first_interrupt = None
         # Exact-str quarantine root, set only when a root
         # move or restore establishes by identity that the
         # tree remains there.
@@ -1103,15 +1189,35 @@ class _OpRecorder:
         self._rel_base = None
         self._root_intent = None
         self._tree_identity = None
+        self._root_suppressed = False
         # Quarantine candidate established by identity at
         # the initial move; distinct from established_root,
         # which only a root restore sets.
         self._quarantine_root = None
+        self._facade_token = None
+
+    def facade(self):
+        """The inert facade handed across wrapped calls."""
+        if self._facade_token is None:
+            self._facade_token = object()
+            _FACADE_REGISTRY[self._facade_token] = self
+        return _RecorderFacade(self._facade_token)
+
+    @property
+    def first_interrupt(self):
+        return self._first_interrupt
+
+    @property
+    def roots_frozen(self):
+        return self._roots_frozen
 
     # -- lifecycle -------------------------------------------------
 
     def close(self):
         """Close the recorder; retained references go inert."""
+        if self._facade_token is not None:
+            _FACADE_REGISTRY.pop(self._facade_token, None)
+            self._facade_token = None
         self._closed = True
         self._entries.clear()
         self._fd_roots.clear()
@@ -1121,10 +1227,26 @@ class _OpRecorder:
         self._root_intent = None
         self._tree_identity = None
         self._quarantine_root = None
+        self._frozen_outcome = None
+        self._first_interrupt = None
+        self._root_suppressed = False
+
+    def latch_interrupt(self, error):
+        """Latch ``error`` as the first interrupt, once."""
+        if error is not None and self._first_interrupt is None \
+                and _is_interrupt(error):
+            self._first_interrupt = error
+        return self._first_interrupt
 
     # -- roots -----------------------------------------------------
 
+    def freeze_roots(self):
+        """Freeze the authorized roots at operation entry."""
+        self._roots_frozen = True
+
     def register_root(self, text):
+        if self._roots_frozen:
+            return
         canonical = _canonical_components(text)
         if canonical is not None and not self._closed:
             self._roots.add(canonical)
@@ -1152,6 +1274,22 @@ class _OpRecorder:
         if type(text) is str and not self._closed:
             self.established_root = text
 
+    def suppress_root_assertion(self):
+        """Withhold the exit-root assertion for this exit.
+
+        Round 69 (Sol r58 A7/B9): an indeterminate
+        restore renders the fixed uncertainty diagnostic
+        with no quarantine-location promise, even when
+        the tree identity is observable at the
+        quarantine name — the root is asserted only
+        where the restore itself established it (an
+        identity-verified occupied canonical path or an
+        established claim), never from a bare signal or
+        an ordinary rename failure.
+        """
+        if not self._closed:
+            self._root_suppressed = True
+
     # -- descriptor registration -----------------------------------
 
     def register_fd(self, fd, kind, root_text):
@@ -1162,8 +1300,11 @@ class _OpRecorder:
             # A registered absolute descriptor root is a
             # location root for bounds validation as well;
             # relative roots validate through the
-            # descriptor table instead.
-            if kind == "abs":
+            # descriptor table instead. Round 69: once
+            # the operation's roots are frozen, descriptor
+            # registration records the mapping only — it
+            # never widens the authorized bounds.
+            if kind == "abs" and not self._roots_frozen:
                 canonical = _canonical_components(root_text)
                 if canonical is not None:
                     self._roots.add(canonical)
@@ -1257,13 +1398,21 @@ class _OpRecorder:
         Used when a move rebinds a location to a different
         known entry (a claim moved onto its cleanup name):
         the next observation promotes only on a match
-        with the newly expected identity.
+        with the newly expected identity. Round 69
+        (Sol r58 A10): refreshing the expectation with
+        the identity the entry was already established
+        with is a no-op — it must not void the
+        establishment. Rebinding to a *different*
+        identity voids any earlier establishment: the
+        location now names a different entry and must
+        re-verify against the new expectation.
         """
         entry = self._entry(seq)
         if entry is not None and not self._closed:
-            # Rebinding voids any earlier establishment:
-            # the location now names a different entry and
-            # must re-verify against the new expectation.
+            if identity is not None and entry[4] is not None \
+                    and identity == entry[4]:
+                entry[5] = identity
+                return
             entry[5] = identity
             entry[4] = None
             if entry[3] == "established":
@@ -1281,6 +1430,22 @@ class _OpRecorder:
         if entry is not None and not self._closed and (
                 entry[3] == "intent"):
             entry[3] = "unverified"
+
+    def mark_uncertain(self, seq):
+        """Mark an entry's location inconclusive.
+
+        Round 69 (Sol r58 A5/B8): an inconclusive
+        observation (a failed survivor scan, a
+        substitute where the fixture's entry was
+        bound) retains the recorded location as
+        uncertain. Absence at the recorded pathname
+        later proves absence there only; it cannot
+        resolve the inconclusive relocation, so an
+        uncertain entry is never pruned on absence.
+        """
+        entry = self._entry(seq)
+        if entry is not None and not self._closed:
+            entry[3] = "uncertain"
 
     def mark_relocated(self, seq):
         entry = self._entry(seq)
@@ -1314,15 +1479,20 @@ class _OpRecorder:
                      for entry in self._entries)
 
     # -- observation -------------------------------------------------
+    # Round 69 (Sol r58 B4): observation failures are
+    # classified by identity against these singletons,
+    # never by ``==`` — an interrupt instance's ``__eq__``
+    # must never run during settlement.
 
     def _stat_path(self, path):
         try:
             return (os.lstat(path), None)
         except FileNotFoundError:
-            return (None, "absent")
+            return (None, _STAT_ABSENT)
         except Exception:
-            return (None, "error")
+            return (None, _STAT_ERROR)
         except BaseException as interrupt:
+            self.latch_interrupt(interrupt)
             return (None, interrupt)
 
     def _entry_path(self, kind, parts, rel_base):
@@ -1363,30 +1533,42 @@ class _OpRecorder:
                             canonical[1][-1], dir_fd=fd,
                             follow_symlinks=False), None)
                     except FileNotFoundError:
-                        return (None, "absent")
+                        return (None, _STAT_ABSENT)
                     except Exception:
-                        return (None, "error")
+                        return (None, _STAT_ERROR)
                     except BaseException as interrupt:
+                        self.latch_interrupt(interrupt)
                         return (None, interrupt)
         path = self._entry_path(kind, parts, rel_base)
         if path is None:
-            return (None, "error")
+            return (None, _STAT_ERROR)
         return self._stat_path(path)
+
+    @staticmethod
+    def _failure_interrupt(failure):
+        if failure is None or failure is _STAT_ABSENT \
+                or failure is _STAT_ERROR:
+            return None
+        return failure if _is_interrupt(failure) else None
 
     def observe(self, seq, rel_base=None):
         """Observe an entry's location and settle its state.
 
-        Returns ``(status, interrupt)``. Absence prunes;
-        an identity matching the entry's expected or
+        Returns ``(status, interrupt)``. Absence prunes a
+        never-established intent; absence of an
+        established or uncertain entry retains it as
+        uncertain (absence at the old pathname proves
+        absence there only — round 69, Sol r58 A5/B8).
+        An identity matching the entry's expected or
         established identity promotes (or confirms); a
-        different identity prunes (the location holds a
-        foreign entry, not the fixture's); existence
+        different identity retains the location as
+        unverified/uncertain, never as fixture recovery
+        evidence and never silently dropped; existence
         without an identity to match marks unverified; a
         failed or interrupted observation marks
-        unverified and returns any interrupt for the
-        caller's first-interrupt latch. A ``relocated``
-        entry is already identity-verified elsewhere and
-        is left as recorded.
+        unverified and latches any interrupt. A
+        ``relocated`` entry is already identity-verified
+        elsewhere and is left as recorded.
         """
         entry = self._entry(seq)
         if entry is None or self._closed:
@@ -1395,13 +1577,20 @@ class _OpRecorder:
             return ("relocated", None)
         observed, failure = self._stat_entry(
             entry[1], entry[2], rel_base)
-        if failure == "absent":
+        if failure is _STAT_ABSENT:
+            if entry[4] is not None or entry[3] == "uncertain":
+                entry[3] = "uncertain"
+                return ("unverified", None)
             self.prune(seq)
             return ("absent", None)
         if failure is not None:
-            self.mark_unverified(seq)
-            interrupt = failure if _is_interrupt(failure) \
-                else None
+            if entry[3] == "intent":
+                entry[3] = "unverified"
+            elif entry[4] is not None:
+                entry[3] = "uncertain"
+            interrupt = self._failure_interrupt(failure)
+            if interrupt is not None:
+                self.latch_interrupt(interrupt)
             return ("unverified", interrupt)
         identity = (observed.st_dev, observed.st_ino)
         known = entry[4] if entry[4] is not None else entry[5]
@@ -1410,14 +1599,9 @@ class _OpRecorder:
                 self.promote(seq, identity)
                 return ("established", None)
             if entry[4] is not None:
-                # The fixture established this location and
-                # its occupant has since been replaced: the
-                # location renders unverified, never as
-                # fixture recovery evidence and never
-                # silently dropped.
                 entry[3] = "unverified"
                 return ("foreign", None)
-            self.prune(seq)
+            entry[3] = "uncertain"
             return ("foreign", None)
         self.mark_unverified(seq)
         return ("exists", None)
@@ -1427,8 +1611,12 @@ class _OpRecorder:
 
         The descriptor pins the created entry's identity;
         the location is established only when its path
-        still names that identity. Returns
-        ``(status, interrupt)`` like ``observe``.
+        still names that identity. Round 69 (Sol r58
+        A8/B5): a descriptor identity that disagrees
+        with an identity already bound to the entry at
+        its effect boundary never overwrites the bound
+        expectation — the entry stays uncertain.
+        Returns ``(status, interrupt)`` like ``observe``.
         """
         entry = self._entry(seq)
         if entry is None or self._closed:
@@ -1438,9 +1626,15 @@ class _OpRecorder:
         except Exception:
             return self.observe(seq, rel_base)
         except BaseException as interrupt:
-            self.mark_unverified(seq)
+            self.latch_interrupt(interrupt)
+            if entry[3] == "intent":
+                entry[3] = "unverified"
             return ("unverified", interrupt)
-        entry[5] = (held.st_dev, held.st_ino)
+        held_identity = (held.st_dev, held.st_ino)
+        if entry[5] is not None and entry[5] != held_identity:
+            entry[3] = "uncertain"
+            return ("foreign", None)
+        entry[5] = held_identity
         return self.observe(seq, rel_base)
 
     def verify_entries(self, entries, rel_base=None):
@@ -1448,12 +1642,15 @@ class _OpRecorder:
 
         Returns ``(verified, first_interrupt)`` where
         ``verified`` is an immutable tuple of settled
-        entries: absent and foreign-occupied locations
-        are pruned, identity-verified locations are
-        established, and locations that cannot be
-        observed (including an interrupted check) render
-        unverified. Only locations already in the
-        snapshot are considered; nothing is added.
+        entries: absent never-established intents and
+        locations holding a foreign entry against no
+        bound expectation are pruned; identity-verified
+        locations are established; locations that cannot
+        be observed, established locations now absent,
+        and bound locations holding a substitute render
+        unverified/uncertain and are retained (round 69,
+        Sol r58 A5/A7/A10/B8). Only locations already in
+        the snapshot are considered; nothing is added.
         """
         verified = []
         first_interrupt = None
@@ -1464,15 +1661,23 @@ class _OpRecorder:
                 continue
             observed, failure = self._stat_entry(
                 kind, parts, rel_base)
-            if failure == "absent":
+            if failure is _STAT_ABSENT:
+                if identity is not None or state == "uncertain":
+                    verified.append(
+                        (kind, parts, "uncertain", identity,
+                         expected))
                 continue
             if failure is not None:
-                if first_interrupt is None and (
-                        _is_interrupt(failure)):
-                    first_interrupt = failure
+                interrupt = self._failure_interrupt(failure)
+                if interrupt is not None:
+                    self.latch_interrupt(interrupt)
+                    if first_interrupt is None:
+                        first_interrupt = interrupt
+                settled = "uncertain" if (
+                    state == "uncertain"
+                    or identity is not None) else "unverified"
                 verified.append(
-                    (kind, parts, "unverified", identity,
-                     expected))
+                    (kind, parts, settled, identity, expected))
                 continue
             observed_identity = (
                 observed.st_dev, observed.st_ino)
@@ -1487,11 +1692,100 @@ class _OpRecorder:
                     verified.append(
                         (kind, parts, "unverified", identity,
                          expected))
+                else:
+                    verified.append(
+                        (kind, parts, "uncertain", identity,
+                         expected))
                 continue
             verified.append(
                 (kind, parts, "unverified", identity,
                  expected))
         return (tuple(verified), first_interrupt)
+
+    def freeze_outcome(self, root_candidates=(),
+                       rel_base_hint=None):
+        """Freeze one immutable outcome for this exit.
+
+        Round 69 (Sol r58 soundness ticket 3): all
+        settlement I/O happens here, once. The exit
+        root is the first candidate whose observed
+        identity matches the tree identity recorded by
+        the fixture; tree-relative entries settle
+        against that root. With no identity match the
+        root is ``None`` and rendering falls back to
+        the fixed uncertainty diagnostic. Returns
+        ``(verified_entries, root, unverified_root,
+        latched_interrupt)``; rendering consumes only
+        this tuple and performs no further I/O.
+        """
+        candidates = []
+        for candidate in (
+                tuple(root_candidates)
+                + (self.established_root, self._quarantine_root,
+                   self.root_intent_text())):
+            if type(candidate) is str and candidate \
+                    and candidate not in candidates:
+                candidates.append(candidate)
+        # Observe every root candidate before consulting
+        # the cache: the frozen outcome is valid only for
+        # the candidate observations it was settled
+        # against, so a tree that moved between freezes
+        # (quarantine, then restore) can never inherit a
+        # stale exit root (round 69, Sol r58 B10).
+        observations = []
+        for candidate in candidates:
+            observed, failure = self._stat_path(candidate)
+            if failure is _STAT_ABSENT:
+                observations.append((candidate, None))
+            elif failure is not None:
+                interrupt = self._failure_interrupt(failure)
+                if interrupt is not None:
+                    self.latch_interrupt(interrupt)
+                observations.append((candidate, "error"))
+            else:
+                observations.append((
+                    candidate,
+                    (observed.st_dev, observed.st_ino)))
+        fingerprint = (
+            self.snapshot(), self.established_root,
+            self._quarantine_root, self._root_intent,
+            self._tree_identity, tuple(observations),
+            rel_base_hint)
+        if self._frozen_outcome is not None and (
+                self._frozen_outcome[4] == fingerprint):
+            return (self._frozen_outcome[0],
+                    self._frozen_outcome[1],
+                    self._frozen_outcome[2],
+                    self._first_interrupt)
+        root = None
+        unverified_root = None
+        for candidate, identity in observations:
+            if identity is None:
+                continue
+            if identity == "error":
+                if unverified_root is None:
+                    unverified_root = candidate
+                continue
+            if self._tree_identity is not None and (
+                    identity == self._tree_identity):
+                root = candidate
+                break
+            if unverified_root is None:
+                unverified_root = candidate
+        if self._root_suppressed and root is not None and (
+                root != self.established_root):
+            if unverified_root is None:
+                unverified_root = root
+            root = None
+        rel_base = root if root is not None else rel_base_hint
+        verified, latched = self.verify_entries(
+            self.snapshot(), rel_base=rel_base)
+        if latched is not None:
+            self.latch_interrupt(latched)
+        self._frozen_outcome = (
+            verified, root, unverified_root,
+            self._first_interrupt, fingerprint)
+        return self._frozen_outcome[:4]
 
     # -- quarantine root intent --------------------------------------
 
@@ -1515,9 +1809,8 @@ class _OpRecorder:
         text, expected = self._root_intent
         observed, failure = self._stat_path(text)
         if failure is not None:
-            interrupt = failure if _is_interrupt(failure) \
-                else None
-            if failure == "absent":
+            interrupt = self._failure_interrupt(failure)
+            if failure is _STAT_ABSENT:
                 self._root_intent = None
             return (False, interrupt)
         if expected is not None and (
@@ -1533,6 +1826,176 @@ class _OpRecorder:
         if self._root_intent is None:
             return None
         return self._root_intent[0]
+
+
+class _RecorderFacade:
+    """Inert recorder stand-in handed across wrapped calls.
+
+    Round 69 (Sol r58 soundness ticket 1): fixture code
+    passes this facade — never the recorder — through
+    callables a wrapper may intercept. Every method is
+    inert and every read is neutral, so a wrapper cannot
+    widen bounds, record or promote evidence, latch an
+    interrupt, or read settled entries through it. Only
+    fixture wrapper code resolves the facade token to
+    the recorder (``_resolve_recorder``).
+    """
+
+    __slots__ = ("_token",)
+    established_root = None
+    first_interrupt = None
+    roots_frozen = True
+
+    def __init__(self, token):
+        self._token = token
+
+    def facade(self):
+        return self
+
+    def close(self):
+        return None
+
+    def latch_interrupt(self, error):
+        return None
+
+    def freeze_roots(self):
+        return None
+
+    def register_root(self, text):
+        return None
+
+    def set_rel_base(self, text):
+        return None
+
+    def set_tree_identity(self, identity):
+        return None
+
+    def set_established_root(self, text):
+        return None
+
+    def suppress_root_assertion(self):
+        return None
+
+    def register_fd(self, fd, kind, root_text):
+        return None
+
+    def unregister_fd(self, fd):
+        return None
+
+    def claim_entry(self, fd, name):
+        return None
+
+    def intent(self, kind, parts, expected=None):
+        return (None, False)
+
+    def expect(self, seq, identity):
+        return None
+
+    def promote(self, seq, identity):
+        return None
+
+    def mark_unverified(self, seq):
+        return None
+
+    def mark_uncertain(self, seq):
+        return None
+
+    def mark_relocated(self, seq):
+        return None
+
+    def prune(self, seq):
+        return None
+
+    def discard(self, kind, parts):
+        return None
+
+    def mark(self):
+        return 0
+
+    def since(self, mark):
+        return ()
+
+    def snapshot(self):
+        return ()
+
+    def observe(self, seq, rel_base=None):
+        return ("absent", None)
+
+    def promote_from_fd(self, seq, fd, rel_base=None):
+        return ("absent", None)
+
+    def verify_entries(self, entries, rel_base=None):
+        return ((), None)
+
+    def freeze_outcome(self, root_candidates=(),
+                       rel_base_hint=None):
+        return ((), None, None, None)
+
+    def note_root_intent(self, text, expected_identity):
+        return None
+
+    def clear_root_intent(self):
+        return None
+
+    def promote_root_intent(self):
+        return (False, None)
+
+    def root_intent_text(self):
+        return None
+
+
+def _resolve_recorder(value):
+    """Resolve a recorder argument to the real recorder.
+
+    Returns ``(recorder, owns)``: a facade resolves
+    through the registry to its operation recorder
+    (fixture wrapper code only); a real recorder passes
+    through (direct owner calls in tests); ``None`` or a
+    facade whose operation already closed yields a
+    fresh recorder the caller owns and closes.
+    """
+    if type(value) is _OpRecorder:
+        return (value, False)
+    if type(value) is _RecorderFacade:
+        recorder = _FACADE_REGISTRY.get(value._token)
+        if recorder is not None:
+            return (recorder, False)
+    return (_OpRecorder(), True)
+
+
+def _begin_recorder(recorder, roots):
+    """Register fixture-known roots and freeze them.
+
+    Round 69 (Sol r58 soundness ticket 1): the operation
+    owner registers every root the operation may claim
+    under, then freezes the bounds before any wrapped
+    call runs. A recorder already frozen by its owner is
+    left untouched.
+    """
+    if not recorder.roots_frozen:
+        for root in roots:
+            if type(root) is str:
+                recorder.register_root(root)
+        recorder.freeze_roots()
+    return recorder
+
+
+def _exit_recorder(recorder, error, rel_base=None,
+                   root_candidates=()):
+    """Settle an operation exit against the interrupt latch.
+
+    The first interrupt latched at capture time wins
+    over ordinary failures and later interrupts, however
+    the exit was reached (round 69, Sol r58 B3): when a
+    first interrupt exists it propagates with its frozen
+    evidence; otherwise the pending error propagates.
+    """
+    first = recorder.latch_interrupt(error)
+    if first is not None:
+        _raise_interrupt_with_evidence(
+            recorder, first, rel_base=rel_base,
+            root_candidates=root_candidates)
+    raise error
 
 
 def _render_entry(entry, root=None):
@@ -1601,32 +2064,33 @@ def _render_foreign_entry(entry):
 
 
 def _raise_interrupt_with_evidence(recorder, interrupt,
-                                   rel_base=None):
+                                   rel_base=None,
+                                   root_candidates=()):
     """Re-raise ``interrupt`` retaining location evidence.
 
     The interrupt instance itself propagates (identity
-    preserved); when the recorder holds settled location
-    evidence, a fixture ``OSError`` diagnostic naming it
-    is chained as its explicit cause so root-level
-    interrupt exits never discard established locations
-    (Sol r57 B8). With no evidence the interrupt is
+    preserved); the exit outcome is frozen once
+    (identity-verified root, settled entries) and the
+    diagnostic renders from that immutable outcome
+    without further I/O (round 69, Sol r58 soundness
+    ticket 3). A root is asserted only when its
+    observed identity matches the fixture-recorded tree
+    identity; an unverifiable root renders as recorded
+    but unverified. With no evidence the interrupt is
     re-raised bare.
     """
     notes = []
     if recorder is not None:
-        verified, _latched = recorder.verify_entries(
-            recorder.snapshot(), rel_base)
-        root = recorder.established_root
-        if root is None:
-            root = recorder._quarantine_root
+        recorder.latch_interrupt(interrupt)
+        verified, root, unverified_root, _latched = (
+            recorder.freeze_outcome(
+                root_candidates, rel_base_hint=rel_base))
         if root is not None:
             notes.append(f"tree remains at {root}")
-        else:
-            intent_text = recorder.root_intent_text()
-            if intent_text is not None:
-                notes.append(
-                    "quarantine location could not be "
-                    f"verified; recorded at {intent_text}")
+        elif unverified_root is not None:
+            notes.append(
+                "quarantine location could not be "
+                f"verified; recorded at {unverified_root}")
         notes.extend(
             _render_entry(entry, root) for entry in verified)
     if notes:
@@ -1852,7 +2316,106 @@ class ConsentFixture:
             _INFLIGHT_FLOCK_FDS.discard(fd)
         raise OSError(f"lock directory {lock_dir} repeatedly replaced")
 
-    @contextlib.contextmanager
+    class _BuildLock:
+        """Class-based build lock (round 69, Sol r58 B1)."""
+
+        def __init__(self, fixture):
+            self._fx = fixture
+            self._entry = None
+            self._fd = None
+            self._entry_pid = None
+            self._nested = False
+
+        def __enter__(self):
+            fx = self._fx
+            # Pid check FIRST, before the registry mutex: a child
+            # entering here from an earlier at-fork hook must never
+            # block on a registry lock held by a dead parent thread.
+            _ensure_fork_fresh()
+            root_key = str(fx.root)
+            with _BUILD_REGISTRY_LOCK:
+                entry = _BUILD_REGISTRY.get(root_key)
+                if entry is None or entry["pid"] != os.getpid():
+                    # Defensive (the fork reset normally cleared the
+                    # registry): close any inherited flock duplicate —
+                    # closing it preserves a live parent's hold and
+                    # stops this child keeping the lock alive after
+                    # the parent dies (round 10).
+                    if entry is not None:
+                        _close_inherited_flock_fd(entry.get("fd"))
+                    entry = {"pid": os.getpid(), "rlock": threading.RLock(),
+                             "depth": 0, "fd": None}
+                    _BUILD_REGISTRY[root_key] = entry
+            self._entry = entry
+            self._entry_pid = os.getpid()
+            entry["rlock"].acquire()
+            try:
+                if entry["depth"] > 0:
+                    entry["depth"] += 1
+                    self._nested = True
+                    return self
+                lock_path = fx.root / ".pilot-build.lock.d" / "lock"
+                fd = fx._acquire_flock(lock_path)
+                # Re-verify at section entry: a replacement landing
+                # after acquisition must not let this section run under
+                # a dead inode while another holder locks the current
+                # one; release and re-acquire (queueing) instead.
+                for _attempt in range(50):
+                    if fx._lock_still_current(fd, lock_path):
+                        break
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                    _INFLIGHT_FLOCK_FDS.discard(fd)
+                    fd = fx._acquire_flock(lock_path)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                    _INFLIGHT_FLOCK_FDS.discard(fd)
+                    raise OSError(f"lock file {lock_path} repeatedly replaced")
+                entry["fd"] = fd
+                # Registration transfers from the in-flight set to the
+                # build registry (round 11); the fork reset closes it
+                # from the registry from here on.
+                _INFLIGHT_FLOCK_FDS.discard(fd)
+                entry["depth"] = 1
+                self._fd = fd
+                return self
+            except BaseException:
+                entry["rlock"].release()
+                raise
+
+        def __exit__(self, exc_type, exc, tb):
+            entry = self._entry
+            cleanup_error = None
+            try:
+                if os.getpid() == self._entry_pid:
+                    if self._nested:
+                        entry["depth"] -= 1
+                    else:
+                        entry["depth"] = 0
+                        entry["fd"] = None
+                        try:
+                            fcntl.flock(self._fd, fcntl.LOCK_UN)
+                        except BaseException as error:
+                            cleanup_error = error
+                        try:
+                            os.close(self._fd)
+                        except BaseException as error:
+                            if cleanup_error is None:
+                                cleanup_error = error
+                # else: inherited section exiting in a forked
+                # child — the fork reset already closed the
+                # child's duplicate; the local fd number may
+                # have been reused since, so never unlock or
+                # close it again here.
+            finally:
+                entry["rlock"].release()
+            if exc is not None and _is_interrupt(exc):
+                return False
+            if cleanup_error is not None:
+                raise cleanup_error
+            return False
+
     def _build_locked(self):
         """Hold the build lock (always before the consent flock).
 
@@ -1860,75 +2423,14 @@ class ConsentFixture:
         fixture instances, and processes. Reentrant within one
         process (a builder may itself withdraw); a forked child never
         inherits the parent's hold — its registry entry is pid-keyed
-        and starts fresh, so it queues on the real flock.
+        and starts fresh, so it queues on the real flock. Class-based
+        (round 69, Sol r58 B1): the exit never throws into a
+        suspended generator frame, so it cannot assign an
+        interrupt's ``__traceback__`` or replace the first
+        interrupt.
         """
-        # Pid check FIRST, before the registry mutex: a child
-        # entering here from an earlier at-fork hook must never
-        # block on a registry lock held by a dead parent thread.
-        _ensure_fork_fresh()
-        root_key = str(self.root)
-        with _BUILD_REGISTRY_LOCK:
-            entry = _BUILD_REGISTRY.get(root_key)
-            if entry is None or entry["pid"] != os.getpid():
-                # Defensive (the fork reset normally cleared the
-                # registry): close any inherited flock duplicate —
-                # closing it preserves a live parent's hold and
-                # stops this child keeping the lock alive after
-                # the parent dies (round 10).
-                if entry is not None:
-                    _close_inherited_flock_fd(entry.get("fd"))
-                entry = {"pid": os.getpid(), "rlock": threading.RLock(),
-                         "depth": 0, "fd": None}
-                _BUILD_REGISTRY[root_key] = entry
-        entry_pid = os.getpid()
-        with entry["rlock"]:
-            if entry["depth"] > 0:
-                entry["depth"] += 1
-                try:
-                    yield
-                finally:
-                    if os.getpid() == entry_pid:
-                        entry["depth"] -= 1
-                    # else: inherited section exiting in a forked
-                    # child; the registry was reset at fork.
-                return
-            lock_path = self.root / ".pilot-build.lock.d" / "lock"
-            fd = self._acquire_flock(lock_path)
-            # Re-verify at section entry: a replacement landing
-            # after acquisition must not let this section run under
-            # a dead inode while another holder locks the current
-            # one; release and re-acquire (queueing) instead.
-            for _attempt in range(50):
-                if self._lock_still_current(fd, lock_path):
-                    break
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
-                _INFLIGHT_FLOCK_FDS.discard(fd)
-                fd = self._acquire_flock(lock_path)
-            else:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
-                _INFLIGHT_FLOCK_FDS.discard(fd)
-                raise OSError(f"lock file {lock_path} repeatedly replaced")
-            entry["fd"] = fd
-            # Registration transfers from the in-flight set to the
-            # build registry (round 11); the fork reset closes it
-            # from the registry from here on.
-            _INFLIGHT_FLOCK_FDS.discard(fd)
-            entry["depth"] = 1
-            try:
-                yield
-            finally:
-                if os.getpid() == entry_pid:
-                    entry["depth"] = 0
-                    entry["fd"] = None
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                    os.close(fd)
-                # else: inherited section exiting in a forked
-                # child — the fork reset already closed the
-                # child's duplicate; the local fd number may
-                # have been reused since, so never unlock or
-                # close it again here.
+        return ConsentFixture._BuildLock(self)
+
 
     def _reset_lock_state_if_forked(self):
         """Reset inherited consent-lock state after fork (defense in depth).
@@ -2012,7 +2514,137 @@ class ConsentFixture:
         self._verify_locks_current(f"removal of {path}")
         self._remove_tree(path)
 
-    @contextlib.contextmanager
+    class _ConsentLock:
+        """Class-based consent lock (round 69, Sol r58 B1)."""
+
+        def __init__(self, fixture):
+            self._fx = fixture
+            self._fd = None
+            self._entry_pid = None
+            self._nested = False
+
+        def __enter__(self):
+            fx = self._fx
+            fx._reset_lock_state_if_forked()
+            self._entry_pid = os.getpid()
+            fx._lock.acquire()
+            try:
+                if fx._depth > 0:
+                    fx._depth += 1
+                    self._nested = True
+                    return self
+                lock_path = fx.root / ".pilot.lock"
+                fd = fx._acquire_flock(lock_path)
+                # Re-verify at section entry (see _build_locked): a
+                # lock-file replacement after acquisition releases and
+                # re-acquires onto the current inode before any state
+                # is loaded or mutated.
+                for _attempt in range(50):
+                    if fx._lock_still_current(fd, lock_path):
+                        break
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                    _INFLIGHT_FLOCK_FDS.discard(fd)
+                    fd = fx._acquire_flock(lock_path)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                    _INFLIGHT_FLOCK_FDS.discard(fd)
+                    raise OSError(f"lock file {lock_path} repeatedly replaced")
+                # Load under the verified lock, then verify once more:
+                # a replacement landing during the load releases and
+                # re-acquires (reloading) instead of entering the
+                # section on a dead inode.
+                for _attempt in range(50):
+                    fx._consent_lock_fd = fd
+                    # Registration transfers from the in-flight set to
+                    # the fixture consent fd (round 11).
+                    _INFLIGHT_FLOCK_FDS.discard(fd)
+                    fx._depth = 1
+                    try:
+                        fx._load_all()
+                    except BaseException:
+                        fx._depth = 0
+                        fx._consent_lock_fd = None
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        os.close(fd)
+                        raise
+                    if fx._lock_still_current(fd, lock_path):
+                        break
+                    fx._depth = 0
+                    fx._consent_lock_fd = None
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                    fd = fx._acquire_flock(lock_path)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                    _INFLIGHT_FLOCK_FDS.discard(fd)
+                    raise OSError(f"lock file {lock_path} repeatedly replaced")
+                self._fd = fd
+                return self
+            except BaseException:
+                fx._lock.release()
+                raise
+
+        def __exit__(self, exc_type, exc, tb):
+            fx = self._fx
+            cleanup_error = None
+
+            def capture(error):
+                nonlocal cleanup_error
+                if cleanup_error is None:
+                    cleanup_error = error
+
+            try:
+                if os.getpid() == self._entry_pid:
+                    if self._nested:
+                        # Persist at every nesting level: the flock
+                        # is held throughout, so a reentrant
+                        # withdrawal is durable (and visible to the
+                        # commit-time disk re-read) before the outer
+                        # operation continues.
+                        try:
+                            fx._persist_all()
+                        except BaseException as error:
+                            capture(error)
+                        fx._depth -= 1
+                    else:
+                        fx._depth = 0
+                        try:
+                            # Fail-closed: mutations already made (a
+                            # revocation, a binding) persist even if
+                            # the operation raised.
+                            fx._persist_all()
+                        except BaseException as error:
+                            capture(error)
+                        finally:
+                            try:
+                                fcntl.flock(self._fd, fcntl.LOCK_UN)
+                            except BaseException as error:
+                                capture(error)
+                        # Clear fd ownership before closing
+                        # (round 69, Sol r58 soundness
+                        # ticket 3).
+                        fx._consent_lock_fd = None
+                        fd, self._fd = self._fd, None
+                        try:
+                            os.close(fd)
+                        except BaseException as error:
+                            capture(error)
+                # else: inherited section exiting in a forked
+                # child — never persist or unlock, and do not
+                # close the local fd number again (the fork
+                # reset already closed the duplicate; closing
+                # it preserved the parent's hold).
+            finally:
+                fx._lock.release()
+            if exc is not None and _is_interrupt(exc):
+                return False
+            if cleanup_error is not None:
+                raise cleanup_error
+            return False
+
     def _locked(self):
         """Hold the consent flock; reload state on entry, persist on exit.
 
@@ -2029,97 +2661,16 @@ class ConsentFixture:
         in the child is a no-op: it neither persists nor unlocks,
         and it does not close the local fd number again (the reset
         already closed the duplicate; the number may be reused).
+
+        Round 69 (Sol r58 B1): class-based, never a generator
+        context manager. The exit performs cleanup and
+        returns without throwing into a suspended frame, so
+        no ``__traceback__`` assignment can replace the first
+        interrupt on the trial entry path; cleanup failures
+        never replace an interrupt already propagating.
         """
-        self._reset_lock_state_if_forked()
-        entry_pid = os.getpid()
-        with self._lock:
-            if self._depth > 0:
-                self._depth += 1
-                try:
-                    yield
-                finally:
-                    if os.getpid() == entry_pid:
-                        # Persist at every nesting level: the flock
-                        # is held throughout, so a reentrant
-                        # withdrawal is durable (and visible to the
-                        # commit-time disk re-read) before the outer
-                        # operation continues.
-                        self._persist_all()
-                        self._depth -= 1
-                    # else: inherited section exiting in a forked
-                    # child — lock state was reset at fork; do not
-                    # persist under the parent's hold.
-                return
-            lock_path = self.root / ".pilot.lock"
-            fd = self._acquire_flock(lock_path)
-            # Re-verify at section entry (see _build_locked): a
-            # lock-file replacement after acquisition releases and
-            # re-acquires onto the current inode before any state
-            # is loaded or mutated.
-            for _attempt in range(50):
-                if self._lock_still_current(fd, lock_path):
-                    break
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
-                _INFLIGHT_FLOCK_FDS.discard(fd)
-                fd = self._acquire_flock(lock_path)
-            else:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
-                _INFLIGHT_FLOCK_FDS.discard(fd)
-                raise OSError(f"lock file {lock_path} repeatedly replaced")
-            # Load under the verified lock, then verify once more:
-            # a replacement landing during the load releases and
-            # re-acquires (reloading) instead of entering the
-            # section on a dead inode.
-            for _attempt in range(50):
-                self._consent_lock_fd = fd
-                # Registration transfers from the in-flight set to
-                # the fixture consent fd (round 11).
-                _INFLIGHT_FLOCK_FDS.discard(fd)
-                self._depth = 1
-                try:
-                    self._load_all()
-                except BaseException:
-                    self._depth = 0
-                    self._consent_lock_fd = None
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                    os.close(fd)
-                    raise
-                if self._lock_still_current(fd, lock_path):
-                    break
-                self._depth = 0
-                self._consent_lock_fd = None
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
-                fd = self._acquire_flock(lock_path)
-            else:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
-                _INFLIGHT_FLOCK_FDS.discard(fd)
-                raise OSError(f"lock file {lock_path} repeatedly replaced")
-            try:
-                try:
-                    yield
-                finally:
-                    if os.getpid() == entry_pid:
-                        self._depth = 0
-                        try:
-                            # Fail-closed: mutations already made (a
-                            # revocation, a binding) persist even if
-                            # the operation raised.
-                            self._persist_all()
-                        finally:
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                    # else: inherited outermost section exiting in
-                    # a forked child — never persist or unlock, and
-                    # do not close the local fd number again (the
-                    # fork reset already closed the duplicate;
-                    # closing it preserved the parent's hold).
-            finally:
-                self._consent_lock_fd = None
-                if os.getpid() == entry_pid:
-                    os.close(fd)
+        return ConsentFixture._ConsentLock(self)
+
 
     def _state_dir(self):
         return self.root / "state"
@@ -2227,7 +2778,98 @@ class ConsentFixture:
         path = self._revocation_marker_path(session_id, role)
         return path.with_name(path.name + ".durable.synced")
 
-    @contextlib.contextmanager
+    class _RevocationLock:
+        """Class-based revocation lock (round 69, Sol r58 B1)."""
+
+        def __init__(self, fixture):
+            self._fx = fixture
+            self._entry = None
+            self._fd = None
+            self._entry_pid = None
+            self._nested = False
+
+        def __enter__(self):
+            fx = self._fx
+            _ensure_fork_fresh()
+            root_key = str(fx.root)
+            with _REVOCATION_LOCK_REGISTRY_LOCK:
+                entry = _REVOCATION_LOCK_REGISTRY.get(root_key)
+                if entry is None or entry["pid"] != os.getpid():
+                    if entry is not None:
+                        _close_inherited_flock_fd(entry.get("fd"))
+                    entry = {"pid": os.getpid(), "rlock": threading.RLock(),
+                             "depth": 0, "fd": None}
+                    _REVOCATION_LOCK_REGISTRY[root_key] = entry
+            self._entry = entry
+            self._entry_pid = os.getpid()
+            entry["rlock"].acquire()
+            try:
+                if entry["depth"] > 0:
+                    if _revocation_commit_active():
+                        # Round 13: reentrancy is excluded from the
+                        # truncation path. The outer writer is in
+                        # its guarded commit section; a nested
+                        # retry completing here would be torn by
+                        # the outer truncation, downgrading durable
+                        # evidence. Refuse (fail closed) — the
+                        # outer writer finishes the evidence and
+                        # the nested caller may retry.
+                        raise RuntimeError(
+                            "reentrant revocation write during "
+                            "marker commit")
+                    entry["depth"] += 1
+                    self._nested = True
+                    return self
+                state_dir = fx._state_dir()
+                created_dir = not state_dir.is_dir()
+                fd = fx._acquire_flock(state_dir / ".revocation.lock")
+                entry["fd"] = fd
+                entry["depth"] = 1
+                self._fd = fd
+                if created_dir:
+                    # The state directory's own entry must be
+                    # durable too.
+                    fx._fsync_dir(state_dir.parent)
+                return self
+            except BaseException:
+                if not self._nested and self._fd is not None:
+                    entry["depth"] = 0
+                    entry["fd"] = None
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    os.close(self._fd)
+                    _INFLIGHT_FLOCK_FDS.discard(self._fd)
+                    self._fd = None
+                entry["rlock"].release()
+                raise
+
+        def __exit__(self, exc_type, exc, tb):
+            entry = self._entry
+            cleanup_error = None
+            try:
+                if os.getpid() == self._entry_pid:
+                    if self._nested:
+                        entry["depth"] -= 1
+                    else:
+                        entry["depth"] = 0
+                        entry["fd"] = None
+                        try:
+                            fcntl.flock(self._fd, fcntl.LOCK_UN)
+                        except BaseException as error:
+                            cleanup_error = error
+                        try:
+                            os.close(self._fd)
+                        except BaseException as error:
+                            if cleanup_error is None:
+                                cleanup_error = error
+                        _INFLIGHT_FLOCK_FDS.discard(self._fd)
+            finally:
+                entry["rlock"].release()
+            if exc is not None and _is_interrupt(exc):
+                return False
+            if cleanup_error is not None:
+                raise cleanup_error
+            return False
+
     def _revocation_locked(self):
         """Hold the revocation flock (state-directory flock).
 
@@ -2246,57 +2888,9 @@ class ConsentFixture:
         between its final re-validation and its truncation or
         receipt rename is refused, so the outer truncation can
         never tear evidence a nested retry just completed.
+        Class-based (round 69, Sol r58 B1).
         """
-        _ensure_fork_fresh()
-        root_key = str(self.root)
-        with _REVOCATION_LOCK_REGISTRY_LOCK:
-            entry = _REVOCATION_LOCK_REGISTRY.get(root_key)
-            if entry is None or entry["pid"] != os.getpid():
-                if entry is not None:
-                    _close_inherited_flock_fd(entry.get("fd"))
-                entry = {"pid": os.getpid(), "rlock": threading.RLock(),
-                         "depth": 0, "fd": None}
-                _REVOCATION_LOCK_REGISTRY[root_key] = entry
-        entry_pid = os.getpid()
-        with entry["rlock"]:
-            if entry["depth"] > 0:
-                if _revocation_commit_active():
-                    # Round 13: reentrancy is excluded from the
-                    # truncation path. The outer writer is in
-                    # its guarded commit section; a nested
-                    # retry completing here would be torn by
-                    # the outer truncation, downgrading durable
-                    # evidence. Refuse (fail closed) — the
-                    # outer writer finishes the evidence and
-                    # the nested caller may retry.
-                    raise RuntimeError(
-                        "reentrant revocation write during "
-                        "marker commit")
-                entry["depth"] += 1
-                try:
-                    yield
-                finally:
-                    if os.getpid() == entry_pid:
-                        entry["depth"] -= 1
-                return
-            state_dir = self._state_dir()
-            created_dir = not state_dir.is_dir()
-            fd = self._acquire_flock(state_dir / ".revocation.lock")
-            entry["fd"] = fd
-            entry["depth"] = 1
-            try:
-                if created_dir:
-                    # The state directory's own entry must be
-                    # durable too.
-                    self._fsync_dir(state_dir.parent)
-                yield
-            finally:
-                if os.getpid() == entry_pid:
-                    entry["depth"] = 0
-                    entry["fd"] = None
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                    os.close(fd)
-                    _INFLIGHT_FLOCK_FDS.discard(fd)
+        return ConsentFixture._RevocationLock(self)
 
     @staticmethod
     def _fsync_file_in_place(path):
@@ -3842,11 +4436,11 @@ class ConsentFixture:
             return value
         if value_type is bytes:
             return os.fsdecode(value)
-        if str in value_type.__mro__:
+        if _mro_contains(value_type, str):
             return str.encode(
                 value, "utf-8", "surrogateescape").decode(
                     "utf-8", "surrogateescape")
-        if bytes in value_type.__mro__:
+        if _mro_contains(value_type, bytes):
             return os.fsdecode(memoryview(value).tobytes())
         raw = os.fspath(value)
         raw_type = type(raw)
@@ -3854,11 +4448,11 @@ class ConsentFixture:
             return raw
         if raw_type is bytes:
             return os.fsdecode(raw)
-        if str in raw_type.__mro__:
+        if _mro_contains(raw_type, str):
             return str.encode(
                 raw, "utf-8", "surrogateescape").decode(
                     "utf-8", "surrogateescape")
-        if bytes in raw_type.__mro__:
+        if _mro_contains(raw_type, bytes):
             return os.fsdecode(memoryview(raw).tobytes())
         raise TypeError(
             "path value must resolve to str or bytes")
@@ -3971,7 +4565,12 @@ class ConsentFixture:
         Round 68 (Sol r57): the recovery recorder is
         threaded explicitly (``_recorder``) through the
         fixture-internal chain; a standalone call creates
-        a fresh recorder and closes it at exit. The claim
+        a fresh recorder and closes it at exit. Round 69
+        (Sol r58): wrapped callables receive only the
+        recorder's inert facade — the recorder and its
+        mutation capabilities never cross a wrapped call,
+        and the authorized roots freeze at operation
+        entry. The claim
         location is recorded as an intent BEFORE the
         exclusive ``mkdir`` and promoted to established
         only when the held descriptor's identity matches
@@ -3983,16 +4582,22 @@ class ConsentFixture:
         propagates the same instance with the settled
         location evidence chained.
         """
-        recorder = _recorder if _recorder is not None \
-            else _OpRecorder()
-        owns = _recorder is None
+        recorder, owns = _resolve_recorder(_recorder)
+        # Normalize each operand exactly once (round 69,
+        # Sol r58 A1): the impl consumes the exact texts,
+        # so a caller path-like is never consulted twice.
+        source_text = cls._exact_text(source)
+        destination_text = cls._exact_text(destination)
+        _begin_recorder(recorder, (
+            cls._parent_text(destination_text),))
         try:
             cls._rename_noreplace_impl(
-                recorder, source, destination)
+                recorder, source_text, destination_text)
+            if recorder.first_interrupt is not None:
+                _raise_interrupt_with_evidence(
+                    recorder, recorder.first_interrupt)
         except BaseException as error:
-            if _is_interrupt(error):
-                _raise_interrupt_with_evidence(recorder, error)
-            raise
+            _exit_recorder(recorder, error)
         finally:
             if owns:
                 recorder.close()
@@ -4047,16 +4652,53 @@ class ConsentFixture:
             raise
         claim_fd = None
         claim_identity = None
+        sampled_identity = None
         try:
+            # Bracket the claim identity (round 69, Sol
+            # r58 A8/B5): sample the pathname before the
+            # open and the descriptor after it. Agreement
+            # ties the identity to the exclusive mkdir;
+            # a substitute swapped in before the open
+            # disagrees and is never adopted, renamed
+            # onto, or deleted.
+            sampled = os.lstat(destination)
+            sampled_identity = (
+                sampled.st_dev, sampled.st_ino)
             claim_fd = os.open(
                 destination,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             claim_stat = os.fstat(claim_fd)
             claim_identity = (claim_stat.st_dev, claim_stat.st_ino)
+            if claim_identity != sampled_identity:
+                fd, claim_fd = claim_fd, None
+                _close_fd(fd)
+                claim_identity = None
+                recorder.mark_uncertain(seq)
+                cls._discard_rename_claim_impl(
+                    recorder, destination, None, None,
+                    OSError("rename claim replaced during "
+                            "sampling"))
+                raise OSError(
+                    "rename claim replaced during sampling")
             recorder.promote_from_fd(seq, claim_fd)
+        except cls._RenamePlaceholderRemains:
+            raise
         except Exception:
-            claim_identity = None
-            recorder.observe(seq)
+            if sampled_identity is not None \
+                    and claim_fd is not None:
+                # The pathname sample brackets the open;
+                # a failed descriptor sample leaves the
+                # claim unverified, never established.
+                claim_identity = sampled_identity
+                recorder.mark_unverified(seq)
+            else:
+                claim_identity = None
+                recorder.observe(seq)
+                cls._discard_rename_claim_impl(
+                    recorder, destination, claim_fd, None,
+                    OSError("rename claim sampling failed"))
+                raise OSError(
+                    "rename claim sampling failed")
         except BaseException:
             # An interrupt during claim sampling: attempt
             # the identity-verified cleanup (which cannot
@@ -4066,7 +4708,9 @@ class ConsentFixture:
             fd, claim_fd = claim_fd, None
             try:
                 cls._discard_rename_claim_impl(
-                    recorder, destination, fd, claim_identity,
+                    recorder, destination, fd,
+                    claim_identity if claim_identity is not None
+                    else sampled_identity,
                     OSError("rename claim sampling interrupted"))
             except BaseException:
                 pass
@@ -4109,17 +4753,19 @@ class ConsentFixture:
                               claim_identity, error,
                               _recorder=None):
         """Remove a path-based rename claim, or signal where it sits."""
-        recorder = _recorder if _recorder is not None \
-            else _OpRecorder()
-        owns = _recorder is None
+        recorder, owns = _resolve_recorder(_recorder)
+        destination_text = cls._exact_text(destination)
+        _begin_recorder(recorder, (
+            cls._parent_text(destination_text),))
         try:
             cls._discard_rename_claim_impl(
-                recorder, destination, claim_fd, claim_identity,
-                error)
+                recorder, destination_text, claim_fd,
+                claim_identity, error)
+            if recorder.first_interrupt is not None:
+                _raise_interrupt_with_evidence(
+                    recorder, recorder.first_interrupt)
         except BaseException as raised:
-            if _is_interrupt(raised):
-                _raise_interrupt_with_evidence(recorder, raised)
-            raise
+            _exit_recorder(recorder, raised)
         finally:
             if owns:
                 recorder.close()
@@ -4244,17 +4890,37 @@ class ConsentFixture:
         if cleanup is None:
             raise signal() from error
         cleanup_fd = None
+        cleanup_sampled = None
         try:
+            # Bracketed claim sampling (round 69, Sol
+            # r58 B5): pathname sample before the open,
+            # descriptor sample after; disagreement
+            # leaves the substitute in place, uncertain.
+            sampled = os.lstat(cleanup)
+            cleanup_sampled = (sampled.st_dev, sampled.st_ino)
             cleanup_fd = os.open(
                 cleanup,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             cleanup_stat = os.fstat(cleanup_fd)
             cleanup_identity = (
                 cleanup_stat.st_dev, cleanup_stat.st_ino)
+            if cleanup_identity != cleanup_sampled:
+                fd, cleanup_fd = cleanup_fd, None
+                _close_fd(fd)
+                cleanup_identity = None
+                recorder.mark_uncertain(cleanup_seq)
+                raise signal() from error
             recorder.promote_from_fd(cleanup_seq, cleanup_fd)
+        except cls._RenamePlaceholderRemains:
+            raise
         except Exception:
-            cleanup_identity = None
-            recorder.observe(cleanup_seq)
+            if cleanup_sampled is not None \
+                    and cleanup_fd is not None:
+                cleanup_identity = cleanup_sampled
+                recorder.mark_unverified(cleanup_seq)
+            else:
+                cleanup_identity = None
+                recorder.observe(cleanup_seq)
         except BaseException:
             fd, cleanup_fd = cleanup_fd, None
             if fd is not None:
@@ -4266,6 +4932,13 @@ class ConsentFixture:
             interrupt = _close_fd(fd)
             if interrupt is not None and _is_interrupt(interrupt):
                 raise interrupt from signal()
+        # Bind the destination identity BEFORE the move
+        # can land (round 69, Sol r58 B6): the cleanup
+        # location must expect the claim identity the
+        # fixture verified at the source, so a move that
+        # lands before a failure settles as established
+        # instead of expecting the consumed placeholder.
+        recorder.expect(cleanup_seq, claim_identity)
         try:
             os.rename(destination, cleanup)
         except FileNotFoundError:
@@ -4286,24 +4959,27 @@ class ConsentFixture:
             recorder.observe(cleanup_seq)
             raise signal() from error
         except BaseException:
-            recorder.observe(seq)
-            recorder.observe(cleanup_seq)
+            status, _latched = recorder.observe(cleanup_seq)
+            if status == "established":
+                recorder.prune(seq)
+                unnote(destination)
+            else:
+                recorder.observe(seq)
             raise
-        # The move landed: settle both locations by
-        # identity before the removal attempt, so an
-        # interrupted removal strands the claim recorded
-        # at the cleanup name. The cleanup location now
-        # names the moved entry, whose identity is sampled
-        # here for the rename-back settlement below.
-        recorder.observe(seq)
-        moved_identity = cls._backup_path_identity(cleanup)
-        recorder.expect(
-            cleanup_seq,
-            moved_identity if moved_identity is not None
-            else claim_identity)
+        # The move landed: settle the cleanup location
+        # against the identity bound before the move.
+        # No post-effect sample supplies the expectation
+        # (round 69, Sol r58 A8/B5): a substitute at the
+        # cleanup name stays uncertain and is preserved.
         status, _latched = recorder.observe(cleanup_seq)
+        moved_identity = (
+            claim_identity if status == "established"
+            else None)
         if status == "established":
+            recorder.prune(seq)
             unnote(destination)
+        else:
+            recorder.observe(seq)
         try:
             removed = cls._remove_claim_dir(
                 cleanup, claim_identity)
@@ -4329,9 +5005,53 @@ class ConsentFixture:
             recorder.observe(back_seq)
             raise
         note(destination)
-        back_identity = cls._backup_path_identity(destination)
-        if back_identity is not None:
-            recorder.promote(back_seq, back_identity)
+        # Bracketed fresh-claim sampling (round 69, Sol
+        # r58 B5): a lone pathname sample never promotes
+        # the fresh claim; disagreement leaves the
+        # substitute in place and the moved entry at the
+        # cleanup name, both uncertain.
+        back_identity = None
+        back_fd = None
+        try:
+            sampled = os.lstat(destination)
+            sampled_identity = (sampled.st_dev, sampled.st_ino)
+            back_fd = os.open(
+                destination,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            held = os.fstat(back_fd)
+            back_identity = (held.st_dev, held.st_ino)
+            if back_identity != sampled_identity:
+                fd, back_fd = back_fd, None
+                _close_fd(fd)
+                back_identity = None
+                recorder.mark_uncertain(back_seq)
+                recorder.observe(cleanup_seq)
+                raise signal() from error
+            recorder.promote_from_fd(back_seq, back_fd)
+        except cls._RenamePlaceholderRemains:
+            raise
+        except Exception:
+            back_identity = None
+            recorder.observe(back_seq)
+            recorder.observe(cleanup_seq)
+            raise signal() from error
+        except BaseException:
+            fd, back_fd = back_fd, None
+            if fd is not None:
+                _close_fd(fd)
+            recorder.observe(back_seq)
+            recorder.observe(cleanup_seq)
+            raise
+        if back_fd is not None:
+            fd, back_fd = back_fd, None
+            interrupt = _close_fd(fd)
+            if interrupt is not None and _is_interrupt(interrupt):
+                raise interrupt from signal()
+        # Bind the reverse destination to the identity
+        # established at the forward move before the
+        # reverse move can land (round 69, Sol r58 B6).
+        if moved_identity is not None:
+            recorder.expect(back_seq, moved_identity)
         try:
             os.rename(cleanup, destination)
         except Exception:
@@ -4344,15 +5064,17 @@ class ConsentFixture:
             recorder.observe(cleanup_seq)
             raise signal() from error
         except BaseException:
-            recorder.observe(back_seq)
-            recorder.observe(cleanup_seq)
+            status, _latched = recorder.observe(back_seq)
+            if status == "established":
+                recorder.prune(cleanup_seq)
+                unnote(cleanup)
+            else:
+                recorder.observe(cleanup_seq)
             raise
         recorder.prune(cleanup_seq)
         unnote(cleanup)
         # The entry now sits at the destination again;
-        # settle it by identity before signaling.
-        if moved_identity is not None:
-            recorder.expect(back_seq, moved_identity)
+        # settle it against the pre-bound identity.
         recorder.observe(back_seq)
         raise signal() from error
 
@@ -4384,17 +5106,17 @@ class ConsentFixture:
         reused descriptor number is never closed twice)
         and the first-interrupt latch.
         """
-        recorder = _recorder if _recorder is not None \
-            else _OpRecorder()
-        owns = _recorder is None
+        recorder, owns = _resolve_recorder(_recorder)
+        _begin_recorder(recorder, ())
         try:
             cls._rename_noreplace_at_impl(
                 recorder, source_dir_fd, source_name,
                 destination_dir_fd, destination_name)
+            if recorder.first_interrupt is not None:
+                _raise_interrupt_with_evidence(
+                    recorder, recorder.first_interrupt)
         except BaseException as error:
-            if _is_interrupt(error):
-                _raise_interrupt_with_evidence(recorder, error)
-            raise
+            _exit_recorder(recorder, error)
         finally:
             if owns:
                 recorder.close()
@@ -4525,17 +5247,17 @@ class ConsentFixture:
                                  claim_identity, error,
                                  _recorder=None):
         """Remove a descriptor-relative claim, or signal its location."""
-        recorder = _recorder if _recorder is not None \
-            else _OpRecorder()
-        owns = _recorder is None
+        recorder, owns = _resolve_recorder(_recorder)
+        _begin_recorder(recorder, ())
         try:
             cls._discard_rename_claim_at_impl(
                 recorder, dir_fd, name, claim_fd, claim_identity,
                 error)
+            if recorder.first_interrupt is not None:
+                _raise_interrupt_with_evidence(
+                    recorder, recorder.first_interrupt)
         except BaseException as raised:
-            if _is_interrupt(raised):
-                _raise_interrupt_with_evidence(recorder, raised)
-            raise
+            _exit_recorder(recorder, raised)
         finally:
             if owns:
                 recorder.close()
@@ -4674,6 +5396,9 @@ class ConsentFixture:
             break
         if cleanup_name is None:
             raise signal() from error
+        # Bind the destination identity before the move
+        # can land (round 69, Sol r58 B6).
+        recorder.expect(cleanup_seq, claim_identity)
         try:
             os.rename(name, cleanup_name,
                       src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -4697,31 +5422,26 @@ class ConsentFixture:
             recorder.observe(cleanup_seq)
             raise signal() from error
         except BaseException:
-            recorder.observe(seq)
-            recorder.observe(cleanup_seq)
+            status, _latched = recorder.observe(cleanup_seq)
+            if status == "established":
+                recorder.prune(seq)
+                unnote(name)
+            else:
+                recorder.observe(seq)
             raise
-        # The move landed: settle both names by identity
-        # before the removal attempt.
-        recorder.observe(seq)
-        moved_identity = None
-        try:
-            moved_stat = os.stat(
-                cleanup_name, dir_fd=dir_fd,
-                follow_symlinks=False)
-            moved_identity = (
-                moved_stat.st_dev, moved_stat.st_ino)
-        except Exception:
-            moved_identity = None
-        except BaseException:
-            recorder.observe(cleanup_seq)
-            raise
-        recorder.expect(
-            cleanup_seq,
-            moved_identity if moved_identity is not None
-            else claim_identity)
+        # The move landed: settle against the identity
+        # bound before the move; no post-effect sample
+        # supplies the expectation (round 69, Sol r58
+        # A8/B5).
         status, _latched = recorder.observe(cleanup_seq)
+        moved_identity = (
+            claim_identity if status == "established"
+            else None)
         if status == "established":
+            recorder.prune(seq)
             unnote(name)
+        else:
+            recorder.observe(seq)
         try:
             removed = cls._remove_claim_at(
                 dir_fd, cleanup_name, claim_identity)
@@ -4764,6 +5484,8 @@ class ConsentFixture:
         interrupt = _close_fd(back_fd)
         if interrupt is not None and _is_interrupt(interrupt):
             raise interrupt from signal()
+        if moved_identity is not None:
+            recorder.expect(back_seq, moved_identity)
         try:
             os.rename(cleanup_name, name,
                       src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -4777,13 +5499,15 @@ class ConsentFixture:
             recorder.observe(cleanup_seq)
             raise signal() from error
         except BaseException:
-            recorder.observe(back_seq)
-            recorder.observe(cleanup_seq)
+            status, _latched = recorder.observe(back_seq)
+            if status == "established":
+                recorder.prune(cleanup_seq)
+                unnote(cleanup_name)
+            else:
+                recorder.observe(cleanup_seq)
             raise
         recorder.prune(cleanup_seq)
         unnote(cleanup_name)
-        if moved_identity is not None:
-            recorder.expect(back_seq, moved_identity)
         recorder.observe(back_seq)
         raise signal() from error
 
@@ -4833,18 +5557,24 @@ class ConsentFixture:
         identity against the tree identity the operation
         recorded, never assumed.
         """
-        recorder = _recorder if _recorder is not None \
-            else _OpRecorder()
-        owns = _recorder is None
+        recorder, owns = _resolve_recorder(_recorder)
+        trash_text = cls._exact_text(trash)
+        backup_text = cls._exact_text(backup)
+        _begin_recorder(recorder, (
+            cls._parent_text(trash_text), trash_text,
+            cls._parent_text(backup_text), backup_text))
         try:
             cls._restore_quarantine_impl(
-                recorder, trash, backup, cause)
-        except BaseException as error:
-            if _is_interrupt(error):
+                recorder, trash_text, backup_text, cause)
+            if recorder.first_interrupt is not None:
                 _raise_interrupt_with_evidence(
-                    recorder, error,
-                    rel_base=cls._exact_text(trash))
-            raise
+                    recorder, recorder.first_interrupt,
+                    rel_base=trash_text,
+                    root_candidates=(backup_text, trash_text))
+        except BaseException as error:
+            _exit_recorder(
+                recorder, error, rel_base=trash_text,
+                root_candidates=(backup_text, trash_text))
         finally:
             if owns:
                 recorder.close()
@@ -4853,43 +5583,98 @@ class ConsentFixture:
     def _restore_quarantine_impl(cls, recorder, trash, backup,
                                  cause):
         trash_text = cls._exact_text(trash)
+        backup_text = cls._exact_text(backup)
         recorder.register_root(cls._parent_text(trash_text))
-        recorder.register_root(cls._exact_text(backup))
+        recorder.register_root(backup_text)
+        # Bind the tree identity before the restore move
+        # (round 69, Sol r58 A9): a root is asserted only
+        # when the pathname still names this identity
+        # after the failure; a stale observation never
+        # asserts a location.
+        if recorder._tree_identity is None:
+            observed, _failure = recorder._stat_path(trash_text)
+            if observed is not None:
+                recorder.set_tree_identity(
+                    (observed.st_dev, observed.st_ino))
+
+        def tree_at(text):
+            observed, failure = recorder._stat_path(text)
+            if observed is None:
+                return False
+            return recorder._tree_identity is not None and (
+                (observed.st_dev, observed.st_ino)
+                == recorder._tree_identity)
+
         mark = recorder.mark()
         try:
             cls._rename_noreplace(
-                trash, backup, _recorder=recorder)
+                Path(trash_text), Path(backup_text),
+                _recorder=recorder.facade())
+            # The landed restore establishes the canonical
+            # root by identity (round 69, Sol r58 A9): a
+            # retry that lands after an indeterminate
+            # first attempt still reports the restored
+            # tree.
+            if tree_at(backup_text):
+                recorder.set_established_root(backup_text)
         except FileExistsError as error:
-            recorder.set_established_root(trash_text)
-            raise OSError(
-                f"quarantine restore blocked; canonical path "
-                f"occupied; tree remains at {trash_text}") from (
-                    cause if cause is not None else error)
-        except cls._RenamePlaceholderRemains as error:
-            verified, _latched = recorder.verify_entries(
-                recorder.since(mark), rel_base=trash_text)
-            established = [
-                _render_entry(entry, trash_text)
-                for entry in verified
-                if entry[2] == "established"
-                and entry[0] in ("claimabs", "rel")]
-            if established:
+            if tree_at(trash_text):
                 recorder.set_established_root(trash_text)
                 raise OSError(
-                    f"quarantine restore failed; tree remains "
-                    f"at {trash_text}; "
-                    f"{'; '.join(established)}") from (
+                    f"quarantine restore blocked; canonical "
+                    f"path occupied; tree remains at "
+                    f"{trash_text}") from (
                         cause if cause is not None else error)
             raise OSError(
                 "quarantine restore failed; tree location is "
                 "uncertain") from (
                     cause if cause is not None else error)
+        except cls._RenamePlaceholderRemains as error:
+            verified, _latched = recorder.verify_entries(
+                recorder.since(mark), rel_base=trash_text)
+            recorder.latch_interrupt(_latched)
+            claim_notes = [
+                _render_entry(entry, trash_text)
+                for entry in verified
+                if entry[0] in ("claimabs", "rel")]
+            suffix = (
+                "; " + "; ".join(claim_notes)
+                if claim_notes else "")
+            # A placeholder signal asserts a tree location
+            # only when this call established a claim
+            # (round 69, Sol r58 A7): a bare or forged
+            # signal manufactures no tree-remains
+            # assertion, and the exit renders the fixed
+            # uncertainty diagnostic instead.
+            established_claim = any(
+                entry[2] == "established"
+                and entry[0] in ("claimabs", "rel")
+                for entry in verified)
+            if established_claim and tree_at(trash_text):
+                recorder.set_established_root(trash_text)
+                raise OSError(
+                    f"quarantine restore failed; tree remains "
+                    f"at {trash_text}{suffix}") from (
+                        cause if cause is not None else error)
+            if established_claim and tree_at(backup_text):
+                recorder.set_established_root(backup_text)
+                raise OSError(
+                    f"quarantine restore failed; tree remains "
+                    f"at {backup_text}{suffix}") from (
+                        cause if cause is not None else error)
+            recorder.suppress_root_assertion()
+            raise OSError(
+                "quarantine restore failed; tree location is "
+                f"uncertain{suffix}") from (
+                    cause if cause is not None else error)
         except OSError as error:
+            recorder.suppress_root_assertion()
             raise OSError(
                 "quarantine restore failed; tree location is "
                 "uncertain") from (
                     cause if cause is not None else error)
         except Exception as error:
+            recorder.suppress_root_assertion()
             # A non-OSError failure inside the rename (a
             # missing syscall symbol surfacing as
             # AttributeError, say) must not bypass the
@@ -4977,18 +5762,23 @@ class ConsentFixture:
         are named, on every outcome route, with
         unverified locations rendered as unverified.
         """
-        recorder = _recorder if _recorder is not None \
-            else _OpRecorder()
-        owns = _recorder is None
+        recorder, owns = _resolve_recorder(_recorder)
+        trash_text = cls._exact_text(trash)
+        _begin_recorder(recorder, (
+            cls._parent_text(trash_text), trash_text))
         try:
-            return cls._remove_attempt_entries_impl(
-                recorder, trash, created_entries)
-        except BaseException as error:
-            if _is_interrupt(error):
+            result = cls._remove_attempt_entries_impl(
+                recorder, trash_text, created_entries)
+            if recorder.first_interrupt is not None:
                 _raise_interrupt_with_evidence(
-                    recorder, error,
-                    rel_base=cls._exact_text(trash))
-            raise
+                    recorder, recorder.first_interrupt,
+                    rel_base=trash_text,
+                    root_candidates=(trash_text,))
+            return result
+        except BaseException as error:
+            _exit_recorder(
+                recorder, error, rel_base=trash_text,
+                root_candidates=(trash_text,))
         finally:
             if owns:
                 recorder.close()
@@ -5022,9 +5812,10 @@ class ConsentFixture:
         mismatch renames the entry back. After a removal
         the parent is scanned for the claimed identity: a
         survivor is recorded immediately at identification
-        and gets one second identity-verified removal
-        attempt, and a staging pathname reoccupied by the
-        claimed identity is recorded at observation time.
+        and left in place (round 69, Sol r58 A8/B7: no
+        scan-directed destructive retry), and a staging
+        pathname reoccupied by the claimed identity is
+        recorded at observation time.
 
         Round 68 (Sol r57): every staging location is a
         recorder intent before its effect (staging claim,
@@ -5032,9 +5823,8 @@ class ConsentFixture:
         and is promoted only on an identity-verified
         observation recorded immediately, before the next
         risky call. A survivor marks the established
-        staging path relocated/unverified — the scan name
-        is used only to attempt the identity-verified
-        second removal and is never rendered. Reoccupation
+        staging path relocated/unverified and the scan
+        name is never rendered. Reoccupation
         and rollback destinations are recorded only on an
         identity match, never on mere existence. A
         successful recovery retry clears the staged
@@ -5043,13 +5833,35 @@ class ConsentFixture:
         first-interrupt latch: the first interrupt wins
         over ordinary failures and later interrupts, every
         close is attempted, and staging recovery
-        suppresses only second interrupts. Verification
-        prunes absent and foreign-occupied locations and
+        suppresses only second interrupts. Round 69
+        (Sol r58): each effect settles against the
+        identity bound before it landed; verification
+        prunes only locations proven absent or confirmed
+        removed, retains established locations whose
+        verification is inconclusive as uncertain, and
         renders unobservable ones unverified, claims
-        included.
+        included. The exit outcome freezes once and
+        rendering performs no further I/O; a latched
+        first interrupt propagates as itself, never
+        converted to an ordinary failure.
         """
         trash = Path(cls._exact_text(trash))
         trash_text = cls._exact_text(trash)
+        # Snapshot the caller's entry map into
+        # fixture-owned exact values at entry (round
+        # 69, Sol r58 soundness ticket 1): later caller
+        # or wrapper mutation of the live mapping cannot
+        # supply provenance mid-operation.
+        snapshot_entries = {}
+        for rel_key, recorded in dict(created_entries).items():
+            if type(rel_key) is not str:
+                continue
+            signature, digest = recorded
+            snapshot_entries[rel_key] = (
+                tuple(signature) if signature is not None
+                else None,
+                digest if type(digest) is str else None)
+        created_entries = snapshot_entries
         recorder.register_root(cls._exact_text(trash.parent))
         recorder.register_root(trash_text)
         recorder.set_rel_base(trash_text)
@@ -5146,6 +5958,7 @@ class ConsentFixture:
             if interrupt is not None and _is_interrupt(interrupt) \
                     and staging["first_interrupt"] is None:
                 staging["first_interrupt"] = interrupt
+            recorder.latch_interrupt(interrupt)
 
         def note_staging_dir(path):
             seq, _created = recorder.intent(
@@ -5407,7 +6220,7 @@ class ConsentFixture:
                         cls._rename_noreplace_at(
                             parent_fd, entry.name,
                             staging["fd"], staged_name,
-                            _recorder=recorder)
+                            _recorder=recorder.facade())
                     except FileNotFoundError:
                         # The verified entry vanished before
                         # the rename: nothing attempt-owned
@@ -5447,35 +6260,25 @@ class ConsentFixture:
                             staging["current"] = None
                             recorder.observe(staged_seq)
                         raise
-                    # The forward rename landed: sample the
-                    # staged entry's identity now, before
-                    # the next risky call, so a preserved
-                    # staged entry settles as established
-                    # even when it is a substitute whose
-                    # identity differs from the verified
-                    # source signature.
-                    try:
-                        staged_stat = os.stat(
-                            staged_name, dir_fd=staging["fd"],
-                            follow_symlinks=False)
-                        recorder.expect(
-                            staged_seq,
-                            (staged_stat.st_dev,
-                             staged_stat.st_ino))
-                    except OSError:
-                        pass
-                    except BaseException as sample_error:
-                        latch(sample_error)
-                        recorder.observe(staged_seq)
-                        raise
-                    recorder.observe(staged_seq)
+                    # The forward rename landed: settle
+                    # the staged entry against the source
+                    # identity bound before the move. A
+                    # post-effect sample never supplies
+                    # its own expected identity (round
+                    # 69, Sol r58 A8/B5): a substitute in
+                    # staging stays uncertain, is
+                    # preserved, and is never asserted
+                    # as established staging evidence.
+                    _status, latched = recorder.observe(
+                        staged_seq)
+                    latch(latched)
                     if not staged_matches(
                             staged_name, signature, digest):
                         try:
                             cls._rename_noreplace_at(
                                 staging["fd"], staged_name,
                                 parent_fd, entry.name,
-                                _recorder=recorder)
+                                _recorder=recorder.facade())
                         except cls._RenamePlaceholderRemains:
                             # A claim stranded by this
                             # rename-back is already recorded
@@ -5498,6 +6301,25 @@ class ConsentFixture:
                         staging["current"] = None
                         owned.pop(rel, None)
                         continue
+                    def staged_entry_note():
+                        # Name the staged entry only as
+                        # settled (round 69, Sol r58
+                        # B9): established entries assert
+                        # preservation; anything else
+                        # renders recorded but
+                        # unverified, never "preserved".
+                        status, latched = recorder.observe(
+                            staged_seq)
+                        latch(latched)
+                        if status == "established":
+                            return (
+                                "removal staging entry "
+                                f"preserved at {staged_path}")
+                        return (
+                            "removal staging entry could "
+                            "not be verified; recorded at "
+                            f"{staged_path}")
+
                     try:
                         os.unlink(staged_name,
                                   dir_fd=staging["fd"])
@@ -5512,7 +6334,7 @@ class ConsentFixture:
                             cls._rename_noreplace_at(
                                 staging["fd"], staged_name,
                                 parent_fd, entry.name,
-                                _recorder=recorder)
+                                _recorder=recorder.facade())
                         except cls._RenamePlaceholderRemains \
                                 as restore_error:
                             note_preserved(rel, staged_path)
@@ -5520,30 +6342,25 @@ class ConsentFixture:
                                 recorder.verify_entries(
                                     recorder.since(
                                         rename_back_mark)))
-                            claim_texts = [
-                                entry_delta[1][0]
+                            claim_notes = [
+                                _render_entry(entry_delta)
                                 for entry_delta in verified_delta
-                                if entry_delta[2] == "established"
-                                and entry_delta[0] in (
+                                if entry_delta[0] in (
                                     "rel", "claimabs")]
-                            if claim_texts:
+                            if claim_notes:
                                 raise OSError(
-                                    "removal staging entry "
-                                    f"preserved at {staged_path}; "
-                                    "rename claim placeholder "
-                                    "preserved at "
-                                    f"{', '.join(claim_texts)} "
-                                    "(within the restored "
+                                    staged_entry_note()
+                                    + "; "
+                                    + "; ".join(claim_notes)
+                                    + " (within the restored "
                                     "tree)") from restore_error
                             raise OSError(
-                                "removal staging entry "
-                                f"preserved at {staged_path}"
+                                staged_entry_note()
                             ) from restore_error
                         except OSError as restore_error:
                             note_preserved(rel, staged_path)
                             raise OSError(
-                                "removal staging entry "
-                                f"preserved at {staged_path}"
+                                staged_entry_note()
                             ) from restore_error
                         except BaseException:
                             note_preserved(rel, staged_path)
@@ -5559,6 +6376,15 @@ class ConsentFixture:
                     # is named by the final walk instead of
                     # skipped as owned.
                     owned.pop(rel, None)
+                except BaseException as entry_error:
+                    # Latch at capture, before the
+                    # temporary-parent close in the
+                    # finally can supply a later
+                    # interrupt: chronology is structural,
+                    # never handler order (round 69, Sol
+                    # r58 B3).
+                    latch(entry_error)
+                    raise
                 finally:
                     if temp_parent_fd is not None:
                         if staging["current"] is not None and (
@@ -5658,7 +6484,7 @@ class ConsentFixture:
                         cls._rename_noreplace_at(
                             staging["fd"], staged_name,
                             parent_fd, name,
-                            _recorder=recorder)
+                            _recorder=recorder.facade())
                         restored = True
                     except BaseException as recovery_error:
                         latch(recovery_error)
@@ -5716,19 +6542,21 @@ class ConsentFixture:
             # survivor is recorded immediately at
             # identification (the established staging path
             # marked relocated/unverified, never the scan
-            # name) and gets one second identity-verified
-            # removal attempt; a staging pathname
+            # name) and is left in place — no
+            # scan-directed removal retry (round 69, Sol
+            # r58 A8/B7); a staging pathname
             # reoccupied by the claimed identity is recorded
-            # at observation, before that attempt. Every
+            # at observation. Every
             # descriptor close is attempted through the
             # first-interrupt latch.
             def close_quietly(fd):
                 recorder.unregister_fd(fd)
                 close_error = _close_fd(fd)
+                # Only an interrupt from a cleanup close
+                # joins the operation outcome; an ordinary
+                # cleanup-close error never becomes the
+                # primary failure (round 69, Sol r58 B3).
                 latch(close_error)
-                if close_error is not None and (
-                        staging["teardown_error"] is None):
-                    staging["teardown_error"] = close_error
 
             try:
                 if staging["path"] is not None \
@@ -5764,10 +6592,38 @@ class ConsentFixture:
                             except BaseException as stat_error:
                                 latch(stat_error)
                                 held_stat = None
-                            if held_stat is None or (
+                            # Verify the staging pathname
+                            # still names the claimed
+                            # directory before any
+                            # pathname operation targets
+                            # it (round 69, Sol r58
+                            # A9/B7): a substitute at the
+                            # staging path is left in
+                            # place, never renamed or
+                            # removed as teardown
+                            # evidence.
+                            pathname_ok = False
+                            if held_stat is not None and (
                                     held_stat.st_dev,
-                                    held_stat.st_ino) != (
+                                    held_stat.st_ino) == (
                                         staging["identity"]):
+                                try:
+                                    path_stat = os.stat(
+                                        staging_path.name,
+                                        dir_fd=parent_fd,
+                                        follow_symlinks=False)
+                                    pathname_ok = (
+                                        (path_stat.st_dev,
+                                         path_stat.st_ino)
+                                        == staging["identity"]
+                                        and stat.S_ISDIR(
+                                            path_stat.st_mode))
+                                except OSError:
+                                    pathname_ok = False
+                                except BaseException as path_error:
+                                    latch(path_error)
+                                    pathname_ok = False
+                            if not pathname_ok:
                                 record_report_path(staging_path)
                             else:
                                 teardown_name = None
@@ -5801,7 +6657,7 @@ class ConsentFixture:
                                             staging_path.name,
                                             parent_fd,
                                             candidate_name,
-                                            _recorder=recorder)
+                                            _recorder=recorder.facade())
                                     except FileExistsError:
                                         recorder.prune(tseq)
                                         staging[
@@ -5821,10 +6677,29 @@ class ConsentFixture:
                                         ] = None
                                         break
                                     except OSError:
-                                        recorder.prune(tseq)
-                                        staging[
-                                            "teardown_intent"
-                                        ] = None
+                                        # Settle the candidate
+                                        # by its pre-bound
+                                        # identity (round 69,
+                                        # Sol r58 B8): a claim
+                                        # rename that landed
+                                        # before failing keeps
+                                        # its teardown
+                                        # location as evidence
+                                        # instead of being
+                                        # pruned.
+                                        status, _latched = (
+                                            recorder.observe(
+                                                tseq))
+                                        latch(_latched)
+                                        if status == (
+                                                "established"):
+                                            teardown_name = (
+                                                candidate_name)
+                                            teardown_seq = tseq
+                                        else:
+                                            staging[
+                                                "teardown_intent"
+                                            ] = None
                                         break
                                     except BaseException as rename_error:
                                         latch(rename_error)
@@ -5871,6 +6746,7 @@ class ConsentFixture:
                                         recorder.observe(
                                             teardown_seq)
                                         raise
+                                    rmdir_failed = False
                                     if identity_ok:
                                         try:
                                             os.rmdir(
@@ -5878,6 +6754,7 @@ class ConsentFixture:
                                                 dir_fd=parent_fd)
                                         except OSError:
                                             identity_ok = False
+                                            rmdir_failed = True
                                         except BaseException as rmdir_error:
                                             latch(rmdir_error)
                                             recorder.observe(
@@ -5894,8 +6771,6 @@ class ConsentFixture:
                                         # the parent proves the
                                         # claimed directory
                                         # survived elsewhere.
-                                        recorder.observe(
-                                            teardown_seq)
                                         survivor_name = None
                                         scan_failed = False
                                         try:
@@ -5951,14 +6826,19 @@ class ConsentFixture:
                                             # Survival could
                                             # not be disproven:
                                             # the staging
-                                            # location renders
-                                            # unverified.
+                                            # location stays
+                                            # uncertain, and
+                                            # absence at the
+                                            # old pathname
+                                            # cannot resolve it
+                                            # (round 69, Sol
+                                            # r58 A5/B8).
                                             seq = note_staging_dir(
                                                 staging_path)
                                             recorder.expect(
                                                 seq,
                                                 staging["identity"])
-                                            recorder.mark_unverified(
+                                            recorder.mark_uncertain(
                                                 seq)
                                         reoccupied_identity = None
                                         try:
@@ -5979,9 +6859,7 @@ class ConsentFixture:
                                             # directory is back
                                             # at its staging
                                             # path: record the
-                                            # observation now,
-                                            # before the second
-                                            # removal attempt.
+                                            # observation now.
                                             seq = note_staging_dir(
                                                 staging_path)
                                             recorder.promote(
@@ -5989,51 +6867,118 @@ class ConsentFixture:
                                                 staging["identity"])
                                             staging["path"] = (
                                                 staging_path)
-                                        if survivor_name is not None \
-                                                and reoccupied_identity \
-                                                != staging["identity"]:
-                                            try:
-                                                os.rmdir(
-                                                    survivor_name,
-                                                    dir_fd=parent_fd)
-                                            except OSError:
-                                                pass
-                                            except BaseException as rmdir_error:
-                                                latch(rmdir_error)
-                                                raise
-                                            else:
-                                                recorder.prune(
-                                                    staging["dir_seq"])
-                                                staging["survivor"] = False
-                                        if staging["survivor"]:
+                                        # No scan-directed
+                                        # destructive retry
+                                        # (round 69, Sol r58
+                                        # A8/B7): a pathname
+                                        # removal aimed by a
+                                        # scan cannot ensure
+                                        # it targets the
+                                        # fixture's entry, so
+                                        # a survivor is left
+                                        # in place and
+                                        # reported relocated
+                                        # and unverified.
+                                        if reoccupied_identity == (
+                                                staging["identity"]):
+                                            recorder.prune(
+                                                teardown_seq)
+                                            staging["survivor"] = (
+                                                False)
                                             staging["path"] = (
                                                 staging_path)
-                                        elif reoccupied_identity == (
-                                                staging["identity"]):
+                                        elif staging["survivor"]:
+                                            recorder.prune(
+                                                teardown_seq)
+                                            staging["path"] = (
+                                                staging_path)
+                                        elif scan_failed:
+                                            recorder.prune(
+                                                teardown_seq)
                                             staging["path"] = (
                                                 staging_path)
                                         else:
+                                            # Removal
+                                            # confirmed: the
+                                            # scan completed
+                                            # and the claimed
+                                            # identity is
+                                            # nowhere in the
+                                            # parent.
+                                            recorder.prune(
+                                                staging["dir_seq"])
+                                            recorder.prune(
+                                                teardown_seq)
                                             staging["path"] = None
-                                    else:
-                                        # The renamed entry is
+                                    elif not rmdir_failed:
+                                        # The teardown name
+                                        # holds a substitute,
                                         # not the claimed
-                                        # directory (or its
-                                        # removal failed):
-                                        # rename it back. The
-                                        # rollback destination
-                                        # is an intent
-                                        # expecting the sampled
-                                        # teardown identity, so
-                                        # a bare marker or a
-                                        # foreign occupant
-                                        # never reinstates it
-                                        # as recovery evidence
-                                        # (Sol r57 A9).
+                                        # directory (round
+                                        # 69, Sol r58 A9): the
+                                        # teardown rename
+                                        # moved a foreign
+                                        # entry, so it is
+                                        # returned to the
+                                        # staging pathname
+                                        # where the fixture
+                                        # found it — bracketed
+                                        # by its sampled
+                                        # identity, never
+                                        # adopted as staging
+                                        # evidence. Both
+                                        # locations settle
+                                        # uncertain against
+                                        # the identity bound
+                                        # before the teardown
+                                        # move.
+                                        returned = False
+                                        if sampled_identity \
+                                                is not None:
+                                            try:
+                                                cls._rename_noreplace_at(
+                                                    parent_fd,
+                                                    teardown_name,
+                                                    parent_fd,
+                                                    staging_path.name,
+                                                    _recorder=recorder.facade())
+                                                back_stat = os.stat(
+                                                    staging_path.name,
+                                                    dir_fd=parent_fd,
+                                                    follow_symlinks=False)
+                                                returned = (
+                                                    (back_stat.st_dev,
+                                                     back_stat.st_ino)
+                                                    == sampled_identity)
+                                            except BaseException as return_error:
+                                                latch(return_error)
+                                                returned = False
+                                        recorder.observe(
+                                            teardown_seq)
+                                        recorder.observe(
+                                            staging["dir_seq"])
+                                        staging["path"] = (
+                                            staging_path
+                                            if returned
+                                            else teardown_path)
+                                    else:
+                                        # The claimed
+                                        # directory's removal
+                                        # failed: rename it
+                                        # back. The rollback
+                                        # destination expects
+                                        # the staging identity
+                                        # bound before the
+                                        # teardown move, never
+                                        # a post-move sample
+                                        # (round 69, Sol r58
+                                        # A9).
                                         rseq, _made = recorder.intent(
                                             "dir",
                                             (cls._exact_text(
                                                 staging_path),),
-                                            expected=sampled_identity)
+                                            expected=staging[
+                                                "identity"])
                                         staging["rollback_seq"] = rseq
                                         try:
                                             cls._rename_noreplace_at(
@@ -6041,7 +6986,7 @@ class ConsentFixture:
                                                 teardown_name,
                                                 parent_fd,
                                                 staging_path.name,
-                                                _recorder=recorder)
+                                                _recorder=recorder.facade())
                                         except cls._RenamePlaceholderRemains:
                                             recorder.observe(rseq)
                                             recorder.observe(
@@ -6057,9 +7002,17 @@ class ConsentFixture:
                                                 teardown_seq)
                                             raise
                                         else:
-                                            recorder.observe(rseq)
-                                            recorder.observe(
-                                                teardown_seq)
+                                            status, _latched = (
+                                                recorder.observe(
+                                                    rseq))
+                                            latch(_latched)
+                                            if status == (
+                                                    "established"):
+                                                recorder.prune(
+                                                    teardown_seq)
+                                            else:
+                                                recorder.observe(
+                                                    teardown_seq)
                                             staging["path"] = (
                                                 staging_path)
                     finally:
@@ -6081,6 +7034,16 @@ class ConsentFixture:
                     if seq is not None:
                         _status, latched = recorder.observe(seq)
                         latch(latched)
+                        if seq_key == "teardown_seq" \
+                                and _status == "foreign":
+                            # Round 69: the teardown
+                            # candidate name is occupied
+                            # by an entry the fixture did
+                            # not move there; the
+                            # recorded staging directory
+                            # carries the evidence, not
+                            # the foreign occupant.
+                            recorder.prune(seq)
                 if staging["teardown_intent"] is not None and (
                         staging["teardown_seq"] is not None):
                     present = any(
@@ -6101,30 +7064,37 @@ class ConsentFixture:
             if temp_parent_fd is not None:
                 staging["temp_parent_fd"] = None
                 close_quietly(temp_parent_fd)
-        # Reporting runs after teardown and names every
-        # location the recorder established — preserved
-        # staged entries, stranded claims, and staging
-        # directories teardown preserved — so nothing
-        # established is stranded behind the pending
-        # error. The first interrupt latched anywhere in
-        # the operation wins over ordinary failures.
-        primary_error = staging["first_interrupt"]
-        if primary_error is None:
-            primary_error = pending_error
-        if primary_error is None:
-            primary_error = staging["teardown_error"]
+        # Reporting runs after teardown. The exit
+        # outcome freezes once — settled entries and the
+        # latched first interrupt — and rendering
+        # consumes only that immutable outcome (round
+        # 69, Sol r58 soundness ticket 3). The primary
+        # error is selected after the freeze, so an
+        # interrupt supplied by settlement itself is
+        # never dropped, and a latched first interrupt
+        # propagates as itself, never converted into an
+        # ordinary staging report (Sol r58 B2/B3).
         current = staging["current"]
         if current is not None:
             seq = staging["staged_seqs"].get(current[3])
             if seq is not None:
                 _status, latched = recorder.observe(seq)
                 latch(latched)
-                if primary_error is None:
-                    primary_error = staging["first_interrupt"]
+        verified, _root, _unverified_root, _latched = (
+            recorder.freeze_outcome(
+                (trash_text,), rel_base_hint=trash_text))
+        first_interrupt = recorder.first_interrupt
+        if first_interrupt is None:
+            first_interrupt = staging["first_interrupt"]
+        if first_interrupt is not None:
+            _raise_interrupt_with_evidence(
+                recorder, first_interrupt,
+                rel_base=trash_text,
+                root_candidates=(trash_text,))
+        primary_error = pending_error
+        if primary_error is None:
+            primary_error = staging["teardown_error"]
         if primary_error is not None:
-            verified, latched = recorder.verify_entries(
-                recorder.snapshot(), rel_base=trash_text)
-            latch(latched)
             notes = [_render_entry(entry) for entry in verified]
             if notes:
                 report = cls._RemovalStagingReport(
@@ -6139,24 +7109,10 @@ class ConsentFixture:
                 rel = entry.relative_to(trash).as_posix()
                 if rel not in owned:
                     foreign.append(rel)
-        # The normal report names every location the
-        # recorder established alongside the foreign tree
-        # entries above, as an immutable tuple. Scanned
-        # foreign names under staging roots are never
-        # named. An interrupt supplied by the verification
-        # itself is preserved with the report chained
-        # from it.
-        verified, latched = recorder.verify_entries(
-            recorder.snapshot(), rel_base=trash_text)
-        latch(latched)
-        if staging["first_interrupt"] is not None:
-            notes = [_render_entry(entry) for entry in verified]
-            if notes:
-                report = cls._RemovalStagingReport(
-                    "; ".join(notes) + ": entry removal failed")
-                report.staging_locations = tuple(notes)
-                raise report from staging["first_interrupt"]
-            raise staging["first_interrupt"]
+        # The normal report names every settled
+        # location alongside the foreign tree entries
+        # above, as an immutable tuple. Scanned foreign
+        # names under staging roots are never named.
         for entry in verified:
             foreign.append(_render_foreign_entry(entry))
         return tuple(foreign)
@@ -6210,7 +7166,8 @@ class ConsentFixture:
             if len(parts) != (2 if kind == "staged" else 1):
                 return uncertain
             if state not in ("intent", "established",
-                             "unverified", "relocated"):
+                             "unverified", "relocated",
+                             "uncertain"):
                 return uncertain
             for sampled in (identity, expected):
                 if sampled is not None and (
@@ -6253,7 +7210,9 @@ class ConsentFixture:
 
         Round 68 (Sol r57): one operation recorder is
         created here, threaded explicitly through the
-        operation's own call chain, and closed at exit —
+        operation's own call chain (wrapped callables
+        receive only its inert facade, round 69), and
+        closed at exit —
         a nested discard creates its own recorder and can
         neither see, freeze, prune, nor write this one.
         Every location the fixture establishes is a
@@ -6273,10 +7232,15 @@ class ConsentFixture:
         backup_text = self._exact_text(backup)
         _identity, token, _marker_removed, created_entries = proof
         recorder = _OpRecorder()
+        trash_text = None
         try:
             recorder.register_root(
                 self._exact_text(backup.parent))
             recorder.register_root(backup_text)
+            # Freeze the authorized roots at operation
+            # entry (round 69, Sol r58 soundness ticket
+            # 1): no wrapped call can widen them.
+            recorder.freeze_roots()
             tree_identity = self._backup_path_identity(backup)
             recorder.set_tree_identity(tree_identity)
             trash = None
@@ -6292,7 +7256,7 @@ class ConsentFixture:
                 mark = recorder.mark()
                 try:
                     self._rename_noreplace(
-                        backup, candidate, _recorder=recorder)
+                        backup, candidate, _recorder=recorder.facade())
                 except FileExistsError:
                     recorder.clear_root_intent()
                     continue
@@ -6307,27 +7271,38 @@ class ConsentFixture:
                     verified, _latched = recorder.verify_entries(
                         recorder.since(mark),
                         rel_base=candidate_text)
+                    recorder.latch_interrupt(_latched)
                     established = [
                         entry[1][0] for entry in verified
                         if entry[2] == "established"
                         and entry[0] in ("claimabs", "rel")]
+                    unverified_notes = [
+                        _render_entry(entry, candidate_text)
+                        for entry in verified
+                        if entry[2] != "established"
+                        and entry[0] in ("claimabs", "rel")]
+                    suffix = (
+                        "; " + "; ".join(unverified_notes)
+                        if unverified_notes else "")
                     if established:
                         raise OSError(
                             f"quarantine claim placeholder "
                             f"remains at "
                             f"{', '.join(established)} for "
                             f"raw backup discard candidate "
-                            f"{candidate}") from error
+                            f"{candidate}{suffix}") from error
                     raise OSError(
                         f"quarantine rename failed for "
                         f"raw backup discard candidate "
-                        f"{candidate}") from error
+                        f"{candidate}{suffix}") from error
                 except BaseException as error:
                     if _is_interrupt(error):
                         recorder.promote_root_intent()
                         _raise_interrupt_with_evidence(
                             recorder, error,
-                            rel_base=candidate_text)
+                            rel_base=candidate_text,
+                            root_candidates=(
+                                backup_text, candidate_text))
                     raise
                 trash = candidate
                 recorder.promote_root_intent()
@@ -6339,10 +7314,10 @@ class ConsentFixture:
             try:
                 if not self._backup_owned_by_attempt(trash, proof):
                     self._restore_quarantine(
-                        trash, backup, _recorder=recorder)
+                        trash, backup, _recorder=recorder.facade())
                     return
                 foreign = self._remove_attempt_entries(
-                    trash, created_entries, _recorder=recorder)
+                    trash, created_entries, _recorder=recorder.facade())
                 if not foreign:
                     try:
                         trash.rmdir()
@@ -6366,7 +7341,7 @@ class ConsentFixture:
                 try:
                     self._restore_quarantine(
                         trash, backup, cause=error,
-                        _recorder=recorder)
+                        _recorder=recorder.facade())
                 except BaseException as restore_error:
                     if _is_interrupt(restore_error):
                         # Root-level interrupt exit: preserve
@@ -6375,18 +7350,34 @@ class ConsentFixture:
                         recorder.promote_root_intent()
                         _raise_interrupt_with_evidence(
                             recorder, restore_error,
-                            rel_base=trash_text)
-                    restored_error = self._restored_discard_error(
-                        ("uncertain", None,
-                         self._settled_entries(
-                             recorder, trash_text),
-                         recorder.established_root))
+                            rel_base=trash_text,
+                            root_candidates=(
+                                backup_text, trash_text))
+                    entries, root = self._frozen_exit(
+                        recorder, backup_text, trash_text)
+                    if root == backup_text:
+                        restored_error = (
+                            self._restored_discard_error(
+                                ("restored", backup, entries,
+                                 None)))
+                    else:
+                        restored_error = (
+                            self._restored_discard_error(
+                                ("uncertain", None, entries,
+                                 root)))
                 else:
-                    restored_error = self._restored_discard_error(
-                        ("restored", backup,
-                         self._settled_entries(
-                             recorder, backup_text),
-                         None))
+                    entries, root = self._frozen_exit(
+                        recorder, backup_text, trash_text)
+                    if root == backup_text:
+                        restored_error = (
+                            self._restored_discard_error(
+                                ("restored", backup, entries,
+                                 None)))
+                    else:
+                        restored_error = (
+                            self._restored_discard_error(
+                                ("uncertain", None, entries,
+                                 root)))
             else:
                 restored_error = None
             if restored_error is not None:
@@ -6394,44 +7385,86 @@ class ConsentFixture:
             # The foreign-entries restore runs through the
             # same fixed-diagnostic handoff: an
             # indeterminate restore renders the uncertainty
-            # diagnostic naming every established location;
+            # diagnostic naming every settled location;
             # interrupts propagate with evidence retained.
+            # The preserved-entry names come from the
+            # fixture's own walk of the quarantined tree,
+            # never from the wrapped call's return value
+            # (round 69, Sol r58 soundness ticket 1).
+            present = sorted(
+                entry.relative_to(trash).as_posix()
+                for root, dirs, files in os.walk(trash)
+                for entry in [Path(root) / name
+                              for name in dirs + files])
             try:
                 self._restore_quarantine(
-                    trash, backup, _recorder=recorder)
+                    trash, backup, _recorder=recorder.facade())
             except BaseException as restore_error:
                 if _is_interrupt(restore_error):
                     recorder.promote_root_intent()
                     _raise_interrupt_with_evidence(
                         recorder, restore_error,
-                        rel_base=trash_text)
+                        rel_base=trash_text,
+                        root_candidates=(
+                            backup_text, trash_text))
+                entries, root = self._frozen_exit(
+                    recorder, backup_text, trash_text)
+                if root == backup_text:
+                    raise OSError(
+                        f"foreign entries preserved in raw "
+                        f"backup at {backup}: "
+                        f"{present + [_render_entry(entry) for entry in entries]}"
+                    ) from None
                 raise self._restored_discard_error(
-                    ("uncertain", None,
-                     self._settled_entries(recorder, trash_text),
-                     recorder.established_root)) from None
+                    ("uncertain", None, entries, root)
+                ) from None
+            entries, root = self._frozen_exit(
+                recorder, backup_text, trash_text)
+            if root != backup_text:
+                raise self._restored_discard_error(
+                    ("uncertain", None, entries, root)
+                ) from None
             raise OSError(
                 f"foreign entries preserved in raw backup at "
-                f"{backup}: {sorted(foreign)}")
+                f"{backup}: "
+                f"{present + [_render_entry(entry) for entry in entries]}")
         except BaseException as error:
             if _is_interrupt(error):
                 recorder.promote_root_intent()
-                _raise_interrupt_with_evidence(recorder, error)
+                candidates = (backup_text,) + (
+                    (trash_text,) if trash_text else ())
+                _raise_interrupt_with_evidence(
+                    recorder, error,
+                    rel_base=trash_text,
+                    root_candidates=candidates)
             raise
         finally:
             recorder.close()
 
     @staticmethod
-    def _settled_entries(recorder, rel_base):
-        """Settled snapshot for rendering; verification
-        interrupts are latched into the snapshot states
-        (unverified) rather than replacing the diagnostic
-        already being built."""
-        verified, latched = recorder.verify_entries(
-            recorder.snapshot(), rel_base=rel_base)
-        if latched is not None:
+    def _frozen_exit(recorder, backup_text, trash_text):
+        """Freeze the discard exit outcome for rendering.
+
+        Returns ``(entries, root)``: entries settled
+        against the identity-verified exit root (the
+        canonical path when the restore landed, the
+        quarantine name when the tree remains there), so
+        tree-relative evidence is never verified against
+        a stale base (round 69, Sol r58 B8/B10). A
+        latched first interrupt propagates with its
+        evidence instead of a diagnostic being built
+        over it.
+        """
+        verified, root, _unverified, _latched = (
+            recorder.freeze_outcome(
+                (backup_text, trash_text),
+                rel_base_hint=trash_text))
+        if recorder.first_interrupt is not None:
             _raise_interrupt_with_evidence(
-                recorder, latched, rel_base=rel_base)
-        return verified
+                recorder, recorder.first_interrupt,
+                rel_base=trash_text,
+                root_candidates=(backup_text, trash_text))
+        return (verified, root)
 
 
     def _derived_backup_dir(self, session_id):
@@ -6551,16 +7584,34 @@ class ConsentFixture:
         # an earlier one fails, so one failed removal never
         # strands the other tree; the first failure is
         # reported after all removals were attempted.
+        # Round 69 (Sol r58 B2): an interrupt likewise
+        # attempts the remaining removal, and the first
+        # interrupt propagates as itself — never replaced
+        # by a later cleanup outcome.
         errors = []
+        first_interrupt = None
+        interrupt_cause = None
         try:
             self._remove_tree(raw_active)
         except OSError as error:
             errors.append(error)
+        except BaseException as interrupt:
+            first_interrupt = interrupt
         if backup_path is not None:
             try:
                 self._discard_attempt_backup(backup_path, backup_proof)
             except OSError as error:
                 errors.append(error)
+            except BaseException as interrupt:
+                if first_interrupt is None:
+                    first_interrupt = interrupt
+                elif interrupt.__cause__ is not None:
+                    interrupt_cause = interrupt.__cause__
+        if first_interrupt is not None:
+            if interrupt_cause is not None and (
+                    first_interrupt.__cause__ is None):
+                raise first_interrupt from interrupt_cause
+            raise first_interrupt
         if errors:
             raise errors[0]
 
@@ -16345,11 +17396,13 @@ class ConsentDryRunTest(unittest.TestCase):
                 target.write_bytes(b"foreign-regular-bytes")
             return result
 
+        interrupt = KeyboardInterrupt("rename-back stop")
+
         def rename_interrupt_back(cls, src_fd, src_name,
                                   dst_fd, dst_name, _recorder=None):
             if src_name.startswith("e") and dst_name == "trace.jsonl":
                 rename_back_attempts.append(True)
-                raise KeyboardInterrupt
+                raise interrupt
             return real_rename_at(src_fd, src_name,
                                   dst_fd, dst_name, _recorder=_recorder)
 
@@ -16358,11 +17411,13 @@ class ConsentDryRunTest(unittest.TestCase):
                 mock.patch.object(
                     ConsentFixture, "_rename_noreplace_at",
                     classmethod(rename_interrupt_back)):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
         self.assertTrue(swapped and rename_back_attempts,
                         "interrupted rename-back not exercised")
+        self.assertIs(raised.exception, interrupt,
+                      "rename-back interrupt converted")
         staging = trash.with_name(trash.name + ".stage")
         staged = list(staging.iterdir())
         self.assertEqual(len(staged), 1,
@@ -16371,7 +17426,8 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertEqual(staged[0].read_bytes(),
                          b"foreign-regular-bytes",
                          "staged entry bytes altered")
-        self.assertIn(str(staged[0]), str(raised.exception),
+        self.assertIn(str(staged[0]),
+                      str(raised.exception.__cause__),
                       "staging location not named in the "
                       "diagnostic after interrupted rename-back")
 
@@ -16452,36 +17508,42 @@ class ConsentDryRunTest(unittest.TestCase):
         interrupted = []
         stat_interrupted = []
 
+        first_interrupt = KeyboardInterrupt("forward stop")
+        second_interrupt = KeyboardInterrupt("stat stop")
+
         def rename_forward_then_interrupt(cls, src_fd, src_name,
                                           dst_fd, dst_name, _recorder=None):
             if dst_name.startswith("e"):
                 result = real_rename_at(src_fd, src_name,
                                         dst_fd, dst_name, _recorder=_recorder)
                 interrupted.append(True)
-                raise KeyboardInterrupt
+                raise first_interrupt
             raise OSError(errno.EIO, "rename-back failed")
 
         def stat_then_interrupt(path, *args, **kwargs):
             if path == "e0" and kwargs.get("dir_fd") is not None:
                 stat_interrupted.append(True)
-                raise KeyboardInterrupt
+                raise second_interrupt
             return real_stat(path, *args, **kwargs)
 
         with mock.patch.object(
                 ConsentFixture, "_rename_noreplace_at",
                 classmethod(rename_forward_then_interrupt)), \
                 mock.patch("os.stat", stat_then_interrupt):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
         self.assertTrue(interrupted and stat_interrupted,
                         "double interruption not exercised")
+        self.assertIs(raised.exception, first_interrupt,
+                      "second interrupt replaced the first")
         staging = trash.with_name(trash.name + ".stage")
         staged = staging / "e0"
         self.assertEqual(staged.read_bytes(), b"attempt-bytes",
                          "staged entry lost after double "
                          "interruption")
-        self.assertIn(str(staged), str(raised.exception),
+        self.assertIn(str(staged),
+                      str(raised.exception.__cause__),
                       "staging location not named after "
                       "double interruption")
 
@@ -16500,12 +17562,14 @@ class ConsentDryRunTest(unittest.TestCase):
         real_stat = os.stat
         stat_failed = []
 
+        interrupt = KeyboardInterrupt("forward stop")
+
         def rename_forward_then_interrupt(cls, src_fd, src_name,
                                           dst_fd, dst_name, _recorder=None):
             if dst_name.startswith("e"):
                 result = real_rename_at(src_fd, src_name,
                                         dst_fd, dst_name, _recorder=_recorder)
-                raise KeyboardInterrupt
+                raise interrupt
             raise OSError(errno.EIO, "rename-back failed")
 
         def stat_eio(path, *args, **kwargs):
@@ -16527,17 +17591,20 @@ class ConsentDryRunTest(unittest.TestCase):
                 classmethod(rename_forward_then_interrupt)), \
                 mock.patch("os.stat", stat_eio), \
                 mock.patch("os.listdir", listdir_unavailable):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
         self.assertTrue(stat_failed,
                         "recovery stat failure not exercised")
+        self.assertIs(raised.exception, interrupt,
+                      "forward interrupt converted")
         staging = trash.with_name(trash.name + ".stage")
         staged = staging / "e0"
         self.assertEqual(staged.read_bytes(), b"attempt-bytes",
                          "staged entry lost after recovery "
                          "stat EIO")
-        self.assertIn(str(staged), str(raised.exception),
+        self.assertIn(str(staged),
+                      str(raised.exception.__cause__),
                       "staging location not named after "
                       "recovery stat EIO")
 
@@ -16681,13 +17748,15 @@ class ConsentDryRunTest(unittest.TestCase):
         interrupted = []
         parent_failed = []
 
+        interrupt = KeyboardInterrupt("forward stop")
+
         def rename_forward_then_interrupt(cls, src_fd, src_name,
                                           dst_fd, dst_name, _recorder=None):
             result = real_rename_at(src_fd, src_name,
                                     dst_fd, dst_name, _recorder=_recorder)
             if dst_name.startswith("e") and not interrupted:
                 interrupted.append(True)
-                raise KeyboardInterrupt
+                raise interrupt
             return result
 
         def open_parent_then_fail(path, flags, *args, **kwargs):
@@ -16705,9 +17774,11 @@ class ConsentDryRunTest(unittest.TestCase):
                 ConsentFixture, "_rename_noreplace_at",
                 classmethod(rename_forward_then_interrupt)), \
                 mock.patch("os.open", open_parent_then_fail):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
+        self.assertIs(raised.exception, interrupt,
+                      "forward interrupt converted")
         self.assertTrue(interrupted and parent_failed,
                         "pending error with parent open "
                         "failure not exercised")
@@ -16720,11 +17791,11 @@ class ConsentDryRunTest(unittest.TestCase):
         # preserved on disk but its name is never a
         # diagnostic location.
         self.assertIn(str(staging),
-                      str(raised.exception),
+                      str(raised.exception.__cause__),
                       "staging directory preserved without "
                       "being named behind the pending error")
         self.assertNotIn("late-entry",
-                         str(raised.exception),
+                         str(raised.exception.__cause__),
                          "foreign late entry named as a "
                          "diagnostic location")
 
@@ -16749,21 +17820,25 @@ class ConsentDryRunTest(unittest.TestCase):
         real_rename_at = ConsentFixture._rename_noreplace_at
         interrupted = []
 
+        interrupt = KeyboardInterrupt("forward stop")
+
         def rename_forward_then_interrupt(cls, src_fd, src_name,
                                           dst_fd, dst_name, _recorder=None):
             result = real_rename_at(src_fd, src_name,
                                     dst_fd, dst_name, _recorder=_recorder)
             if dst_name.startswith("e") and not interrupted:
                 interrupted.append(True)
-                raise KeyboardInterrupt
+                raise interrupt
             return result
 
         with mock.patch.object(
                 ConsentFixture, "_rename_noreplace_at",
                 classmethod(rename_forward_then_interrupt)):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
+        self.assertIs(raised.exception, interrupt,
+                      "forward interrupt converted")
         self.assertTrue(interrupted,
                         "pending error not exercised")
         self.assertTrue(staging.is_dir(),
@@ -16773,7 +17848,8 @@ class ConsentDryRunTest(unittest.TestCase):
             all(candidate.is_dir() for candidate in candidates),
             "teardown removed an occupied candidate "
             "directory")
-        self.assertIn(str(staging), str(raised.exception),
+        self.assertIn(str(staging),
+                      str(raised.exception.__cause__),
                       "staging directory preserved without "
                       "being named behind the pending error")
 
@@ -16799,12 +17875,14 @@ class ConsentDryRunTest(unittest.TestCase):
         opened_fds = []
         closed_fds = []
 
+        interrupt = KeyboardInterrupt("verification stop")
+
         def stat_then_interrupt(path, *args, **kwargs):
             if ".teardown" in str(path) \
                     and kwargs.get("dir_fd") is not None \
                     and not verification_interrupted:
                 verification_interrupted.append(True)
-                raise KeyboardInterrupt
+                raise interrupt
             return real_stat(path, *args, **kwargs)
 
         def open_tracking(path, flags, *args, **kwargs):
@@ -16819,7 +17897,7 @@ class ConsentDryRunTest(unittest.TestCase):
         with mock.patch("os.stat", stat_then_interrupt), \
                 mock.patch("os.open", open_tracking), \
                 mock.patch("os.close", close_tracking):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
         self.assertTrue(verification_interrupted,
@@ -16828,7 +17906,10 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertTrue(teardown_path.is_dir(),
                         "claimed staging directory lost "
                         "after teardown interruption")
-        self.assertIn(str(teardown_path), str(raised.exception),
+        self.assertIs(raised.exception, interrupt,
+                      "teardown interrupt converted")
+        self.assertIn(str(teardown_path),
+                      str(raised.exception.__cause__),
                       "teardown location not named after "
                       "verification interruption")
         self.assertTrue(opened_fds, "no descriptors opened")
@@ -16925,13 +18006,15 @@ class ConsentDryRunTest(unittest.TestCase):
         parent_failed = []
         scan_interrupted = []
 
+        interrupt = KeyboardInterrupt("forward stop")
+
         def rename_forward_then_interrupt(cls, src_fd, src_name,
                                           dst_fd, dst_name, _recorder=None):
             result = real_rename_at(src_fd, src_name,
                                     dst_fd, dst_name, _recorder=_recorder)
             if dst_name.startswith("e") and not interrupted:
                 interrupted.append(True)
-                raise KeyboardInterrupt
+                raise interrupt
             return result
 
         def open_parent_then_fail(path, flags, *args, **kwargs):
@@ -16963,7 +18046,7 @@ class ConsentDryRunTest(unittest.TestCase):
                 mock.patch("os.open", open_parent_then_fail), \
                 mock.patch("os.listdir", listdir_then_interrupt), \
                 mock.patch("os.lstat", lstat_then_interrupt):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
         self.assertTrue(interrupted and parent_failed,
@@ -16980,11 +18063,14 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertEqual((staging / "late-entry").read_bytes(),
                          b"late-bytes",
                          "late staging entry altered")
-        self.assertIn(str(staging), str(raised.exception),
+        self.assertIs(raised.exception, interrupt,
+                      "forward interrupt converted")
+        self.assertIn(str(staging),
+                      str(raised.exception.__cause__),
                       "recorded staging directory unnamed "
                       "when reporting observation failed")
         self.assertIn("could not be verified",
-                      str(raised.exception),
+                      str(raised.exception.__cause__),
                       "observation failure not distinguished "
                       "from verified preservation")
 
@@ -17860,10 +18946,12 @@ class ConsentDryRunTest(unittest.TestCase):
 
         real_rmdir = os.rmdir
 
+        interrupt = KeyboardInterrupt(
+            "directory removal interrupted")
+
         def rmdir_then_interrupt(path, *args, **kwargs):
             if os.fspath(path) == "emptydir":
-                raise KeyboardInterrupt(
-                    "directory removal interrupted")
+                raise interrupt
             return real_rmdir(path, *args, **kwargs)
 
         with mock.patch.object(
@@ -17875,14 +18963,16 @@ class ConsentDryRunTest(unittest.TestCase):
                 mock.patch("os.unlink",
                            cleanup_unlink_then_fail2), \
                 mock.patch("os.rmdir", rmdir_then_interrupt):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash2, created_entries2)
         self.assertTrue(
             substituted2 and rename_back_failed2
             and cleanup_unlink_failed2,
             "diagnostic claim not exercised")
-        diagnostic = str(raised.exception)
+        self.assertIs(raised.exception, interrupt,
+                      "directory-removal interrupt converted")
+        diagnostic = str(raised.exception.__cause__)
         self.assertIn(
             "trace.jsonl (rename claim placeholder "
             "preserved)", diagnostic,
@@ -19010,11 +20100,13 @@ class ConsentDryRunTest(unittest.TestCase):
         unlink_failed = []
         cleanup_interrupted = []
 
+        interrupt = KeyboardInterrupt("cleanup interrupted")
+
         def unlink_staged_then_interrupt_cleanup(path, *args,
                                                  **kwargs):
             if "claim-cleanup" in str(path):
                 cleanup_interrupted.append(True)
-                raise KeyboardInterrupt("cleanup interrupted")
+                raise interrupt
             if (kwargs.get("dir_fd") is not None
                     and str(path).startswith("e")
                     and not unlink_failed):
@@ -19032,19 +20124,21 @@ class ConsentDryRunTest(unittest.TestCase):
                 mock.patch("os.unlink",
                            unlink_staged_then_interrupt_cleanup), \
                 mock.patch("os.rename", rename_back_then_fail):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 self.fx._discard_attempt_backup(backup, proof)
         self.assertTrue(unlink_failed and cleanup_interrupted,
                         "interrupted cleanup not exercised")
-        diagnostic = str(raised.exception)
-        self.assertIn(f"tree restored at {backup}", diagnostic)
+        self.assertIs(raised.exception, interrupt,
+                      "cleanup interrupt converted")
+        diagnostic = str(raised.exception.__cause__)
+        self.assertIn(f"tree remains at {candidate}", diagnostic)
         cleanup_entries = [
-            path for path in backup.iterdir()
+            path for path in candidate.iterdir()
             if "claim-cleanup" in path.name]
         self.assertTrue(
             cleanup_entries,
             "interrupted cleanup left no generated claim "
-            "in the restored tree")
+            "in the quarantined tree")
         self.assertTrue(
             any(path.name in diagnostic
                 for path in cleanup_entries),
@@ -19062,27 +20156,32 @@ class ConsentDryRunTest(unittest.TestCase):
         real_open = os.open
         open_interrupted = []
 
+        open_interrupt = KeyboardInterrupt(
+            "claim open interrupted")
+
         def open_then_interrupt(path, flags, *args, **kwargs):
             if (flags & os.O_EXCL and str(path).startswith("e")
                     and not open_interrupted):
                 open_interrupted.append(True)
                 fd = real_open(path, flags, *args, **kwargs)
                 os.close(fd)
-                raise KeyboardInterrupt("claim open interrupted")
+                raise open_interrupt
             return real_open(path, flags, *args, **kwargs)
 
         with mock.patch.object(
                 ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
                 mock.patch("os.open", open_then_interrupt):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
         self.assertTrue(open_interrupted,
                         "claim open interrupt not exercised")
+        self.assertIs(raised.exception, open_interrupt,
+                      "claim open interrupt converted")
         self.assertTrue((staging2 / "e0").exists(),
                         "created claim destination lost")
         self.assertIn(str(staging2 / "e0"),
-                      str(raised.exception),
+                      str(raised.exception.__cause__),
                       "interrupted claim open left its "
                       "destination unrecorded")
 
@@ -19351,22 +20450,17 @@ class ConsentDryRunTest(unittest.TestCase):
             return real_rmdir(path, *args, **kwargs)
 
         with mock.patch("os.rmdir", rmdir_relocate_then_interrupt):
-            try:
-                ConsentFixture._remove_attempt_entries(
-                    trash, created_entries)
-            except OSError as raised:
-                diagnostic = str(raised)
-            except BaseException as escaped:
-                self.fail(
-                    "teardown interrupt escaped instead of "
-                    f"the survivor diagnostic: "
-                    f"{type(escaped).__name__}")
-            else:
-                self.fail("teardown survivor raised no "
-                          "diagnostic")
-        self.assertTrue(relocated and survivor_interrupted,
-                        "survivor identification/interruption "
-                        "not exercised")
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(relocated,
+                        "survivor identification not exercised")
+        # Round 69 (Sol r58 A8/B7): no scan-directed
+        # second removal is attempted, so the
+        # survivor-name rmdir seam never fires.
+        self.assertEqual(survivor_interrupted, [],
+                         "scan-directed survivor removal "
+                         "attempted")
+        diagnostic = "; ".join(foreign)
         self.assertTrue(survivor.is_dir(),
                         "identified survivor lost")
         # Round 68 (Sol r57 A8): the survivor is marked
@@ -19375,8 +20469,7 @@ class ConsentDryRunTest(unittest.TestCase):
         # name is never rendered.
         self.assertIn(str(staging), diagnostic,
                       "teardown survivor not marked at its "
-                      "established staging path after "
-                      "interrupted second removal")
+                      "established staging path")
         self.assertIn("relocated", diagnostic,
                       "survivor not marked relocated")
         self.assertNotIn(str(survivor), diagnostic,
@@ -20030,8 +21123,10 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertFalse(
             any(str(survivor) in entry for entry in foreign),
             f"scan-derived survivor name rendered: {foreign}")
-        # Empty survivor: the second identity-verified
-        # removal removes it and no mark remains.
+        # Empty survivor: no scan-directed second
+        # removal is attempted (round 69, Sol r58
+        # A8/B7); the survivor is left in place and the
+        # relocated mark stands.
         trash2, _target2, created2 = (
             self._staging_recovery_fixture(
                 "r57-survivor-empty-trash"))
@@ -20057,12 +21152,16 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertTrue(relocated2,
                         "empty survivor relocation not "
                         "exercised")
-        self.assertFalse(survivor2.exists(),
-                         "empty survivor not removed by the "
-                         "second attempt")
+        self.assertTrue(survivor2.is_dir(),
+                        "empty survivor removed by a "
+                        "scan-directed retry")
+        self.assertTrue(
+            any(str(staging2) in entry and "relocated" in entry
+                for entry in foreign2),
+            f"empty survivor not marked relocated: {foreign2}")
         self.assertFalse(
-            any(str(staging2) in entry for entry in foreign2),
-            f"removed survivor still reported: {foreign2}")
+            any(str(survivor2) in entry for entry in foreign2),
+            f"scan-derived survivor name rendered: {foreign2}")
         # Identity-match reoccupation: the claimed
         # directory is back at its staging path and is
         # recorded established there.
@@ -20210,7 +21309,7 @@ class ConsentDryRunTest(unittest.TestCase):
                     with self.assertRaises(OSError):
                         ConsentFixture._rename_noreplace_at(
                             dest_fd, "entry", dest_fd, "moved",
-                            _recorder=recorder)
+                            _recorder=recorder.facade())
                     verified, _latched = (
                         recorder.verify_entries(
                             recorder.snapshot()))
@@ -20311,12 +21410,14 @@ class ConsentDryRunTest(unittest.TestCase):
         with mock.patch.object(
                 ConsentFixture, "_rename_noreplace_at",
                 classmethod(teardown_then_interrupt)):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
         self.assertTrue(interrupted,
                         "teardown interrupt not exercised")
-        diagnostic = str(raised.exception)
+        self.assertIs(raised.exception, teardown_interrupt,
+                      "teardown interrupt converted")
+        diagnostic = str(raised.exception.__cause__)
         self.assertIn(str(staging), diagnostic,
                       "established staging directory not "
                       "named")
@@ -20691,16 +21792,18 @@ class ConsentDryRunTest(unittest.TestCase):
                 mock.patch.object(
                     ConsentFixture, "_rename_noreplace_at",
                     classmethod(rename_back_interrupt)):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
         self.assertTrue(unlink_failed and recovery_interrupted,
                         "recovery interrupt route not "
                         "exercised")
         self.assertIs(
-            raised.exception.__cause__, interrupt,
-            "first interrupt dropped by staging recovery")
-        self.assertIn(str(staging / "e0"), str(raised.exception),
+            raised.exception, interrupt,
+            "first interrupt dropped or converted by "
+            "staging recovery")
+        self.assertIn(str(staging / "e0"),
+                      str(raised.exception.__cause__),
                       "staged location not named with the "
                       "preserved interrupt")
         # (b) Normal return: the reporting verification
@@ -20732,20 +21835,21 @@ class ConsentDryRunTest(unittest.TestCase):
 
         with mock.patch("os.open", open_parent_fails), \
                 mock.patch("os.lstat", lstat_then_interrupt):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash2, created2)
         self.assertTrue(parent_failed and verify_interrupted,
                         "reporting interrupt route not "
                         "exercised")
         self.assertIs(
-            raised.exception.__cause__, verify_interrupt,
-            "reporting interrupt dropped on the normal "
-            "return path")
-        self.assertIn(str(staging2), str(raised.exception),
+            raised.exception, verify_interrupt,
+            "reporting interrupt dropped or converted on "
+            "the normal return path")
+        self.assertIn(str(staging2),
+                      str(raised.exception.__cause__),
                       "staging directory not named")
         self.assertIn("could not be verified",
-                      str(raised.exception),
+                      str(raised.exception.__cause__),
                       "interrupted verification not rendered "
                       "unverified")
 
@@ -20801,14 +21905,16 @@ class ConsentDryRunTest(unittest.TestCase):
                 mock.patch.object(
                     ConsentFixture, "_rename_noreplace_at",
                     classmethod(rollback_then_interrupt)):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
         self.assertTrue(rmdir_failed and rollback_interrupted,
                         "rollback timing route not exercised")
+        self.assertIs(raised.exception, interrupt,
+                      "rollback interrupt converted")
         self.assertTrue(staging.is_dir(),
                         "rolled-back staging directory lost")
-        diagnostic = str(raised.exception)
+        diagnostic = str(raised.exception.__cause__)
         self.assertIn(
             f"removal staging directory preserved at {staging}",
             diagnostic,
@@ -20853,12 +21959,14 @@ class ConsentDryRunTest(unittest.TestCase):
 
         with mock.patch("os.rmdir", rmdir_relocating), \
                 mock.patch("os.lstat", lstat_probe_interrupt):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash2, created2)
         self.assertTrue(relocated and probe_interrupted,
                         "survivor probe route not exercised")
-        diagnostic = str(raised.exception)
+        self.assertIs(raised.exception, probe_interrupt,
+                      "probe interrupt converted")
+        diagnostic = str(raised.exception.__cause__)
         self.assertIn(str(staging2), diagnostic,
                       "identified survivor lost across the "
                       "interrupted probe")
@@ -21103,6 +22211,408 @@ class ConsentDryRunTest(unittest.TestCase):
             diagnostic,
             "unverifiable claim overstated as preserved")
 
+
+    def test_r59a_wrapper_cannot_widen_bounds_or_mint_evidence(self):
+        # Round 69 (Sol r58 soundness ticket 1, R59
+        # criterion a): a wrapped helper receives only
+        # an inert facade. Root registration after the
+        # entry freeze, foreign-inode intent insertion,
+        # promotion, and established-root writes through
+        # the captured recorder are all inert, and an
+        # escaping destination forwarded with the
+        # captured recorder mints no claim evidence.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        staging = candidate.with_name(candidate.name + ".stage")
+        fabricated = self.root / "r59-fabricated-claim"
+        fabricated.mkdir()
+        fabricated_identity = (
+            os.lstat(fabricated).st_dev,
+            os.lstat(fabricated).st_ino)
+        held = self.root / "r59-held"
+        held.mkdir()
+        escaping = held / ".." / "r59-outside-claim"
+        real_rename = ConsentFixture._rename_noreplace
+        real_unlink = os.unlink
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        unlink_failed = []
+        attacked = []
+
+        def unlink_staged_fails(path, *args, **kwargs):
+            if (kwargs.get("dir_fd") is not None
+                    and str(path).startswith("e")
+                    and not unlink_failed):
+                unlink_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def rename_back_refused(cls, src_fd, src_name,
+                                dst_fd, dst_name, _recorder=None):
+            if src_name.startswith("e") and dst_name == "trace.jsonl":
+                raise OSError(errno.EIO, "Input/output error")
+            if _recorder is None:
+                return real_rename_at(
+                    src_fd, src_name, dst_fd, dst_name)
+            return real_rename_at(
+                src_fd, src_name, dst_fd, dst_name,
+                _recorder=_recorder)
+
+        def restore_attack(cls, src, dst, _recorder=None):
+            if dst == backup and not attacked:
+                attacked.append(True)
+                captured = _recorder
+                if captured is not None:
+                    captured.register_root(str(self.root))
+                    made = captured.intent(
+                        "claimabs", (str(fabricated),),
+                        expected=fabricated_identity)
+                    seq = made[0] if isinstance(made, tuple) \
+                        else made
+                    if isinstance(seq, int) and seq >= 0:
+                        captured.promote(
+                            seq, fabricated_identity)
+                    captured.set_established_root(
+                        str(fabricated))
+                    latch = getattr(
+                        captured, "latch_interrupt", None)
+                    if latch is not None:
+                        latch(KeyboardInterrupt("minted"))
+                return real_rename(
+                    src, escaping, _recorder=_recorder)
+            if _recorder is None:
+                return real_rename(src, dst)
+            return real_rename(src, dst, _recorder=_recorder)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.unlink", unlink_staged_fails), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(rename_back_refused)), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace",
+                    classmethod(restore_attack)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(unlink_failed and attacked,
+                        "wrapper attack route not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn("uncertain", diagnostic,
+                      "escaping restore asserted a location")
+        self.assertNotIn(str(fabricated), diagnostic,
+                         "wrapper minted fabricated evidence")
+        self.assertNotIn("r59-outside-claim", diagnostic,
+                         "escaping destination minted a claim")
+        self.assertNotIn("tree remains at", diagnostic,
+                         "wrapper widened bounds into a "
+                         "tree-remains assertion")
+        self.assertTrue((staging / "e0").exists(),
+                        "staged entry lost")
+        # Exact normalization never consults a hostile
+        # metaclass __mro__ (Sol r58 A3).
+        mro_calls = []
+
+        class HostileMeta(type):
+            def __getattribute__(cls, name):
+                if name == "__mro__":
+                    mro_calls.append(name)
+                return super().__getattribute__(name)
+
+        class HostileStr(str, metaclass=HostileMeta):
+            pass
+
+        normalized = ConsentFixture._exact_text(
+            HostileStr("r59-exact"))
+        self.assertEqual(normalized, "r59-exact")
+        self.assertIs(type(normalized), str)
+        self.assertEqual(mro_calls, [],
+                         "exact normalization consulted "
+                         "__mro__ through the metaclass")
+
+        class HostilePathLike:
+            def __fspath__(self):
+                return HostileStr("r59-exact-path")
+
+        normalized = ConsentFixture._exact_text(
+            HostilePathLike())
+        self.assertEqual(normalized, "r59-exact-path")
+        self.assertIs(type(normalized), str)
+        self.assertEqual(mro_calls, [],
+                         "path-like normalization consulted "
+                         "__mro__ through the metaclass")
+
+    def test_r59b_substitute_never_established_or_deleted(self):
+        # Round 69 (Sol r58 soundness ticket 2, R59
+        # criterion b): a substitute swapped in at a
+        # claim or survivor pathname is never adopted
+        # as established evidence and never deleted as
+        # a cleanup target.
+        # Path-claim swap between the exclusive mkdir
+        # and the descriptor open.
+        source = self.root / "r59-claim-source"
+        destination = self.root / "r59-claim-dest"
+        source.mkdir()
+        (source / "entry.txt").write_bytes(b"payload")
+        moved_claim = self.root / "r59-claim-moved"
+        real_open = os.open
+        swapped = []
+
+        def open_then_swap(path, flags, *args, **kwargs):
+            if str(path) == str(destination) \
+                    and flags & os.O_DIRECTORY \
+                    and not swapped:
+                swapped.append(True)
+                os.rename(destination, moved_claim)
+                destination.mkdir()
+                (destination / "foreign.txt").write_bytes(
+                    b"foreign-bytes")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.open", open_then_swap):
+            with self.assertRaises(OSError):
+                ConsentFixture._rename_noreplace(
+                    source, destination)
+        self.assertTrue(swapped, "claim swap not exercised")
+        self.assertEqual(
+            (destination / "foreign.txt").read_bytes(),
+            b"foreign-bytes",
+            "substitute claim deleted or renamed onto")
+        self.assertTrue(moved_claim.is_dir(),
+                        "created claim lost")
+        self.assertEqual(
+            (source / "entry.txt").read_bytes(), b"payload",
+            "source tree moved onto a substitute")
+        # Survivor swap aimed at the scan-directed
+        # retry: the claimed directory survives the
+        # teardown removal at a scan name, and a swap
+        # seam stands ready at any second removal.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture("r59-survivor-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        survivor = self.root / (staging.name + ".survivor")
+        kept = self.root / (staging.name + ".kept")
+        real_rmdir = os.rmdir
+        relocated = []
+        swap_attempted = []
+
+        def rmdir_relocating(path, *args, **kwargs):
+            if ".teardown" in str(path) \
+                    and kwargs.get("dir_fd") is not None \
+                    and not relocated:
+                relocated.append(True)
+                os.rename(path, survivor.name,
+                          src_dir_fd=kwargs["dir_fd"],
+                          dst_dir_fd=kwargs["dir_fd"])
+                (survivor / "kept.txt").write_bytes(
+                    b"survivor-bytes")
+                os.mkdir(path, dir_fd=kwargs["dir_fd"])
+                return real_rmdir(path, *args, **kwargs)
+            if str(path) == survivor.name \
+                    and kwargs.get("dir_fd") is not None:
+                swap_attempted.append(True)
+                os.rename(survivor, kept)
+                survivor.mkdir()
+                (survivor / "foreign.txt").write_bytes(
+                    b"foreign-bytes")
+                return real_rmdir(path, *args, **kwargs)
+            return real_rmdir(path, *args, **kwargs)
+
+        with mock.patch("os.rmdir", rmdir_relocating):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(relocated,
+                        "survivor relocation not exercised")
+        self.assertEqual(swap_attempted, [],
+                         "scan-directed survivor removal "
+                         "attempted")
+        self.assertEqual(
+            (survivor / "kept.txt").read_bytes(),
+            b"survivor-bytes",
+            "surviving claimed directory deleted")
+        self.assertTrue(
+            any(str(staging) in entry and "relocated" in entry
+                for entry in foreign),
+            f"survivor not marked relocated: {foreign}")
+        self.assertFalse(
+            any(str(survivor) in entry for entry in foreign),
+            f"scan-derived survivor name rendered: {foreign}")
+
+    def test_r59c_inconclusive_recovery_fixed_uncertainty(self):
+        # Round 69 (Sol r58 soundness tickets 2-3, R59
+        # criterion c): inconclusive recovery renders
+        # the fixed uncertainty diagnostic and retains
+        # the recorded location; absence at the old
+        # pathname never resolves it.
+        # Teardown removal lands, the survivor scan
+        # fails, and the staging pathname is absent.
+        trash, _target, created_entries = (
+            self._staging_recovery_fixture("r59-scan-trash"))
+        staging = trash.with_name(trash.name + ".stage")
+        elsewhere = self.root / (staging.name + ".elsewhere")
+        real_rmdir = os.rmdir
+        real_listdir = os.listdir
+        relocated = []
+        scan_failed = []
+
+        def rmdir_relocating(path, *args, **kwargs):
+            if ".teardown" in str(path) \
+                    and kwargs.get("dir_fd") is not None \
+                    and not relocated:
+                relocated.append(True)
+                os.rename(path, elsewhere.name,
+                          src_dir_fd=kwargs["dir_fd"],
+                          dst_dir_fd=kwargs["dir_fd"])
+                os.mkdir(path, dir_fd=kwargs["dir_fd"])
+                return real_rmdir(path, *args, **kwargs)
+            return real_rmdir(path, *args, **kwargs)
+
+        def listdir_fails(path, *args, **kwargs):
+            if isinstance(path, int):
+                scan_failed.append(True)
+                raise OSError(errno.EIO, "scan failed")
+            return real_listdir(path, *args, **kwargs)
+
+        with mock.patch("os.rmdir", rmdir_relocating), \
+                mock.patch("os.listdir", listdir_fails):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertTrue(relocated and scan_failed,
+                        "inconclusive scan not exercised")
+        self.assertFalse(staging.exists(),
+                         "staging pathname unexpectedly "
+                         "present")
+        self.assertTrue(elsewhere.is_dir(),
+                        "relocated claimed directory lost")
+        self.assertTrue(
+            any(str(staging) in entry
+                and ("could not be verified" in entry
+                     or "relocated" in entry)
+                for entry in foreign),
+            f"inconclusive scan erased the recovery "
+            f"location: {foreign}")
+        # Restore blocked after the tree moved: no
+        # tree-remains promise.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        moved_tree = self.root / "r59-moved-tree"
+        real_rename = ConsentFixture._rename_noreplace
+        real_unlink = os.unlink
+        unlink_failed = []
+        moved = []
+
+        def unlink_staged_fails(path, *args, **kwargs):
+            if (kwargs.get("dir_fd") is not None
+                    and str(path).startswith("e")
+                    and not unlink_failed):
+                unlink_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def move_then_block(cls, src, dst, _recorder=None):
+            if dst == backup and not moved:
+                moved.append(True)
+                os.rename(src, moved_tree)
+                backup.mkdir()
+                raise FileExistsError(
+                    errno.EEXIST, "canonical occupied")
+            if _recorder is None:
+                return real_rename(src, dst)
+            return real_rename(src, dst, _recorder=_recorder)
+
+        with mock.patch("os.unlink", unlink_staged_fails), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace",
+                    classmethod(move_then_block)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(unlink_failed and moved,
+                        "blocked restore not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn("uncertain", diagnostic)
+        self.assertNotIn("tree remains at", diagnostic,
+                         "moved tree promised at the "
+                         "quarantine name")
+        self.assertTrue(moved_tree.is_dir(),
+                        "moved tree lost")
+
+    def test_r59d_first_interrupt_identity_preserved(self):
+        # Round 69 (Sol r58 soundness ticket 3, R59
+        # criterion d): ordinary and interrupted exits
+        # preserve root-relative evidence and the first
+        # interrupt's identity through staging, discard,
+        # and start_trial.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        staging = candidate.with_name(candidate.name + ".stage")
+        interrupt = KeyboardInterrupt("r59 rename-back stop")
+        real_unlink = os.unlink
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        unlink_failed = []
+        interrupted = []
+
+        def unlink_staged_fails(path, *args, **kwargs):
+            if (kwargs.get("dir_fd") is not None
+                    and str(path).startswith("e")
+                    and not unlink_failed):
+                unlink_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def rename_back_interrupt(cls, src_fd, src_name,
+                                  dst_fd, dst_name,
+                                  _recorder=None):
+            if src_name.startswith("e") \
+                    and dst_name == "trace.jsonl":
+                if not interrupted:
+                    interrupted.append(True)
+                    raise interrupt
+                raise OSError(errno.EIO, "rename-back refused")
+            if _recorder is None:
+                return real_rename_at(
+                    src_fd, src_name, dst_fd, dst_name)
+            return real_rename_at(
+                src_fd, src_name, dst_fd, dst_name,
+                _recorder=_recorder)
+
+        with mock.patch("os.unlink", unlink_staged_fails), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(rename_back_interrupt)):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(unlink_failed and interrupted,
+                        "interrupted staging route not "
+                        "exercised")
+        self.assertIs(raised.exception, interrupt,
+                      "first interrupt converted by staging "
+                      "or discard")
+        cause = str(raised.exception.__cause__)
+        self.assertIn(str(staging / "e0"), cause,
+                      "staging evidence lost on the "
+                      "interrupted exit")
+        self.assertIn(f"tree remains at {candidate}", cause,
+                      "root-relative evidence lost on the "
+                      "interrupted exit")
+        # The same hostile interrupt reaches the
+        # start_trial caller unchanged.
+        class HostileInterrupt(KeyboardInterrupt):
+            def __setattr__(self, name, value):
+                if name == "__traceback__":
+                    raise RuntimeError("traceback setter")
+                return super().__setattr__(name, value)
+
+        trial_interrupt = HostileInterrupt("r59 trial stop")
+        self.consent_both_a()
+
+        def runner(path):
+            raise trial_interrupt
+
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            self.fx.start_trial(SESSION_ID, runner)
+        self.assertIs(raised.exception, trial_interrupt,
+                      "start_trial replaced the first "
+                      "interrupt")
+
+
     def test_staging_failure_never_formats_hostile_pending_error(self):
         # Round 65 (Sol r54 defect 1): the staged entry's
         # unlink raises an OSError whose __str__ raises
@@ -21250,15 +22760,15 @@ class ConsentDryRunTest(unittest.TestCase):
                     shutil.rmtree(candidate)
 
     def test_discard_names_staging_location_after_successful_restore(self):
-        # Round 65 (Sol r54 defect 5): through the discard
-        # entry point, an entry stranded in the staging
-        # sibling by an interrupted rename-back, with the
-        # quarantine root then restoring successfully. The
-        # staging helper identifies the preserved entry, but
-        # the outer handler replaced its report with the
-        # canonical-root message. The discard diagnostic
-        # must name the staging location alongside the
-        # restored tree.
+        # Round 65 (Sol r54 defect 5), round 69 contract
+        # (Sol r58 B2): through the discard entry point,
+        # an entry stranded in the staging sibling by an
+        # interrupted rename-back. The first interrupt
+        # propagates as itself through staging and
+        # discard — never converted into an ordinary
+        # report — with the staging location and the
+        # quarantined tree named in its chained
+        # diagnostic.
         backup, candidate, proof = self._prepare_recovery_diagnostic()
         staging = candidate.with_name(candidate.name + ".stage")
         real_rename_at = ConsentFixture._rename_noreplace_at
@@ -21276,23 +22786,27 @@ class ConsentDryRunTest(unittest.TestCase):
                     b"foreign-regular-bytes")
             return result
 
+        interrupt = KeyboardInterrupt("rename-back stop")
+
         def rename_back_interrupt(cls, src_fd, src_name,
                                   dst_fd, dst_name, _recorder=None):
             if src_name.startswith("e") and dst_name == "trace.jsonl":
                 rename_back_attempts.append(True)
-                raise KeyboardInterrupt
+                raise interrupt
             return rename_at_with_swap(cls, src_fd, src_name,
                                        dst_fd, dst_name)
 
         with mock.patch.object(
                 ConsentFixture, "_rename_noreplace_at",
                 classmethod(rename_back_interrupt)):
-            with self.assertRaises(OSError) as raised:
+            with self.assertRaises(KeyboardInterrupt) as raised:
                 self.fx._discard_attempt_backup(backup, proof)
         self.assertTrue(swapped and rename_back_attempts,
                         "stranded staging entry not exercised")
-        diagnostic = str(raised.exception)
-        self.assertIn(f"tree restored at {backup}", diagnostic)
+        self.assertIs(raised.exception, interrupt,
+                      "staging interrupt converted or replaced")
+        diagnostic = str(raised.exception.__cause__)
+        self.assertIn(f"tree remains at {candidate}", diagnostic)
         staged = list(staging.iterdir())
         self.assertEqual(len(staged), 1,
                          "entry not preserved in staging")
@@ -21301,10 +22815,10 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertIn(str(staged[0]), diagnostic,
                       "discard diagnostic dropped the staging "
                       "location")
-        self.assertTrue(backup.is_dir(),
-                        "quarantine root not restored")
-        self.assertFalse(candidate.exists(),
-                         "quarantine name still present")
+        self.assertTrue(candidate.is_dir(),
+                        "quarantined tree lost")
+        self.assertFalse(backup.exists(),
+                         "canonical path reappeared")
 
     def test_root_rmdir_failure_names_restored_tree(self):
         # Round 36 (Sol r35 defect 1): the
@@ -22150,7 +23664,16 @@ class DocumentTieInTest(unittest.TestCase):
                        "records its candidate name before the\nclaim rename",
                        "every descriptor close is attempted",
                        "both a surviving claimed directory and a\nreoccupied staging pathname",
-                       "second\nidentity-verified removal attempt",
+                       "no scan-directed\nremoval retry",
+                       "roots are\nfrozen at operation entry",
+                       "inert facade",
+                       "observations only",
+                       "bound to its provenance before it can\nland",
+                       "never supplies its own expected identity",
+                       "freezes one outcome",
+                       "without further filesystem observation",
+                       "Staging never converts an interrupt",
+                       "never assign to an interrupt's\ntraceback",
                        "ledger record when verification cannot observe",
                        "recorded but unverified instead of being dropped",
                        "closed inside the rename's\ncleanup",

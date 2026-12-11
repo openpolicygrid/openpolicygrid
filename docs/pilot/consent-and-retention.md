@@ -319,7 +319,12 @@ identity recorded when the claim was verified —
 a substitute directory installed at the staging
 pathname, even after teardown's identity sample,
 is renamed back, preserved, and reported, never
-removed; after a removal the parent directory is
+removed — the staging pathname's identity is
+verified against the claimed directory before
+the teardown rename targets it, and a substitute
+the rename nonetheless moves is returned to the
+staging pathname bracketed by its sampled
+identity, never adopted as staging evidence; after a removal the parent directory is
 scanned for the claimed identity, and an
 identity-verified survivor marks the established
 staging path relocated and unverified — the scan
@@ -342,16 +347,22 @@ and every descriptor close is attempted even
 when teardown is interrupted. After a removal,
 both a surviving claimed directory and a
 reoccupied staging pathname are probed and
-named; a survivor gets one second
-identity-verified removal attempt and is
-preserved and reported when it cannot be
-removed empty, and a survivor is recorded in the
+named; a survivor is recorded in the
 ledger at identification time — against the
 established staging path, never the scan name —
-before that second
-attempt, so an interrupted attempt still reports
-the established staging path as relocated and
-unverified instead of naming the scan result.
+and is left in place: no scan-directed
+removal retry is attempted, because a pathname
+removal aimed by a scan cannot ensure it targets
+the fixture's own entry, so the survivor is
+preserved and reported with the established
+staging path marked relocated and unverified
+instead of naming the scan result. An
+inconclusive scan — one that fails before
+survival can be disproven — likewise retains
+the recorded staging location as uncertain:
+absence at the old pathname proves absence
+there only and never resolves an inconclusive
+relocation.
 A recorded staging location is named from its
 ledger record when verification cannot observe
 it: only a file-not-found result proves a recorded
@@ -365,8 +376,13 @@ atomic rename is unavailable, the destination
 name is claimed by an exclusive placeholder
 whose descriptor is closed inside the rename's
 cleanup. The claim's identity is sampled from
-its held descriptor before the close, and
-cleanup removes the placeholder only while it
+its held descriptor before the close, bracketed
+by a pathname sample taken before the open: the
+two samples must agree before the identity is
+tied to the exclusive claim, and a substitute
+swapped in between them is left in place —
+never adopted, renamed onto, or deleted.
+Cleanup removes the placeholder only while it
 still names that identity: the placeholder is
 moved to an attempt-unique cleanup name and
 unlinked only on an identity match there, so a
@@ -479,18 +495,34 @@ and every established location are recorded in a bounded operation-scoped
 recovery ledger: one ledger is created fresh per discard operation, owned
 by the fixture, and carried only through the operation's own call chain —
 never stored on the class, never passed as a mutable container through
-wrapped callables, and never reachable from an exception payload. A nested
+wrapped callables, and never reachable from an exception payload. Evidence
+authority stays inside the fixture: the operation's authorized roots are
+frozen at operation entry, and no later call — wrapped or internal — can
+widen them. Wrapped callables receive exact path components and effect
+operands plus an inert facade whose recording methods do nothing and whose
+reads are neutral; the ledger itself and every mutation capability stay on
+the fixture side of the call. Return values and exceptions from wrapped
+calls are observations only: neither may supply roots, provenance, or
+report records, and a wrapped return value is never read as a location
+list — preserved-entry names come from the fixture's own walk. A nested
 discard operation creates its own ledger; the inner operation never sees,
 freezes, prunes, or writes the outer operation's records, and no ambient
 or context-carried ledger exists. Every location is first recorded as an
 intent — an exact string computed by fixture code from fixture-known path
 components, bounds-checked component-wise against the operation's
-registered roots (a path escaping its root, or any location when no root
+registered roots (a path escaping its root, including one carrying a
+parent component, or any location when no root
 is registered, is never claimed) — before the filesystem effect that
-could establish it, and an intent is promoted to established only on an
-identity-verified observation: the device and inode captured at the
-first post-effect observation must match the identity the fixture
-expects, never mere existence. An entry that exists without a verified
+could establish it. Each effect is bound to its provenance before it can
+land: a move records its bounded source, its destination, and the
+source identity the fixture already knows independently, and those same
+candidates are settled after success, ordinary failure, or interrupt. An
+intent is promoted to established only when a post-effect observation
+matches the identity bound before the effect; a post-effect pathname
+sample never supplies its own expected identity, and a create whose
+identity cannot be tied to the create stays uncertain. Claim cleanup
+likewise binds the claim identity before the cleanup move lands, never
+from a sample taken after it. An entry that exists without a verified
 identity, or whose verification fails for any reason other than a
 file-not-found proof of absence, renders as recorded but unverified
 instead of being asserted preserved or silently dropped; entries are
@@ -510,7 +542,17 @@ tracebacks. Placeholder signals carry
 no provenance: handlers consult only ledger entries established during
 their own call, so a signal the call did not establish — forged, replayed,
 or bare — establishes nothing and takes the ordinary-failure route, with no
-fallback location substituted. Diagnostics render from the ledger's frozen
+fallback location substituted. Each exit freezes one outcome — the settled
+entries, the exit root if one is established, and the latched first
+interrupt — as immutable fixture values, and rendering consumes only
+that frozen outcome without further filesystem observation. The exit
+root is the first candidate whose observed identity matches the tree
+identity the fixture recorded; tree-relative entries resolve against
+the root established for that exit, never a stale base from an earlier
+exit, and an indeterminate restore withholds the root assertion
+entirely, rendering the fixed uncertainty diagnostic with no
+quarantine-location promise even when the tree identity is observable
+at the quarantine name. Diagnostics render from the ledger's frozen
 snapshot directly: a successful restore names the canonical backup path,
 while an indeterminate recovery uses a fixed diagnostic; a root restore
 that establishes the tree remains at its quarantine name records that
@@ -523,10 +565,18 @@ cannot supply staging locations. Interrupts are never classified through
 ``BaseException`` propagate naturally, cleanup during interrupt
 propagation cannot mask the original interrupt, and a descriptor close
 that raises the first interrupt propagates it. Interrupt handling is
-first-interrupt-wins: cleanup closes every descriptor it owns, preserves
+first-interrupt-wins: the first interrupt is latched at capture time,
+before cleanup runs, so precedence is structural rather than
+handler-ordered; cleanup closes every descriptor it owns, preserves
 the first interrupt, and suppresses only later ordinary errors, and
 staging recovery likewise suppresses only a second interrupt, never the
-first. Descriptor ownership is single-owner: a holder is cleared before
+first. Staging never converts an interrupt into an ordinary failure:
+the first interrupt propagates as itself through staging, discard, and
+a revocation-triggered trial start, with the settled location evidence
+chained as its cause. Lock and temporary-directory exits are
+class-based context managers that never assign to an interrupt's
+traceback, so a hostile interrupt whose traceback setter raises still
+reaches the caller unchanged. Descriptor ownership is single-owner: a holder is cleared before
 its close, so no descriptor is closed twice and no close failure can
 delete a registration twice. An interrupt escaping the discard root
 preserves the interrupt's identity and retains its location evidence:
