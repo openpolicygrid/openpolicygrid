@@ -120,8 +120,20 @@ replacement leader through members started at or after its ceiling).
 A pass in which an enumerated PID vanishes or is a group zombie at
 its stat read is invalid — that process may have forked a successor
 the pass never visited — and never proves clear; the reap-only clear
-check follows the same rule. An ambiguous member — present but not
-admitted for signaling — is never signaled and blocks retirement.
+check follows the same rule and first verifies that procfs belongs to
+the caller's PID namespace. Confirmation tracks each observed
+`(pid, starttime)` incarnation, so a recycled numeric PID cannot satisfy
+the second-pass stability check: a carrier that forks a group member
+and leaves the group between passes changes the incarnation set and
+forces a further pass that enumerates the member (R18A-1). Enumeration,
+member handling, and parent-chain classification check the same sweep
+deadline and cancellation latch at item boundaries (descriptor cleanup
+is one close syscall per descriptor pinned under those checks), and
+registry snapshots and retirement are sliced or O(1) so a backlog
+cannot delay cancellation observation; expiry retains the entry
+(R18A-3).
+An ambiguous member — present but not admitted for signaling — is never
+signaled and blocks retirement.
 The entry persists, with bounded retries, until the group is proven
 clear or sound non-member evidence arrives.
 Reaping follows the same incarnation discipline (R16B-1, R17B-1): a
@@ -129,16 +141,34 @@ retained `Popen` is reaped only through its held pidfd, never by
 numeric `waitpid`/`poll()` on an unproven incarnation, so a competing
 reaper plus PID reuse cannot make the sweep consume a replacement
 child's status; when the incarnation is lost the obligation is
-retained instead. A worker that exits before its pin is proven keeps
-its launch pidfd as a reap-only obligation, and sweeps reap the
-genuine zombie through `P_PIDFD` without needing the pipe binding a
-zombie can no longer prove (R17B-2). A competing reap — a populated
-`returncode` or `ECHILD` through the held pidfd — registers the group
-obligation regardless of who reaped and retries descendant cleanup
-in reaped mode from saved proof, never live-leader mode (R17B-3).
+retained instead. A worker that exits after its pipe provenance was
+proven keeps its launch pidfd as a reap-only obligation, and sweeps
+reap the genuine zombie through `P_PIDFD` without needing the pipe
+binding a zombie can no longer prove (R17B-2); a zombie whose
+provenance was never pipe-bound — indistinguishable from a
+replacement left by a competing reap before the pidfd opened — is
+never adopted, and the obligation is retained without consuming any
+status (R18B-1). A competing reap — a populated `returncode` or
+`ECHILD` through the held pidfd — registers the group obligation
+regardless of who reaped and retries descendant cleanup in reaped
+mode from saved proof, never live-leader mode (R17B-3); proven launch
+identity and bound are irrevocable at registration, so a reaped-mode
+recheck cannot downgrade them (R18B-3). When pidfd `ECHILD` proves
+that the original child was consumed, the stale `Popen.returncode`
+is made non-`None` at reaped-mode marking, reaped-mode registration,
+and retirement, so its destructor cannot run a numeric wait against
+a replacement child (R18B-2). One per-entry claim serializes sweeps,
+direct reaps, and retirement, and each reap runs through a dup of
+the registry pidfd, so the handle stays valid across both waits and
+is never closed under a concurrent reaper (R18B-6).
 The tick bound is captured while the held pidfd still proves an
-unreaped leader, before the collector reaps, and the registry keeps
-that saved bound even when the leader was reaped first (R17B-4).
+unreaped leader, before the collector reaps, refreshed through the
+held pidfd immediately before every reap attempt that consumes the
+leader's status, and the registry keeps that saved bound even when
+the leader was reaped first (R17B-4, R18B-4). One original deadline
+governs registration, sweeps, final scans, retirement, bound
+refresh, and helper pidfd acquisition; a descriptor published after
+its deadline is closed unused (R18B-5).
 The launch pidfd has a single owner across the collector handoff
 (R16B-6, R17B-6): ownership transfers only once the collector's
 cleanup finally is armed — the launcher retains ownership and
@@ -149,6 +179,16 @@ the descriptor is closed once, and a close error is treated as
 closed (Linux releases the descriptor even when close reports an
 error); `(st_dev, st_ino, st_mode)` metadata is not ownership proof
 and never authorizes a retry-close against a recycled number.
+Registry ownership transfers at the moment registration stores (or
+parks) the descriptor — the caller's ownership slot is cleared inside
+registration, before any later failable step — so a post-registration
+exception can never leave a stale owner able to re-register a closed
+and recycled number (R18B-7). An fdinfo read failure other than a
+missing entry is unknown ownership state: the registry retains the
+pidfd and retries, and retirement remains pending until it can safely
+close the descriptor; a missing fdinfo entry proves the number is
+already closed and discharges ownership without a second close
+(R18B-8).
 If group cleanup is incomplete, the orphan registry entry and its identity
 are retained for a later sweep even after the leader is reaped. Sweeping
 continues to reap retained leaders after cancellation; cancellation
