@@ -17,7 +17,14 @@ The fresh-process worker is the supported embedding boundary. Its entry
 point blocks `SIGINT` and `SIGTERM` before it creates helper threads or
 acquires collector resources, then starts one synchronous `sigwait`
 consumer. `run_once`, `initialize`, and `inspect_state` establish the same
-contract before launching a worker. Startup is ready once that consumer
+contract before launching a worker. The first public entry must run on
+the host main thread, which establishes the process-wide mask and the
+signal consumer. A background-thread call made before that establishment
+is refused because it cannot establish the mask for the main thread;
+after main-thread establishment, background callers inherit the blocked
+mask and may enter through the same consumer. Embedders that cannot
+establish the contract on the main thread first must use a separate
+supervisor process. Startup is ready once that consumer
 thread has started; callers must treat a worker launch as not ready until
 the request/reply protocol has completed its startup handshake (a valid
 terminal reply or a bounded worker failure).
@@ -34,8 +41,12 @@ contract and must use the supervisor cancellation path. An embedder that
 cannot guarantee the mask across all of its threads must run the supervisor
 in a separate process and forward cancellation explicitly.
 
-The consumer latches cancellation and writes to a nonblocking wake pipe
-watched by the collector. The collector checks that latch at its safe
+The worker checks its cancellation latch after reading the request, before
+execution, and before publishing the reply. A latched cancellation exits
+without a success reply. The consumer latches cancellation and writes to a nonblocking wake pipe
+watched by the collector. Orphan sweeps check the latch between residual
+rounds and abort on cancellation; collector entry checks it after its
+initial sweep. The collector checks that latch at its safe
 points and polls its selector at intervals no longer than 100 ms. The
 specified cancellation-request observation bound is **1 second** from
 process-directed signal delivery, allowing the selector interval plus
