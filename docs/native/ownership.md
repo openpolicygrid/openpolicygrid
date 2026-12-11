@@ -58,16 +58,29 @@ kernel operations.
 
 Worker signaling follows the same ownership discipline. A pidfd may be
 signaled only when it is bound to a trustworthy original-child identity:
-the launch helper opens and validates the child's pidfd and captures its
-procfs identity in the same masked handoff that creates it. Missing identity
-is not reconstructed later from a numeric PID; fallback reopen refuses to
-signal unless the original identity was already captured and still matches
-(including unreaped-child status). A member descriptor becomes eligible for signaling only after its
-fdinfo identity and pid-namespace checks pass. If group cleanup is
-incomplete, the orphan registry entry and its identity are retained for a
-later sweep even after the leader is reaped. A captured `WNOWAIT` exit
-status vetoes acceptance whenever the status visible at cleanup differs,
-including a synthesized zero recorded by a competing reaper's `poll()`.
+the launch helper opens and validates the child's pidfd, captures its procfs
+identity, verifies that it is still this process's child, and checks the
+anonymous standard-stream pipes owned by the returned `Popen` object. These
+checks prevent a same-parent replacement process at a recycled numeric PID
+from being adopted as the launched worker. Missing identity is not
+reconstructed later from a numeric PID; fallback reopen refuses to signal
+unless the original identity was already captured and still matches
+(including unreaped-child status). A member descriptor becomes eligible for
+signaling only after its fdinfo identity and pid-namespace checks pass. A
+reaped-leader sweep also requires retained incarnation evidence before it
+signals a member: a member previously seen while the leader was live, one
+that predates a verified replacement ceiling, or one started no later than
+the last tick the original leader was observed as this process's unreaped
+child (alive or zombie, so its PID could not yet have been reused).
+Unbound members are left alone.
+If group cleanup is incomplete, the orphan registry entry and its identity
+are retained for a later sweep even after the leader is reaped. Sweeping
+continues to poll and reap retained leaders after cancellation; cancellation
+bounds residual cleanup retries, not the initial reap attempt. A caller's
+bounded wait gives its registry sweep the same monotonic deadline, so
+unrelated cleanup cannot extend that wait. A captured `WNOWAIT` exit status
+vetoes acceptance whenever the status visible at cleanup differs, including
+a synthesized zero recorded by a competing reaper's `poll()`.
 
 ## 1. Ownership model
 
