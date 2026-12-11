@@ -591,7 +591,21 @@ snapshot directly: a successful restore names the canonical backup path,
 while an indeterminate recovery uses a fixed diagnostic; a root restore
 that establishes the tree remains at its quarantine name records that
 established quarantine root, and tree-relative claims then render against
-it as their base. Staging locations are recorded in the recovery ledger by
+it as their base. A handler decides whether a placeholder signal may
+assert a root before freezing; if settlement itself is interrupted, a
+root the handler must suppress is never frozen as established. Recovery
+must finish before the owning exit freezes: a restore retry that lands and
+then raises an interrupt still re-establishes its identity-matched root,
+and every successful discard return passes through the owning freeze.
+Tree-relative fallback walks begin at the established root and open each
+parent with no-follow semantics, so a symlink in an intermediate
+component cannot make a detached claim appear inside the tree. Foreign
+entry names are refreshed after a restore and before freezing, so a
+diagnostic does not carry a stale pre-restore listing. Attempt backup
+proof is retained through abort settlement even if an ownership probe
+fails during copy; discard decides whether the proof still identifies the
+attempt's tree and reports any unsettled location. Staging locations are
+recorded in the recovery ledger by
 the staging operation that established them, then named in the discard
 diagnostic on either outcome. Exception payloads and foreign filenames
 cannot supply staging locations. Interrupts are never classified through

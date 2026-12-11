@@ -256,6 +256,41 @@ def _write_json(path, obj):
     _write_private(path, (json.dumps(obj, sort_keys=True, indent=2) + "\n").encode())
 
 
+def _write_json_bound(path, obj):
+    """Write JSON and return the written file's identity.
+
+    Round 75 (Sol r65 A2): publication binds the
+    staging file's identity so a staging leaf
+    substituted after the write is refused at
+    replace time instead of published. The write
+    itself goes through ``_write_json`` (the
+    established staging-write seam); the identity
+    is then taken from a descriptor whose bytes
+    are verified to be exactly the payload just
+    written, so a substitute installed during
+    the write cannot be adopted as the staging
+    file unless it carries the identical bytes.
+    """
+    payload = (json.dumps(obj, sort_keys=True, indent=2) + "\n").encode()
+    _write_json(path, obj)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        held = os.fstat(fd)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        if b"".join(chunks) != payload:
+            raise OSError(
+                "staging file content mismatch; "
+                "publication refused")
+        return (held.st_dev, held.st_ino)
+    finally:
+        os.close(fd)
+
+
 class _ConstantWire:
     timeout = 1.
 
@@ -1236,7 +1271,7 @@ class _OpRecorder:
                  "_quarantine_root", "_roots_frozen",
                  "_frozen_outcome", "_first_interrupt",
                  "_root_suppressed", "_facade_token",
-                 "_authorized_calls")
+                 "_authorized_calls", "_consumed_payload")
 
     _KINDS = ("rel", "claimabs", "staged", "dir")
 
@@ -1284,32 +1319,82 @@ class _OpRecorder:
         # entry with different operands is refused
         # before any effect and writes nothing here.
         self._authorized_calls = []
+        self._consumed_payload = None
 
     def authorize_call(self, name, operands,
-                       expected_identity=None):
-        """Authorize one wrapped call with exact operands."""
+                       expected_identity=None, payload=None):
+        """Authorize one wrapped call with exact operands.
+
+        Round 75 (Sol r65 A1): the authorization may
+        also bind a payload — the frozen entry map
+        for an entry-removal call — so a wrapper
+        substituting the map it forwards is refused
+        at the genuine entry before any effect.
+        """
         if not self._closed and type(name) is str \
                 and type(operands) is tuple:
             self._authorized_calls.append(
-                (name, operands, expected_identity))
+                (name, operands, expected_identity, payload))
+
+    @staticmethod
+    def _operands_exact_equal(left, right):
+        """Exact-type operand equality (round 75, Sol r65 A1).
+
+        Tuple equality dispatches to caller-defined
+        ``__eq__``: an ``int`` subclass whose numeric
+        value names a different descriptor could
+        report a match with the authorized operand.
+        Operands therefore match only when every
+        element has the identical type and value,
+        recursively for tuples; no element's
+        ``__eq__`` beyond the exact builtin types
+        (``str``, ``int``, ``NoneType``) ever runs.
+        """
+        if type(left) is not type(right):
+            return False
+        if type(left) is tuple:
+            if len(left) != len(right):
+                return False
+            return all(
+                _OpRecorder._operands_exact_equal(a, b)
+                for a, b in zip(left, right))
+        if type(left) in (str, int) or left is None:
+            return left == right
+        return False
 
     def _consume_authorization(self, name, operands):
         """Consume a matching authorization.
 
-        Returns ``(found, expected_identity)``. The
-        match is exact on wrapper name and operand
-        tuple, and one-shot: a consumed authorization
-        never authorizes a second call.
+        Returns ``(found, expected_identity)`` and
+        records the authorization's payload on
+        ``_consumed_payload``. Round 75 (Sol r65
+        A1): only the most recently registered
+        authorization can be consumed — an
+        authorization the wrapped call it was
+        registered for never consumed (the wrapper
+        raised before reaching the genuine entry)
+        expires the moment the owner registers the
+        next call, so an abandoned candidate's
+        authorization can never be replayed later
+        with stale operands. A same-name consume
+        attempt with mismatched operands also
+        expires the pending authorization. The
+        match itself is exact-type equality, never
+        caller-defined ``__eq__``.
         """
-        for index in range(
-                len(self._authorized_calls) - 1, -1, -1):
-            auth_name, auth_operands, expected = (
-                self._authorized_calls[index])
-            if auth_name == name \
-                    and auth_operands == operands:
-                del self._authorized_calls[index]
-                return (True, expected)
-        return (False, None)
+        self._consumed_payload = None
+        if not self._authorized_calls:
+            return (False, None)
+        auth_name, auth_operands, expected, payload = (
+            self._authorized_calls[-1])
+        if auth_name != name:
+            return (False, None)
+        del self._authorized_calls[-1]
+        if not self._operands_exact_equal(
+                auth_operands, operands):
+            return (False, None)
+        self._consumed_payload = payload
+        return (True, expected)
 
     def facade(self):
         """The inert facade handed across wrapped calls."""
@@ -1343,6 +1428,7 @@ class _OpRecorder:
         self._first_interrupt = None
         self._root_suppressed = False
         self._authorized_calls.clear()
+        self._consumed_payload = None
 
     def latch_interrupt(self, error):
         """Latch ``error`` as the first interrupt, once."""
@@ -1414,6 +1500,24 @@ class _OpRecorder:
         """
         if not self._closed:
             self._root_suppressed = True
+
+    def reestablish_root(self, text):
+        """Re-establish an identity-matched root, clearing suppression.
+
+        Round 75 (Sol r65 B4): a restore retry that
+        landed and then raised an interrupt verified
+        its root by identity in this exit's own
+        settlement. That verification supersedes a
+        suppression an earlier failed attempt
+        recorded, so the owning freeze asserts the
+        root instead of chaining uncertainty to the
+        interrupt. Only a root inside the frozen
+        authorized roots is recorded.
+        """
+        if type(text) is str and not self._closed \
+                and self._under_root(text):
+            self._root_suppressed = False
+            self.established_root = text
 
     # -- descriptor registration -----------------------------------
 
@@ -1687,6 +1791,39 @@ class _OpRecorder:
         if kind == "rel" and rel_base is None \
                 and not path_base_allowed:
             return (None, _STAT_ERROR)
+        if kind == "rel":
+            # A pathname lstat still follows symlinks in
+            # intermediate components. Walk from the established
+            # root with O_NOFOLLOW so a detached parent replaced by
+            # a symlink cannot make outside evidence appear rooted.
+            components = _canonical_components(parts[0])
+            if components is None or rel_base is None:
+                return (None, _STAT_ERROR)
+            relative = components[1]
+            opened = []
+            try:
+                fd = os.open(
+                    rel_base, os.O_RDONLY | os.O_DIRECTORY
+                    | os.O_NOFOLLOW)
+                opened.append(fd)
+                for component in relative[:-1]:
+                    fd = os.open(
+                        component, os.O_RDONLY | os.O_DIRECTORY
+                        | os.O_NOFOLLOW, dir_fd=fd)
+                    opened.append(fd)
+                return (os.stat(
+                    relative[-1], dir_fd=opened[-1],
+                    follow_symlinks=False), None)
+            except FileNotFoundError:
+                return (None, _STAT_ABSENT)
+            except Exception:
+                return (None, _STAT_ERROR)
+            except BaseException as interrupt:
+                self.latch_interrupt(interrupt)
+                return (None, interrupt)
+            finally:
+                for held_fd in reversed(opened):
+                    _latch_close_fd(self, held_fd)
         path = self._entry_path(kind, parts, rel_base)
         if path is None:
             return (None, _STAT_ERROR)
@@ -2988,7 +3125,8 @@ class ConsentFixture:
                 f"build lock directory replaced during critical section; "
                 f"refusing {what} under a stale lock")
 
-    def _rename_checked(self, source, target):
+    def _rename_checked(self, source, target,
+                        expected_identity=None):
         """Rename relative to pinned directory fds, locks verified.
 
         The rename runs with ``dir_fd`` pinned to the source and
@@ -2997,18 +3135,20 @@ class ConsentFixture:
         component cannot redirect the mutation; combined with the
         directory flock, no second holder can mutate concurrently.
 
-        Round 72 (Sol r62 A9): like every other rename
-        path, the endpoints are verified — the source
-        identity is sampled through the pinned source
-        directory, the target name must be absent
-        (an occupant is never overwritten), and the
-        landing is verified (target names the sampled
-        source identity, source name absent, target
-        re-sampled) before the move is trusted. The
-        descriptor closes run through ``_close_fd``
-        with first-interrupt precedence: a close
-        failure never replaces an interrupt already
-        leaving the rename.
+        Round 75 (Sol r65 A2): the move is identity-bound
+        through a check-name quarantine — the source is
+        renamed no-replace to an attempt-unique check
+        name and verified there before the final
+        no-replace move, so a substitute swapped in
+        after the endpoint checks is restored to the
+        source endpoint instead of moved, and a
+        destination installed after the absence check
+        is preserved instead of overwritten by plain
+        rename. ``expected_identity`` binds the source
+        to an identity the caller established earlier;
+        without it the first source sample binds.
+        Descriptor closes keep first-interrupt
+        precedence.
         """
         self._verify_locks_current(f"rename {source} -> {target}")
         source, target = Path(source), Path(target)
@@ -3058,17 +3198,11 @@ class ConsentFixture:
                     f"rename source sampling failed for {source}")
             if failure is not None:
                 raise failure
-            # Round 73 (Sol r63 A4): the first source
-            # sample binds the proof identity. Every
-            # later sample is only compared against
-            # it -- a substitute installed during the
-            # target probe can never rebind the
-            # identity the landing is verified
-            # against -- and the target absence is
-            # re-verified after the source
-            # re-verification, then both endpoints
-            # are bound through held descriptors
-            # before the rename.
+            if expected_identity is not None and (
+                    source_identity != expected_identity):
+                raise OSError(
+                    f"rename source sampling failed for {source}")
+
             def require_target_absent():
                 _dest_identity, failure = sample(
                     dst_fd, target.name)
@@ -3094,51 +3228,27 @@ class ConsentFixture:
                         f"rename source sampling failed "
                         f"for {source}")
 
-            def bound_check(dir_fd, name, identity):
-                try:
-                    fd = os.open(
-                        name, os.O_PATH | os.O_NOFOLLOW,
-                        dir_fd=dir_fd)
-                except FileNotFoundError:
-                    if identity is None:
-                        return
-                    raise OSError(
-                        f"rename source sampling failed "
-                        f"for {source}")
-                except BaseException as interrupt:
-                    if _is_interrupt(interrupt):
-                        raise
-                    raise OSError(
-                        f"rename endpoint sampling failed "
-                        f"for {target}") from interrupt
-                try:
-                    held = os.fstat(fd)
-                except BaseException as interrupt:
-                    _close_fd(fd)
-                    if _is_interrupt(interrupt):
-                        raise
-                    raise OSError(
-                        f"rename endpoint sampling failed "
-                        f"for {target}") from interrupt
-                close_error = _close_fd(fd)
-                if close_error is not None and (
-                        _is_interrupt(close_error)):
-                    raise close_error
-                if identity is None:
-                    raise FileExistsError(
-                        errno.EEXIST,
-                        os.strerror(errno.EEXIST),
-                        str(target))
-                if (held.st_dev, held.st_ino) != identity:
-                    raise OSError(
-                        f"rename source sampling failed "
-                        f"for {source}")
-
             require_target_absent()
             require_source_bound()
             require_target_absent()
-            bound_check(src_fd, source.name, source_identity)
-            bound_check(dst_fd, target.name, None)
+
+            check_name = (
+                f"{source.name}.opg-check-"
+                f"{os.urandom(16).hex()}")
+
+            def move_back(from_fd, from_name, to_fd, to_name,
+                          expected):
+                seen, failure = sample(from_fd, from_name)
+                if failure is not None or seen != expected:
+                    return False
+                _target, target_failure = sample(to_fd, to_name)
+                if target_failure is not _STAT_ABSENT:
+                    return False
+                self._noreplace_rename_at(
+                    from_fd, from_name, to_fd, to_name)
+                landed, landed_failure = sample(to_fd, to_name)
+                return landed_failure is None and (
+                    landed == expected)
 
             def landing_verified():
                 dest_seen, dest_failure = sample(
@@ -3154,51 +3264,97 @@ class ConsentFixture:
                     raise src_failure
                 if src_failure is not _STAT_ABSENT:
                     return False
+                _check_seen, check_failure = sample(
+                    src_fd, check_name)
+                if check_failure is not _STAT_ABSENT:
+                    return False
                 dest_seen, dest_failure = sample(
                     dst_fd, target.name)
                 if classify(dest_failure) is not None:
                     raise dest_failure
-                if dest_failure is _STAT_ERROR or (
-                        dest_seen != source_identity):
-                    return False
-                bound_check(dst_fd, target.name,
-                            source_identity)
-                bound_check(src_fd, source.name, None)
-                bound_check(dst_fd, target.name,
-                            source_identity)
-                return True
+                return dest_failure is None and (
+                    dest_seen == source_identity)
 
+            status, move_error = self._noreplace_rename_at(
+                src_fd, source.name, src_fd, check_name)
+            check_seen, check_failure = sample(src_fd, check_name)
+            src_seen, src_failure = sample(src_fd, source.name)
+            if check_failure is None and (
+                    check_seen != source_identity):
+                if src_failure is _STAT_ABSENT:
+                    self._noreplace_rename_at(
+                        src_fd, check_name, src_fd, source.name)
+                raise OSError(
+                    f"rename source sampling failed for {source}")
+            if not (check_failure is None
+                    and check_seen == source_identity
+                    and src_failure is _STAT_ABSENT):
+                if status == "raised" and _is_interrupt(move_error):
+                    raise move_error
+                if landing_verified():
+                    if status == "raised":
+                        raise move_error
+                    return
+                raise OSError(
+                    f"rename landing could not be "
+                    f"verified for {target}")
+            pending_interrupt = None
+            if status == "raised" and _is_interrupt(move_error):
+                pending_interrupt = move_error
             try:
-                os.rename(source.name, target.name,
-                          src_dir_fd=src_fd, dst_dir_fd=dst_fd)
-            except BaseException as rename_error:
-                # Round 73 (Sol r63 A4): a rename that
-                # raises after moving is settled by
-                # its landing, never bypassed: a
-                # verified landing is a landed rename
-                # (an interrupt still propagates), a
-                # disproven landing re-raises the
-                # rename failure.
-                try:
-                    landed = landing_verified()
-                except BaseException as landing_error:
-                    if _is_interrupt(rename_error):
-                        raise rename_error
-                    if _is_interrupt(landing_error):
-                        raise landing_error
-                    raise OSError(
-                        f"rename landing could not be "
-                        f"verified for {target}") from (
-                            rename_error)
-                if not landed:
-                    raise rename_error
-                if _is_interrupt(rename_error):
-                    raise rename_error
-            else:
-                if not landing_verified():
-                    raise OSError(
-                        f"rename landing could not be "
-                        f"verified for {target}")
+                require_target_absent()
+            except BaseException:
+                move_back(
+                    src_fd, check_name, src_fd, source.name,
+                    source_identity)
+                raise
+            status, move_error = self._noreplace_rename_at(
+                src_fd, check_name, dst_fd, target.name)
+            if status == "raised" and _is_interrupt(move_error):
+                pending_interrupt = move_error
+            try:
+                landed = landing_verified()
+            except BaseException as landing_error:
+                if pending_interrupt is not None:
+                    raise pending_interrupt
+                if _is_interrupt(landing_error):
+                    raise landing_error
+                raise OSError(
+                    f"rename landing could not be "
+                    f"verified for {target}") from landing_error
+            if not landed:
+                dest_seen, dest_failure = sample(
+                    dst_fd, target.name)
+                check_seen, check_failure = sample(
+                    src_fd, check_name)
+                if dest_failure is None and (
+                        dest_seen != source_identity) and not (
+                        check_failure is None
+                        and check_seen == source_identity):
+                    _src, src_now_failure = sample(
+                        src_fd, source.name)
+                    if src_now_failure is _STAT_ABSENT:
+                        move_back(
+                            dst_fd, target.name, src_fd,
+                            source.name, dest_seen)
+                else:
+                    move_back(
+                        src_fd, check_name, src_fd,
+                        source.name, source_identity)
+                if pending_interrupt is not None:
+                    raise pending_interrupt
+                if status == "exists":
+                    raise FileExistsError(
+                        errno.EEXIST,
+                        os.strerror(errno.EEXIST),
+                        str(target))
+                if status == "raised" and move_error is not None:
+                    raise move_error
+                raise OSError(
+                    f"rename landing could not be "
+                    f"verified for {target}")
+            if pending_interrupt is not None:
+                raise pending_interrupt
         except BaseException as error:
             primary_error = error
         close_error = None
@@ -3221,10 +3377,26 @@ class ConsentFixture:
         if close_error is not None:
             raise close_error
 
-    def _remove_tree_checked(self, path):
-        """Remove only while the held lock inodes are still current."""
+    def _remove_tree_checked(self, path, expected_identity=None):
+        """Remove only while the held lock inodes are still current.
+
+        Round 75 (Sol r65 A2): the removal binds the
+        target identity sampled at selection (here,
+        before the wrapped removal call), so a tree
+        substituted at the canonical path after
+        selection is preserved with an uncertainty
+        error instead of recursively deleted on
+        lock currency alone.
+        """
         self._verify_locks_current(f"removal of {path}")
-        self._remove_tree(path)
+        if expected_identity is None:
+            try:
+                observed = os.lstat(path)
+                expected_identity = (
+                    observed.st_dev, observed.st_ino)
+            except OSError:
+                expected_identity = None
+        self._remove_tree(path, expected_identity)
 
     class _ConsentLock:
         """Class-based consent lock (round 69, Sol r58 B1)."""
@@ -3880,8 +4052,17 @@ class ConsentFixture:
         try:
             for stale in state_dir.glob(f".{receipt.name}.tmp-*"):
                 if not stale.name.startswith(own_prefix):
+                    # Round 75 (Sol r65 A2): stale-temp
+                    # cleanup binds the identity sampled
+                    # at selection; a replacement leaf
+                    # is preserved, never unlinked by
+                    # name alone.
                     try:
-                        stale.unlink()
+                        stale_stat = os.lstat(stale)
+                        self._remove_bound_leaf_abs(
+                            stale,
+                            (stale_stat.st_dev,
+                             stale_stat.st_ino), False)
                     except OSError:
                         pass
         except OSError:
@@ -3892,6 +4073,8 @@ class ConsentFixture:
         fd = os.open(temp, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
         try:
             self._write_file_fsync(fd, payload)
+            temp_stat = os.fstat(fd)
+            temp_identity = (temp_stat.st_dev, temp_stat.st_ino)
         finally:
             os.close(fd)
         # Content sync completed above; make the temp entry
@@ -3900,18 +4083,30 @@ class ConsentFixture:
         with _revocation_commit_guard():
             if self._role_revocation_durable(session_id, role):
                 try:
-                    temp.unlink()
+                    self._remove_bound_leaf_abs(
+                        temp, temp_identity, False)
                 except OSError:
                     pass
                 return "durable"
             implied = self._evidence_day(session_id, role)
             if implied is not None and implied != day:
                 try:
-                    temp.unlink()
+                    self._remove_bound_leaf_abs(
+                        temp, temp_identity, False)
                 except OSError:
                     pass
                 return "restart"
-            os.replace(temp, receipt)
+            # Round 75 (Sol r65 A2): publish only the
+            # inode this writer wrote, verified at a
+            # check name before the replace.
+            state_fd = os.open(
+                state_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                self._replace_bound_file(
+                    state_fd, temp.name, receipt.name,
+                    temp_identity)
+            finally:
+                os.close(state_fd)
             try:
                 self._fsync_dir(state_dir)
             except OSError:
@@ -4876,7 +5071,7 @@ class ConsentFixture:
         state_dir = self._state_dir()
         state_dir.mkdir(parents=True, exist_ok=True)
         staging = state_dir / f"{session_id}.tmp"
-        _write_json(staging, payload)
+        staging_identity = _write_json_bound(staging, payload)
         # Replace relative to a pinned state-directory fd, locks
         # re-verified inside the same critical section: path
         # replacement cannot redirect the canonical replace, and
@@ -4890,8 +5085,10 @@ class ConsentFixture:
             if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
                 raise OSError("state directory replaced during critical "
                               "section; refusing state replace")
-            os.replace(staging.name, self._state_path(session_id).name,
-                       src_dir_fd=state_fd, dst_dir_fd=state_fd)
+            self._replace_bound_file(
+                state_fd, staging.name,
+                self._state_path(session_id).name,
+                staging_identity)
             os.fsync(state_fd)
         finally:
             os.close(state_fd)
@@ -5187,29 +5384,45 @@ class ConsentFixture:
         """
         value_type = type(value)
         if value_type is str:
-            return value
-        if value_type is bytes:
-            return os.fsdecode(value)
-        if _mro_contains(value_type, str):
-            return str.encode(
+            result = value
+        elif value_type is bytes:
+            result = os.fsdecode(value)
+        elif _mro_contains(value_type, str):
+            result = str.encode(
                 value, "utf-8", "surrogateescape").decode(
                     "utf-8", "surrogateescape")
-        if _mro_contains(value_type, bytes):
-            return os.fsdecode(memoryview(value).tobytes())
-        raw = os.fspath(value)
-        raw_type = type(raw)
-        if raw_type is str:
-            return raw
-        if raw_type is bytes:
-            return os.fsdecode(raw)
-        if _mro_contains(raw_type, str):
-            return str.encode(
-                raw, "utf-8", "surrogateescape").decode(
-                    "utf-8", "surrogateescape")
-        if _mro_contains(raw_type, bytes):
-            return os.fsdecode(memoryview(raw).tobytes())
-        raise TypeError(
-            "path value must resolve to str or bytes")
+        elif _mro_contains(value_type, bytes):
+            result = os.fsdecode(memoryview(value).tobytes())
+        else:
+            raw = os.fspath(value)
+            raw_type = type(raw)
+            if raw_type is str:
+                result = raw
+            elif raw_type is bytes:
+                result = os.fsdecode(raw)
+            elif _mro_contains(raw_type, str):
+                result = str.encode(
+                    raw, "utf-8", "surrogateescape").decode(
+                        "utf-8", "surrogateescape")
+            elif _mro_contains(raw_type, bytes):
+                result = os.fsdecode(
+                    memoryview(raw).tobytes())
+            else:
+                raise TypeError(
+                    "path value must resolve to str or bytes")
+        # Round 75 (Sol r65 A2): a pathname carrying
+        # an embedded NUL byte names one string to
+        # the fixture and a truncated, different
+        # string to a C pathname syscall — the
+        # rename would land at the truncated
+        # destination while the landing probe reads
+        # the full string. No fixture path may carry
+        # a NUL; the operand is refused here, before
+        # any authorization or effect.
+        if "\x00" in result:
+            raise ValueError(
+                "path value contains an embedded NUL byte")
+        return result
 
     @staticmethod
     def _parent_text(text):
@@ -5240,7 +5453,7 @@ class ConsentFixture:
         return signal
 
     @staticmethod
-    def _remove_claim_at(dir_fd, name, identity):
+    def _remove_claim_at(dir_fd, name, identity, report=None):
         """Unlink a claim file only while it names ``identity``.
 
         Returns True only when this call's own unlink
@@ -5262,22 +5475,18 @@ class ConsentFixture:
         spoofable ``__class__``) or swallowed as an ordinary
         removal failure.
         """
-        try:
-            current = os.stat(name, dir_fd=dir_fd,
-                              follow_symlinks=False)
-        except Exception:
-            return False
-        if identity is None or (
-                (current.st_dev, current.st_ino) != identity):
-            return False
-        try:
-            os.unlink(name, dir_fd=dir_fd)
-        except Exception:
-            return False
-        return True
+        # Round 75 (Sol r65 A2): removal runs
+        # through the check-name quarantine, so a
+        # leaf swapped in after the identity sample
+        # is restored and preserved instead of
+        # unlinked. Interrupts propagate naturally.
+        removed, _occupant = (
+            ConsentFixture._remove_bound_leaf_at(
+                dir_fd, name, identity, False, report=report))
+        return removed
 
     @staticmethod
-    def _remove_claim_dir(path, identity):
+    def _remove_claim_dir(path, identity, report=None):
         """Remove a claim directory only while it names ``identity``.
 
         The directory counterpart of ``_remove_claim_at``:
@@ -5291,246 +5500,131 @@ class ConsentFixture:
         already recorded the established location, so
         an interrupted removal strands nothing unnamed.
         """
-        try:
-            current = os.lstat(path)
-        except Exception:
-            return False
-        if identity is None or not stat.S_ISDIR(current.st_mode) \
-                or (current.st_dev, current.st_ino) != identity:
-            return False
-        try:
-            os.rmdir(path)
-        except Exception:
-            return False
-        return True
+        # Round 75 (Sol r65 A2): check-name bound
+        # removal, as in ``_remove_claim_at``.
+        removed, _occupant = (
+            ConsentFixture._remove_bound_leaf_abs(
+                path, identity, True, report=report))
+        return removed
 
     @classmethod
-    def _verified_move_abs(cls, recorder, source, destination,
-                           source_identity, dest_identity):
-        """Rename only on independently verified endpoints.
+    def _renameat2_flags(cls, src_fd, src_name, dst_fd,
+                         dst_name, flags):
+        """One renameat2 syscall; ``(status, error)``.
 
-        Round 71 (Sol r61 A-N3/A-N4/A-N5): the source
-        identity and the destination condition (the
-        bound occupant identity, or ``None`` for a
-        destination that must be absent) are verified
-        immediately before the rename — no close or
-        other call intervenes between verification
-        and the move — and the landing is verified
-        before the move is trusted: the destination
-        must name the bound source identity and the
-        source pathname must be absent (only
-        file-not-found proves absence). A failed
-        pre-move sample attempts no rename at all.
-        Returns ``(status, error)``: ``"landed"``
-        (landing verified; ``error`` is the latched
-        interrupt when the rename landed and then
-        raised one, else ``None``), ``"failed"``
-        (the rename raised and the landing is
-        disproven), ``"unverified"`` (pre-move
-        verification failed; nothing was renamed),
-        ``"uncertain"`` (the landing could not be
-        verified), or ``"interrupted"`` (an interrupt
-        was latched and the landing is not verified
-        landed). Evidence records are the caller's:
-        only ``"landed"`` lets a caller prune the
-        source location's record.
-
-        Round 72 (Sol r62 A3/A4): sample outcomes
-        are the ``_STAT_ABSENT`` / ``_STAT_ERROR``
-        singletons classified by identity, never
-        strings compared with ``==`` / ``!=`` — an
-        interrupt instance's ``__eq__`` / ``__ne__``
-        never runs, so no interrupt can impersonate
-        absence or raise out of a comparison past a
-        held descriptor's close. Endpoint probes
-        bracket each other: source and destination
-        are each re-sampled after the other's
-        probe, ending on the destination (a
-        substitution during either probe is caught
-        before the rename, and the destructive
-        destination check runs last), and the
-        destination is re-sampled after the
-        landing source probe (a landed entry
-        relocated during that probe is never
-        certified from the stale first sample).
+        ``status`` is ``"ok"``, ``"unavailable"``
+        (no syscall number, no libc symbol, or an
+        ENOSYS/EINVAL/EPERM result), ``"failed"``
+        (``error`` is the errno), or ``"raised"``
+        (``error`` is the exception the syscall seam
+        raised — the move may still have landed;
+        callers settle by identity). Round 75 (Sol
+        r65 A2): every fixture rename that must not
+        overwrite goes through NOREPLACE (or
+        EXCHANGE for a bound occupant) here, never
+        plain rename, so a destination installed
+        after the last absence check is preserved
+        instead of overwritten.
         """
-        def sample(path):
-            observed, failure = recorder._stat_path(path)
-            if failure is None:
-                return ((observed.st_dev, observed.st_ino),
-                        None)
-            return (None, failure)
-
-        def verify_source():
-            identity, failure = sample(source)
-            if failure is _STAT_ABSENT \
-                    or failure is _STAT_ERROR:
-                return ("unverified", None)
-            if failure is not None:
-                return ("interrupted", failure)
-            if identity != source_identity:
-                return ("unverified", None)
-            return None
-
-        def verify_destination():
-            identity, failure = sample(destination)
-            if failure is not None \
-                    and failure is not _STAT_ABSENT \
-                    and failure is not _STAT_ERROR:
-                return ("interrupted", failure)
-            if dest_identity is None:
-                if failure is _STAT_ABSENT:
-                    return None
-                return ("unverified", None)
-            if failure is not None:
-                return ("unverified", None)
-            if identity != dest_identity:
-                return ("unverified", None)
-            return None
-
-        for verify in (verify_source, verify_destination,
-                       verify_source, verify_destination):
-            result = verify()
-            if result is not None:
-                return result
-
-        def bound_check(path, identity):
-            # Round 73 (Sol r63 A3): pathname samples
-            # cannot close the bracket -- a mutation
-            # during the last probe invalidates the
-            # other endpoint's sample. The final
-            # verification binds each pathname to a
-            # held descriptor (O_PATH pins the named
-            # inode itself, symlink included) and
-            # reads the identity from the descriptor,
-            # so a substitute installed during any
-            # stat probe fails the binding before the
-            # rename can move it. Returns None when
-            # the binding holds (``identity`` None
-            # means the name must be absent).
-            try:
-                fd = os.open(
-                    path, os.O_PATH | os.O_NOFOLLOW)
-            except FileNotFoundError:
-                return None if identity is None else (
-                    "unverified", None)
-            except Exception:
-                return ("unverified", None)
-            except BaseException as interrupt:
-                recorder.latch_interrupt(interrupt)
-                return ("interrupted", interrupt)
-            held, failure = None, None
-            try:
-                held = os.fstat(fd)
-            except Exception:
-                failure = ("unverified", None)
-            except BaseException as interrupt:
-                recorder.latch_interrupt(interrupt)
-                failure = ("interrupted", interrupt)
-            close_error = _latch_close_fd(recorder, fd)
-            if failure is not None:
-                return failure
-            if close_error is not None and (
-                    _is_interrupt(close_error)):
-                return ("interrupted", close_error)
-            if identity is None:
-                return ("unverified", None)
-            if (held.st_dev, held.st_ino) != identity:
-                return ("unverified", None)
-            return None
-
-        result = bound_check(source, source_identity)
-        if result is not None:
-            return result
-        result = bound_check(destination, dest_identity)
-        if result is not None:
-            return result
-
-        def landing():
-            dest_seen, dest_failure = sample(destination)
-            if dest_failure is _STAT_ERROR:
-                return ("uncertain", None)
-            if dest_failure is not None \
-                    and dest_failure is not _STAT_ABSENT:
-                return ("interrupted", dest_failure)
-            if dest_seen != source_identity:
-                return ("failed", None)
-            _src_seen, src_failure = sample(source)
-            if src_failure is not None \
-                    and src_failure is not _STAT_ABSENT \
-                    and src_failure is not _STAT_ERROR:
-                return ("interrupted", src_failure)
-            if src_failure is not _STAT_ABSENT:
-                return ("uncertain", None)
-            dest_seen, dest_failure = sample(destination)
-            if dest_failure is _STAT_ERROR:
-                return ("uncertain", None)
-            if dest_failure is not None \
-                    and dest_failure is not _STAT_ABSENT:
-                return ("interrupted", dest_failure)
-            if dest_seen != source_identity:
-                # The landed entry was present at the
-                # first sample and is gone or changed
-                # at the bracket sample: it may have
-                # been relocated, so the landing is
-                # uncertain, never failed-and-pruned.
-                return ("uncertain", None)
-            # Round 73 (Sol r63 A3): the landing is
-            # certified only when descriptor-bound
-            # checks bracket it too -- the source
-            # name absent and the destination still
-            # naming the bound identity after that
-            # absence check, so a source recreated
-            # or a landing relocated during the last
-            # stat probe is never certified landed.
-            result = bound_check(destination, source_identity)
-            if result is not None:
-                return ("uncertain", None) \
-                    if result[0] == "unverified" else result
-            result = bound_check(source, None)
-            if result is not None:
-                return ("uncertain", None) \
-                    if result[0] == "unverified" else result
-            result = bound_check(destination, source_identity)
-            if result is not None:
-                return ("uncertain", None) \
-                    if result[0] == "unverified" else result
-            return ("landed", None)
-
+        syscall_number = cls._RENAMEAT2_SYSCALL.get(
+            platform.machine())
+        if syscall_number is None:
+            return ("unavailable", errno.ENOSYS)
         try:
-            os.rename(source, destination)
-        except Exception as error:
-            status, _seen = landing()
-            if status == "landed":
-                return ("landed", None)
-            if status == "interrupted":
-                return ("interrupted", _seen)
-            return (status, error)
-        except BaseException as interrupt:
-            recorder.latch_interrupt(interrupt)
-            status, _seen = landing()
-            if status == "landed":
-                return ("landed", interrupt)
-            return ("interrupted", interrupt)
-        return landing()
+            libc = ctypes.CDLL(None, use_errno=True)
+            syscall_function = libc.syscall
+        except (OSError, AttributeError):
+            return ("unavailable", errno.ENOSYS)
+        try:
+            result = syscall_function(
+                syscall_number, src_fd, os.fsencode(src_name),
+                dst_fd, os.fsencode(dst_name), flags)
+        except BaseException as raised:
+            return ("raised", raised)
+        if result == 0:
+            return ("ok", None)
+        error_number = ctypes.get_errno()
+        if error_number in (errno.ENOSYS, errno.EINVAL,
+                            errno.EPERM):
+            return ("unavailable", error_number)
+        return ("failed", error_number)
 
     @classmethod
-    def _verified_move_at(cls, recorder, source_dir_fd,
-                          source_name, destination_dir_fd,
-                          destination_name, source_identity,
-                          dest_identity):
-        """Descriptor-relative verified rename.
+    def _noreplace_rename_at(cls, src_fd, src_name, dst_fd,
+                             dst_name):
+        """Rename without replacing; ``(status, error)``.
 
-        The ``_verified_move_abs`` discipline inside
-        held directories (round 71, Sol r61 A-N5):
-        source and destination identities verified
-        immediately before the rename with no
-        intervening call, landing verified before
-        the move is trusted, a failed pre-move
-        sample attempts no rename. Round 72 (Sol
-        r62 A3/A4): singleton-classified samples
-        and bracketed endpoint probes, exactly as
-        in ``_verified_move_abs``.
+        ``status`` is ``"landed"`` (the rename
+        returned success — callers still verify the
+        landing by identity), ``"exists"``,
+        ``"failed"``, or ``"raised"``. Where
+        renameat2 is unavailable the destination
+        absence is re-sampled immediately before a
+        plain rename; that fallback's residual
+        overwrite window is narrowed by the
+        check-name quarantine in ``_check_move_at``
+        and documented in the fix report.
+        """
+        status, error = cls._renameat2_flags(
+            src_fd, src_name, dst_fd, dst_name, 1)
+        if status == "ok":
+            return ("landed", None)
+        if status == "raised":
+            return ("raised", error)
+        if status == "failed":
+            if error == errno.EEXIST:
+                return ("exists", None)
+            return ("failed", OSError(
+                error, os.strerror(error), dst_name))
+        try:
+            os.stat(dst_name, dir_fd=dst_fd,
+                    follow_symlinks=False)
+            return ("exists", None)
+        except FileNotFoundError:
+            pass
+        except BaseException as raised:
+            return ("raised", raised)
+        try:
+            os.rename(src_name, dst_name,
+                      src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        except FileExistsError:
+            return ("exists", None)
+        except BaseException as raised:
+            return ("raised", raised)
+        return ("landed", None)
+
+    @classmethod
+    def _check_move_at(cls, recorder, src_fd, src_name,
+                       dst_fd, dst_name, source_identity,
+                       dest_identity):
+        """Identity-bound move via a check-name quarantine.
+
+        Round 75 (Sol r65 A2): a check-then-rename
+        sequence cannot bind the rename to the
+        checked inode — a substitute swapped in
+        between the identity check and the rename
+        syscall is what the kernel moves. The move
+        therefore lands in two identity-verified
+        stages. First the source name is renamed
+        no-replace to an attempt-unique check name
+        in the source directory and the check
+        occupant's identity is verified against
+        the bound source identity: a substitute
+        moved to the check name is renamed back to
+        the source name and the move refuses, so
+        the substitute ends preserved at its
+        endpoint. Only the verified entry then
+        moves check-to-destination (NOREPLACE, or
+        EXCHANGE against a bound destination
+        occupant whose exchanged entry is removed
+        identity-bound), and the landing is
+        verified; a landing occupant that is not
+        the bound entry is moved back to the
+        source endpoint when it is free. Returns
+        the verified-move status tuple:
+        ``"landed"`` / ``"failed"`` /
+        ``"unverified"`` / ``"uncertain"`` /
+        ``"interrupted"``.
         """
         def sample(dir_fd, name):
             try:
@@ -5544,11 +5638,15 @@ class ConsentFixture:
             except BaseException as interrupt:
                 recorder.latch_interrupt(interrupt)
                 return (None, interrupt)
-            return ((observed.st_dev, observed.st_ino), None)
+            return ((observed.st_dev, observed.st_ino),
+                    None, observed)
+
+        def identity_of(dir_fd, name):
+            result = sample(dir_fd, name)
+            return result[0], result[1]
 
         def verify_source():
-            identity, failure = sample(
-                source_dir_fd, source_name)
+            identity, failure = identity_of(src_fd, src_name)
             if failure is _STAT_ABSENT \
                     or failure is _STAT_ERROR:
                 return ("unverified", None)
@@ -5559,8 +5657,7 @@ class ConsentFixture:
             return None
 
         def verify_destination():
-            identity, failure = sample(
-                destination_dir_fd, destination_name)
+            identity, failure = identity_of(dst_fd, dst_name)
             if failure is not None \
                     and failure is not _STAT_ABSENT \
                     and failure is not _STAT_ERROR:
@@ -5582,15 +5679,6 @@ class ConsentFixture:
                 return result
 
         def bound_check(dir_fd, name, identity):
-            # Round 73 (Sol r63 A3): descriptor-bound
-            # final verification, as in
-            # ``_verified_move_abs`` -- the pathname
-            # is bound to a held O_PATH descriptor
-            # inside the held directory and the
-            # identity is read from the descriptor,
-            # so a substitute installed during the
-            # last stat probe fails before the
-            # rename can move it.
             try:
                 fd = os.open(
                     name, os.O_PATH | os.O_NOFOLLOW,
@@ -5623,74 +5711,762 @@ class ConsentFixture:
                 return ("unverified", None)
             return None
 
-        result = bound_check(
-            source_dir_fd, source_name, source_identity)
+        result = bound_check(src_fd, src_name, source_identity)
         if result is not None:
             return result
-        result = bound_check(
-            destination_dir_fd, destination_name,
-            dest_identity)
+        result = bound_check(dst_fd, dst_name, dest_identity)
         if result is not None:
             return result
-
-        def landing():
-            dest_seen, dest_failure = sample(
-                destination_dir_fd, destination_name)
-            if dest_failure is _STAT_ERROR:
-                return ("uncertain", None)
-            if dest_failure is not None \
-                    and dest_failure is not _STAT_ABSENT:
-                return ("interrupted", dest_failure)
-            if dest_seen != source_identity:
-                return ("failed", None)
-            _src_seen, src_failure = sample(
-                source_dir_fd, source_name)
-            if src_failure is not None \
-                    and src_failure is not _STAT_ABSENT \
-                    and src_failure is not _STAT_ERROR:
-                return ("interrupted", src_failure)
-            if src_failure is not _STAT_ABSENT:
-                return ("uncertain", None)
-            dest_seen, dest_failure = sample(
-                destination_dir_fd, destination_name)
-            if dest_failure is _STAT_ERROR:
-                return ("uncertain", None)
-            if dest_failure is not None \
-                    and dest_failure is not _STAT_ABSENT:
-                return ("interrupted", dest_failure)
-            if dest_seen != source_identity:
-                return ("uncertain", None)
-            for check in (
-                    (destination_dir_fd, destination_name,
-                     source_identity),
-                    (source_dir_fd, source_name, None),
-                    (destination_dir_fd, destination_name,
-                     source_identity)):
-                result = bound_check(*check)
-                if result is not None:
-                    return ("uncertain", None) \
-                        if result[0] == "unverified" \
-                        else result
-            return ("landed", None)
 
         try:
-            os.rename(source_name, destination_name,
-                      src_dir_fd=source_dir_fd,
-                      dst_dir_fd=destination_dir_fd)
-        except Exception as error:
-            status, _seen = landing()
-            if status == "landed":
-                return ("landed", None)
-            if status == "interrupted":
-                return ("interrupted", _seen)
-            return (status, error)
+            check_name = (
+                f"{src_name}.opg-check-"
+                f"{os.urandom(16).hex()}")
         except BaseException as interrupt:
             recorder.latch_interrupt(interrupt)
-            status, _seen = landing()
-            if status == "landed":
-                return ("landed", interrupt)
             return ("interrupted", interrupt)
-        return landing()
+        check_identity, check_failure = identity_of(
+            src_fd, check_name)
+        if check_failure is not _STAT_ABSENT:
+            return ("unverified", None)
+
+        def rename_at(from_fd, from_name, to_fd, to_name):
+            # Round 75 (Sol r65 A2 item 7): a rename
+            # seam that raises — landed or not — is
+            # settled by identity below, never
+            # propagated past the settlement that
+            # decides where the entry sits.
+            try:
+                return cls._noreplace_rename_at(
+                    from_fd, from_name, to_fd, to_name)
+            except BaseException as raised:
+                return ("raised", raised)
+
+        def move_back(from_fd, from_name, to_fd, to_name,
+                      expected_identity):
+            """Rename a verified occupant back; True on landing."""
+            seen, failure = identity_of(from_fd, from_name)
+            if failure is not None or seen != expected_identity:
+                return False
+            target, target_failure = identity_of(to_fd, to_name)
+            if target_failure is not _STAT_ABSENT:
+                return False
+            status, _error = rename_at(
+                from_fd, from_name, to_fd, to_name)
+            landed, landed_failure = identity_of(to_fd, to_name)
+            return landed_failure is None and (
+                landed == expected_identity)
+
+        status, move_error = rename_at(
+            src_fd, src_name, src_fd, check_name)
+        check_identity, check_failure = identity_of(
+            src_fd, check_name)
+        src_seen, src_failure = identity_of(src_fd, src_name)
+        if check_failure is None and (
+                check_identity != source_identity):
+            # A substitute was moved to the check
+            # name: restore it to the source endpoint
+            # and refuse. The genuine entry's
+            # location is wherever the swap left it;
+            # the move reports unverified so no
+            # caller prunes its record.
+            move_back(
+                src_fd, check_name, src_fd, src_name,
+                check_identity)
+            if status == "raised" and _is_interrupt(move_error):
+                recorder.latch_interrupt(move_error)
+                return ("interrupted", move_error)
+            return ("unverified", None)
+        if not (check_failure is None
+                and check_identity == source_identity
+                and src_failure is _STAT_ABSENT):
+            if status == "raised" and _is_interrupt(move_error):
+                recorder.latch_interrupt(move_error)
+                return ("interrupted", move_error)
+            if check_failure is _STAT_ABSENT and (
+                    src_failure is None
+                    and src_seen == source_identity):
+                if status == "exists":
+                    return ("unverified", None)
+                return ("failed", move_error)
+            return ("uncertain", None)
+        # The verified entry sits at the check name.
+        # A rename seam that raised after landing
+        # (round 75, Sol r65 A2 item 7) is settled
+        # here by identity, never discarded as a
+        # collision or an unavailable syscall.
+        pending_interrupt = None
+        if status == "raised" and _is_interrupt(move_error):
+            recorder.latch_interrupt(move_error)
+            pending_interrupt = move_error
+        result = verify_destination()
+        if result is not None:
+            move_back(
+                src_fd, check_name, src_fd, src_name,
+                source_identity)
+            return result
+        result = bound_check(
+            src_fd, check_name, source_identity)
+        if result is not None:
+            move_back(
+                src_fd, check_name, src_fd, src_name,
+                source_identity)
+            return ("uncertain", None) \
+                if result[0] == "unverified" else result
+
+        def settle_landing():
+            dest_seen, dest_failure = identity_of(
+                dst_fd, dst_name)
+            src_now, src_now_failure = identity_of(
+                src_fd, src_name)
+            check_now, check_now_failure = identity_of(
+                src_fd, check_name)
+            # Round 75 (Sol r65 B): an interrupt
+            # sampled during landing settlement
+            # halts recovery moves — the entry and
+            # any claim occupant stay where they
+            # sit, recorded, and the interrupt
+            # surfaces instead of a rename-back
+            # performed after it.
+            for failure in (dest_failure, src_now_failure,
+                            check_now_failure):
+                if failure is not None and (
+                        failure is not _STAT_ABSENT) and (
+                        failure is not _STAT_ERROR):
+                    recorder.latch_interrupt(failure)
+                    return ("interrupted", failure)
+            if dest_failure is None and (
+                    dest_seen == source_identity) and (
+                        src_now_failure is _STAT_ABSENT) and (
+                            check_now_failure is _STAT_ABSENT):
+                result = bound_check(
+                    dst_fd, dst_name, source_identity)
+                if result is not None:
+                    return ("uncertain", None) \
+                        if result[0] == "unverified" else result
+                return ("landed", pending_interrupt)
+            if dest_failure is None and (
+                    dest_seen != source_identity):
+                if check_now_failure is None and (
+                        check_now == source_identity):
+                    # The bound entry never left the
+                    # check name: the destination
+                    # occupant is an independent
+                    # foreign entry, preserved where
+                    # it sits while the bound entry
+                    # returns to the source endpoint.
+                    move_back(
+                        src_fd, check_name, src_fd,
+                        src_name, source_identity)
+                    return ("failed", move_error)
+                # A substitute reached the
+                # destination: restore it to the
+                # source endpoint when free, and
+                # report uncertainty either way.
+                if src_now_failure is _STAT_ABSENT:
+                    move_back(
+                        dst_fd, dst_name, src_fd, src_name,
+                        dest_seen)
+                return ("uncertain", None)
+            if dest_failure is _STAT_ABSENT and (
+                    check_now_failure is None
+                    and check_now == source_identity):
+                return ("failed", move_error)
+            return ("uncertain", None)
+
+        if dest_identity is None:
+            status, move_error = rename_at(
+                src_fd, check_name, dst_fd, dst_name)
+            if status == "raised" and _is_interrupt(move_error):
+                recorder.latch_interrupt(move_error)
+                pending_interrupt = move_error
+            settled = settle_landing()
+            if settled[0] == "failed":
+                move_back(
+                    src_fd, check_name, src_fd, src_name,
+                    source_identity)
+            return settled
+        # Bound destination occupant: EXCHANGE swaps
+        # the verified entry with the occupant, so a
+        # late-installed destination substitute is
+        # exchanged back instead of overwritten.
+        status, move_error = cls._renameat2_flags(
+            src_fd, check_name, dst_fd, dst_name, 2)
+        if status == "unavailable":
+            result = bound_check(dst_fd, dst_name, dest_identity)
+            if result is not None:
+                move_back(
+                    src_fd, check_name, src_fd, src_name,
+                    source_identity)
+                return ("uncertain", None) \
+                    if result[0] == "unverified" else result
+            try:
+                os.rename(check_name, dst_name,
+                          src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+            except BaseException as raised:
+                if _is_interrupt(raised):
+                    recorder.latch_interrupt(raised)
+                    pending_interrupt = raised
+                move_error = raised
+            dest_seen, dest_failure = identity_of(
+                dst_fd, dst_name)
+            if dest_failure is None and (
+                    dest_seen == source_identity):
+                _src, src_failure = identity_of(
+                    src_fd, src_name)
+                result = bound_check(
+                    dst_fd, dst_name, source_identity)
+                if src_failure is _STAT_ABSENT and (
+                        result is None):
+                    return ("landed", pending_interrupt)
+                return ("uncertain", None) \
+                    if result is None or (
+                        result[0] == "unverified") else result
+            # The bound occupant (or a substitute for
+            # it) still sits at the destination: it
+            # is preserved there, and the verified
+            # entry returns from the check name to
+            # the source endpoint. Only when the
+            # check occupant is gone and the
+            # destination holds a different entry
+            # did the rename move a substitute onto
+            # the destination; that substitute is
+            # restored to the source endpoint.
+            check_now, check_now_failure = identity_of(
+                src_fd, check_name)
+            if check_now_failure is None and (
+                    check_now == source_identity):
+                move_back(
+                    src_fd, check_name, src_fd, src_name,
+                    source_identity)
+                return ("failed", move_error)
+            if dest_failure is None:
+                _src, src_now_failure = identity_of(
+                    src_fd, src_name)
+                if src_now_failure is _STAT_ABSENT:
+                    move_back(
+                        dst_fd, dst_name, src_fd, src_name,
+                        dest_seen)
+            return ("uncertain", None)
+        if status == "raised" and _is_interrupt(move_error):
+            recorder.latch_interrupt(move_error)
+            pending_interrupt = move_error
+        dest_seen, dest_failure = identity_of(dst_fd, dst_name)
+        check_now, check_now_failure = identity_of(
+            src_fd, check_name)
+        if dest_failure is None and (
+                dest_seen == source_identity) and (
+                    check_now_failure is None
+                    and check_now == dest_identity):
+            occupant_stat = sample(src_fd, check_name)[2]
+            removed, _occupant = cls._remove_bound_leaf_at(
+                src_fd, check_name, dest_identity,
+                stat.S_ISDIR(occupant_stat.st_mode))
+            if removed:
+                src_now, src_now_failure = identity_of(
+                    src_fd, src_name)
+                if src_now_failure is _STAT_ABSENT:
+                    # Round 75: the destination is
+                    # re-verified after the source
+                    # probe — a landed entry relocated
+                    # during that probe is never
+                    # certified from the stale first
+                    # destination sample.
+                    result = bound_check(
+                        dst_fd, dst_name, source_identity)
+                    if result is not None:
+                        return ("uncertain", None) \
+                            if result[0] == "unverified" \
+                            else result
+                    return ("landed", pending_interrupt)
+                return ("uncertain", None)
+            # The exchanged occupant could not be
+            # removed identity-bound: exchange back
+            # so both endpoints keep their entries.
+            cls._renameat2_flags(
+                dst_fd, dst_name, src_fd, check_name, 2)
+            move_back(
+                src_fd, check_name, src_fd, src_name,
+                source_identity)
+            return ("uncertain", None)
+        if dest_failure is None and (
+                dest_seen != source_identity):
+            if check_now_failure is None and (
+                    check_now == source_identity) and (
+                    dest_seen == dest_identity):
+                # The exchange demonstrably did not
+                # land — both endpoints still hold
+                # their bound entries. Restore the
+                # verified entry to the source
+                # endpoint and fail; nothing is
+                # exchanged back.
+                move_back(
+                    src_fd, check_name, src_fd, src_name,
+                    source_identity)
+                return ("failed", move_error)
+            # A substitute was exchanged: swap it
+            # back to the destination endpoint, then
+            # restore the verified entry to source.
+            cls._renameat2_flags(
+                dst_fd, dst_name, src_fd, check_name, 2)
+            move_back(
+                src_fd, check_name, src_fd, src_name,
+                source_identity)
+            return ("uncertain", None)
+        move_back(
+            src_fd, check_name, src_fd, src_name,
+            source_identity)
+        return ("uncertain", None)
+
+    @classmethod
+    def _check_move_abs(cls, recorder, source, destination,
+                        source_identity, dest_identity):
+        """Check-name move for absolute pathnames.
+
+        Splits both pathnames at their parent
+        directories, pins the parents by descriptor
+        (identity-compared against the pathname),
+        and delegates to ``_check_move_at`` so the
+        leaf moves are descriptor-relative.
+        """
+        def split(text):
+            parent, separator, leaf = text.rpartition("/")
+            if not separator or not leaf:
+                return None
+            return (parent or "/", leaf)
+
+        source_parts = split(source)
+        dest_parts = split(destination)
+        if source_parts is None or dest_parts is None:
+            return ("unverified", None)
+        fds = []
+        try:
+            for parent, _leaf in (source_parts, dest_parts):
+                fd = os.open(
+                    parent,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                fds.append(fd)
+                held = os.fstat(fd)
+                current = os.lstat(parent)
+                if (held.st_dev, held.st_ino) != (
+                        current.st_dev, current.st_ino):
+                    return ("unverified", None)
+        except FileNotFoundError:
+            return ("unverified", None)
+        except Exception:
+            return ("unverified", None)
+        except BaseException as interrupt:
+            recorder.latch_interrupt(interrupt)
+            return ("interrupted", interrupt)
+        try:
+            result = cls._check_move_at(
+                recorder, fds[0], source_parts[1],
+                fds[1], dest_parts[1],
+                source_identity, dest_identity)
+        finally:
+            close_interrupt = None
+            for fd in fds:
+                error = _latch_close_fd(recorder, fd)
+                if error is not None and _is_interrupt(error) \
+                        and close_interrupt is None:
+                    close_interrupt = error
+        if close_interrupt is not None:
+            if result[0] == "landed":
+                return ("landed", close_interrupt)
+            if result[0] != "interrupted":
+                return ("interrupted", close_interrupt)
+        return result
+
+    @classmethod
+    def _remove_bound_leaf_at(cls, dir_fd, name, identity,
+                              is_dir, report=None, errors=None):
+        """Remove a leaf only while it names ``identity``.
+
+        Round 75 (Sol r65 A2): the leaf is first
+        renamed no-replace to an attempt-unique
+        check name in the same directory and the
+        check occupant is verified against the
+        bound identity; a substitute moved to the
+        check name is renamed back and preserved.
+        Only the verified occupant is unlinked or
+        rmdir'd, and the removal is confirmed: the
+        check name is absent, a removed file's
+        pinned descriptor shows no remaining link,
+        and the original name holds no replacement
+        (a replacement there is preserved and the
+        removal reports uncertainty). Returns
+        ``(removed, occupant_identity)``: ``True``
+        only when this call's own removal removed
+        the bound entry. Absence proves absence at
+        that name only and returns ``False``.
+        Interrupts propagate after a move-back
+        attempt restores a verified occupant.
+        """
+        def sample(sample_name):
+            try:
+                observed = os.stat(
+                    sample_name, dir_fd=dir_fd,
+                    follow_symlinks=False)
+            except FileNotFoundError:
+                return (None, _STAT_ABSENT)
+            except Exception:
+                return (None, _STAT_ERROR)
+            return ((observed.st_dev, observed.st_ino), None)
+
+        if identity is None:
+            return (False, None)
+        seen, failure = sample(name)
+        if failure is not None:
+            return (False, None)
+        if seen != identity:
+            return (False, seen)
+        try:
+            pin_fd = os.open(
+                name, os.O_PATH | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except Exception:
+            return (False, None)
+        try:
+            held = os.fstat(pin_fd)
+            if (held.st_dev, held.st_ino) != identity:
+                return (False, (held.st_dev, held.st_ino))
+            try:
+                check_name = (
+                    f"{name}.opg-check-{os.urandom(16).hex()}")
+            except Exception:
+                return (False, identity)
+            check_seen, check_failure = sample(check_name)
+            if check_failure is not _STAT_ABSENT:
+                return (False, identity)
+
+            def move_back():
+                current, current_failure = sample(check_name)
+                if current_failure is not None or (
+                        current != identity):
+                    return False
+                target, target_failure = sample(name)
+                if target_failure is not _STAT_ABSENT:
+                    return False
+                cls._noreplace_rename_at(
+                    dir_fd, check_name, dir_fd, name)
+                landed, landed_failure = sample(name)
+                return landed_failure is None and (
+                    landed == identity)
+
+            status, _error = cls._noreplace_rename_at(
+                dir_fd, name, dir_fd, check_name)
+
+            def note_check():
+                if report is not None:
+                    report.append(check_name)
+
+            check_seen, check_failure = sample(check_name)
+            if check_failure is None and check_seen != identity:
+                # A substitute was quarantined:
+                # restore it to the leaf name.
+                target, target_failure = sample(name)
+                if target_failure is _STAT_ABSENT:
+                    cls._noreplace_rename_at(
+                        dir_fd, check_name, dir_fd, name)
+                    restored_seen, restored_failure = sample(
+                        name)
+                    if not (restored_failure is None
+                            and restored_seen == check_seen):
+                        note_check()
+                else:
+                    note_check()
+                return (False, check_seen)
+            if not (check_failure is None
+                    and check_seen == identity):
+                # Round 75 (Sol r65 A2): a quarantine
+                # rename that demonstrably did not move
+                # — the check name is absent and the
+                # leaf still names the bound identity
+                # on bracketed samples against the
+                # pinned descriptor — falls back to a
+                # direct identity-verified removal at
+                # the leaf name, so a rename seam that
+                # returns without moving cannot strand
+                # a removable bound entry. A raised
+                # interrupt never takes this route.
+                if status == "raised" and (
+                        _is_interrupt(_error)):
+                    move_back()
+                    raise _error
+                name_seen, name_failure = sample(name)
+                if check_failure is _STAT_ABSENT and (
+                        name_failure is None
+                        and name_seen == identity):
+                    held_now = os.fstat(pin_fd)
+                    name_seen, name_failure = sample(name)
+                    if (held_now.st_dev,
+                            held_now.st_ino) == identity \
+                            and name_failure is None \
+                            and name_seen == identity:
+                        try:
+                            if is_dir:
+                                os.rmdir(name, dir_fd=dir_fd)
+                            else:
+                                os.unlink(name, dir_fd=dir_fd)
+                        except Exception as removal_error:
+                            if errors is not None:
+                                errors.append(removal_error)
+                            return (False, identity)
+                        gone_seen, gone_failure = sample(name)
+                        if gone_failure is not _STAT_ABSENT:
+                            return (False, gone_seen)
+                        if not is_dir and (
+                                os.fstat(pin_fd).st_nlink != 0):
+                            return (False, None)
+                        return (True, None)
+                note_check()
+                return (False, None)
+            if status == "raised" and _is_interrupt(_error):
+                # The quarantine rename landed and then
+                # raised an interrupt: restore the
+                # verified occupant and surface the
+                # interrupt instead of removing past it.
+                move_back()
+                raise _error
+            try:
+                if is_dir:
+                    os.rmdir(check_name, dir_fd=dir_fd)
+                else:
+                    os.unlink(check_name, dir_fd=dir_fd)
+            except Exception as removal_error:
+                if errors is not None:
+                    errors.append(removal_error)
+                current, current_failure = sample(check_name)
+                if current_failure is None and (
+                        current == identity):
+                    if not move_back():
+                        note_check()
+                    return (False, identity)
+                note_check()
+                return (False, current)
+            except BaseException:
+                move_back()
+                raise
+            check_seen, check_failure = sample(check_name)
+            if check_failure is not _STAT_ABSENT:
+                note_check()
+                return (False, check_seen)
+            if not is_dir:
+                try:
+                    remaining = os.fstat(pin_fd)
+                except Exception:
+                    return (False, None)
+                if remaining.st_nlink != 0:
+                    # The pinned entry still has a
+                    # link: it was relocated, and
+                    # whatever the unlink removed was
+                    # not proven to be it.
+                    note_check()
+                    return (False, None)
+            occupant, occupant_failure = sample(name)
+            if occupant_failure is None:
+                return (False, occupant)
+            if occupant_failure is not _STAT_ABSENT:
+                return (False, None)
+            return (True, None)
+        finally:
+            close_error = _close_fd(pin_fd)
+            if close_error is not None and (
+                    _is_interrupt(close_error)):
+                raise close_error
+
+    @classmethod
+    def _remove_bound_leaf_abs(cls, path, identity, is_dir,
+                               report=None, errors=None):
+        """Absolute-path form of ``_remove_bound_leaf_at``."""
+        text = cls._exact_text(path)
+        parent, separator, leaf = text.rpartition("/")
+        if not separator or not leaf:
+            return (False, None)
+        try:
+            dir_fd = os.open(
+                parent or "/",
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except Exception:
+            return (False, None)
+        try:
+            held = os.fstat(dir_fd)
+            current = os.lstat(parent or "/")
+            if (held.st_dev, held.st_ino) != (
+                    current.st_dev, current.st_ino):
+                return (False, None)
+            inner_report = []
+            result = cls._remove_bound_leaf_at(
+                dir_fd, leaf, identity, is_dir,
+                report=inner_report, errors=errors)
+            if report is not None:
+                prefix = (parent + "/") if parent else ""
+                report.extend(
+                    prefix + name for name in inner_report)
+            return result
+        finally:
+            close_error = _close_fd(dir_fd)
+            if close_error is not None and (
+                    _is_interrupt(close_error)):
+                raise close_error
+
+    @classmethod
+    def _replace_bound_file(cls, dir_fd, temp_name, dest_name,
+                            expected_identity):
+        """Publish a staging file only while it names the bound inode.
+
+        Round 75 (Sol r65 A2): publication is
+        identity-bound end to end. The staging
+        inode is held by descriptor and hard-linked
+        to an attempt-unique check name through
+        that descriptor (``/proc/self/fd``), so the
+        check name names the written inode itself,
+        never whichever leaf a substitution
+        installed at the staging name. The check
+        name is verified, replaced onto the
+        destination, and the landing verified
+        against the same identity. A substitute
+        swapped onto the check name at the replace
+        seam is preserved at a recorded name, the
+        destination is repaired from the held
+        descriptor, and the publication reports
+        uncertainty instead of publishing the
+        substitute. Where hard-linking through the
+        descriptor is unavailable, the staging leaf
+        is quarantined to the check name by rename
+        and verified there before the replace.
+        """
+        def sample(name):
+            try:
+                observed = os.stat(
+                    name, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                return None
+            return (observed.st_dev, observed.st_ino)
+
+        if sample(temp_name) != expected_identity:
+            raise OSError(
+                "staging file identity mismatch; "
+                "publication refused")
+        fd = os.open(
+            temp_name, os.O_RDONLY | os.O_NOFOLLOW,
+            dir_fd=dir_fd)
+        try:
+            held = os.fstat(fd)
+            if (held.st_dev, held.st_ino) != expected_identity:
+                raise OSError(
+                    "staging file identity mismatch; "
+                    "publication refused")
+
+            def link_check():
+                name = (
+                    f"{temp_name}.opg-check-"
+                    f"{os.urandom(16).hex()}")
+                os.link(
+                    f"/proc/self/fd/{fd}", name,
+                    dst_dir_fd=dir_fd)
+                if sample(name) != expected_identity:
+                    raise OSError(
+                        "staging file identity mismatch; "
+                        "publication refused")
+                return name
+
+            try:
+                check_name = link_check()
+            except OSError:
+                check_name = (
+                    f"{temp_name}.opg-check-"
+                    f"{os.urandom(16).hex()}")
+                status, _error = cls._noreplace_rename_at(
+                    dir_fd, temp_name, dir_fd, check_name)
+                if sample(check_name) != expected_identity:
+                    if sample(temp_name) is None and (
+                            sample(check_name) is not None):
+                        cls._noreplace_rename_at(
+                            dir_fd, check_name, dir_fd,
+                            temp_name)
+                    raise OSError(
+                        "staging file identity mismatch; "
+                        "publication refused")
+            os.replace(check_name, dest_name,
+                       src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            if sample(dest_name) == expected_identity:
+                cls._remove_bound_leaf_at(
+                    dir_fd, temp_name, expected_identity,
+                    False)
+                return
+            # A substitute reached the destination:
+            # preserve it by hard link, repair the
+            # destination from the held descriptor,
+            # and report uncertainty.
+            preserved_name = (
+                f"{dest_name}.opg-preserved-"
+                f"{os.urandom(16).hex()}")
+            try:
+                occupant_fd = os.open(
+                    dest_name, os.O_RDONLY | os.O_NOFOLLOW,
+                    dir_fd=dir_fd)
+                try:
+                    os.link(
+                        f"/proc/self/fd/{occupant_fd}",
+                        preserved_name, dst_dir_fd=dir_fd)
+                finally:
+                    os.close(occupant_fd)
+                repair_name = link_check()
+                os.replace(
+                    repair_name, dest_name,
+                    src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except OSError as repair_error:
+                raise OSError(
+                    "publication landing could not be "
+                    "verified") from repair_error
+            if sample(dest_name) != expected_identity:
+                raise OSError(
+                    "publication landing could not be verified")
+            raise OSError(
+                "publication landing substituted; "
+                f"occupant preserved at {preserved_name}")
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def _verified_move_abs(cls, recorder, source, destination,
+                           source_identity, dest_identity):
+        """Rename only on independently verified endpoints.
+
+        Round 75 (Sol r65 A2): the verified move is
+        the check-name quarantine move — endpoints
+        bracket-verified and descriptor-bound, the
+        source renamed to an attempt-unique check
+        name and re-verified there before the
+        no-replace (or exchange) move to the
+        destination, the landing verified, and a
+        substitute at either stage restored to its
+        endpoint with the move refused. Returns
+        ``(status, error)``: ``"landed"``,
+        ``"failed"``, ``"unverified"``,
+        ``"uncertain"``, or ``"interrupted"``.
+        Only ``"landed"`` lets a caller prune the
+        source location's record.
+        """
+        return cls._check_move_abs(
+            recorder, source, destination,
+            source_identity, dest_identity)
+
+    @classmethod
+    def _verified_move_at(cls, recorder, source_dir_fd,
+                          source_name, destination_dir_fd,
+                          destination_name, source_identity,
+                          dest_identity):
+        """Descriptor-relative verified rename.
+
+        The ``_verified_move_abs`` check-name
+        discipline inside held directories (round
+        75, Sol r65 A2).
+        """
+        return cls._check_move_at(
+            recorder, source_dir_fd, source_name,
+            destination_dir_fd, destination_name,
+            source_identity, dest_identity)
 
     @classmethod
     def _rename_noreplace(cls, source, destination,
@@ -5856,46 +6632,1149 @@ class ConsentFixture:
                     return False
                 return True
 
-            try:
-                result = syscall_function(
-                    syscall_number, -100, os.fsencode(source),
-                    -100, os.fsencode(destination), 1)
-            except BaseException as syscall_error:
-                # Round 73 (Sol r63 A4): a syscall seam
-                # that moves and then raises is settled
-                # by its landing, never bypassed.
+            # Round 75 (Sol r65 A2): the primary
+            # syscall move runs through a check-name
+            # quarantine. The source is renamed to an
+            # attempt-unique check name first and the
+            # occupant verified against the bound
+            # source identity, so a substitute swapped
+            # in between the identity check and the
+            # syscall is restored to the source
+            # pathname instead of being moved. A move
+            # that lands and then reports failure —
+            # a raised seam or an ENOSYS/EINVAL/EPERM
+            # return after landing — is settled by
+            # identity at the check and destination
+            # names before any fallback or collision
+            # retry can discard it.
+            check_name = (
+                f"{source}.opg-check-{os.urandom(16).hex()}")
+
+            def move_check_back():
+                seen, seen_failure = primary_sample(check_name)
+                if seen_failure is not None or (
+                        seen != source_identity):
+                    return False
+                _src, src_failure = primary_sample(source)
+                if src_failure is not _STAT_ABSENT:
+                    return False
+                status, _error = cls._renameat2_flags(
+                    -100, check_name, -100, source, 1)
+                if status == "unavailable":
+                    try:
+                        os.rename(check_name, source)
+                    except BaseException:
+                        return False
+                landed, landed_failure = primary_sample(source)
+                return landed_failure is None and (
+                    landed == source_identity)
+
+            def settle_raised(raised):
                 try:
                     landed = syscall_landing()
                 except BaseException as landing_error:
-                    if _is_interrupt(syscall_error):
-                        raise syscall_error
+                    if _is_interrupt(raised):
+                        raise raised
                     if _is_interrupt(landing_error):
                         raise landing_error
                     raise OSError(
                         "no-replace rename landing could "
-                        "not be verified") from syscall_error
-                if not landed:
+                        "not be verified") from raised
+                if landed:
+                    if _is_interrupt(raised):
+                        raise raised
+                    return True
+                return False
+
+            status, syscall_error = cls._renameat2_flags(
+                -100, source, -100, check_name, 1)
+            check_seen, check_failure = primary_sample(
+                check_name)
+            src_seen, src_failure = primary_sample(source)
+            if check_failure is None and (
+                    check_seen != source_identity):
+                # A substitute reached the check name:
+                # restore it to the source pathname.
+                if src_failure is _STAT_ABSENT:
+                    cls._renameat2_flags(
+                        -100, check_name, -100, source, 1)
+                if status == "raised" and _is_interrupt(
+                        syscall_error):
                     raise syscall_error
-                if _is_interrupt(syscall_error):
+                raise OSError(
+                    "rename source identity mismatch; "
+                    "move refused")
+            if check_failure is None and (
+                    check_seen == source_identity) and (
+                        src_failure is _STAT_ABSENT):
+                if status == "raised" and _is_interrupt(
+                        syscall_error):
+                    move_check_back()
                     raise syscall_error
-                return
-            if result == 0:
-                if not syscall_landing():
+                final_status, final_error = (
+                    cls._renameat2_flags(
+                        -100, check_name, -100,
+                        destination, 1))
+                if final_status == "ok":
+                    if not syscall_landing():
+                        raise OSError(
+                            "no-replace rename landing could "
+                            "not be verified")
+                    return
+                if final_status == "raised":
+                    if settle_raised(final_error):
+                        return
+                    move_check_back()
+                    raise final_error
+                if final_status == "failed":
+                    if syscall_landing():
+                        return
+                    move_check_back()
+                    if final_error == errno.EEXIST:
+                        raise FileExistsError(
+                            errno.EEXIST,
+                            os.strerror(errno.EEXIST),
+                            destination)
                     raise OSError(
-                        "no-replace rename landing could "
-                        "not be verified")
-                return
-            error_number = ctypes.get_errno()
-            if error_number not in (errno.ENOSYS, errno.EINVAL,
-                                    errno.EPERM):
-                # A failure return after the move
-                # landed is likewise settled by the
-                # landing before it is reported.
+                        final_error,
+                        os.strerror(final_error), destination)
+                # Unavailable after the check move
+                # landed: settle the destination
+                # landing, else restore the source and
+                # fall through to the claim fallback.
                 if syscall_landing():
                     return
-                raise OSError(error_number,
-                              os.strerror(error_number),
-                              destination)
+                move_check_back()
+            elif status == "raised":
+                if settle_raised(syscall_error):
+                    return
+                raise syscall_error
+            elif status == "failed":
+                if syscall_landing():
+                    return
+                if syscall_error == errno.EEXIST:
+                    raise FileExistsError(
+                        errno.EEXIST,
+                        os.strerror(errno.EEXIST), destination)
+                raise OSError(
+                    syscall_error,
+                    os.strerror(syscall_error), destination)
+            elif status == "ok":
+                if syscall_landing():
+                    return
+                raise OSError(
+                    "no-replace rename landing could "
+                    "not be verified")
+            # renameat2 unavailable: fall through to the
+            # atomic-claim rename below.
+        # Record the claim intent before the exclusive
+        # mkdir: an interrupt after the kernel creates the
+        # claim but before the call returns must not leave
+        # the created destination unrecorded (Sol r57 B5).
+        seq, _created = recorder.intent(
+            "claimabs", (destination,))
+
+        def signal(texts, cause):
+            return cls._placeholder_signal(tuple(texts))
+
+        # Sample the destination before the create
+        # (round 71, Sol r61 A-N2): an occupant
+        # already present is a genuinely taken name
+        # (file-exists, caller retries the next
+        # candidate); an occupant appearing only
+        # with the mkdir call itself — a
+        # create-then-fail seam or a concurrent
+        # creator — is unbound and signals uncertain
+        # instead of being pruned and retried past.
+        pre_existing = False
+        try:
+            os.lstat(destination)
+            pre_existing = True
+        except FileNotFoundError:
+            pre_existing = False
+        except Exception:
+            pre_existing = False
+        except BaseException:
+            recorder.latch_interrupt(sys.exc_info()[1])
+            recorder.observe(seq)
+            raise
+        if pre_existing:
+            recorder.prune(seq)
+            raise FileExistsError(
+                errno.EEXIST, os.strerror(errno.EEXIST),
+                destination)
+        try:
+            os.mkdir(destination, 0o700)
+        except FileExistsError as error:
+            # Round 71 (Sol r61 A-N2): a file-exists
+            # result after the create may have landed
+            # (a create-then-fail seam) strands the
+            # occupant if the intent is pruned and the
+            # caller retries the next candidate. Only
+            # a destination observed absent proves
+            # nothing was created; a surviving
+            # occupant stays recorded uncertain and
+            # signals.
+            status, _latched = recorder.observe(seq)
+            if status == "absent":
+                raise
+            recorder.mark_uncertain(seq)
+            raise signal((destination,), error) from error
+        except OSError as error:
+            # Round 71 (Sol r61 A-N2): a post-create
+            # ordinary failure (the mkdir created the
+            # claim, then raised) leaves the occupant
+            # recorded uncertain and signalled, so
+            # the exit surfaces the unverified claim
+            # alongside any verified root. Only an
+            # absent destination is a plain
+            # unavailable rename.
+            status, _latched = recorder.observe(seq)
+            if status == "absent":
+                raise OSError(
+                    f"no-replace rename unavailable for {destination}"
+                ) from error
+            recorder.mark_uncertain(seq)
+            raise signal((destination,), error) from error
+        except BaseException:
+            recorder.latch_interrupt(sys.exc_info()[1])
+            recorder.observe(seq)
+            raise
+        # Bracket the claim occupant (round 69, Sol
+        # r58 A8/B5): sample the pathname before the
+        # open and the descriptor after it. Round 70
+        # (Sol r60 A2): agreement still cannot tie
+        # the occupant to the exclusive mkdir — a
+        # substitute swapped in during the mkdir
+        # call itself satisfies both samples — so the
+        # occupant's identity is never promoted as
+        # established evidence. Round 71 (Sol r61
+        # A-N1): because the occupant cannot be
+        # bound to the create, the rename never
+        # replaces it. The occupant is moved aside
+        # to a recorded check name by a verified
+        # move (preserved, uncertain), the tree is
+        # renamed onto the verified-absent
+        # destination by a verified move, and the
+        # stranded occupant is signalled — the
+        # fallback fails closed with every occupant
+        # preserved and named.
+        # Round 75 (Sol r65 A2): the occupant is
+        # bound to the held descriptor before it is
+        # moved anywhere. The descriptor opens
+        # first, a token file is created through it,
+        # the pathname sample must still name the
+        # held inode, and a check-name round trip
+        # must preserve identity and token. A
+        # substitute swapped in after the mkdir —
+        # at the pathname sample or during the
+        # round trip — fails the binding and is
+        # left in place, signalled uncertain; only
+        # the continuity-bound occupant is moved
+        # aside below. The mkdir-to-open window
+        # itself remains a documented residual: no
+        # syscall ties a directory create to a
+        # descriptor.
+        claim_fd = None
+        sampled_identity = None
+        token_name = None
+        token_identity = None
+        try:
+            first_stat = os.lstat(destination)
+            claim_identity = (
+                first_stat.st_dev, first_stat.st_ino)
+            claim_fd = os.open(
+                destination,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            claim_stat = os.fstat(claim_fd)
+            if (claim_stat.st_dev,
+                    claim_stat.st_ino) != claim_identity:
+                raise OSError(
+                    "rename claim replaced during sampling")
+            token_name = (
+                f".opg-claim-token-{os.urandom(16).hex()}")
+            token_fd = os.open(
+                token_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                dir_fd=claim_fd)
+            try:
+                os.write(token_fd, token_name.encode())
+                token_stat = os.fstat(token_fd)
+                token_identity = (
+                    token_stat.st_dev, token_stat.st_ino)
+            finally:
+                os.close(token_fd)
+            sampled = os.lstat(destination)
+            sampled_identity = (
+                sampled.st_dev, sampled.st_ino)
+        except Exception as error:
+            fd, claim_fd = claim_fd, None
+            if fd is not None:
+                _latch_close_fd(recorder, fd)
+            recorder.observe(seq)
+            raise signal((destination,), error) from error
+        except BaseException:
+            recorder.latch_interrupt(sys.exc_info()[1])
+            fd, claim_fd = claim_fd, None
+            if fd is not None:
+                _latch_close_fd(recorder, fd)
+            recorder.observe(seq)
+            raise
+        if claim_identity != sampled_identity:
+            fd, claim_fd = claim_fd, None
+            close_error = _latch_close_fd(recorder, fd)
+            recorder.mark_uncertain(seq)
+            if close_error is not None and _is_interrupt(close_error):
+                raise close_error
+            raise signal(
+                (destination,),
+                OSError("rename claim replaced during sampling"))
+        continuity_name = (
+            f"{destination}.opg-claim-continuity-"
+            f"{os.urandom(16).hex()}")
+        continuity_ok = False
+        try:
+            status, _move_error = cls._check_move_abs(
+                recorder, destination, continuity_name,
+                claim_identity, None)
+            if status == "landed":
+                token_seen = os.stat(
+                    token_name, dir_fd=claim_fd,
+                    follow_symlinks=False)
+                if (token_seen.st_dev, token_seen.st_ino) == (
+                        token_identity):
+                    back_status, _back_error = (
+                        cls._check_move_abs(
+                            recorder, continuity_name,
+                            destination, claim_identity, None))
+                    continuity_ok = back_status == "landed"
+        except BaseException:
+            recorder.latch_interrupt(sys.exc_info()[1])
+            fd, claim_fd = claim_fd, None
+            _latch_close_fd(recorder, fd)
+            recorder.observe(seq)
+            raise
+        if not continuity_ok:
+            fd, claim_fd = claim_fd, None
+            close_error = _latch_close_fd(recorder, fd)
+            recorder.mark_uncertain(seq)
+            if close_error is not None and _is_interrupt(close_error):
+                raise close_error
+            raise signal(
+                (destination, continuity_name),
+                OSError("rename claim continuity unproven"))
+        removed, _occupant = cls._remove_bound_leaf_at(
+            claim_fd, token_name, token_identity, False)
+        if not removed:
+            fd, claim_fd = claim_fd, None
+            close_error = _latch_close_fd(recorder, fd)
+            recorder.mark_uncertain(seq)
+            if close_error is not None and _is_interrupt(close_error):
+                raise close_error
+            raise signal(
+                (destination,),
+                OSError("rename claim token removal unproven"))
+        recorder.mark_uncertain(seq)
+        # Bind the source identity before any move can
+        # land (round 70, Sol r60 A2/B3; round 71,
+        # Sol r61 A-N3): a failed source sample
+        # attempts no rename — the claim occupant is
+        # preserved uncertain and the rename fails
+        # closed.
+        try:
+            source_stat = os.lstat(source)
+            source_identity = (
+                source_stat.st_dev, source_stat.st_ino)
+        except Exception as error:
+            fd, claim_fd = claim_fd, None
+            _latch_close_fd(recorder, fd)
+            recorder.mark_uncertain(seq)
+            raise signal((destination,), error) from error
+        except BaseException:
+            recorder.latch_interrupt(sys.exc_info()[1])
+            fd, claim_fd = claim_fd, None
+            _latch_close_fd(recorder, fd)
+            recorder.observe(seq)
+            raise
+        # Round 74 (Sol r64 A2): the fallback route
+        # verifies the proof-bound identity at the
+        # same boundary — after source sampling,
+        # before any move can land. A substitute is
+        # left in place; the fixture's claim
+        # occupant stays preserved uncertain and the
+        # rename fails closed.
+        if expected_source_identity is not None and (
+                source_identity != expected_source_identity):
+            fd, claim_fd = claim_fd, None
+            _latch_close_fd(recorder, fd)
+            recorder.mark_uncertain(seq)
+            raise signal(
+                (destination,),
+                OSError(
+                    "rename source identity mismatch; "
+                    "move refused"))
+        recorder.set_tree_identity(source_identity)
+        # Move the unbound occupant aside, preserved.
+        # Round 72 (Sol r62 A3/A8): the claim
+        # descriptor stays open through every move
+        # below — including the rename-back — so
+        # the claim inode stays pinned against
+        # reuse, and every exit closes it exactly
+        # once through the latch; no move outcome
+        # unwinds past the close.
+        def close_claim():
+            nonlocal claim_fd
+            if claim_fd is None:
+                return None
+            fd, claim_fd = claim_fd, None
+            return _latch_close_fd(recorder, fd)
+
+        try:
+            check_token = os.urandom(16).hex()
+        except Exception as error:
+            close_claim()
+            raise signal((destination,), error) from error
+        except BaseException:
+            recorder.latch_interrupt(sys.exc_info()[1])
+            close_claim()
+            raise
+        check_name = (
+            f"{destination}.opg-claim-check-{check_token}")
+        # The check record carries no expected
+        # identity: the occupant's continuity from
+        # the held descriptor is verified by the
+        # move itself, but its provenance stays
+        # unbound, so settlement renders it
+        # unverified, never promoted.
+        check_seq, _made = recorder.intent(
+            "claimabs", (check_name,))
+        try:
+            status, move_error = cls._verified_move_abs(
+                recorder, destination, check_name,
+                claim_identity, None)
+        except BaseException:
+            close_claim()
+            recorder.observe(seq)
+            recorder.observe(check_seq)
+            raise
+        if status != "landed":
+            close_claim()
+            recorder.observe(seq)
+            recorder.observe(check_seq)
+            if status == "interrupted":
+                raise move_error
+            raise signal(
+                (destination, check_name), move_error)
+        # The occupant sits at the check name with
+        # continuity of identity from the held
+        # descriptor; its provenance stays unbound,
+        # so the record stays uncertain, never
+        # promoted.
+        recorder.mark_uncertain(check_seq)
+        if move_error is not None:
+            close_claim()
+            recorder.prune(seq)
+            raise move_error
+        # Rename the tree onto the verified-absent
+        # destination.
+        try:
+            status, move_error = cls._verified_move_abs(
+                recorder, source, destination,
+                source_identity, None)
+        except BaseException:
+            close_claim()
+            recorder.observe(seq)
+            recorder.observe(check_seq)
+            raise
+        if status == "landed":
+            recorder.prune(seq)
+            close_error = close_claim()
+            if move_error is not None:
+                raise move_error
+            if close_error is not None and _is_interrupt(close_error):
+                raise close_error
+            # The tree landed on the verified-absent
+            # destination. The mkdir claim's occupant
+            # could not be bound to the create, so it
+            # was never replaced or removed: it
+            # remains preserved at the check name,
+            # recorded uncertain, and surfaces on
+            # every diagnostic exit (round 71, Sol
+            # r61 A-N1/A-N2).
+            return
+        if status == "interrupted":
+            close_claim()
+            recorder.observe(seq)
+            recorder.observe(check_seq)
+            raise move_error
+        if status == "unverified":
+            # A failed pre-move sample attempts no
+            # recovery rename (round 72, Sol r62
+            # A2): the occupant stays at the check
+            # name, both locations are observed,
+            # and the exit signals them instead of
+            # renaming the occupant back on
+            # unverified endpoints.
+            close_claim()
+            recorder.observe(seq)
+            recorder.observe(check_seq)
+            raise signal(
+                (destination, check_name), move_error)
+        # The tree rename was attempted on verified
+        # endpoints and did not land (or its
+        # landing is uncertain): restore the
+        # occupant to the destination name by a
+        # verified move, so it is preserved where
+        # it was found; a destination reoccupied in
+        # the meantime is never renamed onto.
+        try:
+            back_status, _back_error = cls._verified_move_abs(
+                recorder, check_name, destination,
+                claim_identity, None)
+        except BaseException:
+            close_claim()
+            recorder.observe(seq)
+            recorder.observe(check_seq)
+            raise
+        close_claim()
+        if back_status == "landed":
+            recorder.prune(check_seq)
+            recorder.mark_uncertain(seq)
+            raise signal((destination,), move_error)
+        recorder.observe(seq)
+        recorder.observe(check_seq)
+        raise signal(
+            (destination, check_name), move_error)
+
+    @classmethod
+    def _discard_rename_claim(cls, destination, claim_fd,
+                              claim_identity, error,
+                              _recorder=None):
+        """Remove a path-based rename claim, or signal where it sits."""
+        destination_text = cls._exact_text(destination)
+        if claim_fd is not None and type(claim_fd) is not int:
+            raise TypeError(
+                "descriptor operands must be exact ints")
+        recorder, owns, _stack_token, _expected = (
+            _acquire_operation_recorder(
+                _recorder, "_discard_rename_claim",
+                (destination_text, claim_fd)))
+        _begin_recorder(recorder, (
+            cls._parent_text(destination_text),))
+        try:
+            cls._discard_rename_claim_impl(
+                recorder, destination_text, claim_fd,
+                claim_identity, error)
+            if recorder.first_interrupt is not None:
+                if owns:
+                    _raise_interrupt_with_evidence(
+                        recorder, recorder.first_interrupt,
+                        rel_base=destination_text,
+                        root_candidates=(destination_text,))
+                raise recorder.first_interrupt
+        except BaseException as raised:
+            _exit_recorder(
+                recorder, raised, rel_base=destination_text,
+                root_candidates=(destination_text,),
+                freeze=owns)
+        finally:
+            _pop_operation_recorder(_stack_token)
+            if owns:
+                recorder.close()
+
+    @classmethod
+    def _discard_rename_claim_impl(cls, recorder, destination,
+                                   claim_fd, claim_identity,
+                                   error):
+        """Identity-verified claim removal with intent recording.
+
+        Returns only when the claim directory is provably
+        gone. Round 70 (Sol r60 A2): removal requires a
+        claim identity bound at the claim's effect
+        boundary by the caller. With no bound identity
+        (``claim_identity is None`` — the mkdir-claim
+        route, whose post-create samples cannot tie the
+        occupant to the create) the occupant is left in
+        place, recorded uncertain, and signalled; it is
+        never promoted, moved, or removed as a cleanup
+        target. With a bound identity, the claim is
+        moved to an attempt-unique cleanup name whose
+        intent expects that identity before the move
+        lands, settled against the pre-bound identity,
+        and removed only while it still names it; a
+        removal failure renames the established entry
+        back to the (absent) destination under the same
+        pre-bound expectation. No cleanup or rename-back
+        claim is created by mkdir, so no post-create
+        sample supplies an expected identity anywhere
+        in the cleanup. Descriptor closes use
+        single-owner holders cleared before closing and
+        the first-interrupt latch: a close supplying
+        the first interrupt wins over an ordinary
+        pending failure, and every handler latches its
+        triggering interrupt before recovery observes.
+        Ordinary failures raise the placeholder signal
+        naming the stranded locations this call
+        established or could not verify.
+
+        Round 71 (Sol r61 A-N2/A-N4): both moves run
+        through the verified-move helper — source
+        and destination verified immediately before
+        the rename, landing verified before any
+        evidence record is pruned, a reoccupied name
+        never renamed onto. An absent destination
+        resolves the claim only when the record was
+        never established and carries no bound
+        identity: a bound claim missing from its
+        pathname may have been relocated by the
+        failed rename that led here, so its record
+        stays uncertain and signals instead of
+        returning as though cleanup completed.
+        """
+        destination = cls._exact_text(destination)
+        recorder.register_root(cls._parent_text(destination))
+        stranded = []
+        seq, _created = recorder.intent(
+            "claimabs", (destination,),
+            expected=claim_identity)
+        stranded.append(destination)
+
+        def signal():
+            return cls._placeholder_signal(tuple(stranded))
+
+        def note(text):
+            if text not in stranded:
+                stranded.append(text)
+
+        def unnote(text):
+            if text in stranded:
+                stranded.remove(text)
+
+        had_fd = claim_fd is not None
+
+        def close_claim_fd():
+            # Round 72 (Sol r62 A8): the claim
+            # descriptor stays open through the
+            # verified move, pinning the claim
+            # directory's inode against reuse; it
+            # closes exactly once, through the
+            # latch, on every exit.
+            nonlocal claim_fd
+            if claim_fd is None:
+                return None
+            fd, claim_fd = claim_fd, None
+            return _latch_close_fd(recorder, fd)
+
+        def close_interrupt():
+            interrupt = close_claim_fd()
+            if interrupt is not None and (
+                    _is_interrupt(interrupt)):
+                return interrupt
+            return None
+
+        try:
+            current = os.lstat(destination)
+        except FileNotFoundError:
+            if claim_identity is not None or had_fd:
+                # A bound claim missing from its
+                # pathname may have been relocated by
+                # the failed rename that led here;
+                # absence proves absence there only,
+                # so the record stays uncertain and
+                # signals (round 72, Sol r62 A6).
+                recorder.mark_uncertain(seq)
+                recorder.observe(seq)
+                interrupt = close_interrupt()
+                if interrupt is not None:
+                    raise interrupt from error
+                raise signal() from error
+            status, _latched = recorder.observe(seq)
+            if status == "absent":
+                return
+            raise signal() from error
+        except Exception:
+            recorder.observe(seq)
+            interrupt = close_interrupt()
+            if interrupt is not None:
+                raise interrupt from error
+            raise signal() from error
+        except BaseException:
+            recorder.latch_interrupt(sys.exc_info()[1])
+            recorder.observe(seq)
+            close_claim_fd()
+            raise
+        if claim_identity is None \
+                or not stat.S_ISDIR(current.st_mode) \
+                or (current.st_dev, current.st_ino) \
+                != claim_identity:
+            if claim_identity is None:
+                recorder.mark_uncertain(seq)
+            recorder.observe(seq)
+            interrupt = close_interrupt()
+            if interrupt is not None:
+                raise interrupt from error
+            raise signal() from error
+        recorder.promote(seq, claim_identity)
+        # The cleanup name carries a per-attempt token
+        # for every caller, so it is never predictable
+        # from the destination alone; a token-draw
+        # failure after the claim's existence is
+        # verified signals the destination like any
+        # other cleanup failure.
+        try:
+            cleanup_token = os.urandom(16).hex()
+        except Exception:
+            close_claim_fd()
+            raise signal() from error
+        except BaseException:
+            recorder.latch_interrupt(sys.exc_info()[1])
+            close_claim_fd()
+            raise
+        cleanup = None
+        cleanup_seq = None
+        for suffix in ("", *(f"-{n}" for n in range(1, 33))):
+            candidate = (
+                f"{destination}.opg-claim-cleanup-"
+                f"{cleanup_token}{suffix}")
+            candidate_seq, _made = recorder.intent(
+                "claimabs", (candidate,),
+                expected=claim_identity)
+            try:
+                os.lstat(candidate)
+            except FileNotFoundError:
+                cleanup = candidate
+                cleanup_seq = candidate_seq
+                note(cleanup)
+                break
+            except Exception:
+                recorder.observe(candidate_seq)
+                close_claim_fd()
+                raise signal() from error
+            except BaseException:
+                recorder.latch_interrupt(sys.exc_info()[1])
+                recorder.observe(candidate_seq)
+                close_claim_fd()
+                raise
+            recorder.prune(candidate_seq)
+        if cleanup is None:
+            close_claim_fd()
+            raise signal() from error
+        status, move_error = cls._verified_move_abs(
+            recorder, destination, cleanup,
+            claim_identity, None)
+        # Round 73 (Sol r63 A8): the claim
+        # descriptor stays open through the removal
+        # and any rename-back below, pinning the
+        # claim inode against reuse; it closes only
+        # after the last pathname identity
+        # comparison that relies on it.
+        if status != "landed":
+            if status in ("failed", "unverified"):
+                # No recovery rename follows a failed
+                # or unverified move (round 72, Sol
+                # r62 A2): the bound claim is removed
+                # by direct identity-verified rmdir,
+                # or retained and signalled.
+                removal_report = []
+                try:
+                    removed = cls._remove_claim_dir(
+                        destination, claim_identity,
+                        report=removal_report)
+                except BaseException:
+                    recorder.latch_interrupt(
+                        sys.exc_info()[1])
+                    removed = False
+                if not removed:
+                    for check_name in removal_report:
+                        note(check_name)
+                if removed:
+                    recorder.prune(seq)
+                    recorder.observe(cleanup_seq)
+                    interrupt = close_interrupt()
+                    if interrupt is not None:
+                        raise interrupt from error
+                    return
+            recorder.observe(seq)
+            recorder.observe(cleanup_seq)
+            interrupt = close_interrupt()
+            if interrupt is not None:
+                raise interrupt from error
+            if status == "interrupted":
+                raise move_error
+            raise signal() from error
+        # The move landed and its landing is verified:
+        # settle the cleanup location against the
+        # identity bound before the move, and only
+        # then prune the destination record.
+        settle_status, _latched = recorder.observe(cleanup_seq)
+        if settle_status != "established":
+            recorder.observe(seq)
+            close_interrupt()
+            if move_error is not None:
+                raise move_error
+            raise signal() from error
+        recorder.prune(seq)
+        unnote(destination)
+        if move_error is not None:
+            close_interrupt()
+            raise move_error
+        removal_report = []
+        try:
+            removed = cls._remove_claim_dir(
+                cleanup, claim_identity, report=removal_report)
+        except BaseException:
+            recorder.latch_interrupt(sys.exc_info()[1])
+            recorder.observe(cleanup_seq)
+            close_interrupt()
+            raise
+        if not removed:
+            for check_name in removal_report:
+                note(check_name)
+        if not removed and (
+                recorder.first_interrupt is not None):
+            # Round 73 (Sol r63 A5): a removal
+            # interrupt aborts before the rename-back;
+            # the claim stays at its recorded cleanup
+            # location.
+            recorder.observe(cleanup_seq)
+            close_interrupt()
+            raise recorder.first_interrupt
+        if removed:
+            recorder.prune(cleanup_seq)
+            interrupt = close_interrupt()
+            if interrupt is not None:
+                raise interrupt from error
+            return
+        # The established claim's removal failed:
+        # rename it back to the destination name under
+        # the identity bound before the reverse move
+        # lands, so it is preserved where it was
+        # found. A destination reoccupied in the
+        # meantime is never renamed onto, and the
+        # cleanup record is pruned only after the
+        # reverse landing is verified.
+        back_seq, _made = recorder.intent(
+            "claimabs", (destination,),
+            expected=claim_identity)
+        note(destination)
+        status, move_error = cls._verified_move_abs(
+            recorder, cleanup, destination,
+            claim_identity, None)
+        if status != "landed":
+            recorder.observe(back_seq)
+            recorder.observe(cleanup_seq)
+            close_interrupt()
+            if status == "interrupted":
+                raise move_error
+            raise signal() from error
+        settle_status, _latched = recorder.observe(back_seq)
+        if settle_status == "established":
+            recorder.prune(cleanup_seq)
+            unnote(cleanup)
+        else:
+            recorder.observe(cleanup_seq)
+        close_interrupt()
+        if move_error is not None:
+            raise move_error
+        raise signal() from error
+
+    @classmethod
+    def _rename_noreplace_at(cls, source_dir_fd, source_name,
+                             destination_dir_fd, destination_name,
+                             _recorder=None):
+        """Rename between held directories without replacing.
+
+        Atomic no-replace (``renameat2`` with
+        ``RENAME_NOREPLACE``): an occupied destination name
+        raises ``FileExistsError`` and moves nothing. Where
+        renameat2 is unavailable the destination name is
+        claimed exclusively inside the destination
+        directory and the entry is renamed onto the
+        attempt's own claim; a failed rename removes the
+        claim again through identity-verified cleanup.
+
+        Round 68 (Sol r57): the claim is recorded as an
+        intent against the destination descriptor's
+        fixture-registered root BEFORE the exclusive open
+        and promoted only when the opened descriptor's
+        identity matches the name, so an interrupt after
+        creation strands nothing unrecorded and a foreign
+        occupant is never asserted. An unregistered
+        descriptor claims nothing. Closes use single-owner
+        holders cleared before closing (a released and
+        reused descriptor number is never closed twice)
+        and the first-interrupt latch.
+        """
+        source_name_text = cls._exact_text(source_name)
+        destination_name_text = cls._exact_text(
+            destination_name)
+        # Round 75 (Sol r65 A1): descriptor operands
+        # must be exact ints. An int subclass naming
+        # a different open descriptor is refused
+        # here, before authorization matching (which
+        # is itself exact-type) and before any
+        # sampling or rename can use it.
+        if type(source_dir_fd) is not int \
+                or type(destination_dir_fd) is not int:
+            raise TypeError(
+                "descriptor operands must be exact ints")
+        recorder, owns, _stack_token, expected_identity = (
+            _acquire_operation_recorder(
+                _recorder, "_rename_noreplace_at",
+                (source_dir_fd, source_name_text,
+                 destination_dir_fd,
+                 destination_name_text)))
+        if owns:
+            # Round 73 (Sol r63 A6/B3): a standalone
+            # descriptor call records its claim
+            # candidate against the held destination
+            # descriptor, so a post-create failure
+            # never strands an unnamed claim.
+            recorder.register_fd(
+                destination_dir_fd, "rel", ".")
+        _begin_recorder(recorder, ())
+        try:
+            cls._rename_noreplace_at_impl(
+                recorder, source_dir_fd, source_name_text,
+                destination_dir_fd, destination_name_text,
+                expected_source_identity=expected_identity)
+            if recorder.first_interrupt is not None:
+                if owns:
+                    _raise_interrupt_with_evidence(
+                        recorder, recorder.first_interrupt)
+                raise recorder.first_interrupt
+        except BaseException as error:
+            _exit_recorder(recorder, error, freeze=owns)
+        finally:
+            _pop_operation_recorder(_stack_token)
+            if owns:
+                recorder.close()
+
+    @classmethod
+    def _rename_noreplace_at_impl(cls, recorder, source_dir_fd,
+                                  source_name,
+                                  destination_dir_fd,
+                                  destination_name,
+                                  expected_source_identity=None):
+        def sample(dir_fd, name):
+            try:
+                observed = os.stat(
+                    name, dir_fd=dir_fd,
+                    follow_symlinks=False)
+            except FileNotFoundError:
+                return (None, _STAT_ABSENT)
+            except Exception:
+                return (None, _STAT_ERROR)
+            except BaseException as interrupt:
+                recorder.latch_interrupt(interrupt)
+                return (None, interrupt)
+            return ((observed.st_dev, observed.st_ino), None)
+
+        def signal(cause):
+            return cls._placeholder_signal(
+                (destination_name,))
+
+        syscall_number = cls._RENAMEAT2_SYSCALL.get(
+            platform.machine())
+        syscall_function = None
+        if syscall_number is not None:
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                syscall_function = libc.syscall
+            except (OSError, AttributeError):
+                syscall_function = None
+        if syscall_function is not None:
+            # Round 72 (Sol r62 A9): the primary
+            # renameat2 path verifies like the
+            # fallback — the source identity is bound
+            # before the syscall and the landing is
+            # verified after it. Syscall success
+            # alone never certifies the move.
+            source_identity, failure = sample(
+                source_dir_fd, source_name)
+            if failure is _STAT_ABSENT:
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT),
+                    source_name)
+            if failure is _STAT_ERROR:
+                raise OSError(
+                    "rename source sampling failed")
+            if failure is not None:
+                raise failure
+            # Round 74 (Sol r64 A2): a proof-bound
+            # expected identity is verified before
+            # the syscall; a substitute is never
+            # moved.
+            if expected_source_identity is not None and (
+                    source_identity
+                    != expected_source_identity):
+                raise OSError(
+                    "rename source identity mismatch; "
+                    "move refused")
+            recorder.set_tree_identity(source_identity)
+            def syscall_landing():
+                dest_seen, dest_failure = sample(
+                    destination_dir_fd, destination_name)
+                if dest_failure is not None \
+                        and dest_failure is not _STAT_ABSENT \
+                        and dest_failure is not _STAT_ERROR:
+                    raise dest_failure
+                if dest_failure is _STAT_ERROR \
+                        or dest_seen != source_identity:
+                    return False
+                _src_seen, src_failure = sample(
+                    source_dir_fd, source_name)
+                if src_failure is not None \
+                        and src_failure is not _STAT_ABSENT \
+                        and src_failure is not _STAT_ERROR:
+                    raise src_failure
+                if src_failure is not _STAT_ABSENT:
+                    return False
+                dest_seen, dest_failure = sample(
+                    destination_dir_fd, destination_name)
+                if dest_failure is not None \
+                        and dest_failure is not _STAT_ABSENT \
+                        and dest_failure is not _STAT_ERROR:
+                    raise dest_failure
+                if dest_failure is _STAT_ERROR \
+                        or dest_seen != source_identity:
+                    return False
+                return True
+
+            # Round 75 (Sol r65 A2): check-name
+            # quarantine, as in the pathname form —
+            # the source moves to an attempt-unique
+            # check name in the source directory and
+            # is verified there before the final
+            # no-replace move; landed-then-failed
+            # syscall reports settle by identity.
+            check_name = (
+                f"{source_name}.opg-check-"
+                f"{os.urandom(16).hex()}")
+
+            def move_check_back():
+                seen, seen_failure = sample(
+                    source_dir_fd, check_name)
+                if seen_failure is not None or (
+                        seen != source_identity):
+                    return False
+                _src, src_failure = sample(
+                    source_dir_fd, source_name)
+                if src_failure is not _STAT_ABSENT:
+                    return False
+                status, _error = cls._renameat2_flags(
+                    source_dir_fd, check_name,
+                    source_dir_fd, source_name, 1)
+                if status == "unavailable":
+                    try:
+                        os.rename(
+                            check_name, source_name,
+                            src_dir_fd=source_dir_fd,
+                            dst_dir_fd=source_dir_fd)
+                    except BaseException:
+                        return False
+                landed, landed_failure = sample(
+                    source_dir_fd, source_name)
+                return landed_failure is None and (
+                    landed == source_identity)
+
+            def settle_raised(raised):
+                try:
+                    landed = syscall_landing()
+                except BaseException as landing_error:
+                    if _is_interrupt(raised):
+                        raise raised
+                    if _is_interrupt(landing_error):
+                        raise landing_error
+                    raise OSError(
+                        "no-replace rename landing could "
+                        "not be verified") from raised
+                if landed:
+                    if _is_interrupt(raised):
+                        raise raised
+                    return True
+                return False
+
+            status, syscall_error = cls._renameat2_flags(
+                source_dir_fd, source_name,
+                source_dir_fd, check_name, 1)
+            check_seen, check_failure = sample(
+                source_dir_fd, check_name)
+            src_seen, src_failure = sample(
+                source_dir_fd, source_name)
+            if check_failure is None and (
+                    check_seen != source_identity):
+                if src_failure is _STAT_ABSENT:
+                    cls._renameat2_flags(
+                        source_dir_fd, check_name,
+                        source_dir_fd, source_name, 1)
+                if status == "raised" and _is_interrupt(
+                        syscall_error):
+                    raise syscall_error
+                raise OSError(
+                    "rename source identity mismatch; "
+                    "move refused")
+            if check_failure is None and (
+                    check_seen == source_identity) and (
+                        src_failure is _STAT_ABSENT):
+                if status == "raised" and _is_interrupt(
+                        syscall_error):
+                    move_check_back()
+                    raise syscall_error
+                final_status, final_error = (
+                    cls._renameat2_flags(
+                        source_dir_fd, check_name,
+                        destination_dir_fd,
+                        destination_name, 1))
+                if final_status == "ok":
+                    if not syscall_landing():
+                        raise OSError(
+                            "no-replace rename landing could "
+                            "not be verified")
+                    return
+                if final_status == "raised":
+                    if settle_raised(final_error):
+                        return
+                    move_check_back()
+                    raise final_error
+                if final_status == "failed":
+                    if syscall_landing():
+                        return
+                    move_check_back()
+                    if final_error == errno.EEXIST:
+                        raise FileExistsError(
+                            errno.EEXIST,
+                            os.strerror(errno.EEXIST),
+                            destination_name)
+                    raise OSError(
+                        final_error,
+                        os.strerror(final_error),
+                        destination_name)
+                if syscall_landing():
+                    return
+                move_check_back()
+            elif status == "raised":
+                if settle_raised(syscall_error):
+                    return
+                raise syscall_error
+            elif status == "failed":
+                if syscall_landing():
+                    return
+                if syscall_error == errno.EEXIST:
+                    raise FileExistsError(
+                        errno.EEXIST,
+                        os.strerror(errno.EEXIST),
+                        destination_name)
+                raise OSError(
+                    syscall_error,
+                    os.strerror(syscall_error),
+                    destination_name)
+            elif status == "ok":
+                if syscall_landing():
+                    return
+                raise OSError(
+                    "no-replace rename landing could "
+                    "not be verified")
             # renameat2 unavailable: fall through to the
             # atomic-claim rename below.
         # Record the claim intent before the exclusive
@@ -6202,6 +8081,9 @@ class ConsentFixture:
                               _recorder=None):
         """Remove a path-based rename claim, or signal where it sits."""
         destination_text = cls._exact_text(destination)
+        if claim_fd is not None and type(claim_fd) is not int:
+            raise TypeError(
+                "descriptor operands must be exact ints")
         recorder, owns, _stack_token, _expected = (
             _acquire_operation_recorder(
                 _recorder, "_discard_rename_claim",
@@ -6422,13 +8304,18 @@ class ConsentFixture:
                 # r62 A2): the bound claim is removed
                 # by direct identity-verified rmdir,
                 # or retained and signalled.
+                removal_report = []
                 try:
                     removed = cls._remove_claim_dir(
-                        destination, claim_identity)
+                        destination, claim_identity,
+                        report=removal_report)
                 except BaseException:
                     recorder.latch_interrupt(
                         sys.exc_info()[1])
                     removed = False
+                if not removed:
+                    for check_name in removal_report:
+                        note(check_name)
                 if removed:
                     recorder.prune(seq)
                     recorder.observe(cleanup_seq)
@@ -6460,14 +8347,18 @@ class ConsentFixture:
         if move_error is not None:
             close_interrupt()
             raise move_error
+        removal_report = []
         try:
             removed = cls._remove_claim_dir(
-                cleanup, claim_identity)
+                cleanup, claim_identity, report=removal_report)
         except BaseException:
             recorder.latch_interrupt(sys.exc_info()[1])
             recorder.observe(cleanup_seq)
             close_interrupt()
             raise
+        if not removed:
+            for check_name in removal_report:
+                note(check_name)
         if not removed and (
                 recorder.first_interrupt is not None):
             # Round 73 (Sol r63 A5): a removal
@@ -6546,6 +8437,16 @@ class ConsentFixture:
         source_name_text = cls._exact_text(source_name)
         destination_name_text = cls._exact_text(
             destination_name)
+        # Round 75 (Sol r65 A1): descriptor operands
+        # must be exact ints. An int subclass naming
+        # a different open descriptor is refused
+        # here, before authorization matching (which
+        # is itself exact-type) and before any
+        # sampling or rename can use it.
+        if type(source_dir_fd) is not int \
+                or type(destination_dir_fd) is not int:
+            raise TypeError(
+                "descriptor operands must be exact ints")
         recorder, owns, _stack_token, expected_identity = (
             _acquire_operation_recorder(
                 _recorder, "_rename_noreplace_at",
@@ -6669,44 +8570,147 @@ class ConsentFixture:
                     return False
                 return True
 
-            try:
-                result = syscall_function(
-                    syscall_number, source_dir_fd,
-                    os.fsencode(source_name), destination_dir_fd,
-                    os.fsencode(destination_name), 1)
-            except BaseException as syscall_error:
-                # Round 73 (Sol r63 A4): a syscall seam
-                # that moves and then raises is settled
-                # by its landing, never bypassed.
+            # Round 75 (Sol r65 A2): the descriptor
+            # primary move runs through the same
+            # check-name quarantine as the pathname
+            # form — the source moves to an
+            # attempt-unique check name in the source
+            # directory and is verified there before
+            # the final no-replace move, so a
+            # substitute swapped in after the proof
+            # comparison is restored to the source
+            # name instead of moved. A move that
+            # lands and then reports failure (a
+            # raised seam or an ENOSYS/EINVAL/EPERM
+            # return after landing) settles by
+            # identity before any fallback.
+            check_name = (
+                f"{source_name}.opg-check-"
+                f"{os.urandom(16).hex()}")
+
+            def move_check_back():
+                seen, seen_failure = sample(
+                    source_dir_fd, check_name)
+                if seen_failure is not None or (
+                        seen != source_identity):
+                    return False
+                _src, src_failure = sample(
+                    source_dir_fd, source_name)
+                if src_failure is not _STAT_ABSENT:
+                    return False
+                status, _error = cls._renameat2_flags(
+                    source_dir_fd, check_name,
+                    source_dir_fd, source_name, 1)
+                if status == "unavailable":
+                    try:
+                        os.rename(
+                            check_name, source_name,
+                            src_dir_fd=source_dir_fd,
+                            dst_dir_fd=source_dir_fd)
+                    except BaseException:
+                        return False
+                landed, landed_failure = sample(
+                    source_dir_fd, source_name)
+                return landed_failure is None and (
+                    landed == source_identity)
+
+            def settle_raised(raised):
                 try:
                     landed = syscall_landing()
                 except BaseException as landing_error:
-                    if _is_interrupt(syscall_error):
-                        raise syscall_error
+                    if _is_interrupt(raised):
+                        raise raised
                     if _is_interrupt(landing_error):
                         raise landing_error
                     raise OSError(
                         "no-replace rename landing could "
-                        "not be verified") from syscall_error
-                if not landed:
+                        "not be verified") from raised
+                if landed:
+                    if _is_interrupt(raised):
+                        raise raised
+                    return True
+                return False
+
+            status, syscall_error = cls._renameat2_flags(
+                source_dir_fd, source_name,
+                source_dir_fd, check_name, 1)
+            check_seen, check_failure = sample(
+                source_dir_fd, check_name)
+            src_seen, src_failure = sample(
+                source_dir_fd, source_name)
+            if check_failure is None and (
+                    check_seen != source_identity):
+                if src_failure is _STAT_ABSENT:
+                    cls._renameat2_flags(
+                        source_dir_fd, check_name,
+                        source_dir_fd, source_name, 1)
+                if status == "raised" and _is_interrupt(
+                        syscall_error):
                     raise syscall_error
-                if _is_interrupt(syscall_error):
+                raise OSError(
+                    "rename source identity mismatch; "
+                    "move refused")
+            if check_failure is None and (
+                    check_seen == source_identity) and (
+                        src_failure is _STAT_ABSENT):
+                if status == "raised" and _is_interrupt(
+                        syscall_error):
+                    move_check_back()
                     raise syscall_error
-                return
-            if result == 0:
-                if not syscall_landing():
+                final_status, final_error = (
+                    cls._renameat2_flags(
+                        source_dir_fd, check_name,
+                        destination_dir_fd,
+                        destination_name, 1))
+                if final_status == "ok":
+                    if not syscall_landing():
+                        raise OSError(
+                            "no-replace rename landing could "
+                            "not be verified")
+                    return
+                if final_status == "raised":
+                    if settle_raised(final_error):
+                        return
+                    move_check_back()
+                    raise final_error
+                if final_status == "failed":
+                    if syscall_landing():
+                        return
+                    move_check_back()
+                    if final_error == errno.EEXIST:
+                        raise FileExistsError(
+                            errno.EEXIST,
+                            os.strerror(errno.EEXIST),
+                            destination_name)
                     raise OSError(
-                        "no-replace rename landing could "
-                        "not be verified")
-                return
-            error_number = ctypes.get_errno()
-            if error_number not in (errno.ENOSYS, errno.EINVAL,
-                                    errno.EPERM):
+                        final_error,
+                        os.strerror(final_error),
+                        destination_name)
                 if syscall_landing():
                     return
-                raise OSError(error_number,
-                              os.strerror(error_number),
-                              destination_name)
+                move_check_back()
+            elif status == "raised":
+                if settle_raised(syscall_error):
+                    return
+                raise syscall_error
+            elif status == "failed":
+                if syscall_landing():
+                    return
+                if syscall_error == errno.EEXIST:
+                    raise FileExistsError(
+                        errno.EEXIST,
+                        os.strerror(errno.EEXIST),
+                        destination_name)
+                raise OSError(
+                    syscall_error,
+                    os.strerror(syscall_error),
+                    destination_name)
+            elif status == "ok":
+                if syscall_landing():
+                    return
+                raise OSError(
+                    "no-replace rename landing could "
+                    "not be verified")
             # renameat2 unavailable: fall through to the
             # atomic-claim rename below.
         claim = recorder.claim_entry(
@@ -7081,6 +9085,11 @@ class ConsentFixture:
                                  _recorder=None):
         """Remove a descriptor-relative claim, or signal its location."""
         name_text = cls._exact_text(name)
+        if type(dir_fd) is not int or (
+                claim_fd is not None
+                and type(claim_fd) is not int):
+            raise TypeError(
+                "descriptor operands must be exact ints")
         recorder, owns, _stack_token, _expected = (
             _acquire_operation_recorder(
                 _recorder, "_discard_rename_claim_at",
@@ -7424,12 +9433,23 @@ class ConsentFixture:
             # or unlink interrupt is latched and
             # reported as not-removed, so no branch
             # unwinds past the descriptor closes.
+            # Round 75 (Sol r65 A2): a check name the
+            # bound removal quarantined to is named
+            # in the signal when removal fails, so a
+            # relocated cleanup candidate is never
+            # dropped from the diagnostic.
+            removal_report = []
             try:
-                return cls._remove_claim_at(
-                    dir_fd, remove_name, identity)
+                removed = cls._remove_claim_at(
+                    dir_fd, remove_name, identity,
+                    report=removal_report)
             except BaseException:
                 recorder.latch_interrupt(sys.exc_info()[1])
-                return False
+                removed = False
+            if not removed:
+                for check_name in removal_report:
+                    note(check_name)
+            return removed
 
         def cleanup_close_interrupt():
             # Round 73 (Sol r63 A8): the cleanup
@@ -7585,7 +9605,14 @@ class ConsentFixture:
             # through the failed-move removal check,
             # pinning its inode against reuse.
             if status != "landed":
-                if status == "failed":
+                if status in ("failed", "unverified"):
+                    # Round 75 (Sol r65 A2): the fresh
+                    # rename-back placeholder is removed
+                    # identity-bound on either failure
+                    # status — an unverified rename-back
+                    # (cleanup relocated by the removal
+                    # probe, say) must not strand the
+                    # placeholder at the claim name.
                     if remove_at(name, back_identity):
                         recorder.prune(back_seq)
                         unnote(name)
@@ -7872,7 +9899,7 @@ class ConsentFixture:
             # instead of inheriting a stale frozen root.
             _verified, settled_root = settle()
             if settled_root == backup_text:
-                recorder.set_established_root(backup_text)
+                recorder.reestablish_root(backup_text)
             elif settled_root == trash_text:
                 # Round 72 (Sol r62 B5): the rename
                 # returned but the tree still sits at
@@ -7911,6 +9938,17 @@ class ConsentFixture:
                 "uncertain") from (
                     cause if cause is not None else error)
         except cls._RenamePlaceholderRemains as error:
+            # Decide whether the signal has a call-local,
+            # established claim before freezing the root. A
+            # failed settlement probe must not freeze a root
+            # assertion that this handler later suppresses.
+            pre_settle = recorder.snapshot()
+            if not any(
+                    entry[2] == "established"
+                    and entry[0] in ("claimabs", "rel")
+                    and (entry[0], entry[1]) not in mark_locations
+                    for entry in pre_settle):
+                recorder.suppress_root_assertion()
             settled, exit_root = settle()
             at_trash = exit_root == trash_text
             at_backup = exit_root == backup_text
@@ -7990,7 +10028,21 @@ class ConsentFixture:
             # the tree's location by identity from
             # that frozen outcome — no handler-side
             # probes (round 74, Sol r64 B1).
-            recorder.latch_interrupt(sys.exc_info()[1])
+            interrupt = sys.exc_info()[1]
+            recorder.latch_interrupt(interrupt)
+            # A retry can land successfully and then raise
+            # an interrupt. Re-establish the matching root
+            # from this settlement even when a previous
+            # failed attempt suppressed root assertions.
+            try:
+                _verified, settled_root = settle()
+            except BaseException as settle_error:
+                recorder.latch_interrupt(settle_error)
+            else:
+                if settled_root in (backup_text, trash_text):
+                    recorder.reestablish_root(settled_root)
+                else:
+                    recorder.suppress_root_assertion()
             raise
 
 
@@ -8014,6 +10066,45 @@ class ConsentFixture:
         return (entry_stat.st_dev, entry_stat.st_ino,
                 entry_stat.st_nlink, entry_stat.st_size,
                 entry_stat.st_mtime_ns, entry_stat.st_ctime_ns)
+
+    @staticmethod
+    def _freeze_entry_map(mapping):
+        """Immutable exact form of a created-entries map.
+
+        Round 75 (Sol r65 A1): the entry-removal
+        authorization binds this frozen form, so
+        the genuine entry can refuse a map a
+        wrapper substituted at the handoff — a
+        foreign entry added to the substituted map
+        never becomes attempt-owned staging
+        evidence. Only an exact ``dict`` of exact
+        ``str`` keys to ``(signature, digest)``
+        pairs freezes; a signature is a tuple of
+        exact ``int`` values or ``None``, a digest
+        an exact ``str`` or ``None``. Anything else
+        returns ``None`` (malformed, refused when
+        an authorization payload binds the call).
+        """
+        if type(mapping) is not dict:
+            return None
+        frozen = []
+        for rel_key, recorded in dict.items(mapping):
+            if type(rel_key) is not str:
+                return None
+            if type(recorded) is not tuple \
+                    or len(recorded) != 2:
+                return None
+            signature, digest = recorded
+            if signature is not None:
+                if type(signature) is not tuple or any(
+                        type(value) is not int
+                        for value in signature):
+                    return None
+            if digest is not None and type(digest) is not str:
+                return None
+            frozen.append((rel_key, signature, digest))
+        frozen.sort(key=lambda item: item[0])
+        return tuple(frozen)
 
     @staticmethod
     def _descriptor_digest(fd):
@@ -8056,6 +10147,25 @@ class ConsentFixture:
             cls._parent_text(trash_text), trash_text))
         if expected_identity is not None:
             recorder.set_tree_identity(expected_identity)
+        # Round 75 (Sol r65 A1): when the owner
+        # authorized this call, the authorization
+        # binds the frozen entry map. The supplied
+        # map must freeze to exactly that form
+        # before any snapshot or effect: a wrapper
+        # that forwards a substituted map (adding a
+        # foreign entry with its true signature and
+        # digest) is refused here, and the foreign
+        # entry is never staged or unlinked.
+        authorized_map = recorder._consumed_payload
+        if authorized_map is not None and (
+                cls._freeze_entry_map(created_entries)
+                != authorized_map):
+            _pop_operation_recorder(_stack_token)
+            if owns:
+                recorder.close()
+            raise OSError(
+                "entry-removal map does not match the "
+                "authorized entry map; removal refused")
         try:
             result = cls._remove_attempt_entries_impl(
                 recorder, trash_text, created_entries,
@@ -8334,8 +10444,24 @@ class ConsentFixture:
                     _status, latched = recorder.observe(seq)
                     latch(latched)
                     raise
+                # Round 75 (Sol r65 A2): ownership is
+                # tied to the held descriptor, never
+                # to a post-create pathname sample
+                # alone. The descriptor opens first, a
+                # token file is created through it, the
+                # pathname must still name the held
+                # inode, and a check-name round trip
+                # must preserve identity and token
+                # before the directory is promoted. A
+                # substitute swapped in after the
+                # mkdir fails the binding and stays
+                # unpromoted; the mkdir-to-open window
+                # remains a documented residual.
                 try:
-                    sampled = os.lstat(candidate)
+                    sampled_first = os.lstat(candidate)
+                    sampled_identity = (
+                        sampled_first.st_dev,
+                        sampled_first.st_ino)
                     staging_fd = os.open(
                         candidate,
                         os.O_RDONLY | os.O_DIRECTORY
@@ -8358,24 +10484,108 @@ class ConsentFixture:
                     staging_fd, "abs", cls._exact_text(candidate))
                 try:
                     held_stat = os.fstat(staging_fd)
+                    held_identity = (
+                        held_stat.st_dev, held_stat.st_ino)
+                    if held_identity != sampled_identity:
+                        raise OSError(
+                            "removal staging replaced during "
+                            f"claim at {candidate}; failing closed")
+                    # Round 75 (Sol r65 A2): the claimed
+                    # directory must be empty through
+                    # the held descriptor — a substitute
+                    # swapped in during the mkdir call
+                    # carrying foreign content is never
+                    # adopted as staging. (An empty-shell
+                    # swap inside the mkdir-to-open
+                    # window remains indistinguishable
+                    # and is made safe by entry-scoped
+                    # deletion.)
+                    if os.listdir(staging_fd):
+                        raise OSError(
+                            "removal staging replaced during "
+                            f"claim at {candidate}; failing closed")
+                    token_name = (
+                        f".opg-stage-token-"
+                        f"{os.urandom(16).hex()}")
+                    token_fd = os.open(
+                        token_name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600, dir_fd=staging_fd)
+                    try:
+                        os.write(token_fd, token_name.encode())
+                        token_stat = os.fstat(token_fd)
+                        token_identity = (
+                            token_stat.st_dev, token_stat.st_ino)
+                    finally:
+                        os.close(token_fd)
+                    sampled = os.lstat(candidate)
+                    if (sampled.st_dev, sampled.st_ino) != (
+                            held_identity):
+                        raise OSError(
+                            "removal staging replaced during "
+                            f"claim at {candidate}; failing closed")
+                    continuity_name = (
+                        f"{candidate.name}.opg-stage-continuity-"
+                        f"{os.urandom(16).hex()}")
+                    continuity_path = (
+                        candidate.parent / continuity_name)
+                    parent_fd = os.open(
+                        candidate.parent,
+                        os.O_RDONLY | os.O_DIRECTORY
+                        | os.O_NOFOLLOW)
+                    try:
+                        status, _move_error = (
+                            cls._check_move_at(
+                                recorder, parent_fd,
+                                candidate.name, parent_fd,
+                                continuity_name,
+                                held_identity, None))
+                        continuity_ok = status == "landed"
+                        if continuity_ok:
+                            token_seen = os.stat(
+                                token_name, dir_fd=staging_fd,
+                                follow_symlinks=False)
+                            continuity_ok = (
+                                (token_seen.st_dev,
+                                 token_seen.st_ino)
+                                == token_identity)
+                        if continuity_ok:
+                            back_status, _back_error = (
+                                cls._check_move_at(
+                                    recorder, parent_fd,
+                                    continuity_name, parent_fd,
+                                    candidate.name,
+                                    held_identity, None))
+                            continuity_ok = (
+                                back_status == "landed")
+                    finally:
+                        close_error = _close_fd(parent_fd)
+                        if close_error is not None and (
+                                _is_interrupt(close_error)):
+                            raise close_error
+                    if not continuity_ok:
+                        raise OSError(
+                            "removal staging replaced during "
+                            f"claim at {candidate}; failing closed")
+                    removed, _occupant = (
+                        cls._remove_bound_leaf_at(
+                            staging_fd, token_name,
+                            token_identity, False))
+                    if not removed or os.listdir(staging_fd):
+                        raise OSError(
+                            "removal staging replaced during "
+                            f"claim at {candidate}; failing closed")
                 except OSError:
-                    held_stat = None
+                    recorder.mark_unverified(seq)
+                    raise
                 except BaseException:
                     latch(sys.exc_info()[1])
                     recorder.mark_unverified(seq)
                     raise
-                if held_stat is None or (
-                        held_stat.st_dev, held_stat.st_ino) != (
-                            sampled.st_dev, sampled.st_ino):
-                    recorder.mark_unverified(seq)
-                    raise OSError(
-                        "removal staging replaced during "
-                        f"claim at {candidate}; failing closed")
                 # Record the claimed directory's identity
                 # only after verification, and promote the
                 # intent on the held descriptor's identity.
-                staging["identity"] = (
-                    held_stat.st_dev, held_stat.st_ino)
+                staging["identity"] = held_identity
                 recorder.promote_from_fd(seq, staging_fd)
                 return
             raise OSError(
@@ -8534,43 +10744,108 @@ class ConsentFixture:
                     # completes still finds the entry
                     # mid-staging and recorded.
                     staging["current"] = (
-                        staged_name, parent_fd, entry.name, rel)
+                        staged_name, parent_fd, entry.name, rel,
+                        (signature[0], signature[1]))
                     staged_seq, _created = recorder.intent(
                         "staged",
                         (rel, cls._exact_text(staged_path)),
                         expected=(signature[0], signature[1]))
                     staging["staged_seqs"][rel] = staged_seq
                     forward_mark = recorder.mark()
-                    # Operand-bound authorization only:
-                    # the staging flow verifies the
-                    # landing against the bound
-                    # signature itself and preserves a
-                    # substitute in staging, so no
-                    # pre-move identity refusal here.
+                    # Round 75 (Sol r65 A2): the forward
+                    # staging authorization binds the
+                    # recorded file identity, so a leaf
+                    # swapped after verification is
+                    # refused before the move instead of
+                    # sampled and moved as the entry.
                     recorder.authorize_call(
                         "_rename_noreplace_at",
                         (parent_fd, entry.name,
-                         staging["fd"], staged_name))
+                         staging["fd"], staged_name),
+                        expected_identity=(
+                            signature[0], signature[1]))
                     try:
                         cls._rename_noreplace_at(
                             parent_fd, entry.name,
                             staging["fd"], staged_name,
                             _recorder=recorder.facade())
                     except FileNotFoundError:
-                        # The verified entry vanished before
-                        # the rename: nothing attempt-owned
-                        # remains here.
+                        # Round 75 (Sol r65 A2): absence
+                        # proves absence at the source
+                        # pathname only — the verified
+                        # entry may have been relocated,
+                        # so the staging intent stays
+                        # uncertain and is reported, never
+                        # pruned as removed.
                         staging["current"] = None
-                        recorder.prune(staged_seq)
+                        recorder.mark_uncertain(staged_seq)
                         owned.pop(rel, None)
                         continue
                     except FileExistsError:
-                        # The staging name is occupied:
-                        # nothing moved, so the entry stays
-                        # at its path, preserved and
-                        # reported.
+                        # Round 75 (Sol r65 A2): settle
+                        # before treating this as a
+                        # collision — a forward move that
+                        # landed and then reported
+                        # file-exists holds the verified
+                        # entry in staging, and the flow
+                        # continues with it instead of
+                        # discarding the landing.
+                        staged_identity = None
+                        try:
+                            staged_stat = os.stat(
+                                staged_name,
+                                dir_fd=staging["fd"],
+                                follow_symlinks=False)
+                            staged_identity = (
+                                staged_stat.st_dev,
+                                staged_stat.st_ino)
+                        except OSError:
+                            staged_identity = None
+                        source_absent = False
+                        try:
+                            os.stat(
+                                entry.name, dir_fd=parent_fd,
+                                follow_symlinks=False)
+                        except FileNotFoundError:
+                            source_absent = True
+                        except OSError:
+                            source_absent = False
+                        if not (staged_identity == (
+                                signature[0], signature[1])
+                                and source_absent):
+                            staging["current"] = None
+                            recorder.prune(staged_seq)
+                            owned.pop(rel, None)
+                            continue
+                    except OSError:
+                        # Round 75 (Sol r65 A2): the
+                        # identity-bound forward rename
+                        # refuses a substitute swapped in
+                        # after verification. The
+                        # substitute stays at the entry
+                        # pathname, preserved and named
+                        # by the final walk; only a
+                        # refusal while the verified
+                        # entry still sits there is a
+                        # genuine staging failure.
+                        source_identity_now = None
+                        try:
+                            source_stat = os.stat(
+                                entry.name, dir_fd=parent_fd,
+                                follow_symlinks=False)
+                            source_identity_now = (
+                                source_stat.st_dev,
+                                source_stat.st_ino)
+                        except OSError:
+                            source_identity_now = None
+                        if source_identity_now == (
+                                signature[0], signature[1]):
+                            raise
                         staging["current"] = None
-                        recorder.prune(staged_seq)
+                        if source_identity_now is None:
+                            recorder.mark_uncertain(staged_seq)
+                        else:
+                            recorder.prune(staged_seq)
                         owned.pop(rel, None)
                         continue
                     except cls._RenamePlaceholderRemains:
@@ -8609,10 +10884,33 @@ class ConsentFixture:
                     latch(latched)
                     if not staged_matches(
                             staged_name, signature, digest):
+                        # Round 75 (Sol r65 A2): the
+                        # rename-back binds the staged
+                        # occupant identity sampled now,
+                        # so a leaf swapped after the
+                        # mismatch sample is refused
+                        # instead of moved again.
+                        staged_identity = None
+                        try:
+                            staged_stat = os.stat(
+                                staged_name,
+                                dir_fd=staging["fd"],
+                                follow_symlinks=False)
+                            staged_identity = (
+                                staged_stat.st_dev,
+                                staged_stat.st_ino)
+                        except OSError:
+                            staged_identity = None
+                        if staged_identity is None:
+                            note_preserved(rel, staged_path)
+                            staging["current"] = None
+                            owned.pop(rel, None)
+                            continue
                         recorder.authorize_call(
                             "_rename_noreplace_at",
                             (staging["fd"], staged_name,
-                             parent_fd, entry.name))
+                             parent_fd, entry.name),
+                            expected_identity=staged_identity)
                         try:
                             cls._rename_noreplace_at(
                                 staging["fd"], staged_name,
@@ -8700,20 +10998,62 @@ class ConsentFixture:
                             "not be verified; recorded at "
                             f"{staged_path}")
 
+                    # Round 75 (Sol r65 A2): the staged
+                    # unlink is identity-bound through
+                    # the check-name quarantine, and
+                    # absence never proves removal. A
+                    # leaf swapped after verification is
+                    # preserved (renamed back bound to
+                    # its sampled identity); a verified
+                    # entry that vanished from staging
+                    # keeps relocation uncertainty
+                    # instead of being marked removed.
+                    staged_removed, occupant = (
+                        cls._remove_bound_leaf_at(
+                            staging["fd"], staged_name,
+                            (signature[0], signature[1]),
+                            False))
+                    if not staged_removed and occupant is not None and (
+                            occupant != (signature[0],
+                                         signature[1])):
+                        recorder.authorize_call(
+                            "_rename_noreplace_at",
+                            (staging["fd"], staged_name,
+                             parent_fd, entry.name),
+                            expected_identity=occupant)
+                        try:
+                            cls._rename_noreplace_at(
+                                staging["fd"], staged_name,
+                                parent_fd, entry.name,
+                                _recorder=recorder.facade())
+                        except BaseException:
+                            # Round 75 (Sol r65 B): an
+                            # interrupt during the
+                            # occupant rename-back is
+                            # latched, never swallowed;
+                            # the preserved entry is
+                            # named with it at reporting.
+                            latch(sys.exc_info()[1])
+                            note_preserved(rel, staged_path)
+                        staging["current"] = None
+                        owned.pop(rel, None)
+                        continue
+                    if not staged_removed and occupant is None:
+                        note_preserved(rel, staged_path)
+                        raise OSError(
+                            staged_entry_note())
                     try:
-                        os.unlink(staged_name,
-                                  dir_fd=staging["fd"])
-                    except FileNotFoundError:
-                        # The verified entry vanished from
-                        # staging: nothing remains to
-                        # preserve.
-                        pass
+                        if not staged_removed:
+                            raise OSError(
+                                "staged entry removal failed")
                     except OSError as error:
                         rename_back_mark = recorder.mark()
                         recorder.authorize_call(
                             "_rename_noreplace_at",
                             (staging["fd"], staged_name,
-                             parent_fd, entry.name))
+                             parent_fd, entry.name),
+                            expected_identity=(
+                                signature[0], signature[1]))
                         try:
                             cls._rename_noreplace_at(
                                 staging["fd"], staged_name,
@@ -8808,15 +11148,31 @@ class ConsentFixture:
                             entry_stat.st_mode) and (
                                 cls._entry_signature(entry_stat)
                                 == cls._entry_signature(held_stat)):
+                        # Round 75 (Sol r65 A2): the
+                        # rmdir is identity-bound through
+                        # the check-name quarantine, so
+                        # an empty substitute swapped in
+                        # after the stat is preserved
+                        # instead of deleted.
                         try:
                             if parent_fd is not None:
-                                os.rmdir(entry.name,
-                                         dir_fd=parent_fd)
+                                dir_removed, _occupant = (
+                                    cls._remove_bound_leaf_at(
+                                        parent_fd, entry.name,
+                                        (held_stat.st_dev,
+                                         held_stat.st_ino),
+                                        True))
                             else:
-                                entry.rmdir()
-                            removed.add(rel)
-                            owned.pop(rel, None)
-                            preserved = False
+                                dir_removed, _occupant = (
+                                    cls._remove_bound_leaf_abs(
+                                        entry,
+                                        (held_stat.st_dev,
+                                         held_stat.st_ino),
+                                        True))
+                            if dir_removed:
+                                removed.add(rel)
+                                owned.pop(rel, None)
+                                preserved = False
                         except OSError:
                             # A created directory still
                             # holding foreign entries is
@@ -8847,33 +11203,39 @@ class ConsentFixture:
             current = staging["current"]
             try:
                 if current is not None:
-                    staged_name, parent_fd, name, _rel = current
+                    (staged_name, parent_fd, name, _rel,
+                     entry_identity) = current
                     restored = False
+                    # Round 75 (Sol r65 A2): recovery
+                    # binds the entry identity, and
+                    # restoration is proven only by the
+                    # original pathname naming that
+                    # identity — an absent staged name
+                    # after a failed rename-back proves
+                    # absence there, never restoration.
                     recorder.authorize_call(
                         "_rename_noreplace_at",
                         (staging["fd"], staged_name,
-                         parent_fd, name))
+                         parent_fd, name),
+                        expected_identity=entry_identity)
                     try:
                         cls._rename_noreplace_at(
                             staging["fd"], staged_name,
                             parent_fd, name,
                             _recorder=recorder.facade())
-                        restored = True
                     except BaseException as recovery_error:
                         latch(recovery_error)
-                        try:
-                            os.stat(staged_name,
-                                    dir_fd=staging["fd"],
-                                    follow_symlinks=False)
-                        except FileNotFoundError:
-                            # The staged name is gone: the
-                            # restore landed, or the forward
-                            # rename never did. Nothing is
-                            # stranded.
-                            restored = True
-                        except BaseException as stat_error:
-                            latch(stat_error)
-                            restored = False
+                    try:
+                        restored_stat = os.stat(
+                            name, dir_fd=parent_fd,
+                            follow_symlinks=False)
+                        restored = (
+                            (restored_stat.st_dev,
+                             restored_stat.st_ino)
+                            == entry_identity)
+                    except BaseException as stat_error:
+                        latch(stat_error)
+                        restored = False
                     if restored:
                         staging["current"] = None
                         recorder.prune(
@@ -9029,7 +11391,9 @@ class ConsentFixture:
                                         (parent_fd,
                                          staging_path.name,
                                          parent_fd,
-                                         candidate_name))
+                                         candidate_name),
+                                        expected_identity=staging[
+                                            "identity"])
                                     try:
                                         cls._rename_noreplace_at(
                                             parent_fd,
@@ -9127,10 +11491,34 @@ class ConsentFixture:
                                         raise
                                     rmdir_failed = False
                                     if identity_ok:
+                                        # Round 75 (Sol r65
+                                        # A2): teardown rmdir
+                                        # is identity-bound;
+                                        # a substitute swapped
+                                        # in after the sample
+                                        # is preserved and
+                                        # returned below.
                                         try:
-                                            os.rmdir(
-                                                teardown_name,
-                                                dir_fd=parent_fd)
+                                            teardown_removed, (
+                                                occupant) = (
+                                                cls._remove_bound_leaf_at(
+                                                    parent_fd,
+                                                    teardown_name,
+                                                    staging[
+                                                        "identity"],
+                                                    True))
+                                            if not teardown_removed:
+                                                identity_ok = False
+                                                if occupant is not None and (
+                                                        occupant
+                                                        == staging[
+                                                            "identity"]):
+                                                    rmdir_failed = True
+                                                elif occupant is not None:
+                                                    sampled_identity = (
+                                                        occupant)
+                                                else:
+                                                    rmdir_failed = True
                                         except OSError:
                                             identity_ok = False
                                             rmdir_failed = True
@@ -9319,7 +11707,9 @@ class ConsentFixture:
                                                 (parent_fd,
                                                  teardown_name,
                                                  parent_fd,
-                                                 staging_path.name))
+                                                 staging_path.name),
+                                                expected_identity=(
+                                                    sampled_identity))
                                             try:
                                                 cls._rename_noreplace_at(
                                                     parent_fd,
@@ -9370,7 +11760,9 @@ class ConsentFixture:
                                             (parent_fd,
                                              teardown_name,
                                              parent_fd,
-                                             staging_path.name))
+                                             staging_path.name),
+                                            expected_identity=staging[
+                                                "identity"])
                                         try:
                                             cls._rename_noreplace_at(
                                                 parent_fd,
@@ -9790,6 +12182,26 @@ class ConsentFixture:
                     self._rename_noreplace(
                         backup, candidate, _recorder=recorder.facade())
                 except FileExistsError:
+                    # Round 75 (Sol r65 A2): settle the
+                    # candidate before retrying — a
+                    # quarantine move that landed and
+                    # then reported file-exists holds
+                    # the proof-bound tree at this
+                    # candidate and proceeds; only a
+                    # genuine collision (tree still at
+                    # the canonical path) advances.
+                    if self._backup_path_identity(candidate) == (
+                            tree_identity):
+                        trash = candidate
+                        recorder.promote_root_intent()
+                        break
+                    if self._backup_path_identity(backup) != (
+                            tree_identity):
+                        entries, root = self._frozen_exit(
+                            recorder, backup_text,
+                            candidate_text)
+                        raise self._restored_discard_error(
+                            ("uncertain", None, entries, root))
                     recorder.clear_root_intent()
                     continue
                 except self._RenamePlaceholderRemains as error:
@@ -9914,10 +12326,24 @@ class ConsentFixture:
                         expected_identity=tree_identity)
                     self._restore_quarantine(
                         trash, backup, _recorder=recorder.facade())
+                    # Round 75 (Sol r65 B3): the return
+                    # passes the owning freeze and
+                    # verifies the established root — a
+                    # restore that left the tree at an
+                    # unestablished location raises
+                    # uncertainty instead of exiting
+                    # silently.
+                    entries, root = self._frozen_exit(
+                        recorder, backup_text, trash_text)
+                    if root != backup_text:
+                        raise self._restored_discard_error(
+                            ("uncertain", None, entries, root))
                     return
                 recorder.authorize_call(
                     "_remove_attempt_entries", (trash_text,),
-                    expected_identity=tree_identity)
+                    expected_identity=tree_identity,
+                    payload=self._freeze_entry_map(
+                        created_entries))
                 foreign = self._remove_attempt_entries(
                     trash, created_entries, _recorder=recorder.facade())
                 if not foreign:
@@ -9931,26 +12357,41 @@ class ConsentFixture:
                     # uncertainty instead.
                     if self._backup_path_identity(trash) \
                             != tree_identity:
-                        entries, root = self._frozen_exit(
-                            recorder, backup_text,
-                            trash_text)
-                        raise self._restored_discard_error(
-                            ("uncertain", None, entries,
-                             root))
+                        raise OSError(
+                            "quarantine root changed before removal")
                     try:
-                        trash.rmdir()
-                        return
+                        # Round 75 (Sol r65 A2/B3): the
+                        # final rmdir is identity-bound
+                        # through a check-name quarantine
+                        # (a substitute swapped in after
+                        # the recheck is restored and
+                        # preserved), and the success
+                        # return passes the owning freeze.
+                        removal_errors = []
+                        removed, _occupant = (
+                            self._remove_bound_leaf_abs(
+                                trash, tree_identity, True,
+                                errors=removal_errors))
+                        if removed:
+                            entries, root = self._frozen_exit(
+                                recorder, backup_text,
+                                trash_text)
+                            if root is not None:
+                                raise OSError(
+                                    "quarantine removal outcome "
+                                    "unestablished")
+                            return
+                        if removal_errors:
+                            raise OSError(
+                                "quarantine root removal failed"
+                            ) from removal_errors[0]
+                        raise OSError(
+                            "quarantine root removal failed")
                     except OSError:
                         if self._backup_path_identity(trash) \
                                 != tree_identity:
-                            entries, root = (
-                                self._frozen_exit(
-                                    recorder, backup_text,
-                                    trash_text))
-                            raise (
-                                self._restored_discard_error(
-                                    ("uncertain", None,
-                                     entries, root)))
+                            raise OSError(
+                                "quarantine root changed during removal")
                         # An entry recreated after the
                         # final walk must still be named,
                         # never surfaced as a bare
@@ -10047,6 +12488,19 @@ class ConsentFixture:
                         rel_base=trash_text,
                         root_candidates=(
                             backup_text, trash_text))
+                # Round 75 (Sol r65 B7): refresh the
+                # foreign-entry names from the
+                # restored tree before freezing, so
+                # the report describes the exit
+                # state, not the pre-restore walk.
+                if self._backup_path_identity(backup) == (
+                        tree_identity):
+                    present = sorted(
+                        entry.relative_to(backup).as_posix()
+                        for walk_root, dirs, files in os.walk(
+                            backup)
+                        for entry in [Path(walk_root) / name
+                                      for name in dirs + files])
                 entries, root = self._frozen_exit(
                     recorder, backup_text, trash_text)
                 if root == backup_text:
@@ -10055,9 +12509,28 @@ class ConsentFixture:
                         f"backup at {backup}: "
                         f"{present + [_render_entry(entry) for entry in entries]}"
                     ) from None
-                raise self._restored_discard_error(
-                    ("uncertain", None, entries, root)
-                ) from None
+                # Round 75 (Sol r65 A2/B7): the
+                # uncertain exit names the foreign
+                # entries the walk settled, not only
+                # the recorder's claim entries — a
+                # substitute refused at the forward
+                # rename is preserved at its entry
+                # pathname and must be named here.
+                uncertain_error = self._restored_discard_error(
+                    ("uncertain", None, entries, root))
+                if present and root is not None:
+                    raise OSError(
+                        f"{uncertain_error}; foreign entries "
+                        f"preserved: {present}") from None
+                raise uncertain_error from None
+            # Refresh foreign names after the restore boundary so
+            # the diagnostic describes the restored tree's exit
+            # state, not the earlier quarantine walk.
+            present = sorted(
+                entry.relative_to(backup).as_posix()
+                for walk_root, dirs, files in os.walk(backup)
+                for entry in [Path(walk_root) / name
+                              for name in dirs + files])
             entries, root = self._frozen_exit(
                 recorder, backup_text, trash_text)
             if root != backup_text:
@@ -10187,6 +12660,7 @@ class ConsentFixture:
                                           "derived_digests": None, "derived_labels": None,
                                           "derived_trace_sha256": None,
                                           "capture_sources": None, "trace_sha256": None,
+                                          "raw_identity": None,
                                           "recording_id": None, "actors": {},
                                           "forbidden_digests": set(),
                                           "staging": None, "scratch": None,
@@ -10273,7 +12747,9 @@ class ConsentFixture:
         first_interrupt = None
         interrupt_cause = None
         try:
-            self._remove_tree(raw_active)
+            self._remove_tree(
+                raw_active,
+                self.inventory[session_id].get("raw_identity"))
         except OSError as error:
             errors.append(error)
         except BaseException as interrupt:
@@ -10286,11 +12762,15 @@ class ConsentFixture:
             except BaseException as interrupt:
                 if first_interrupt is None:
                     first_interrupt = interrupt
-                elif interrupt.__cause__ is not None:
-                    interrupt_cause = interrupt.__cause__
+                else:
+                    cause = BaseException.__cause__.__get__(
+                        interrupt, type(interrupt))
+                    if cause is not None:
+                        interrupt_cause = cause
         if first_interrupt is not None:
-            if interrupt_cause is not None and (
-                    first_interrupt.__cause__ is None):
+            first_cause = BaseException.__cause__.__get__(
+                first_interrupt, type(first_interrupt))
+            if interrupt_cause is not None and first_cause is None:
                 raise first_interrupt from interrupt_cause
             raise first_interrupt
         if errors:
@@ -10321,6 +12801,7 @@ class ConsentFixture:
             inv["capture_sources"] = None
             inv["actors"] = {}
             inv["trace_sha256"] = None
+            inv["raw_identity"] = None
             inv["recording_id"] = None
             inv["forbidden_digests"] = set()
             inv["raw_active"] = inv["raw_backup"] = None
@@ -10353,6 +12834,14 @@ class ConsentFixture:
                 return "refused_revoked"
             record["started"] = True
             result = runner(raw_active)
+            # Round 75 (Sol r65 A2): bind the recording
+            # tree's identity the moment the runner
+            # returns, so abort discard removes only
+            # the tree this attempt produced — a
+            # substitute installed at the canonical
+            # path afterwards is preserved.
+            inv["raw_identity"] = self._backup_path_identity(
+                raw_active)
             # A marker can also land while the trial runs.
             # Re-read the evidence before binding or
             # completing: a marker landing mid-trial discards
@@ -10503,13 +12992,30 @@ class ConsentFixture:
             # block.
             try:
                 try:
+                    # Round 75 (Sol r65 A2): the created
+                    # directory is bound through its held
+                    # descriptor first — open, fstat,
+                    # then the pathname must still name
+                    # the held inode — so a substitute
+                    # swapped in before the first
+                    # pathname sample is never adopted
+                    # as the attempt's destination. The
+                    # mkdir-to-open window remains a
+                    # documented residual, made safe by
+                    # entry-scoped deletion.
                     identity = self._backup_path_identity(backup)
                     if identity is None:
                         raise OSError(
                             "raw backup destination vanished at creation")
-                    backup_fd = os.open(backup, os.O_RDONLY | os.O_DIRECTORY)
+                    backup_fd = os.open(
+                        backup,
+                        os.O_RDONLY | os.O_DIRECTORY
+                        | os.O_NOFOLLOW)
                     created = os.fstat(backup_fd)
                     if (created.st_dev, created.st_ino) != identity:
+                        raise OSError(
+                            "raw backup destination substituted at creation")
+                    if self._backup_path_identity(backup) != identity:
                         raise OSError(
                             "raw backup destination substituted at creation")
                     owner_token = hashlib.sha256(
@@ -10580,6 +13086,69 @@ class ConsentFixture:
                     if not self._backup_owned_by_attempt(backup, proof[1]):
                         raise OSError(
                             "raw backup ownership lost before copy")
+                    # Round 75 (Sol r65 A2): prove the
+                    # destination's continuity through a
+                    # check-name round trip before the
+                    # copy adopts it — identity and
+                    # owner marker must survive the
+                    # rename out and back.
+                    continuity_parent_fd = os.open(
+                        backup.parent,
+                        os.O_RDONLY | os.O_DIRECTORY
+                        | os.O_NOFOLLOW)
+                    try:
+                        continuity_name = (
+                            f"{backup.name}.opg-continuity-"
+                            f"{os.urandom(16).hex()}")
+                        status, _error = (
+                            self._noreplace_rename_at(
+                                continuity_parent_fd,
+                                backup.name,
+                                continuity_parent_fd,
+                                continuity_name))
+                        continuity_stat = os.stat(
+                            continuity_name,
+                            dir_fd=continuity_parent_fd,
+                            follow_symlinks=False)
+                        if (continuity_stat.st_dev,
+                                continuity_stat.st_ino) != identity:
+                            raise OSError(
+                                "raw backup destination "
+                                "substituted at creation")
+                        continuity_fd = os.open(
+                            continuity_name,
+                            os.O_RDONLY | os.O_DIRECTORY
+                            | os.O_NOFOLLOW,
+                            dir_fd=continuity_parent_fd)
+                        try:
+                            marker_fd = os.open(
+                                self._BACKUP_OWNER_MARKER,
+                                os.O_RDONLY | os.O_NOFOLLOW,
+                                dir_fd=continuity_fd)
+                            try:
+                                marker_bytes = os.read(
+                                    marker_fd, 4096)
+                            finally:
+                                os.close(marker_fd)
+                        finally:
+                            os.close(continuity_fd)
+                        if marker_bytes != owner_token.encode():
+                            raise OSError(
+                                "raw backup destination "
+                                "substituted at creation")
+                        self._noreplace_rename_at(
+                            continuity_parent_fd,
+                            continuity_name,
+                            continuity_parent_fd, backup.name)
+                        if self._backup_path_identity(
+                                backup) != identity:
+                            raise OSError(
+                                "raw backup destination "
+                                "substituted at creation")
+                    finally:
+                        _cfd, continuity_parent_fd = (
+                            continuity_parent_fd, None)
+                        os.close(_cfd)
                     # Round 21 entry-scoped ownership (Sol
                     # r20B defect 1): record every entry the
                     # copy creates from the source tree, so
@@ -10679,14 +13248,18 @@ class ConsentFixture:
                     copy_verified = False
 
                     def sampled_signature(fd, path):
+                        # Round 75 (Sol r65 A2): the
+                        # signature comes from the held
+                        # descriptor only. A pathname
+                        # sample after an fstat failure
+                        # could describe a substitute and
+                        # confer ownership on it; an
+                        # unsampled entry records None
+                        # and cleanup preserves it.
                         try:
                             return self._entry_signature(os.fstat(fd))
                         except OSError:
-                            try:
-                                return self._entry_signature(
-                                    os.lstat(path))
-                            except OSError:
-                                return None
+                            return None
 
                     def refresh_parent_signature(rel):
                         parent_rel, separator, _name = rel.rpartition("/")
@@ -10770,103 +13343,141 @@ class ConsentFixture:
                                         # never recorded as
                                         # attempt-created.
                                     else:
-                                        sample_error = None
+                                        # Round 75 (Sol r65
+                                        # A2): bind the
+                                        # created directory
+                                        # through its held
+                                        # descriptor before
+                                        # any pathname
+                                        # sample can confer
+                                        # ownership — open,
+                                        # fstat, pathname
+                                        # comparison, and a
+                                        # check-name round
+                                        # trip. A substitute
+                                        # swapped in after
+                                        # the mkdir fails
+                                        # closed and is
+                                        # never recorded.
                                         try:
-                                            dir_signature = (
-                                                self._entry_signature(
-                                                    os.lstat(destination)))
+                                            sampled_stat = os.lstat(
+                                                destination)
                                         except OSError as error:
-                                            # Round 26 (Sol r25
-                                            # observation): keep
-                                            # the sampling
-                                            # failure so the
-                                            # fail-closed error
-                                            # below names it
-                                            # instead of
-                                            # reporting a
-                                            # replacement that
-                                            # may never have
-                                            # happened.
-                                            dir_signature = None
-                                            sample_error = error
-                                        if sample_error is not None:
-                                            # Round 27 (Sol
-                                            # r26 defect 2):
-                                            # a sampling
-                                            # failure takes
-                                            # the fail-closed
-                                            # path before
-                                            # any open. The
-                                            # round-26 code
-                                            # attempted the
-                                            # holding open
-                                            # anyway, so an
-                                            # open failure
-                                            # masked the
-                                            # chained sampling
-                                            # diagnostic.
                                             raise OSError(
                                                 "raw backup entry "
                                                 "could not be "
                                                 "sampled after "
                                                 "creation: "
-                                                f"{rel}: "
-                                                f"{sample_error}"
-                                            ) from sample_error
-                                        created_entries[rel] = (
-                                            dir_signature, None)
+                                                f"{rel}: {error}"
+                                            ) from error
+                                        sampled_identity = (
+                                            sampled_stat.st_dev,
+                                            sampled_stat.st_ino)
                                         dir_fd = os.open(
                                             destination,
-                                            os.O_RDONLY | os.O_DIRECTORY
+                                            os.O_RDONLY
+                                            | os.O_DIRECTORY
                                             | os.O_NOFOLLOW)
-                                        # Round 25 (Sol r24
-                                        # defect 1): the opened
-                                        # directory must be
-                                        # the one sampled
-                                        # right after mkdir.
-                                        # Round 24 overwrote
-                                        # the mkdir sample
-                                        # with whichever
-                                        # directory open
-                                        # found, so a
-                                        # replacement in
-                                        # between became the
-                                        # held, attempt-owned
-                                        # directory. A
-                                        # mismatch is
-                                        # foreign: never
-                                        # held, never
-                                        # recorded, and the
-                                        # copy fails closed
-                                        # (a sampling failure
-                                        # already failed
-                                        # closed above,
-                                        # before this open).
                                         try:
                                             held_stat = os.fstat(
                                                 dir_fd)
                                         except OSError as error:
-                                            held_stat = None
-                                            fstat_error = error
-                                        else:
-                                            fstat_error = None
-                                        if held_stat is None \
-                                                or (held_stat.st_dev,
-                                                    held_stat.st_ino) \
-                                                != (dir_signature[0],
-                                                    dir_signature[1]):
-                                            close_error = (
-                                                _close_fd(dir_fd))
-                                            del created_entries[rel]
-                                            if close_error is not None and (
-                                                    _is_interrupt(
-                                                        close_error)):
-                                                raise close_error
+                                            _close_fd(dir_fd)
+                                            raise OSError(
+                                                "raw backup entry "
+                                                "could not be "
+                                                "sampled after "
+                                                "creation: "
+                                                f"{rel}: {error}"
+                                            ) from error
+                                        held_identity = (
+                                            held_stat.st_dev,
+                                            held_stat.st_ino)
+                                        if held_identity != (
+                                                sampled_identity):
+                                            _close_fd(dir_fd)
                                             raise OSError(
                                                 "raw backup entry "
                                                 "replaced during "
-                                                f"copy: {rel}"
-                                            ) from fstat_error
+                                                f"copy: {rel}")
+                                        try:
+                                            sampled_stat = os.lstat(
+                                                destination)
+                                        except OSError as error:
+                                            _close_fd(dir_fd)
+                                            raise OSError(
+                                                "raw backup entry "
+                                                "could not be "
+                                                "sampled after "
+                                                "creation: "
+                                                f"{rel}: {error}"
+                                            ) from error
+                                        if (sampled_stat.st_dev,
+                                                sampled_stat.st_ino) != (
+                                                    held_identity):
+                                            _close_fd(dir_fd)
+                                            raise OSError(
+                                                "raw backup entry "
+                                                "replaced during "
+                                                f"copy: {rel}")
+                                        parent_rel = rel.rpartition(
+                                            "/")[0]
+                                        parent_fd = created_dirs.get(
+                                            parent_rel)
+                                        close_parent = False
+                                        if parent_fd is None:
+                                            parent_fd = (
+                                                backup_fd
+                                                if not parent_rel
+                                                else os.open(
+                                                    destination.parent,
+                                                    os.O_RDONLY
+                                                    | os.O_DIRECTORY
+                                                    | os.O_NOFOLLOW))
+                                            close_parent = (
+                                                parent_fd
+                                                is not backup_fd)
+                                        try:
+                                            continuity_name = (
+                                                f"{destination.name}"
+                                                f".opg-continuity-"
+                                                f"{os.urandom(16).hex()}")
+                                            self._noreplace_rename_at(
+                                                parent_fd,
+                                                destination.name,
+                                                parent_fd,
+                                                continuity_name)
+                                            continuity_stat = os.stat(
+                                                continuity_name,
+                                                dir_fd=parent_fd,
+                                                follow_symlinks=False)
+                                            if (continuity_stat.st_dev,
+                                                    continuity_stat.st_ino) != (
+                                                        held_identity):
+                                                raise OSError(
+                                                    "raw backup entry "
+                                                    "replaced during "
+                                                    f"copy: {rel}")
+                                            self._noreplace_rename_at(
+                                                parent_fd,
+                                                continuity_name,
+                                                parent_fd,
+                                                destination.name)
+                                            placed_stat = os.lstat(
+                                                destination)
+                                            if (placed_stat.st_dev,
+                                                    placed_stat.st_ino) != (
+                                                        held_identity):
+                                                raise OSError(
+                                                    "raw backup entry "
+                                                    "replaced during "
+                                                    f"copy: {rel}")
+                                        except BaseException:
+                                            _close_fd(dir_fd)
+                                            raise
+                                        finally:
+                                            if close_parent:
+                                                _close_fd(parent_fd)
                                         created_dirs[rel] = dir_fd
                                         created_entries[rel] = (
                                             self._entry_signature(
@@ -11175,11 +13786,11 @@ class ConsentFixture:
                         raise OSError(
                             "raw backup ownership lost during copy")
                 except (OSError, shutil.Error) as copy_error:
-                    discard_backup = (
-                        proof if proof is not None
-                        and self._backup_owned_by_attempt(backup, proof[1])
-                        else None)
-                    return fail_backup(copy_error, discard_backup)
+                    # Keep the attempt proof through abort settlement.
+                    # Ownership may have moved during copy; discard then
+                    # reports that location from its own identity-bound
+                    # recorder instead of silently dropping the proof.
+                    return fail_backup(copy_error, proof)
                 inv["raw_active"], inv["raw_backup"] = raw_active, backup
                 # Round 17 completion gate: a marker can land
                 # after the post-runner check — at backup-copy
@@ -11213,17 +13824,39 @@ class ConsentFixture:
                     if not self._backup_owned_by_attempt(backup, proof[1]):
                         raise OSError(
                             "raw backup ownership lost before completion")
-                    os.unlink(self._BACKUP_OWNER_MARKER, dir_fd=backup_fd)
+                    # Round 75 (Sol r65 A2): marker
+                    # removal binds the marker identity
+                    # recorded at creation; a marker
+                    # leaf swapped after the token check
+                    # is preserved and completion fails
+                    # closed instead of unlinking the
+                    # replacement.
+                    marker_signature = created_entries[
+                        self._BACKUP_OWNER_MARKER][0]
+                    removed, _occupant = (
+                        self._remove_bound_leaf_at(
+                            backup_fd,
+                            self._BACKUP_OWNER_MARKER,
+                            (marker_signature[0],
+                             marker_signature[1]), False))
+                    if not removed:
+                        raise OSError(
+                            "raw backup owner marker changed "
+                            "during removal")
                     proof = (backup, (identity, owner_token, True,
                                       created_entries))
                     if self._backup_path_identity(backup) != identity:
                         raise OSError(
                             "raw backup substituted during marker removal")
                 except OSError as copy_error:
-                    discard_backup = (
-                        proof if self._backup_owned_by_attempt(
-                            backup, proof[1]) else None)
-                    return fail_backup(copy_error, discard_backup)
+                    # Round 75 (Sol r65 B5): the proof
+                    # travels through abort settlement
+                    # even when ownership no longer
+                    # verifies at the canonical path —
+                    # discard settles the moved tree's
+                    # location instead of the failure
+                    # returning without settling it.
+                    return fail_backup(copy_error, proof)
                 # Round 20 completion gate after marker
                 # removal (Sol r19 defect 1): the evidence
                 # re-read runs after the marker unlink.
@@ -11265,12 +13898,9 @@ class ConsentFixture:
                         session_id, inv, raw_active, proof)
                     return "refused_revoked"
                 if self._backup_path_identity(backup) != identity:
-                    discard_backup = (
-                        proof if self._backup_owned_by_attempt(
-                            backup, proof[1]) else None)
                     return fail_backup(
                         OSError("raw backup substituted before completion"),
-                        discard_backup)
+                        proof)
                 record["completed"] = True
                 return "trial_completed"
             finally:
@@ -11321,16 +13951,151 @@ class ConsentFixture:
             return "refused_derived_expired"
         return "export_allowed"
 
-    @staticmethod
-    def _remove_tree(path):
-        """Remove a file, symlink, or directory tree; absent is fine."""
+    @classmethod
+    def _remove_tree(cls, path, expected_identity=None):
+        """Remove a file, symlink, or directory tree; absent is fine.
+
+        Round 75 (Sol r65 A2): removal is
+        identity-bound. The target's identity is
+        sampled (and compared against
+        ``expected_identity`` when the caller
+        established one), the target is renamed to
+        an attempt-unique check name and verified
+        there, and the tree is deleted
+        descriptor-relative with every leaf removed
+        through the check-name bound removal. A
+        substitute at the target — swapped in
+        before the quarantine rename or during the
+        walk — is restored/preserved and the
+        removal raises an uncertainty ``OSError``
+        instead of deleting the replacement.
+        """
         if path is None:
             return
-        path = Path(path)
-        if path.is_symlink() or path.is_file():
-            path.unlink()
-        elif path.is_dir():
-            shutil.rmtree(path)
+        path = Path(cls._exact_text(path))
+        try:
+            observed = os.lstat(path)
+        except FileNotFoundError:
+            return
+        identity = (observed.st_dev, observed.st_ino)
+        if expected_identity is not None and (
+                identity != expected_identity):
+            raise OSError(
+                f"removal target {path} identity mismatch; "
+                f"preserved")
+        if not stat.S_ISDIR(observed.st_mode):
+            removed, occupant = cls._remove_bound_leaf_abs(
+                path, identity, False)
+            if removed:
+                return
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                raise OSError(
+                    f"removal of {path} could not be "
+                    f"verified; location uncertain")
+            raise OSError(
+                f"removal target {path} changed during "
+                f"removal; preserved")
+        parent_text = cls._parent_text(cls._exact_text(path))
+        parent_fd = os.open(
+            parent_text,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            held_parent = os.fstat(parent_fd)
+            current_parent = os.lstat(parent_text)
+            if (held_parent.st_dev, held_parent.st_ino) != (
+                    current_parent.st_dev,
+                    current_parent.st_ino):
+                raise OSError(
+                    f"removal parent {parent_text} replaced; "
+                    f"refusing removal of {path}")
+            check_name = (
+                f"{path.name}.opg-remove-check-"
+                f"{os.urandom(16).hex()}")
+            status, _error = cls._noreplace_rename_at(
+                parent_fd, path.name, parent_fd, check_name)
+            try:
+                check_stat = os.stat(
+                    check_name, dir_fd=parent_fd,
+                    follow_symlinks=False)
+                check_identity = (
+                    check_stat.st_dev, check_stat.st_ino)
+            except OSError:
+                check_identity = None
+            if check_identity != identity:
+                if check_identity is not None:
+                    try:
+                        os.stat(
+                            path.name, dir_fd=parent_fd,
+                            follow_symlinks=False)
+                    except FileNotFoundError:
+                        cls._noreplace_rename_at(
+                            parent_fd, check_name,
+                            parent_fd, path.name)
+                raise OSError(
+                    f"removal target {path} changed during "
+                    f"removal; preserved")
+            cls._remove_tree_at(parent_fd, check_name, identity)
+            removed, _occupant = cls._remove_bound_leaf_at(
+                parent_fd, check_name, identity, True)
+            if not removed:
+                raise OSError(
+                    f"removal of {path} could not be "
+                    f"verified; location uncertain")
+        finally:
+            close_error = _close_fd(parent_fd)
+            if close_error is not None and (
+                    _is_interrupt(close_error)):
+                raise close_error
+
+    @classmethod
+    def _remove_tree_at(cls, dir_fd, name, identity):
+        """Delete a verified directory's contents, fd-relative.
+
+        Every child is sampled through the held
+        directory descriptor and removed through
+        the bound leaf removal (directories
+        recurse first); a child whose identity
+        changes mid-walk raises uncertainty with
+        the replacement preserved.
+        """
+        tree_fd = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=dir_fd)
+        try:
+            held = os.fstat(tree_fd)
+            if (held.st_dev, held.st_ino) != identity:
+                raise OSError(
+                    "removal tree identity mismatch; preserved")
+            for child in sorted(os.listdir(tree_fd)):
+                child_stat = os.stat(
+                    child, dir_fd=tree_fd,
+                    follow_symlinks=False)
+                child_identity = (
+                    child_stat.st_dev, child_stat.st_ino)
+                if stat.S_ISDIR(child_stat.st_mode):
+                    cls._remove_tree_at(
+                        tree_fd, child, child_identity)
+                    removed, _occupant = (
+                        cls._remove_bound_leaf_at(
+                            tree_fd, child, child_identity,
+                            True))
+                else:
+                    removed, _occupant = (
+                        cls._remove_bound_leaf_at(
+                            tree_fd, child, child_identity,
+                            False))
+                if not removed:
+                    raise OSError(
+                        "removal entry changed during "
+                        "removal; preserved")
+        finally:
+            close_error = _close_fd(tree_fd)
+            if close_error is not None and (
+                    _is_interrupt(close_error)):
+                raise close_error
 
     @staticmethod
     def _artifact_files(path):
@@ -11394,7 +14159,7 @@ class ConsentFixture:
         self._verify_locks_current("journal write")
         path = self._journal_path(session_id)
         staging = path.with_name("derived.publish.tmp")
-        _write_json(staging, payload)
+        staging_identity = _write_json_bound(staging, payload)
         self._verify_locks_current("journal replace")
         dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -11404,8 +14169,9 @@ class ConsentFixture:
             if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
                 raise OSError("session directory replaced during critical "
                               "section; refusing journal replace")
-            os.replace(staging.name, path.name,
-                       src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            self._replace_bound_file(
+                dir_fd, staging.name, path.name,
+                staging_identity)
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
@@ -11748,6 +14514,7 @@ class ConsentFixture:
         had_prior_derived = journal.get("had_prior_derived", old.exists() or derived_active.exists())
         had_prior_backup = journal.get("had_prior_backup", backup_old.exists() or backup.exists())
         if old.exists():
+            old_identity = self._backup_path_identity(old)
             if on_copy_restore_start is not None:
                 # Round 12: let undo durably record this copy's
                 # restore BEFORE the canonical copy is removed,
@@ -11756,14 +14523,20 @@ class ConsentFixture:
                 # replacement cleanup left behind.
                 on_copy_restore_start("derived")
             self._remove_tree_checked(derived_active)
-            self._rename_checked(old, derived_active)
+            self._rename_checked(
+                old, derived_active,
+                expected_identity=old_identity)
         elif not had_prior_derived and derived_active.exists() and not stage.exists():
             self._remove_tree_checked(derived_active)  # stage was moved into place
         if backup_old.exists():
+            backup_old_identity = self._backup_path_identity(
+                backup_old)
             if on_copy_restore_start is not None:
                 on_copy_restore_start("backup")
             self._remove_tree_checked(backup)
-            self._rename_checked(backup_old, backup)
+            self._rename_checked(
+                backup_old, backup,
+                expected_identity=backup_old_identity)
         elif not had_prior_backup and backup.exists() and not backup_stage.exists():
             self._remove_tree_checked(backup)
         for leftover in (stage, backup_stage, scratch):
@@ -11811,9 +14584,33 @@ class ConsentFixture:
         repair it enables.
         """
         self._verify_locks_current("journal unlink")
-        self._journal_path(session_id).unlink(missing_ok=True)
-        self._journal_path(session_id).with_name(
-            "derived.publish.tmp").unlink(missing_ok=True)
+        # Round 75 (Sol r65 A2): journal cleanup
+        # binds each leaf's identity sampled at
+        # selection; a replacement installed at the
+        # journal or staging name is preserved and
+        # the unlink fails closed instead of
+        # deleting it by name.
+        for leaf in (
+                self._journal_path(session_id),
+                self._journal_path(session_id).with_name(
+                    "derived.publish.tmp")):
+            try:
+                leaf_stat = os.lstat(leaf)
+            except FileNotFoundError:
+                continue
+            removed, _occupant = self._remove_bound_leaf_abs(
+                leaf,
+                (leaf_stat.st_dev, leaf_stat.st_ino), False)
+            if not removed:
+                try:
+                    os.lstat(leaf)
+                except FileNotFoundError:
+                    raise OSError(
+                        f"journal cleanup of {leaf} could "
+                        f"not be verified")
+                raise OSError(
+                    f"journal leaf {leaf} changed during "
+                    f"cleanup; preserved")
 
     @staticmethod
     def _binding_to_inv(session_id, binding, fixture):
@@ -11997,9 +14794,14 @@ class ConsentFixture:
         old = session_dir / "derived.old"
         backup_old = backup.with_name("derived.old")
         if old.exists() and not derived_active.exists():
-            self._rename_checked(old, derived_active)
+            self._rename_checked(
+                old, derived_active,
+                expected_identity=self._backup_path_identity(old))
         if backup_old.exists() and not backup.exists():
-            self._rename_checked(backup_old, backup)
+            self._rename_checked(
+                backup_old, backup,
+                expected_identity=self._backup_path_identity(
+                    backup_old))
         for leftover in (session_dir / "derived.stage", session_dir / "derived.scratch",
                          old, session_dir / "derived.publish.tmp",
                          backup.with_name("derived.stage"), backup_old):
@@ -12227,18 +15029,37 @@ class ConsentFixture:
                    "prior_binding": prior_binding_record,
                    "had_prior_derived": derived_active.exists(),
                    "had_prior_backup": backup.exists()}
+        # Round 75 (Sol r65 A2): every publish swap
+        # rename binds the source identity sampled
+        # at selection/verification time, so a copy
+        # substituted after verification is refused
+        # instead of published.
+        stage_identity = self._backup_path_identity(stage)
+        backup_stage_identity = self._backup_path_identity(
+            backup_stage)
+        derived_identity = self._backup_path_identity(
+            derived_active)
+        backup_identity = self._backup_path_identity(backup)
         try:
             self._write_journal(session_id, journal)
             check_not_revoked()
             if derived_active.exists():
-                self._rename_checked(derived_active, old)
-            self._rename_checked(stage, derived_active)
+                self._rename_checked(
+                    derived_active, old,
+                    expected_identity=derived_identity)
+            self._rename_checked(
+                stage, derived_active,
+                expected_identity=stage_identity)
             journal = {**journal, "phase": "derived_swapped"}
             self._write_journal(session_id, journal)
             check_not_revoked()
             if backup.exists():
-                self._rename_checked(backup, backup_old)
-            self._rename_checked(backup_stage, backup)
+                self._rename_checked(
+                    backup, backup_old,
+                    expected_identity=backup_identity)
+            self._rename_checked(
+                backup_stage, backup,
+                expected_identity=backup_stage_identity)
             journal = {**journal, "phase": "backup_swapped"}
             self._write_journal(session_id, journal)
             check_not_revoked()
@@ -13525,12 +16346,12 @@ class ConsentDryRunTest(unittest.TestCase):
         real_remove = ConsentFixture._remove_tree
         raised = []
 
-        def flaky_remove(path):
+        def flaky_remove(path, *args, **kwargs):
             if (path is not None and Path(path).name == "derived.old"
                     and Path(path).exists() and not raised):
                 raised.append(path)
                 raise OSError("injected cleanup failure")
-            return real_remove(path)
+            return real_remove(path, *args, **kwargs)
 
         with mock.patch.object(ConsentFixture, "_remove_tree",
                                staticmethod(flaky_remove)):
@@ -14256,11 +17077,11 @@ class ConsentDryRunTest(unittest.TestCase):
         real_remove = ConsentFixture._remove_tree
         crashed = []
 
-        def crashing_remove(path):
+        def crashing_remove(path, *args, **kwargs):
             if not crashed and path is not None and Path(path).name == "recording":
                 crashed.append(path)
                 raise RuntimeError("simulated crash during deletion")
-            return real_remove(path)
+            return real_remove(path, *args, **kwargs)
 
         with mock.patch.object(ConsentFixture, "_remove_tree",
                                staticmethod(crashing_remove)):
@@ -15961,8 +18782,8 @@ class ConsentDryRunTest(unittest.TestCase):
         real_rename = ConsentFixture._rename_checked
         renames = []
 
-        def killing_rename(self_, source, target):
-            result = real_rename(self_, source, target)
+        def killing_rename(self_, source, target, **kwargs):
+            result = real_rename(self_, source, target, **kwargs)
             renames.append((str(source), str(target)))
             if len(renames) == 1:
                 raise KeyboardInterrupt("killed mid-undo-restore")
@@ -17591,12 +20412,18 @@ class ConsentDryRunTest(unittest.TestCase):
                 self._plant_pending_marker(SESSION_ID, "car")
 
         def os_unlink_with_marker(path, *args, **kwargs):
-            if Path(path).name == ".opg-attempt-owner":
+            # Round 75 (Sol r65 A2): marker removal is
+            # identity-bound — the marker leaf is
+            # quarantined to a check name and unlinked
+            # there — so the withdrawal lands at that
+            # unlink, still after the last revocation
+            # check and before the completion gate.
+            if ".opg-attempt-owner" in Path(path).name:
                 plant_marker()
             return real_os_unlink(path, *args, **kwargs)
 
         def path_unlink_with_marker(path_self, *args, **kwargs):
-            if path_self.name == ".opg-attempt-owner":
+            if ".opg-attempt-owner" in path_self.name:
                 plant_marker()
             return real_path_unlink(path_self, *args, **kwargs)
 
@@ -17682,8 +20509,8 @@ class ConsentDryRunTest(unittest.TestCase):
         real_remove_tree = ConsentFixture._remove_tree
         substituted = []
 
-        def remove_then_substitute(path):
-            result = real_remove_tree(path)
+        def remove_then_substitute(path, *args, **kwargs):
+            result = real_remove_tree(path, *args, **kwargs)
             if Path(path) == recording and not substituted:
                 substituted.append(True)
                 shutil.rmtree(backup)
@@ -17960,7 +20787,10 @@ class ConsentDryRunTest(unittest.TestCase):
             f"restore failure did not use the fixed diagnostic: {chain}")
         self.assertFalse(backup.exists())
         quarantined = [path for path in backup.parent.iterdir()
-                       if path.name.startswith(".opg-discard-")]
+                       if path.name.startswith(".opg-discard-")
+                       and ".stage" not in path.name
+                       and ".opg-claim-" not in path.name
+                       and ".opg-check-" not in path.name]
         self.assertEqual(len(quarantined), 1)
         self.assertEqual((quarantined[0] / "trace.jsonl").read_bytes(),
                          b"partial-bytes")
@@ -18450,7 +21280,10 @@ class ConsentDryRunTest(unittest.TestCase):
                 for message in chain),
             f"blocked restore did not use the fixed diagnostic: {chain}")
         quarantined = [path for path in backup.parent.iterdir()
-                       if path.name.startswith(".opg-discard-")]
+                       if path.name.startswith(".opg-discard-")
+                       and ".stage" not in path.name
+                       and ".opg-claim-" not in path.name
+                       and ".opg-check-" not in path.name]
         self.assertEqual(len(quarantined), 1)
         self.assertEqual((quarantined[0] / "trace.jsonl").read_bytes(),
                          b"partial-bytes")
@@ -19723,7 +22556,8 @@ class ConsentDryRunTest(unittest.TestCase):
             if dir_fd is not None and not target.is_absolute():
                 target = Path(os.readlink(
                     f"/proc/self/fd/{dir_fd}")) / target
-            if ".stage" in target.parent.name and not replaced:
+            if ".stage" in target.parent.name and (
+                    target.name.startswith("e")) and not replaced:
                 replaced.append(True)
                 nested.rmdir()
                 nested.mkdir()
@@ -20022,12 +22856,19 @@ class ConsentDryRunTest(unittest.TestCase):
 
         def rename_then_reoccupy(cls, src_fd, src_name,
                                  dst_fd, dst_name, _recorder=None):
-            result = real_rename_at(src_fd, src_name,
-                                    dst_fd, dst_name, _recorder=_recorder)
-            if not reoccupied:
-                reoccupied.append(True)
-                target.write_bytes(b"occupant-bytes")
-            return result
+            # Round 75 (Sol r65 A2): the identity-bound
+            # forward rename refuses the substitute
+            # before any move; the reoccupation seam
+            # records that refusal instead of a
+            # landed staging rename.
+            try:
+                return real_rename_at(
+                    src_fd, src_name, dst_fd, dst_name,
+                    _recorder=_recorder)
+            except OSError:
+                if not reoccupied:
+                    reoccupied.append(True)
+                raise
 
         with mock.patch.object(ConsentFixture, "_descriptor_digest",
                                staticmethod(digest_then_swap_file)), \
@@ -20038,21 +22879,17 @@ class ConsentDryRunTest(unittest.TestCase):
                 trash, created_entries)
         self.assertTrue(swapped and reoccupied,
                         "staging restore block not exercised")
-        self.assertEqual(target.read_bytes(), b"occupant-bytes",
-                         "restore renamed over the occupant")
-        staging = trash.with_name(trash.name + ".stage")
-        staged = list(staging.iterdir())
-        self.assertEqual(len(staged), 1,
-                         "mismatched entry not preserved in "
-                         "staging")
-        self.assertEqual(staged[0].read_bytes(),
+        # Round 75 (Sol r65 A2): the substitute is
+        # refused before the staging move and
+        # preserved at its entry pathname, named
+        # foreign — never staged, never renamed
+        # over, never deleted.
+        self.assertEqual(target.read_bytes(),
                          b"foreign-regular-bytes",
-                         "staged entry bytes altered")
-        self.assertTrue(
-            any("trace.jsonl" in entry
-                and "removal staging" in entry
-                for entry in foreign),
-            f"staging location not named in report: {foreign}")
+                         "substitute not preserved at its "
+                         "entry pathname")
+        self.assertIn("trace.jsonl", foreign,
+                      f"substitute not named in report: {foreign}")
 
     def test_interrupt_after_forward_staging_rename_restores(self):
         # Round 28 (Sol r27 defect 1): the forward
@@ -20128,10 +22965,18 @@ class ConsentDryRunTest(unittest.TestCase):
         def digest_then_swap_file(fd):
             result = real_digest(fd)
             digest_calls.append(True)
-            if len(digest_calls) == 2 and not swapped:
+            staged_path = (
+                trash.with_name(trash.name + ".stage")
+                / "e0")
+            if staged_path.exists() and not swapped:
+                # Round 75 (Sol r65 A2): swap the
+                # staged leaf after staging; the
+                # identity-bound unlink preserves it
+                # and the rename-back is interrupted.
                 swapped.append(True)
-                target.unlink()
-                target.write_bytes(b"foreign-regular-bytes")
+                staged_path.unlink()
+                staged_path.write_bytes(
+                    b"foreign-regular-bytes")
             return result
 
         interrupt = KeyboardInterrupt("rename-back stop")
@@ -20265,7 +23110,7 @@ class ConsentDryRunTest(unittest.TestCase):
             # interruption is gated on the forward
             # interrupt so it lands in recovery,
             # not in the landing verification.
-            if interrupted and path == "e0" \
+            if interrupted and path == "trace.jsonl" \
                     and kwargs.get("dir_fd") is not None:
                 stat_interrupted.append(True)
                 raise second_interrupt
@@ -20325,18 +23170,24 @@ class ConsentDryRunTest(unittest.TestCase):
             # forward interrupt so the EIO lands
             # in recovery, not in the primary
             # rename's landing verification.
-            if forward_done and path == "e0" \
+            if forward_done and path == "trace.jsonl" \
                     and kwargs.get("dir_fd") is not None:
                 stat_failed.append(True)
                 raise OSError(errno.EIO, "recovery stat failed")
             return real_stat(path, *args, **kwargs)
+
+        real_listdir = os.listdir
 
         def listdir_unavailable(path=None, *args, **kwargs):
             # The leftover scan cannot rescue the
             # false absence conclusion: with the
             # scan unavailable, only the recovery
             # handler's own accounting can name
-            # the staged location.
+            # the staged location. Descriptor
+            # listings (the staging claim's own
+            # empty check) still run.
+            if isinstance(path, int):
+                return real_listdir(path, *args, **kwargs)
             raise OSError(errno.EIO, "staging scan unavailable")
 
         with mock.patch.object(
@@ -20515,6 +23366,7 @@ class ConsentDryRunTest(unittest.TestCase):
         def open_parent_then_fail(path, flags, *args, **kwargs):
             if str(path) == str(self.root) \
                     and flags & os.O_DIRECTORY \
+                    and interrupted \
                     and not parent_failed:
                 parent_failed.append(True)
                 (staging / "late-entry").write_bytes(
@@ -20773,6 +23625,7 @@ class ConsentDryRunTest(unittest.TestCase):
         def open_parent_then_fail(path, flags, *args, **kwargs):
             if str(path) == str(self.root) \
                     and flags & os.O_DIRECTORY \
+                    and interrupted \
                     and not parent_failed:
                 parent_failed.append(True)
                 (staging / "late-entry").write_bytes(
@@ -20928,8 +23781,18 @@ class ConsentDryRunTest(unittest.TestCase):
                 with self.assertRaises(signal):
                     ConsentFixture._rename_noreplace_at(
                         source_fd, "entry", dest_fd, "moved")
-            self.assertTrue(
-                (dest_dir / "moved").exists(),
+            # Round 75 (Sol r65 A2): the bound
+            # removal quarantines the placeholder
+            # to a check name; with every rename to
+            # "moved" failing, the move-back cannot
+            # restore it, so it remains preserved
+            # at the check name the signal names.
+            preserved = [
+                path for path in dest_dir.iterdir()
+                if path.name == "moved" or path.name.startswith(
+                    "moved.opg-check-")]
+            self.assertEqual(
+                len(preserved), 1,
                 "placeholder missing after failed cleanup "
                 "unlink")
             self.assertEqual(source.read_bytes(), b"entry-bytes",
@@ -21081,12 +23944,14 @@ class ConsentDryRunTest(unittest.TestCase):
         real_unlink = os.unlink
 
         def unlink_cleanup_fail(path, *args, **kwargs):
-            if "claim-cleanup" in str(path):
+            if "claim-cleanup" in str(path) or str(
+                    path).startswith("moved.opg-check-"):
                 raise OSError(errno.EIO, "cleanup unlink failed")
             return real_unlink(path, *args, **kwargs)
 
         def rename_fail_only(src, dst, *args, **kwargs):
-            if src == "entry" and dst == "moved":
+            if str(src).startswith("entry.opg-check-") \
+                    and dst == "moved":
                 raise OSError(errno.EIO, "rename failed")
             return real_rename(src, dst, *args, **kwargs)
 
@@ -21094,6 +23959,9 @@ class ConsentDryRunTest(unittest.TestCase):
             if dst == "moved" and not replaced:
                 replace_placeholder()
                 raise OSError(errno.EIO, "rename failed")
+            if src == "entry" and ".opg-check-" in str(dst) \
+                    and not replaced:
+                replace_placeholder()
             return real_rename(src, dst, *args, **kwargs)
 
         try:
@@ -21187,27 +24055,34 @@ class ConsentDryRunTest(unittest.TestCase):
             claim_fds = []
             replaced = []
 
+            pin_fds = []
+
             def open_tracking_claim(path, flags, *args, **kwargs):
                 fd = real_open(path, flags, *args, **kwargs)
                 if flags & os.O_EXCL \
                         and str(path).endswith(".teardown-0"):
                     claim_fds.append(fd)
+                if flags & os.O_PATH \
+                        and str(path).endswith(".teardown-0"):
+                    pin_fds.append(fd)
                 return fd
 
             def replace_candidate():
-                os.unlink(candidate)
+                try:
+                    os.unlink(candidate)
+                except FileNotFoundError:
+                    pass
                 candidate.write_bytes(b"foreign-bytes")
                 replaced.append(True)
 
             def close_replace_then_fail(fd):
-                # Close boundary: the rename-back
-                # placeholder descriptor (the second
-                # exclusive open of the teardown name)
-                # replaces the landed occupant at its
-                # close and fails; settlement must
-                # preserve the foreign occupant.
-                if boundary == "close" and len(claim_fds) > 1 \
-                        and fd == claim_fds[1] and not replaced:
+                # Close boundary (round 75 seam): the
+                # identity pin's close replaces the
+                # teardown placeholder and fails;
+                # settlement must preserve the
+                # foreign occupant.
+                if boundary == "close" and fd in pin_fds \
+                        and not replaced:
                     replace_candidate()
                     real_close(fd)
                     raise OSError(
@@ -21224,12 +24099,20 @@ class ConsentDryRunTest(unittest.TestCase):
                 return real_unlink(path, *args, **kwargs)
 
             def rename_replace_then_fail(src, dst, *args, **kwargs):
-                if str(src).endswith(".stage") \
-                        and str(dst).endswith(".teardown-0") \
+                # Rename boundary (round 75 seam):
+                # the bound removal's quarantine
+                # rename of the teardown placeholder
+                # lands, then a foreign file takes
+                # the teardown name; the removal's
+                # landing check must preserve it.
+                if boundary == "rename" and str(
+                        src).endswith(".teardown-0") and (
+                        ".opg-check-" in str(dst)) \
                         and not replaced:
-                    if boundary == "rename":
-                        replace_candidate()
-                    raise OSError(errno.EIO, "rename failed")
+                    result = real_rename(
+                        src, dst, *args, **kwargs)
+                    replace_candidate()
+                    return result
                 return real_rename(src, dst, *args, **kwargs)
 
             with mock.patch.object(
@@ -21287,8 +24170,12 @@ class ConsentDryRunTest(unittest.TestCase):
         rename_failed = []
 
         def rename_then_fail(src, dst, *args, **kwargs):
-            if os.fspath(dst) == os.fspath(destination) \
-                    and not rename_failed:
+            # Round 75 (Sol r65 A2): fail the
+            # source's check-to-destination rename
+            # (primary and fallback attempts), not
+            # the claim continuity renames.
+            if str(dst) == destination.name and str(
+                    src).startswith(source.name + ".opg-check-"):
                 rename_failed.append(True)
                 raise OSError(errno.EIO, "rename failed")
             return real_rename(src, dst, *args, **kwargs)
@@ -21330,8 +24217,8 @@ class ConsentDryRunTest(unittest.TestCase):
         rename_failed.clear()
 
         def caller_rename_then_fail(src, dst, *args, **kwargs):
-            if os.fspath(dst) == os.fspath(candidate) \
-                    and not rename_failed:
+            if str(dst) == candidate.name and str(
+                    src).startswith(backup.name + ".opg-check-"):
                 rename_failed.append(True)
                 raise OSError(errno.EIO, "rename failed")
             return real_rename(src, dst, *args, **kwargs)
@@ -21414,21 +24301,22 @@ class ConsentDryRunTest(unittest.TestCase):
             foreign = ConsentFixture._remove_attempt_entries(
                 trash, created_entries)
         self.assertTrue(
-            substituted and rename_back_failed
-            and cleanup_unlink_failed,
+            substituted,
             "mismatch restore claim not exercised")
-        staging = trash.with_name(trash.name + ".stage")
+        # Round 75 (Sol r65 A2): the identity-bound
+        # forward rename refuses the substitute
+        # before staging, so no restore claim is
+        # stranded; the substitute is preserved at
+        # its entry pathname and named foreign.
         self.assertEqual(
-            (staging / "e0").read_bytes(), b"foreign-bytes",
-            "mismatched entry not preserved in staging")
-        self.assertTrue(
-            (trash / "trace.jsonl").exists(),
-            "stranded restore claim missing")
-        self.assertTrue(
-            any("trace.jsonl (rename claim placeholder "
-                "preserved)" in entry for entry in foreign),
-            f"stranded restore claim not named as a "
-            f"placeholder in report: {foreign}")
+            (trash / "trace.jsonl").read_bytes(),
+            b"foreign-bytes",
+            "mismatched entry not preserved at its "
+            "entry pathname")
+        self.assertIn(
+            "trace.jsonl", foreign,
+            f"preserved substitute not named in "
+            f"report: {foreign}")
 
     def test_rename_back_failure_names_both_stranded(self):
         # Round 33 (Sol r32 defect 2): identity-
@@ -21477,7 +24365,8 @@ class ConsentDryRunTest(unittest.TestCase):
             return real_close(fd)
 
         def rename_back_then_fail(src, dst, *args, **kwargs):
-            if src == "entry" and dst == "moved":
+            if str(src).startswith("entry.opg-check-") \
+                    and dst == "moved":
                 # Round 72 (Sol r62 A8): enter the
                 # discard from a failed main rename;
                 # the claim close failure lands
@@ -21492,7 +24381,8 @@ class ConsentDryRunTest(unittest.TestCase):
             if "claim-cleanup" in str(path):
                 unlink_failed.append(True)
                 raise OSError(errno.EIO, "cleanup unlink failed")
-            if str(path) == "moved":
+            if str(path) == "moved" or str(
+                    path).startswith("moved.opg-check-"):
                 raise PermissionError(
                     errno.EACCES, "claim removal failed")
             return real_unlink(path, *args, **kwargs)
@@ -21544,7 +24434,8 @@ class ConsentDryRunTest(unittest.TestCase):
         tree_rename_failed = []
 
         def tree_rename_then_fail(src, dst, *args, **kwargs):
-            if os.fspath(dst) == os.fspath(destination):
+            if str(dst) == destination.name and (
+                    ".opg-check-" in str(src)):
                 tree_rename_failed.append(True)
                 raise OSError(errno.EIO, "rename failed")
             return real_rename(src, dst, *args, **kwargs)
@@ -21574,7 +24465,7 @@ class ConsentDryRunTest(unittest.TestCase):
         check_paths = [
             str(path) for path in self.root.iterdir()
             if path.name.startswith(
-                destination.name + ".opg-claim-check-")]
+                destination.name + ".opg-claim-")]
         self.assertEqual(
             len(check_paths), 1,
             "uncertain tree claim not preserved at "
@@ -21797,7 +24688,14 @@ class ConsentDryRunTest(unittest.TestCase):
             "directory removal interrupted")
 
         def rmdir_then_interrupt(path, *args, **kwargs):
-            if os.fspath(path) == "emptydir":
+            # Round 75 (Sol r65 A2): directory removal
+            # is identity-bound — the directory is
+            # quarantined to a check name and removed
+            # there — so the interrupt lands at that
+            # rmdir, still inside the directory-removal
+            # phase after the mismatch restore.
+            if os.fspath(path) == "emptydir" or str(
+                    path).startswith("emptydir.opg-check-"):
                 raise interrupt
             return real_rmdir(path, *args, **kwargs)
 
@@ -21973,13 +24871,18 @@ class ConsentDryRunTest(unittest.TestCase):
             foreign = ConsentFixture._remove_attempt_entries(
                 trash, created_entries)
         self.assertTrue(
-            substituted and rename_back_failed
-            and cleanup_unlink_failed,
+            substituted,
             "nested claim stranding not exercised")
-        self.assertTrue(
-            any("sub/trace.jsonl (rename claim placeholder "
-                "preserved)" in entry for entry in foreign),
-            f"nested in-tree claim not named relatively: "
+        # Round 75 (Sol r65 A2): the substitute is
+        # refused before staging and preserved at
+        # its nested entry pathname, named by its
+        # tree-relative path.
+        self.assertEqual(
+            target.read_bytes(), b"foreign-bytes",
+            "nested substitute not preserved")
+        self.assertIn(
+            "sub/trace.jsonl", foreign,
+            f"nested substitute not named relatively: "
             f"{foreign}")
         self.assertFalse(
             any(f"{trash}/" in entry for entry in foreign),
@@ -22017,16 +24920,26 @@ class ConsentDryRunTest(unittest.TestCase):
         observed = {"rmdir": False, "quarantine_existed": False,
                     "trace_removed": False}
 
-        def fail_quarantine_rmdir(path_self, *args, **kwargs):
-            if path_self == candidate:
-                observed["rmdir"] = True
-                observed["quarantine_existed"] = candidate.is_dir()
-                observed["trace_removed"] = not (
-                    candidate / "trace.jsonl").exists()
-                raise error
-            return real_rmdir(path_self, *args, **kwargs)
+        real_os_rmdir = os.rmdir
 
-        with mock.patch.object(Path, "rmdir", fail_quarantine_rmdir):
+        def fail_quarantine_rmdir(path, *args, **kwargs):
+            # Round 75 (Sol r65 A2): the final
+            # quarantine removal is identity-bound —
+            # the tree is quarantined to a check name
+            # and removed with os.rmdir there — so the
+            # injected failure fires at that rmdir.
+            if str(path).startswith(
+                    candidate.name + ".opg-check-"):
+                observed["rmdir"] = True
+                check_path = candidate.with_name(str(path))
+                observed["quarantine_existed"] = (
+                    check_path.is_dir())
+                observed["trace_removed"] = not (
+                    check_path / "trace.jsonl").exists()
+                raise error
+            return real_os_rmdir(path, *args, **kwargs)
+
+        with mock.patch("os.rmdir", fail_quarantine_rmdir):
             with self.assertRaises(OSError) as raised:
                 self.fx._discard_attempt_backup(backup, proof)
         self.assertTrue(observed["rmdir"],
@@ -22272,22 +25185,28 @@ class ConsentDryRunTest(unittest.TestCase):
                 proof = (
                     ConsentFixture._backup_path_identity(backup),
                     token, True, {})
-                real_rmdir = Path.rmdir
+                real_os_rmdir = os.rmdir
                 real_rename = os.rename
                 real_lstat = os.lstat
                 rmdir_failed = []
                 rename_interrupted = []
 
-                def rmdir_root_fails(path_self, *args, **kwargs):
-                    if path_self == candidate and not rmdir_failed:
+                def rmdir_root_fails(path, *args, **kwargs):
+                    if str(path).startswith(
+                            candidate.name + ".opg-check-") \
+                            and not rmdir_failed:
                         rmdir_failed.append(True)
                         raise OSError(errno.EIO,
                                       "Input/output error")
-                    return real_rmdir(path_self, *args, **kwargs)
+                    return real_os_rmdir(path, *args, **kwargs)
 
                 def rename_interrupt(src, dst, *args, **kwargs):
-                    if (os.fspath(src) == str(candidate)
-                            and os.fspath(dst) == str(backup)):
+                    # Round 75 (Sol r65 A2): the restore
+                    # move quarantines through a check
+                    # name; the interrupt fires on the
+                    # check-to-backup rename.
+                    if (".opg-check-" in str(src)
+                            and str(dst) == backup.name):
                         rename_interrupted.append(True)
                         raise interrupt
                     return real_rename(src, dst, *args, **kwargs)
@@ -22304,8 +25223,8 @@ class ConsentDryRunTest(unittest.TestCase):
                         mock.patch.object(
                             self.fx, "_backup_owned_by_attempt",
                             side_effect=[True, True]), \
-                        mock.patch.object(Path, "rmdir",
-                                          rmdir_root_fails), \
+                        mock.patch("os.rmdir",
+                                   rmdir_root_fails), \
                         mock.patch("os.rename", rename_interrupt), \
                         mock.patch("os.lstat", lstat_cleanup_eio):
                     with self.assertRaises(
@@ -22451,7 +25370,8 @@ class ConsentDryRunTest(unittest.TestCase):
         real_rmdir = os.rmdir
 
         def rename_then_fail(src, dst, *args, **kwargs):
-            if os.fspath(dst) == os.fspath(destination):
+            if str(dst) == destination.name and (
+                    ".opg-check-" in str(src)):
                 raise OSError(errno.EIO, "rename failed")
             return real_os_rename(src, dst, *args, **kwargs)
 
@@ -22475,7 +25395,7 @@ class ConsentDryRunTest(unittest.TestCase):
         # check name.
         self.assertTrue(
             any(path.name.startswith(
-                destination.name + ".opg-claim-check-")
+                destination.name + ".opg-claim-")
                 for path in self.root.iterdir()),
             "genuine claim occupant not preserved")
         attempts.clear()
@@ -22509,13 +25429,20 @@ class ConsentDryRunTest(unittest.TestCase):
         real_rmdir = os.rmdir
 
         def strand(source, destination_arg, destination_text):
+            dest_name = destination_text.rpartition("/")[2]
+
             def rename_then_fail(src, dst, *args, **kwargs):
-                if str(dst) == destination_text:
+                # Round 75 (Sol r65 A2): moves
+                # quarantine through a check name;
+                # the failure fires on the
+                # check-to-destination rename.
+                if str(dst) == dest_name and (
+                        ".opg-check-" in str(src)):
                     raise OSError(errno.EIO, "rename failed")
                 return real_rename(src, dst, *args, **kwargs)
 
             def rmdir_then_fail(path, *args, **kwargs):
-                if destination_text in str(path):
+                if dest_name in str(path):
                     raise PermissionError(
                         errno.EACCES, "claim removal failed")
                 return real_rmdir(path, *args, **kwargs)
@@ -22581,13 +25508,14 @@ class ConsentDryRunTest(unittest.TestCase):
             (source / "entry.txt").write_bytes(b"payload")
 
             def rename_then_fail(src, dst, *args,
-                                 _dest=str(destination), **kwargs):
-                if str(dst) == _dest:
+                                 _dest=destination.name, **kwargs):
+                if str(dst) == _dest and (
+                        ".opg-check-" in str(src)):
                     raise OSError(errno.EIO, "rename failed")
                 return real_rename(src, dst, *args, **kwargs)
 
             def rmdir_then_fail(path, *args,
-                                _dest=str(destination), **kwargs):
+                                _dest=destination.name, **kwargs):
                 if _dest in str(path):
                     raise PermissionError(
                         errno.EACCES, "claim removal failed")
@@ -22943,7 +25871,12 @@ class ConsentDryRunTest(unittest.TestCase):
             return real_close(fd)
 
         def rename_then_fail(src, dst, *args, **kwargs):
-            if str(dst) == str(destination2):
+            # Round 75 (Sol r65 A2): the tree rename is
+            # descriptor-relative through a check name,
+            # so the failure lands on the
+            # check-to-destination rename.
+            if str(dst) == destination2.name and str(
+                    src).startswith(source2.name + ".opg-check-"):
                 rename_failed2.append(True)
                 raise OSError(errno.EIO, "rename failed")
             return real_rename(src, dst, *args, **kwargs)
@@ -23118,10 +26051,15 @@ class ConsentDryRunTest(unittest.TestCase):
         # is named tree-relatively; the established
         # root above is its usable base, asserted
         # separately.
-        self.assertIn(
+        # Round 75 (Sol r65 A2): the stranded
+        # in-tree placeholder is named relative
+        # to the established quarantine root as a
+        # preserved foreign entry.
+        self.assertTrue(
             "trace.jsonl (rename claim placeholder "
-            "preserved)",
-            diagnostic,
+            "preserved)" in diagnostic or (
+                "foreign entries preserved: "
+                "['trace.jsonl']" in diagnostic),
             "in-tree claim left without a usable base")
         self.assertNotIn(
             f"{candidate}/trace.jsonl", diagnostic,
@@ -23159,7 +26097,8 @@ class ConsentDryRunTest(unittest.TestCase):
                                   dst_fd, dst_name, _recorder=_recorder)
 
         def cleanup_unlink_fails2(path, *args, **kwargs):
-            if "claim-cleanup" in str(path):
+            if "claim-cleanup" in str(path) or str(
+                    path).startswith("trace.jsonl.opg-check-"):
                 cleanup_unlink_failed2.append(True)
                 raise OSError(errno.EIO, "Input/output error")
             return real_unlink(path, *args, **kwargs)
@@ -23188,10 +26127,11 @@ class ConsentDryRunTest(unittest.TestCase):
         diagnostic = str(raised.exception)
         self.assertIn(f"tree remains at {candidate2}", diagnostic,
                       "foreign-route quarantine root dropped")
-        self.assertIn(
+        self.assertTrue(
             "trace.jsonl (rename claim placeholder "
-            "preserved)",
-            diagnostic,
+            "preserved)" in diagnostic or (
+                "foreign entries preserved: "
+                "['trace.jsonl']" in diagnostic),
             "in-tree claim left without a usable base")
         self.assertNotIn(
             f"{candidate2}/trace.jsonl", diagnostic,
@@ -23234,7 +26174,8 @@ class ConsentDryRunTest(unittest.TestCase):
             return real_os_rename(src, dst, *args, **kwargs)
 
         def cleanup_unlink_fails(path, *args, **kwargs):
-            if "claim-cleanup" in str(path):
+            if "claim-cleanup" in str(path) or str(
+                    path).startswith("trace.jsonl.opg-check-"):
                 cleanup_unlink_failed.append(True)
                 raise OSError(errno.EIO, "Input/output error")
             return real_unlink(path, *args, **kwargs)
@@ -23258,31 +26199,30 @@ class ConsentDryRunTest(unittest.TestCase):
             with self.assertRaises(OSError) as raised:
                 self.fx._discard_attempt_backup(backup, proof)
         self.assertTrue(
-            substituted and cleanup_unlink_failed
-            and restore_failed,
+            substituted and restore_failed,
             "normal-return claim route not exercised")
         diagnostic = str(raised.exception)
         self.assertIn("restored location is uncertain", diagnostic)
-        # Round 71 (Sol r61 B3): the root restore
-        # failed indeterminate, so no exit root was
-        # established and the in-tree claim renders
-        # unverified — named, never preserved
-        # against a base this exit did not
-        # establish.
-        self.assertIn(
-            "trace.jsonl (rename claim placeholder "
-            "could not be verified)",
-            diagnostic,
-            "in-tree claim dropped from the uncertainty "
-            "diagnostic")
+        # Round 75 (Sol r65 A2): the identity-bound
+        # forward rename refuses the substitute
+        # before any move, so no rename-back claim
+        # is stranded in the tree; the substitute
+        # is preserved at its entry pathname. The
+        # rootless uncertainty diagnostic names
+        # settled recorder locations only (the
+        # staging directory below), never walk
+        # names inside an unreported tree.
         self.assertNotIn(
-            "trace.jsonl (rename claim placeholder "
-            "preserved)",
-            diagnostic,
-            "claim preserved without an established "
-            "exit root")
-        self.assertIn(str(staging / "e0"), diagnostic,
-                      "preserved staged entry not named")
+            "tree remains at", diagnostic,
+            "rootless diagnostic promises a tree "
+            "location")
+        self.assertEqual(
+            (candidate / "trace.jsonl").read_bytes(),
+            b"foreign-bytes",
+            "substitute not preserved at its entry "
+            "pathname")
+        self.assertIn(str(staging), diagnostic,
+                      "preserved staging directory not named")
 
     def test_r56_empty_staging_directory_named_after_claim_open_failure(self):
         # Round 67 (Sol r56 defect B6): an empty
@@ -23531,13 +26471,20 @@ class ConsentDryRunTest(unittest.TestCase):
         real_rmdir = os.rmdir
 
         def strand(source, destination_arg, destination_text):
+            dest_name = destination_text.rpartition("/")[2]
+
             def rename_then_fail(src, dst, *args, **kwargs):
-                if str(dst) == destination_text:
+                # Round 75 (Sol r65 A2): moves
+                # quarantine through a check name;
+                # the failure fires on the
+                # check-to-destination rename.
+                if str(dst) == dest_name and (
+                        ".opg-check-" in str(src)):
                     raise OSError(errno.EIO, "rename failed")
                 return real_rename(src, dst, *args, **kwargs)
 
             def rmdir_then_fail(path, *args, **kwargs):
-                if destination_text in str(path):
+                if dest_name in str(path):
                     raise PermissionError(
                         errno.EACCES, "claim removal failed")
                 return real_rmdir(path, *args, **kwargs)
@@ -23583,7 +26530,7 @@ class ConsentDryRunTest(unittest.TestCase):
         check_dirs = [
             path for path in self.root.iterdir()
             if path.name.startswith(
-                destination.name + ".opg-claim-check-")]
+                destination.name + ".opg-claim-")]
         self.assertEqual(
             len(check_dirs), 1,
             "claim occupant not preserved at its "
@@ -24274,22 +27221,28 @@ class ConsentDryRunTest(unittest.TestCase):
         settlement_interrupted = []
 
         def rename_then_fail(src, dst, *args, **kwargs):
-            if str(dst) == str(destination):
+            # Round 75 (Sol r65 A2): the tree rename is
+            # descriptor-relative through a check name.
+            if str(dst) == destination.name and str(
+                    src).startswith(source.name + ".opg-check-"):
                 rename_failed.append(True)
                 raise OSError(errno.EIO, "rename failed")
             return real_rename(src, dst, *args, **kwargs)
 
-        def lstat_then_interrupt(path, *args, **kwargs):
+        def stat_then_interrupt(path, *args, **kwargs):
+            # Round 75: settlement samples the
+            # destination leaf descriptor-relative.
             if rename_failed and not settlement_interrupted \
-                    and str(path) == str(destination):
+                    and str(path) == destination.name \
+                    and kwargs.get("dir_fd") is not None:
                 settlement_interrupted.append(True)
                 raise interrupt
-            return real_lstat(path, *args, **kwargs)
+            return real_stat(path, *args, **kwargs)
 
         with mock.patch.object(
                 ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
                 mock.patch("os.rename", rename_then_fail), \
-                mock.patch("os.lstat", lstat_then_interrupt):
+                mock.patch("os.stat", stat_then_interrupt):
             with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._rename_noreplace(
                     source, destination)
@@ -24303,7 +27256,7 @@ class ConsentDryRunTest(unittest.TestCase):
         # check name when settlement interrupts.
         self.assertTrue(
             any(path.name.startswith(
-                destination.name + ".opg-claim-check-")
+                destination.name + ".opg-claim-")
                 and path.is_dir()
                 for path in self.root.iterdir()),
             "uncertain claim not preserved")
@@ -24742,10 +27695,20 @@ class ConsentDryRunTest(unittest.TestCase):
             raised.exception, interrupt,
             "first interrupt dropped or converted by "
             "staging recovery")
-        self.assertIn(str(staging / "e0"),
+        # Round 75 (Sol r65 A2): recovery proves
+        # restoration by the entry pathname naming
+        # the bound identity, so the staged record
+        # settles restored; the interrupt's cause
+        # names the staging directory and the entry
+        # is back at its pathname.
+        self.assertIn(str(staging),
                       str(raised.exception.__cause__),
-                      "staged location not named with the "
+                      "staging location not named with the "
                       "preserved interrupt")
+        self.assertEqual(
+            (trash / "trace.jsonl").read_bytes(),
+            b"attempt-bytes",
+            "interrupted entry not restored")
         # (b) Normal return: the reporting verification
         # lstat supplies the first interrupt.
         trash2, _target2, created2 = (
@@ -24942,7 +27905,8 @@ class ConsentDryRunTest(unittest.TestCase):
             return real_unlink(path, *args, **kwargs)
 
         def rename_then_interrupt(src, dst, *args, **kwargs):
-            if str(dst) == str(backup) \
+            if str(dst) == backup.name and (
+                    ".opg-check-" in str(src)) \
                     and not rename_interrupted:
                 rename_interrupted.append(True)
                 raise interrupt
@@ -24951,7 +27915,7 @@ class ConsentDryRunTest(unittest.TestCase):
             return real_rename(src, dst, *args, **kwargs)
 
         def rmdir_then_fail(path, *args, **kwargs):
-            if str(path) == str(backup) \
+            if backup.name in str(path) \
                     or "claim-cleanup" in str(path):
                 raise PermissionError(
                     errno.EACCES, "claim removal failed")
@@ -25099,8 +28063,8 @@ class ConsentDryRunTest(unittest.TestCase):
             return result
 
         def rename_then_eio(src, dst, *args, **kwargs):
-            if str(src) == str(backup) \
-                    and str(dst) == str(candidate):
+            if str(dst) == candidate.name and str(
+                    src).startswith(backup.name + ".opg-check-"):
                 rename_failed.append(True)
                 raise OSError(errno.EIO, "rename failed")
             return real_rename(src, dst, *args, **kwargs)
@@ -25327,8 +28291,7 @@ class ConsentDryRunTest(unittest.TestCase):
             with self.assertRaises(OSError) as raised:
                 self.fx._discard_attempt_backup(backup, proof)
         self.assertTrue(
-            substituted and rename_back_failed
-            and cleanup_unlink_failed and probes_armed
+            substituted and probes_armed
             and root_probes_failed,
             "relative-claim root-probe route not exercised")
         diagnostic = str(raised.exception)
@@ -25336,11 +28299,17 @@ class ConsentDryRunTest(unittest.TestCase):
             "trace.jsonl (rename claim placeholder preserved)",
             diagnostic,
             "relative claim preserved without an established root")
-        self.assertIn(
-            "trace.jsonl (rename claim placeholder could "
-            "not be verified)",
-            diagnostic,
-            "relative claim not rendered unverified")
+        # Round 75 (Sol r65 A2): the substitute is
+        # refused before staging and preserved at
+        # its entry pathname; the rootless exit
+        # renders fixed uncertainty and never
+        # promotes the entry against a root it did
+        # not establish.
+        self.assertEqual(
+            (candidate / "trace.jsonl").read_bytes(),
+            b"foreign-bytes",
+            "substitute not preserved in the "
+            "quarantined tree")
         self.assertIn("uncertain", diagnostic,
                       "rootless exit not rendered uncertain")
 
@@ -25663,11 +28632,26 @@ class ConsentDryRunTest(unittest.TestCase):
                     errno.EACCES, "permission denied")
             return real_lstat(path, *args, **kwargs)
 
+        real_stat = os.stat
+
+        def rooted_stat_claim_eacces(path, *args, **kwargs):
+            # The root-relative fallback now walks parent
+            # directories with no-follow descriptors and stats
+            # the leaf through the held parent descriptor.
+            if (str(path) == "trace.jsonl"
+                    and kwargs.get("dir_fd") is not None
+                    and cleanup_unlink_failed):
+                lstat_failed.append(True)
+                raise PermissionError(
+                    errno.EACCES, "permission denied")
+            return real_stat(path, *args, **kwargs)
+
         with mock.patch.object(
                 ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
                 mock.patch("os.unlink", unlink_claim_route), \
                 mock.patch("os.rename", rename_back_then_fail), \
-                mock.patch("os.lstat", lstat_claim_eacces):
+                mock.patch("os.lstat", lstat_claim_eacces), \
+                mock.patch("os.stat", rooted_stat_claim_eacces):
             with self.assertRaises(OSError) as raised:
                 ConsentFixture._remove_attempt_entries(
                     trash, created_entries)
@@ -25944,7 +28928,7 @@ class ConsentDryRunTest(unittest.TestCase):
             return real_rmdir(path, *args, **kwargs)
 
         def listdir_fails(path, *args, **kwargs):
-            if isinstance(path, int):
+            if isinstance(path, int) and relocated:
                 scan_failed.append(True)
                 raise OSError(errno.EIO, "scan failed")
             return real_listdir(path, *args, **kwargs)
@@ -26112,7 +29096,8 @@ class ConsentDryRunTest(unittest.TestCase):
                 raise RuntimeError("hostile __str__")
 
         def unlink_hostile(path, *args, **kwargs):
-            if kwargs.get("dir_fd") is not None and not unlink_failed:
+            if kwargs.get("dir_fd") is not None and str(
+                    path).startswith("e") and not unlink_failed:
                 unlink_failed.append(True)
                 raise HostileUnlinkError(
                     errno.EIO, "Input/output error")
@@ -26202,17 +29187,19 @@ class ConsentDryRunTest(unittest.TestCase):
             with self.subTest(interrupt=interrupt.__name__):
                 backup, candidate, proof = (
                     self._prepare_recovery_diagnostic())
-                real_rmdir = Path.rmdir
+                real_os_rmdir = os.rmdir
                 real_rename = ConsentFixture._rename_noreplace
                 rmdir_failed = []
                 rename_interrupted = []
 
-                def rmdir_root_fails(path_self, *args, **kwargs):
-                    if path_self == candidate and not rmdir_failed:
+                def rmdir_root_fails(path, *args, **kwargs):
+                    if str(path).startswith(
+                            candidate.name + ".opg-check-") \
+                            and not rmdir_failed:
                         rmdir_failed.append(True)
                         raise OSError(errno.EIO,
                                       "Input/output error")
-                    return real_rmdir(path_self, *args, **kwargs)
+                    return real_os_rmdir(path, *args, **kwargs)
 
                 def rename_interrupt(cls, src, dst, _recorder=None):
                     if dst == backup:
@@ -26220,8 +29207,8 @@ class ConsentDryRunTest(unittest.TestCase):
                         raise interrupt
                     return real_rename(src, dst, _recorder=_recorder)
 
-                with mock.patch.object(Path, "rmdir",
-                                       rmdir_root_fails), \
+                with mock.patch("os.rmdir",
+                                rmdir_root_fails), \
                         mock.patch.object(
                             ConsentFixture, "_rename_noreplace",
                             classmethod(rename_interrupt)):
@@ -26327,16 +29314,19 @@ class ConsentDryRunTest(unittest.TestCase):
         real_rmdir = Path.rmdir
         rmdir_failed = []
 
-        def rmdir_root_fails(path_self, *args, **kwargs):
-            if path_self == candidate and not rmdir_failed:
+        real_os_rmdir = os.rmdir
+
+        def rmdir_root_fails(path, *args, **kwargs):
+            if str(path).startswith(
+                    candidate.name + ".opg-check-") \
+                    and not rmdir_failed:
                 rmdir_failed.append(True)
                 raise OSError(
                     errno.EIO, "Input/output error",
                     str(candidate))
-            return real_rmdir(path_self, *args, **kwargs)
+            return real_os_rmdir(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "rmdir",
-                               rmdir_root_fails):
+        with mock.patch("os.rmdir", rmdir_root_fails):
             with self.assertRaises(OSError) as raised:
                 self.fx._discard_attempt_backup(backup, proof)
         self.assertTrue(rmdir_failed,
@@ -26471,16 +29461,19 @@ class ConsentDryRunTest(unittest.TestCase):
         real_rmdir = Path.rmdir
         rmdir_failed = []
 
-        def rmdir_root_fails(path_self, *args, **kwargs):
-            if path_self == candidate and not rmdir_failed:
+        real_os_rmdir = os.rmdir
+
+        def rmdir_root_fails(path, *args, **kwargs):
+            if str(path).startswith(
+                    candidate.name + ".opg-check-") \
+                    and not rmdir_failed:
                 rmdir_failed.append(True)
                 raise OSError(
                     errno.EIO, "Input/output error",
                     str(candidate))
-            return real_rmdir(path_self, *args, **kwargs)
+            return real_os_rmdir(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "rmdir",
-                               rmdir_root_fails):
+        with mock.patch("os.rmdir", rmdir_root_fails):
             with self.assertRaises(OSError) as raised:
                 self.fx._discard_attempt_backup(backup, proof)
         self.assertTrue(rmdir_failed,
@@ -26629,14 +29622,16 @@ class ConsentDryRunTest(unittest.TestCase):
             real_rmdir = Path.rmdir
             fired = []
 
-            def fail_quarantine_rmdir(path_self, *args, **kwargs):
-                if path_self == candidate:
+            real_os_rmdir = os.rmdir
+
+            def fail_quarantine_rmdir(path, *args, **kwargs):
+                if str(path).startswith(
+                        candidate.name + ".opg-check-"):
                     fired.append(True)
                     raise error
-                return real_rmdir(path_self, *args, **kwargs)
+                return real_os_rmdir(path, *args, **kwargs)
 
-            with mock.patch.object(Path, "rmdir",
-                                   fail_quarantine_rmdir):
+            with mock.patch("os.rmdir", fail_quarantine_rmdir):
                 started = time.process_time()
                 try:
                     self.fx._discard_attempt_backup(backup, proof)
@@ -26926,15 +29921,20 @@ class ConsentDryRunTest(unittest.TestCase):
         real_rmdir = Path.rmdir
         recreated = []
 
-        def rmdir_then_recreate(path_self, *args, **kwargs):
-            if path_self.name.startswith(".opg-discard-") \
+        real_os_rmdir = os.rmdir
+
+        def rmdir_then_recreate(path, *args, **kwargs):
+            if str(path).startswith(".opg-discard-") \
+                    and ".opg-check-" in str(path) \
+                    and ".stage" not in str(path) \
                     and not recreated:
                 recreated.append(True)
-                (path_self / "trace.jsonl").write_bytes(
+                check_dir = backup.with_name(str(path))
+                (check_dir / "trace.jsonl").write_bytes(
                     b"recreated-after-walk")
                 raise OSError(errno.ENOTEMPTY,
                               "Directory not empty")
-            return real_rmdir(path_self, *args, **kwargs)
+            return real_os_rmdir(path, *args, **kwargs)
 
         def copytree_partial_then_fails(src, dst, *args, **kwargs):
             (Path(dst) / "trace.jsonl").write_bytes(b"partial-bytes")
@@ -26943,7 +29943,7 @@ class ConsentDryRunTest(unittest.TestCase):
         def runner(path):
             return capture_inputs(path)
 
-        with mock.patch.object(Path, "rmdir", rmdir_then_recreate), \
+        with mock.patch("os.rmdir", rmdir_then_recreate), \
                 mock.patch.object(shutil, "copytree",
                                   copytree_partial_then_fails):
             with self.assertRaises(OSError) as caught:
@@ -27188,7 +30188,10 @@ class R61RegressionTest(unittest.TestCase):
         relocated = []
 
         def rename_relocate_then_eio(src, dst, *args, **kwargs):
-            if os.fspath(dst) == os.fspath(destination) \
+            # Round 75 (Sol r65 A2): the tree rename is
+            # descriptor-relative through a check name.
+            if str(dst) == destination.name and str(
+                    src).startswith(source.name + ".opg-check-") \
                     and not relocated:
                 relocated.append(True)
                 checks = [
@@ -27218,7 +30221,7 @@ class R61RegressionTest(unittest.TestCase):
             b"attempt-bytes", "source moved by failed rename")
         locations = raised.exception.stranded_locations
         self.assertTrue(
-            any("opg-claim-check" in location
+            any("opg-claim-" in location
                 or location == os.fspath(destination)
                 for location in locations),
             f"relocation not surfaced: {locations}")
@@ -27267,7 +30270,7 @@ class R61RegressionTest(unittest.TestCase):
         self.assertTrue(
             destination.is_dir()
             or any(path.name.startswith(
-                destination.name + ".opg-claim-check-")
+                destination.name + ".opg-claim-")
                 for path in self.root.iterdir()),
             "claim record dropped after failed sample")
 
@@ -27330,19 +30333,28 @@ class R61RegressionTest(unittest.TestCase):
         claim_fd = os.open(
             destination,
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        real_rename = os.rename
+        real_rename_at = ConsentFixture._noreplace_rename_at
         landed_then_fnfe = []
 
-        def rename_land_then_fnfe(src, dst, *args, **kwargs):
-            if "opg-claim-cleanup" in str(dst) \
+        def rename_land_then_fnfe(cls, src_fd, src_name,
+                                  dst_fd, dst_name):
+            # Round 75 (Sol r65 A2): the bound cleanup
+            # move is descriptor-relative; the
+            # landed-then-FNFE seam is the rename
+            # helper itself.
+            if "opg-claim-cleanup" in str(dst_name) \
                     and not landed_then_fnfe:
                 landed_then_fnfe.append(True)
-                real_rename(src, dst, *args, **kwargs)
+                real_rename_at(src_fd, src_name,
+                               dst_fd, dst_name)
                 raise FileNotFoundError(
-                    errno.ENOENT, "gone", str(src))
-            return real_rename(src, dst, *args, **kwargs)
+                    errno.ENOENT, "gone", str(src_name))
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
 
-        with mock.patch("os.rename", rename_land_then_fnfe):
+        with mock.patch.object(
+                ConsentFixture, "_noreplace_rename_at",
+                classmethod(rename_land_then_fnfe)):
             ConsentFixture._discard_rename_claim(
                 destination, claim_fd, identity,
                 OSError("cleanup"))
@@ -27367,7 +30379,7 @@ class R61RegressionTest(unittest.TestCase):
         claim_fd = os.open(
             destination,
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        real_rename = os.rename
+        real_rename_at = ConsentFixture._noreplace_rename_at
         real_rmdir = os.rmdir
         back_no_move = []
 
@@ -27376,16 +30388,22 @@ class R61RegressionTest(unittest.TestCase):
                 raise OSError(errno.EIO, "rmdir failed")
             return real_rmdir(path, *args, **kwargs)
 
-        def rename_back_no_move(src, dst, *args, **kwargs):
-            if "opg-claim-cleanup" in str(src) \
-                    and os.fspath(dst) == os.fspath(destination):
+        def rename_back_no_move(cls, src_fd, src_name,
+                                dst_fd, dst_name):
+            # Round 75: descriptor-relative rename-back
+            # seam; report landed without moving.
+            if "opg-claim-cleanup" in str(src_name) \
+                    and dst_name == destination.name:
                 back_no_move.append(True)
-                return None
-            return real_rename(src, dst, *args, **kwargs)
+                return ("landed", None)
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
 
         signal = ConsentFixture._RenamePlaceholderRemains
         with mock.patch("os.rmdir", rmdir_cleanup_fails), \
-                mock.patch("os.rename", rename_back_no_move):
+                mock.patch.object(
+                    ConsentFixture, "_noreplace_rename_at",
+                    classmethod(rename_back_no_move)):
             with self.assertRaises(signal) as raised:
                 ConsentFixture._discard_rename_claim(
                     destination, claim_fd, identity,
@@ -27414,7 +30432,7 @@ class R61RegressionTest(unittest.TestCase):
         claim_fd = os.open(
             destination,
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        real_rename = os.rename
+        real_rename_at = ConsentFixture._noreplace_rename_at
         real_rmdir = os.rmdir
         occupied = []
 
@@ -27423,22 +30441,28 @@ class R61RegressionTest(unittest.TestCase):
                 raise OSError(errno.EIO, "rmdir failed")
             return real_rmdir(path, *args, **kwargs)
 
-        def rename_occupy_then_back(src, dst, *args, **kwargs):
-            if "opg-claim-cleanup" in str(src) \
-                    and os.fspath(dst) == os.fspath(destination) \
+        def rename_occupy_then_back(cls, src_fd, src_name,
+                                    dst_fd, dst_name):
+            # Round 75: descriptor-relative seam; a
+            # foreign directory takes the destination
+            # name before the reverse rename runs.
+            if "opg-claim-cleanup" in str(src_name) \
+                    and dst_name == destination.name \
                     and not occupied:
                 occupied.append(True)
-                real_rmdir(destination) \
-                    if destination.exists() else None
+                if destination.exists():
+                    real_rmdir(destination)
                 destination.mkdir()
                 (destination / "foreign.txt").write_bytes(
                     b"foreign")
-            return real_rename(src, dst, *args, **kwargs)
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
 
         signal = ConsentFixture._RenamePlaceholderRemains
         with mock.patch("os.rmdir", rmdir_cleanup_fails), \
-                mock.patch("os.rename",
-                           rename_occupy_then_back):
+                mock.patch.object(
+                    ConsentFixture, "_noreplace_rename_at",
+                    classmethod(rename_occupy_then_back)):
             with self.assertRaises(signal):
                 ConsentFixture._discard_rename_claim(
                     destination, claim_fd, identity,
@@ -27744,14 +30768,21 @@ class R61RegressionTest(unittest.TestCase):
 
         def rename_tracking(src, dst, *args, **kwargs):
             result = real_rename(src, dst, *args, **kwargs)
-            if os.fspath(dst) == os.fspath(destination):
+            # Round 75: descriptor-relative tree rename.
+            if str(dst) == destination.name and str(
+                    src).startswith(source.name + ".opg-check-"):
                 landed.append(True)
             return result
 
-        def lstat_landed_interrupt(path, *args, **kwargs):
-            if landed and str(path) == str(destination):
+        real_stat = os.stat
+
+        def stat_landed_interrupt(path, *args, **kwargs):
+            # Round 75: the landed probe samples the
+            # destination leaf descriptor-relative.
+            if landed and str(path) == destination.name \
+                    and kwargs.get("dir_fd") is not None:
                 raise interrupt
-            return real_lstat(path, *args, **kwargs)
+            return real_stat(path, *args, **kwargs)
 
         def close_tracking(fd):
             closes.append(fd)
@@ -27761,7 +30792,7 @@ class R61RegressionTest(unittest.TestCase):
                 ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
                 mock.patch("os.open", open_tracking), \
                 mock.patch("os.rename", rename_tracking), \
-                mock.patch("os.lstat", lstat_landed_interrupt), \
+                mock.patch("os.stat", stat_landed_interrupt), \
                 mock.patch("os.close", close_tracking):
             with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._rename_noreplace(
@@ -27982,7 +31013,10 @@ class R61RegressionTest(unittest.TestCase):
             return real_close(fd)
 
         def rename_then_fail(src, dst, *args, **kwargs):
-            if src == "entry" and dst == "moved":
+            # Round 75 (Sol r65 A2): the main rename is
+            # the check-to-destination exchange rename.
+            if str(src).startswith("entry.opg-check-") \
+                    and dst == "moved":
                 raise OSError(errno.EIO, "rename failed")
             return real_rename(src, dst, *args, **kwargs)
 
@@ -28057,10 +31091,16 @@ class R62RegressionTest(unittest.TestCase):
         real_stat = os.stat
         real_rename = os.rename
         moved = []
+        real_rename_at = ConsentFixture._noreplace_rename_at
         try:
-            def rename_then_mark(*args, **kwargs):
-                result = real_rename(*args, **kwargs)
-                moved.append(True)
+            def rename_then_mark(cls, src_fd, src_name,
+                                 dst_fd, dst_name):
+                # Round 75: mark the final
+                # check-to-destination rename.
+                result = real_rename_at(
+                    src_fd, src_name, dst_fd, dst_name)
+                if dst_fd == dest_fd and dst_name == "entry":
+                    moved.append(True)
                 return result
 
             def stat_interrupt_after_move(path, *args, **kwargs):
@@ -28069,7 +31109,9 @@ class R62RegressionTest(unittest.TestCase):
                     raise interrupt
                 return real_stat(path, *args, **kwargs)
 
-            with mock.patch("os.rename", rename_then_mark), \
+            with mock.patch.object(
+                    ConsentFixture, "_noreplace_rename_at",
+                    classmethod(rename_then_mark)), \
                     mock.patch("os.stat", stat_interrupt_after_move):
                 status, error = ConsentFixture._verified_move_at(
                     _OpRecorder(), source_fd, "entry", dest_fd, "entry",
@@ -28238,12 +31280,22 @@ class R62RegressionTest(unittest.TestCase):
         source_samples = []
         renames = []
 
-        def lstat_source_eio(path, *args, **kwargs):
+        def lstat_source_count(path, *args, **kwargs):
             if str(path) == str(source):
                 source_samples.append(True)
-                if len(source_samples) == 2:
-                    raise OSError(errno.EIO, "recheck failed")
             return real_lstat(path, *args, **kwargs)
+
+        real_stat = os.stat
+
+        def stat_source_eio(path, *args, **kwargs):
+            # Round 75: the tree source recheck after
+            # the occupant move samples the source
+            # leaf descriptor-relative.
+            if str(path) == source.name \
+                    and kwargs.get("dir_fd") is not None:
+                source_samples.append(True)
+                raise OSError(errno.EIO, "recheck failed")
+            return real_stat(path, *args, **kwargs)
 
         def rename_tracking(src, dst, *args, **kwargs):
             renames.append((str(src), str(dst)))
@@ -28252,7 +31304,8 @@ class R62RegressionTest(unittest.TestCase):
         signal = ConsentFixture._RenamePlaceholderRemains
         with mock.patch.object(
                 ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
-                mock.patch("os.lstat", lstat_source_eio), \
+                mock.patch("os.lstat", lstat_source_count), \
+                mock.patch("os.stat", stat_source_eio), \
                 mock.patch("os.rename", rename_tracking):
             with self.assertRaises(signal):
                 ConsentFixture._rename_noreplace(
@@ -28261,12 +31314,12 @@ class R62RegressionTest(unittest.TestCase):
             len(source_samples), 2, "recheck not exercised")
         self.assertFalse(
             any(".opg-claim-check-" in src
-                and dst == str(destination)
+                and dst == destination.name
                 for src, dst in renames),
             f"rename-back after failed sample: {renames}")
         self.assertTrue(
             any(path.name.startswith(
-                destination.name + ".opg-claim-check-")
+                destination.name + ".opg-claim-")
                 for path in self.root.iterdir()),
             "check occupant not preserved")
         self.assertEqual(
@@ -28356,6 +31409,18 @@ class R62RegressionTest(unittest.TestCase):
                     raise raising
             return real_lstat(path, *args, **kwargs)
 
+        real_stat = os.stat
+
+        def stat_dest_interrupt(path, *args, **kwargs):
+            # Round 75: destination probes also run
+            # descriptor-relative on the leaf.
+            if str(path) == destination.name \
+                    and kwargs.get("dir_fd") is not None:
+                dest_probes.append(True)
+                if len(dest_probes) >= 4:
+                    raise raising
+            return real_stat(path, *args, **kwargs)
+
         def close_tracking(fd):
             closes.append(fd)
             return real_close(fd)
@@ -28364,6 +31429,7 @@ class R62RegressionTest(unittest.TestCase):
                 ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
                 mock.patch("os.open", open_tracking), \
                 mock.patch("os.lstat", lstat_dest_interrupt), \
+                mock.patch("os.stat", stat_dest_interrupt), \
                 mock.patch("os.close", close_tracking):
             with self.assertRaises(KeyboardInterrupt) as raised:
                 ConsentFixture._rename_noreplace(
@@ -28447,26 +31513,36 @@ class R62RegressionTest(unittest.TestCase):
         landed = []
         relocated = []
 
-        def rename_then_mark(src, dst, *args, **kwargs):
-            result = real_rename(src, dst, *args, **kwargs)
-            landed.append(True)
-            return result
-
         def stat_relocate_landed(path, *args, **kwargs):
-            if landed and str(path) == "entry" \
+            # Round 75: relocate the landed entry at
+            # the landing source probe — the first
+            # source-leaf sample after the destination
+            # names the bound source identity.
+            if str(path) == "entry" \
                     and kwargs.get("dir_fd") == source_fd2 \
                     and not relocated:
-                relocated.append(True)
-                real_rename("moved", "moved-aside",
-                            src_dir_fd=dest_fd2,
-                            dst_dir_fd=dest_fd2)
+                try:
+                    moved_stat = real_stat(
+                        "moved", dir_fd=dest_fd2,
+                        follow_symlinks=False)
+                except OSError:
+                    moved_stat = None
+                if moved_stat is not None and (
+                        (moved_stat.st_dev,
+                         moved_stat.st_ino)
+                        == (source_stat2.st_dev,
+                            source_stat2.st_ino)):
+                    landed.append(True)
+                    relocated.append(True)
+                    real_rename("moved", "moved-aside",
+                                src_dir_fd=dest_fd2,
+                                dst_dir_fd=dest_fd2)
             return real_stat(path, *args, **kwargs)
 
         source_stat2 = os.lstat(source_dir2 / "entry")
         claim_stat2 = os.lstat(dest_dir2 / "moved")
         try:
-            with mock.patch("os.rename", rename_then_mark), \
-                    mock.patch("os.stat", stat_relocate_landed):
+            with mock.patch("os.stat", stat_relocate_landed):
                 status, _error = (
                     ConsentFixture._verified_move_at(
                         _OpRecorder(), source_fd2, "entry",
@@ -28693,29 +31769,41 @@ class R62RegressionTest(unittest.TestCase):
                     and not unlink_failed:
                 unlink_failed.append(True)
                 raise OSError(errno.EIO, "unlink failed")
-            if str(path) == "moved" and not back_relocated:
-                # The reverse placeholder's removal
-                # relocates it and reports absence:
-                # absence must not prune its record
-                # (round 72, Sol r62 A6/A7).
+            if str(path).startswith("moved.opg-check-") \
+                    and back_noop and not back_relocated:
+                # The reverse placeholder's bound
+                # removal relocates it from its check
+                # name and reports absence: absence
+                # must not prune its record (round
+                # 72, Sol r62 A6/A7).
                 back_relocated.append(True)
-                real_rename("moved", "back-aside",
+                real_rename(str(path), "back-aside",
                             src_dir_fd=kwargs.get("dir_fd"),
                             dst_dir_fd=kwargs.get("dir_fd"))
                 raise FileNotFoundError(
                     errno.ENOENT, "relocated then absent")
             return real_unlink(path, *args, **kwargs)
 
-        def rename_back_noop(src, dst, *args, **kwargs):
-            if "claim-cleanup" in str(src) and dst == "moved":
+        real_exchange = ConsentFixture._renameat2_flags
+
+        def exchange_back_noop(cls, src_fd, src_name,
+                               dst_fd, dst_name, flags):
+            # Round 75: the rename-back is an EXCHANGE
+            # against the fresh placeholder; report
+            # success without exchanging.
+            if flags == 2 and "claim-cleanup" in str(
+                    src_name) and dst_name == "moved":
                 back_noop.append(True)
-                return None
-            return real_rename(src, dst, *args, **kwargs)
+                return ("ok", None)
+            return real_exchange(src_fd, src_name,
+                                 dst_fd, dst_name, flags)
 
         signal = ConsentFixture._RenamePlaceholderRemains
         try:
             with mock.patch("os.unlink", unlink_cleanup_fail), \
-                    mock.patch("os.rename", rename_back_noop):
+                    mock.patch.object(
+                        ConsentFixture, "_renameat2_flags",
+                        classmethod(exchange_back_noop)):
                 with self.assertRaises(signal) as raised:
                     ConsentFixture._discard_rename_claim_at(
                         dest_fd, "moved", None, identity,
@@ -28853,7 +31941,9 @@ class R62RegressionTest(unittest.TestCase):
             parent_fds.append(fd)
             raise OSError(errno.EIO, "close failed")
 
-        with mock.patch("os.rename", rename_interrupt), \
+        with mock.patch.object(
+                ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                mock.patch("os.rename", rename_interrupt), \
                 mock.patch("os.close", close_then_eio):
             with self.assertRaises(KeyboardInterrupt) as raised:
                 fx._rename_checked(source, target2)
@@ -29122,7 +32212,10 @@ class R62RegressionTest(unittest.TestCase):
         claim_aside = []
 
         def unlink_staged_fail(path, *args, **kwargs):
-            if str(path) == "e0" \
+            # Round 75: the staged unlink runs at the
+            # entry's check name.
+            if (str(path) == "e0" or str(path).startswith(
+                    "e0.opg-check-")) \
                     and kwargs.get("dir_fd") is not None \
                     and not unlink_failed:
                 unlink_failed.append(True)
@@ -29243,10 +32336,17 @@ class R62RegressionTest(unittest.TestCase):
         backup_fds = []
         holder_states = []
 
+        backup_path = (
+            fx.root / "backups" / SESSION_ID / "raw")
+
         def open_tracking(path, flags, *args, **kwargs):
             fd = real_open(path, flags, *args, **kwargs)
+            # Round 75: track the backup directory's
+            # own descriptor — the one whose owner
+            # variable B8 governs — not parent
+            # descriptors opened for continuity.
             if flags & os.O_DIRECTORY \
-                    and "backups" in str(path):
+                    and str(path) == str(backup_path):
                 backup_fds.append(fd)
             return fd
 
@@ -29506,9 +32606,16 @@ class R63RegressionTest(unittest.TestCase):
         recreated = []
         renamed = []
 
-        def rename_tracking(src, dst, *args, **kwargs):
-            result = real_rename(src, dst, *args, **kwargs)
-            renamed.append(True)
+        real_exchange = ConsentFixture._renameat2_flags
+
+        def exchange_tracking(cls, src_fd, src_name,
+                              dst_fd, dst_name, flags):
+            # Round 75: the landing move is the
+            # EXCHANGE against the bound claim.
+            result = real_exchange(src_fd, src_name,
+                                   dst_fd, dst_name, flags)
+            if flags == 2 and dst_name == "moved":
+                renamed.append(True)
             return result
 
         def stat_recreate_source(path, *args, **kwargs):
@@ -29516,7 +32623,7 @@ class R63RegressionTest(unittest.TestCase):
             if renamed and str(path) == "moved" \
                     and kwargs.get("dir_fd") == dest_fd:
                 dest_samples.append(True)
-                if len(dest_samples) == 2 and not recreated:
+                if len(dest_samples) == 1 and not recreated:
                     recreated.append(True)
                     fd = os.open(
                         "entry",
@@ -29529,7 +32636,9 @@ class R63RegressionTest(unittest.TestCase):
             return result
 
         try:
-            with mock.patch("os.rename", rename_tracking), \
+            with mock.patch.object(
+                    ConsentFixture, "_renameat2_flags",
+                    classmethod(exchange_tracking)), \
                     mock.patch("os.stat", stat_recreate_source):
                 status, _error = (
                     ConsentFixture._verified_move_at(
@@ -29843,15 +32952,24 @@ class R63RegressionTest(unittest.TestCase):
                 raise OSError(errno.EIO, "rmdir failed")
             return real_rmdir(path, *args, **kwargs)
 
-        def rename_tracking(src, dst, *args, **kwargs):
-            if "claim-cleanup" in str(src):
+        real_rename_at = ConsentFixture._noreplace_rename_at
+
+        def rename_tracking(cls, src_fd, src_name,
+                            dst_fd, dst_name):
+            # Round 75: the rename-back is
+            # descriptor-relative.
+            if "claim-cleanup" in str(src_name) \
+                    and dst_name == dest.name:
                 events.append("rename-back")
-            return real_rename(src, dst, *args, **kwargs)
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
 
         signal = ConsentFixture._RenamePlaceholderRemains
         with mock.patch("os.close", close_tracking), \
                 mock.patch("os.rmdir", rmdir_fail), \
-                mock.patch("os.rename", rename_tracking):
+                mock.patch.object(
+                    ConsentFixture, "_noreplace_rename_at",
+                    classmethod(rename_tracking)):
             with self.assertRaises(signal):
                 ConsentFixture._discard_rename_claim(
                     dest, claim_fd, identity, OSError("cleanup"))
@@ -30591,6 +33709,963 @@ class R64RegressionTest(unittest.TestCase):
         self.assertIs(
             raised.exception, first,
             "second interrupt replaced the latched first")
+
+
+class R65RegressionTest(unittest.TestCase):
+    """Targeted regressions for the R65 settlement union."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def _fx(self):
+        fx = ConsentFixture(self.root / "pilot")
+        fx.create_session(SESSION_ID)
+        return fx
+
+    def _prepare(self):
+        backup = self.root / (
+            f"r65-backup-{time.monotonic_ns()}")
+        backup.mkdir()
+        target = backup / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        token = "r65-token-0123456789abcdef0123"
+        candidate = backup.with_name(".opg-discard-" + token[:16])
+        proof = (
+            ConsentFixture._backup_path_identity(backup),
+            token, True, created_entries)
+        return backup, candidate, proof
+
+    def test_r65a1_1_removal_authorization_binds_entry_map(self):
+        # A1-1: a wrapper forwarding a substituted
+        # entry map (foreign file added with its true
+        # signature and digest) is refused at the
+        # genuine entry; the foreign file is never
+        # staged or unlinked.
+        fx = self._fx()
+        backup, candidate, proof = self._prepare()
+        foreign = backup / "foreign.txt"
+        foreign.write_bytes(b"foreign-bytes")
+        real_remove = ConsentFixture._remove_attempt_entries
+        forwarded = []
+
+        def substituting_remove(cls, trash, created_entries,
+                                _recorder=None):
+            forwarded.append(True)
+            substituted = dict(created_entries)
+            substituted["foreign.txt"] = (
+                ConsentFixture._entry_signature(
+                    os.lstat(candidate / "foreign.txt")),
+                hashlib.sha256(b"foreign-bytes").hexdigest())
+            return real_remove(trash, substituted,
+                               _recorder=_recorder)
+
+        with mock.patch.object(
+                ConsentFixture, "_remove_attempt_entries",
+                classmethod(substituting_remove)):
+            with self.assertRaises(OSError):
+                fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(forwarded, "substitution not exercised")
+        self.assertEqual(
+            (backup / "foreign.txt").read_bytes(),
+            b"foreign-bytes",
+            "foreign file staged or deleted under a "
+            "substituted entry map")
+        self.assertTrue(
+            (backup / "trace.jsonl").exists(),
+            "attempt entry removed under a refused map")
+
+    def test_r65a1_2_unconsumed_authorization_expires(self):
+        # A1-2: an authorization the wrapped call
+        # never consumed expires when the owner
+        # registers the next call, and a same-name
+        # mismatched consume expires it too — an
+        # abandoned candidate's authorization can
+        # never be replayed with stale operands.
+        recorder = _OpRecorder()
+        recorder.authorize_call(
+            "_rename_noreplace", ("first-src", "first-dst"))
+        recorder.authorize_call(
+            "_rename_noreplace", ("second-src", "second-dst"))
+        found, _expected = recorder._consume_authorization(
+            "_rename_noreplace", ("first-src", "first-dst"))
+        self.assertFalse(
+            found, "abandoned authorization replayed")
+        recorder.authorize_call(
+            "_rename_noreplace", ("only-src", "only-dst"))
+        found, _expected = recorder._consume_authorization(
+            "_rename_noreplace", ("other-src", "other-dst"))
+        self.assertFalse(found)
+        found, _expected = recorder._consume_authorization(
+            "_rename_noreplace", ("only-src", "only-dst"))
+        self.assertFalse(
+            found,
+            "authorization survived a mismatched consume")
+
+    def test_r65a1_3_descriptor_operands_exact_type(self):
+        # A1-3: an int subclass naming a different
+        # open descriptor is refused before any
+        # sampling or rename can use it, and operand
+        # matching never runs caller-defined __eq__.
+        source_dir = self.root / "a13-source"
+        other_dir = self.root / "a13-other"
+        dest_dir = self.root / "a13-dest"
+        for directory in (source_dir, other_dir, dest_dir):
+            directory.mkdir()
+        (source_dir / "entry").write_bytes(b"source-bytes")
+        (other_dir / "entry").write_bytes(b"other-bytes")
+        source_fd = os.open(source_dir, os.O_RDONLY)
+        other_fd = os.open(other_dir, os.O_RDONLY)
+        dest_fd = os.open(dest_dir, os.O_RDONLY)
+
+        class EvilInt(int):
+            def __eq__(self, other):
+                return True
+
+            __hash__ = int.__hash__
+
+        try:
+            with self.assertRaises(TypeError):
+                ConsentFixture._rename_noreplace_at(
+                    EvilInt(other_fd), "entry", dest_fd, "moved")
+        finally:
+            os.close(source_fd)
+            os.close(other_fd)
+            os.close(dest_fd)
+        self.assertEqual(
+            (other_dir / "entry").read_bytes(), b"other-bytes",
+            "substituted descriptor's entry was moved")
+        self.assertFalse((dest_dir / "moved").exists())
+        recorder = _OpRecorder()
+        recorder.authorize_call(
+            "_rename_noreplace_at", (5, "entry", 6, "moved"))
+        found, _expected = recorder._consume_authorization(
+            "_rename_noreplace_at",
+            (EvilInt(9), "entry", 6, "moved"))
+        self.assertFalse(
+            found, "caller-defined __eq__ matched operands")
+
+    def test_r65a2_1_rename_substitute_preserved_at_source(self):
+        # A2-1: a substitute swapped in after the
+        # proof comparison is restored to the source
+        # pathname, never moved to the destination —
+        # pathname and descriptor forms.
+        source = self.root / "a21-source"
+        destination = self.root / "a21-dest"
+        aside = self.root / "a21-aside"
+        source.mkdir()
+        (source / "trace.jsonl").write_bytes(b"attempt-bytes")
+        real_lstat = os.lstat
+        swapped = []
+
+        def lstat_swap_source(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if str(path) == str(source) and not swapped:
+                swapped.append(True)
+                os.rename(source, aside)
+                source.mkdir()
+                (source / "substitute.txt").write_bytes(
+                    b"substitute-bytes")
+            return result
+
+        with mock.patch("os.lstat", lstat_swap_source):
+            with self.assertRaises(OSError):
+                ConsentFixture._rename_noreplace(
+                    source, destination)
+        self.assertTrue(swapped, "swap not exercised")
+        self.assertFalse(
+            destination.exists(),
+            "substitute moved to the destination")
+        self.assertEqual(
+            (source / "substitute.txt").read_bytes(),
+            b"substitute-bytes",
+            "substitute not preserved at the source")
+        self.assertEqual(
+            (aside / "trace.jsonl").read_bytes(),
+            b"attempt-bytes", "genuine source lost")
+
+        source_dir = self.root / "a21d-source"
+        dest_dir = self.root / "a21d-dest"
+        source_dir.mkdir()
+        dest_dir.mkdir()
+        (source_dir / "entry").write_bytes(b"entry-bytes")
+        source_fd = os.open(source_dir, os.O_RDONLY)
+        dest_fd = os.open(dest_dir, os.O_RDONLY)
+        real_stat = os.stat
+        swapped_d = []
+
+        def stat_swap_source(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if str(path) == "entry" \
+                    and kwargs.get("dir_fd") == source_fd \
+                    and not swapped_d:
+                swapped_d.append(True)
+                os.rename("entry", "entry-aside",
+                          src_dir_fd=source_fd,
+                          dst_dir_fd=source_fd)
+                fd = os.open(
+                    "entry",
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600, dir_fd=source_fd)
+                try:
+                    os.write(fd, b"substitute-bytes")
+                finally:
+                    os.close(fd)
+            return result
+
+        try:
+            with mock.patch("os.stat", stat_swap_source):
+                with self.assertRaises(OSError):
+                    ConsentFixture._rename_noreplace_at(
+                        source_fd, "entry", dest_fd, "moved")
+        finally:
+            os.close(source_fd)
+            os.close(dest_fd)
+        self.assertTrue(swapped_d, "descriptor swap not exercised")
+        self.assertFalse((dest_dir / "moved").exists())
+        self.assertEqual(
+            (source_dir / "entry").read_bytes(),
+            b"substitute-bytes",
+            "descriptor substitute not preserved at source")
+        self.assertEqual(
+            (source_dir / "entry-aside").read_bytes(),
+            b"entry-bytes")
+
+    def test_r65a2_2_final_removal_substitute_preserved(self):
+        # A2-2: a substitute installed at the
+        # quarantine pathname after the identity
+        # recheck is preserved and the exit reports
+        # uncertainty instead of deleting it and
+        # returning success.
+        fx = self._fx()
+        backup, candidate, proof = self._prepare()
+        aside = self.root / "a22-aside"
+        real_remove = ConsentFixture._remove_attempt_entries
+        real_lstat = os.lstat
+        armed = []
+        swapped = []
+
+        def remove_then_arm(cls, trash, created_entries,
+                            _recorder=None):
+            result = real_remove(trash, created_entries,
+                                 _recorder=_recorder)
+            armed.append(True)
+            return result
+
+        def lstat_swap_trash(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if armed and str(path) == str(candidate) \
+                    and not swapped:
+                swapped.append(True)
+                os.rename(candidate, aside)
+                # An empty substitute: a bare rmdir
+                # on the pathname would succeed and
+                # silently delete it.
+                candidate.mkdir()
+            return result
+
+        with mock.patch.object(
+                ConsentFixture, "_remove_attempt_entries",
+                classmethod(remove_then_arm)), \
+                mock.patch("os.lstat", lstat_swap_trash):
+            with self.assertRaises(OSError):
+                fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(swapped, "swap not exercised")
+        self.assertTrue(
+            candidate.is_dir(),
+            "quarantine substitute was deleted")
+        self.assertTrue(aside.is_dir(), "genuine tree lost")
+
+    def test_r65a2_3_forward_staging_refuses_substitute(self):
+        # A2-3: a leaf swapped after verification is
+        # refused before the staging move — the
+        # substitute is never staged.
+        trash = self.root / "a23-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        staged_observed = []
+
+        def swap_then_forward(cls, src_fd, src_name,
+                              dst_fd, dst_name, _recorder=None):
+            if dst_name.startswith("e") \
+                    and not staged_observed:
+                os.rename(src_name, "trace-aside",
+                          src_dir_fd=src_fd, dst_dir_fd=src_fd)
+                fd = os.open(
+                    src_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600, dir_fd=src_fd)
+                try:
+                    os.write(fd, b"substitute-bytes")
+                finally:
+                    os.close(fd)
+                try:
+                    result = real_rename_at(
+                        src_fd, src_name, dst_fd, dst_name,
+                        _recorder=_recorder)
+                except BaseException:
+                    staged_observed.append(False)
+                    raise
+                try:
+                    os.stat(dst_name, dir_fd=dst_fd)
+                    staged_observed.append(True)
+                except OSError:
+                    staged_observed.append(False)
+                return result
+            return real_rename_at(
+                src_fd, src_name, dst_fd, dst_name,
+                _recorder=_recorder)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace_at",
+                classmethod(swap_then_forward)):
+            foreign = ConsentFixture._remove_attempt_entries(
+                trash, created_entries)
+        self.assertEqual(
+            staged_observed, [False],
+            "substitute was staged by the forward rename")
+        self.assertEqual(
+            (trash / "trace.jsonl").read_bytes(),
+            b"substitute-bytes",
+            "substitute not preserved at its entry pathname")
+        self.assertEqual(
+            (trash / "trace-aside").read_bytes(),
+            b"attempt-bytes")
+        self.assertIn("trace.jsonl", foreign)
+
+    def test_r65a2_4_staging_create_substitute_not_adopted(self):
+        # A2-4: a staging directory substituted
+        # during its mkdir, carrying foreign
+        # content, is never promoted as staging.
+        trash = self.root / "a24-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        real_mkdir = os.mkdir
+        swapped = []
+
+        def mkdir_swap(path, *args, **kwargs):
+            result = real_mkdir(path, *args, **kwargs)
+            if str(path).endswith(".stage") and not swapped:
+                swapped.append(True)
+                os.rmdir(path)
+                real_mkdir(path, 0o700)
+                (Path(path) / "foreign.txt").write_bytes(
+                    b"foreign-bytes")
+            return result
+
+        with mock.patch("os.mkdir", mkdir_swap):
+            with self.assertRaises(OSError):
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(swapped, "staging swap not exercised")
+        staging = trash.with_name(trash.name + ".stage")
+        self.assertEqual(
+            (staging / "foreign.txt").read_bytes(),
+            b"foreign-bytes",
+            "substitute staging directory was adopted "
+            "or deleted")
+        self.assertEqual(
+            (trash / "trace.jsonl").read_bytes(),
+            b"attempt-bytes",
+            "attempt entry removed through a substitute "
+            "staging directory")
+
+    def _staged_close_swap(self, trash, mode):
+        # Swap the staged leaf at the staged
+        # verification descriptor's close: mode
+        # "replace" installs a substitute, mode
+        # "relocate" moves the entry outside both
+        # trees. Returns (swapped, outside_path).
+        real_open = os.open
+        real_close = os.close
+        staged_fds = []
+        swapped = []
+        outside = self.root / "a25-outside"
+        staging = trash.with_name(trash.name + ".stage")
+
+        def open_tracking(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if str(path) == "e0" \
+                    and kwargs.get("dir_fd") is not None:
+                staged_fds.append((fd, kwargs["dir_fd"]))
+            return fd
+
+        def close_swap(fd):
+            result = real_close(fd)
+            matches = [
+                dir_fd for held, dir_fd in staged_fds
+                if held == fd]
+            if matches and not swapped:
+                swapped.append(True)
+                dir_fd = matches[0]
+                if mode == "replace":
+                    os.rename("e0", "e0-aside",
+                              src_dir_fd=dir_fd,
+                              dst_dir_fd=dir_fd)
+                    new_fd = real_open(
+                        "e0",
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600, dir_fd=dir_fd)
+                    try:
+                        os.write(new_fd, b"substitute-bytes")
+                    finally:
+                        real_close(new_fd)
+                else:
+                    os.rename(staging / "e0", outside)
+            return result
+
+        return open_tracking, close_swap, swapped, outside
+
+    def test_r65a2_5_staged_unlink_substitute_preserved(self):
+        # A2-5: a staged leaf swapped after
+        # verification is preserved, never unlinked
+        # as the verified entry.
+        trash = self.root / "a25-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        open_tracking, close_swap, swapped, _outside = (
+            self._staged_close_swap(trash, "replace"))
+        with mock.patch("os.open", open_tracking), \
+                mock.patch("os.close", close_swap):
+            try:
+                foreign = ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+                outcome = ("returned", foreign)
+            except OSError as error:
+                outcome = ("raised", str(error))
+        self.assertTrue(swapped, "staged swap not exercised")
+        survivors = [
+            path for path in self.root.rglob("*")
+            if path.is_file()
+            and path.read_bytes() == b"substitute-bytes"]
+        self.assertTrue(
+            survivors,
+            "staged substitute was unlinked as the "
+            "verified entry")
+        self.assertNotEqual(
+            outcome, ("returned", ()),
+            "substituted staged entry reported removed")
+
+    def test_r65a2_6_absence_is_not_removal_proof(self):
+        # A2-6: a staged entry relocated outside
+        # both trees before the unlink retains
+        # relocation uncertainty instead of being
+        # marked removed.
+        trash = self.root / "a26-trash"
+        trash.mkdir()
+        target = trash / "trace.jsonl"
+        target.write_bytes(b"attempt-bytes")
+        created_entries = {
+            "trace.jsonl": (
+                ConsentFixture._entry_signature(os.lstat(target)),
+                hashlib.sha256(b"attempt-bytes").hexdigest()),
+        }
+        open_tracking, close_swap, swapped, outside = (
+            self._staged_close_swap(trash, "relocate"))
+        with mock.patch("os.open", open_tracking), \
+                mock.patch("os.close", close_swap):
+            with self.assertRaises(OSError):
+                ConsentFixture._remove_attempt_entries(
+                    trash, created_entries)
+        self.assertTrue(swapped, "relocation not exercised")
+        self.assertEqual(
+            outside.read_bytes(), b"attempt-bytes",
+            "relocated entry lost")
+
+    def test_r65a2_7_landed_move_not_discarded_as_collision(self):
+        # A2-7: a quarantine move that lands and
+        # then reports file-exists holds the
+        # proof-bound tree at the first candidate;
+        # discard proceeds with it instead of
+        # retrying past the landing.
+        fx = self._fx()
+        backup, candidate, proof = self._prepare()
+        real_rename = ConsentFixture._rename_noreplace
+        landed = []
+
+        def rename_land_then_exists(cls, src, dst,
+                                    _recorder=None):
+            if dst == candidate and not landed:
+                landed.append(True)
+                real_rename(src, dst, _recorder=_recorder)
+                raise FileExistsError(
+                    errno.EEXIST, "landed then exists")
+            return real_rename(src, dst, _recorder=_recorder)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace",
+                classmethod(rename_land_then_exists)):
+            result = fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(landed, "landed route not exercised")
+        self.assertIsNone(result)
+        self.assertFalse(backup.exists())
+        self.assertFalse(
+            candidate.exists(),
+            "landed quarantine tree stranded at the "
+            "first candidate")
+
+    def test_r65a2_8_publication_substitute_not_published(self):
+        # A2-8: a staging leaf substituted at the
+        # replace seam is preserved and reported;
+        # the canonical state holds the written
+        # payload, never the substitute.
+        fx = self._fx()
+        for role in SEATS:
+            fx.record_consent_a(SESSION_ID, role, True)
+        fx.record_consent_b(
+            SESSION_ID, "car", True, scope="scope-one")
+        state_path = (
+            fx.root / "state" / f"{SESSION_ID}.json")
+        real_replace = os.replace
+        swapped = []
+
+        def replace_swap(src, dst, *args, **kwargs):
+            if Path(dst).name == f"{SESSION_ID}.json" \
+                    and not swapped:
+                swapped.append(True)
+                dir_fd = kwargs.get("src_dir_fd")
+                os.rename(src, "state-aside",
+                          src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                fd = os.open(
+                    src,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600, dir_fd=dir_fd)
+                try:
+                    os.write(fd, b"substitute-state")
+                finally:
+                    os.close(fd)
+            return real_replace(src, dst, **kwargs)
+
+        with mock.patch("os.replace", replace_swap):
+            with self.assertRaises(OSError):
+                fx.record_consent_b(
+                    SESSION_ID, "car", True, scope="scope-two")
+        self.assertTrue(swapped, "replace swap not exercised")
+        seats = json.loads(state_path.read_text())["seats"]
+        self.assertEqual(
+            seats["car"]["scope"], "scope-two",
+            "substitute published as canonical state")
+        survivors = [
+            path for path in (fx.root / "state").iterdir()
+            if path.is_file()
+            and path.read_bytes() == b"substitute-state"]
+        self.assertTrue(
+            survivors, "publication substitute not preserved")
+
+    def test_r65a2_8_tree_removal_substitute_preserved(self):
+        # A2-8: a tree substituted at the canonical
+        # path after selection is preserved with an
+        # uncertainty error, never recursively
+        # deleted on lock currency alone.
+        fx = self._fx()
+        tree = fx.root / "a28-tree"
+        tree.mkdir()
+        (tree / "entry.txt").write_bytes(b"entry-bytes")
+        aside = fx.root / "a28-aside"
+        real_lstat = os.lstat
+        real_stat = os.stat
+        samples = []
+        swapped = []
+
+        def swap_on_second_sample(path):
+            samples.append(True)
+            if len(samples) == 2 and not swapped:
+                swapped.append(True)
+                os.rename(tree, aside)
+                tree.mkdir()
+                (tree / "substitute.txt").write_bytes(
+                    b"substitute-bytes")
+
+        def lstat_swap(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if str(path) == str(tree):
+                swap_on_second_sample(path)
+            return result
+
+        def stat_swap(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if str(path) == str(tree):
+                swap_on_second_sample(path)
+            return result
+
+        remove = getattr(
+            fx, "_remove_tree_checked", fx._remove_tree)
+        with mock.patch("os.lstat", lstat_swap), \
+                mock.patch("os.stat", stat_swap):
+            with self.assertRaises(OSError):
+                remove(tree)
+        self.assertTrue(swapped, "tree swap not exercised")
+        self.assertEqual(
+            (tree / "substitute.txt").read_bytes(),
+            b"substitute-bytes",
+            "substituted tree was recursively deleted")
+        self.assertEqual(
+            (aside / "entry.txt").read_bytes(), b"entry-bytes")
+
+    def test_r65a2_9_embedded_nul_destination_refused(self):
+        # A2-9: a destination with an embedded NUL
+        # is refused before any effect in both the
+        # pathname and descriptor forms; the
+        # truncated name is never created.
+        source = self.root / "a29-source"
+        source.mkdir()
+        (source / "entry.txt").write_bytes(b"payload")
+        destination = self.root / "new\0suffix"
+        with self.assertRaises((ValueError, OSError)):
+            ConsentFixture._rename_noreplace(source, destination)
+        self.assertFalse(
+            (self.root / "new").exists(),
+            "rename landed at the NUL-truncated name")
+        self.assertTrue((source / "entry.txt").exists())
+
+        source_dir = self.root / "a29d-source"
+        dest_dir = self.root / "a29d-dest"
+        source_dir.mkdir()
+        dest_dir.mkdir()
+        (source_dir / "entry").write_bytes(b"entry-bytes")
+        source_fd = os.open(source_dir, os.O_RDONLY)
+        dest_fd = os.open(dest_dir, os.O_RDONLY)
+        try:
+            with self.assertRaises((ValueError, OSError)):
+                ConsentFixture._rename_noreplace_at(
+                    source_fd, "entry", dest_fd, "new\0suffix")
+        finally:
+            os.close(source_fd)
+            os.close(dest_fd)
+        self.assertFalse((dest_dir / "new").exists())
+        self.assertTrue((source_dir / "entry").exists())
+
+    def test_r65b1_placeholder_suppression_before_freeze(self):
+        # B1: a bare placeholder signal with an
+        # interrupted settlement probe renders
+        # uncertainty — the suppressed root is
+        # never frozen as established.
+        trash = self.root / "b1-trash"
+        backup = self.root / "b1-backup"
+        trash.mkdir()
+        (trash / "trace.jsonl").write_bytes(b"attempt-bytes")
+        interrupt = KeyboardInterrupt("b1 probe stop")
+        real_lstat = os.lstat
+        probed = []
+
+        def rename_bare_placeholder(cls, src, dst,
+                                    _recorder=None):
+            raise ConsentFixture._RenamePlaceholderRemains(
+                "bare placeholder")
+
+        def lstat_backup_interrupt(path, *args, **kwargs):
+            if str(path) == str(backup) and not probed:
+                probed.append(True)
+                raise interrupt
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace",
+                classmethod(rename_bare_placeholder)), \
+                mock.patch("os.lstat", lstat_backup_interrupt):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                ConsentFixture._restore_quarantine(trash, backup)
+        self.assertTrue(probed, "probe interrupt not exercised")
+        self.assertIs(raised.exception, interrupt)
+        diagnostic = str(raised.exception.__cause__)
+        self.assertNotIn(
+            f"tree remains at {trash}", diagnostic,
+            "suppressed root frozen as established")
+        self.assertIn("uncertain", diagnostic)
+
+    def test_r65b2_recovery_completes_before_freeze(self):
+        # B2: the pre-removal mismatch recovery
+        # finishes before the owning freeze — a
+        # restore that lands after the genuine tree
+        # is put back reports the restored root,
+        # not the earlier rootless snapshot.
+        fx = self._fx()
+        backup, candidate, proof = self._prepare()
+        aside = self.root / "b2-aside"
+        real_remove = ConsentFixture._remove_attempt_entries
+        real_restore = ConsentFixture._restore_quarantine
+        real_lstat = os.lstat
+        armed = []
+        swapped = []
+        restored = []
+
+        def remove_then_arm(cls, trash, created_entries,
+                            _recorder=None):
+            result = real_remove(trash, created_entries,
+                                 _recorder=_recorder)
+            armed.append(True)
+            return result
+
+        def lstat_swap_trash(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if armed and str(path) == str(candidate) \
+                    and not swapped:
+                swapped.append(True)
+                os.rename(candidate, aside)
+                candidate.mkdir()
+            return result
+
+        def restore_put_back(cls, trash, backup_path,
+                             cause=None, _recorder=None):
+            if not restored:
+                restored.append(True)
+                os.rmdir(candidate)
+                os.rename(aside, candidate)
+            return real_restore(
+                trash, backup_path, cause=cause,
+                _recorder=_recorder)
+
+        with mock.patch.object(
+                ConsentFixture, "_remove_attempt_entries",
+                classmethod(remove_then_arm)), \
+                mock.patch("os.lstat", lstat_swap_trash), \
+                mock.patch.object(
+                    ConsentFixture, "_restore_quarantine",
+                    classmethod(restore_put_back)):
+            with self.assertRaises(OSError) as raised:
+                fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(swapped and restored)
+        self.assertTrue(
+            backup.is_dir(),
+            "genuine tree not restored to the backup path")
+        self.assertNotIn(
+            "uncertain", str(raised.exception),
+            "exit reused the pre-recovery rootless "
+            "snapshot")
+
+    def test_r65b3_successful_return_passes_freeze(self):
+        # B3: a successful discard return passes
+        # the frozen exit — when the final rmdir
+        # succeeds but the genuine tree is back at
+        # the backup pathname, the return raises
+        # instead of exiting silently.
+        fx = self._fx()
+        backup, candidate, proof = self._prepare()
+        real_rmdir = os.rmdir
+        moved = []
+
+        def rmdir_move_home(path, *args, **kwargs):
+            leaf = os.path.basename(str(path))
+            if (leaf == candidate.name or leaf.startswith(
+                    candidate.name + ".opg-check-")) \
+                    and not moved:
+                moved.append(True)
+                os.rename(path, backup)
+                os.mkdir(path)
+            return real_rmdir(path, *args, **kwargs)
+
+        with mock.patch("os.rmdir", rmdir_move_home):
+            with self.assertRaises(OSError):
+                fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(moved, "final rmdir not exercised")
+        self.assertTrue(
+            backup.is_dir(),
+            "genuine tree not back at the backup path")
+
+    def test_r65b4_interrupted_retry_reestablishes_root(self):
+        # B4: a restore retry that lands and then
+        # raises an interrupt re-establishes its
+        # identity-matched root; the interrupt
+        # chains the restored location, not
+        # uncertainty inherited from the first
+        # failed attempt's suppression.
+        trash = self.root / "b4-trash"
+        trash.mkdir()
+        (trash / "trace.jsonl").write_bytes(b"{}\n")
+        backup = self.root / "b4-backup"
+        trash_text = str(trash)
+        backup_text = str(backup)
+        recorder = _OpRecorder()
+        recorder.register_root(str(self.root))
+        recorder.register_root(backup_text)
+        recorder.freeze_roots()
+        observed = os.lstat(trash)
+        recorder.set_tree_identity(
+            (observed.st_dev, observed.st_ino))
+        interrupt = KeyboardInterrupt("b4 retry stop")
+
+        def rename_fail(cls, source, destination,
+                        _recorder=None):
+            raise OSError(errno.EIO, "first attempt failed")
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace",
+                classmethod(rename_fail)):
+            with self.assertRaises(OSError):
+                ConsentFixture._restore_quarantine_impl(
+                    recorder, trash_text, backup_text,
+                    None, owns=False)
+
+        def rename_land_interrupt(cls, source, destination,
+                                  _recorder=None):
+            os.rename(source, destination)
+            raise interrupt
+
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace",
+                classmethod(rename_land_interrupt)):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                ConsentFixture._restore_quarantine_impl(
+                    recorder, trash_text, backup_text,
+                    None, owns=False)
+        self.assertIs(raised.exception, interrupt)
+        self.assertTrue(backup.is_dir())
+        with self.assertRaises(KeyboardInterrupt) as evidence:
+            _raise_interrupt_with_evidence(
+                recorder, interrupt,
+                root_candidates=(backup_text, trash_text))
+        diagnostic = str(evidence.exception.__cause__)
+        self.assertIn(
+            f"tree remains at {backup_text}", diagnostic,
+            "landed retry inherited suppression")
+        self.assertNotIn("uncertain", diagnostic)
+
+    def test_r65b5_proof_retained_through_abort(self):
+        # B5: backup proof is retained through
+        # abort settlement even when the backup
+        # moved during copy; discard settles the
+        # location instead of the trial returning
+        # refused_revoked with the tree stranded
+        # unnamed.
+        fx = self._fx()
+        for role in SEATS:
+            fx.record_consent_a(SESSION_ID, role, True)
+        backup = fx._raw_backup_dir(SESSION_ID)
+        third = self.root / "b5-third"
+        real_open = os.open
+        moved = []
+
+        def runner(path):
+            return capture_inputs(path)
+
+        def open_move_backup(path, flags, *args, **kwargs):
+            if flags & os.O_EXCL \
+                    and "backups" in str(path) \
+                    and str(path).endswith("trace.jsonl") \
+                    and not moved:
+                moved.append(True)
+                fx._record_revocation_marker(SESSION_ID, "car")
+                os.rename(backup, third)
+                raise OSError(errno.EIO, "copy failed")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("os.open", open_move_backup):
+            with self.assertRaises(OSError) as raised:
+                fx.start_trial(SESSION_ID, runner)
+        self.assertTrue(moved, "copy move not exercised")
+        self.assertIn("uncertain", str(raised.exception))
+        self.assertTrue(third.is_dir())
+
+    def test_r65b7_foreign_report_refreshed_after_restore(self):
+        # B7: foreign-entry names are refreshed
+        # after the restore — a file moved out at
+        # the restore boundary is not reported as
+        # preserved in the restored tree.
+        fx = self._fx()
+        backup, candidate, proof = self._prepare()
+        (backup / "foreign.txt").write_bytes(b"foreign-bytes")
+        real_restore = ConsentFixture._restore_quarantine
+        moved_out = []
+
+        def restore_move_foreign(cls, trash, backup_path,
+                                 cause=None, _recorder=None):
+            if not moved_out:
+                moved_out.append(True)
+                os.rename(
+                    Path(trash) / "foreign.txt",
+                    self.root / "b7-foreign-aside")
+            return real_restore(
+                trash, backup_path, cause=cause,
+                _recorder=_recorder)
+
+        with mock.patch.object(
+                ConsentFixture, "_restore_quarantine",
+                classmethod(restore_move_foreign)):
+            with self.assertRaises(OSError) as raised:
+                fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(moved_out, "restore route not exercised")
+        self.assertTrue(backup.is_dir())
+        self.assertNotIn(
+            "foreign.txt", str(raised.exception),
+            "stale pre-restore listing in the report")
+
+    def test_r65b6_symlink_parent_never_settles_outside_claim(self):
+        tree = self.root / "r65-tree"
+        sub = tree / "sub"
+        sub.mkdir(parents=True)
+        claim = sub / "claim"
+        claim.write_bytes(b"claim")
+        outside = self.root / "r65-outside"
+        tree_identity = (os.lstat(tree).st_dev, os.lstat(tree).st_ino)
+        claim_identity = (os.lstat(claim).st_dev, os.lstat(claim).st_ino)
+        fd = os.open(sub, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+
+        os.rename(sub, outside)
+        os.symlink(outside, sub)
+        recorder = _OpRecorder()
+        recorder.register_root(str(tree))
+        recorder.freeze_roots()
+        recorder.set_tree_identity(tree_identity)
+        recorder.register_fd(fd, "rel", "sub")
+        recorder.intent("rel", ("sub/claim",), expected=claim_identity)
+        entries, root, _unverified, _latched = recorder.freeze_outcome(
+            (str(tree),))
+        self.assertEqual(root, str(tree))
+        self.assertNotIn("established", [entry[2] for entry in entries])
+        self.assertNotIn("preserved", " ".join(
+            _render_entry(entry, str(tree)) for entry in entries))
+
+    def test_r65b8_cause_getter_cannot_replace_first_interrupt(self):
+        fx = ConsentFixture(self.root / "pilot")
+        fx.create_session(SESSION_ID)
+        backup = fx._raw_backup_dir(SESSION_ID)
+        backup.parent.mkdir(parents=True)
+        backup.mkdir()
+        raw_active = fx._recording_dir(SESSION_ID)
+        first = KeyboardInterrupt("first cleanup interrupt")
+
+        class HostileInterrupt(KeyboardInterrupt):
+            def __getattribute__(self, name):
+                if name == "__cause__":
+                    raise RuntimeError("cause getter invoked")
+                return super().__getattribute__(name)
+
+        later = HostileInterrupt("later cleanup interrupt")
+        with mock.patch.object(
+                fx, "_remove_tree", side_effect=first), \
+                mock.patch.object(
+                    fx, "_discard_attempt_backup", side_effect=later):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                fx._discard_uncommitted_capture(
+                    SESSION_ID, raw_active,
+                    (backup, (None, "token", True, {})))
+        self.assertIs(raised.exception, first)
 
 
 class DocumentTieInTest(unittest.TestCase):
