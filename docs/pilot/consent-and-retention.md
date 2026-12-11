@@ -502,9 +502,13 @@ widen them. Wrapped callables receive exact path components and effect
 operands plus an inert facade whose recording methods do nothing and whose
 reads are neutral; the ledger itself and every mutation capability stay on
 the fixture side of the call. A facade resolves to the live ledger only
-through fixture code presenting the operation nonce the fixture holds for
-the call in progress; a facade presented without that nonce resolves to an
-empty ledger and records nothing. The exit root is established only from
+through a fixture wrapper entry point consuming a one-shot owner
+authorization bound to that call's exact operands and, for a move, the
+source identity the fixture already knows independently; a live facade
+presented without a matching authorization — a replay through the genuine
+entry with different operands, say — is refused before any effect and
+records nothing, and a facade with no live operation behind it resolves
+to an empty ledger. The exit root is established only from
 candidates the fixture owner authorized for that exit, bounded by the
 frozen roots; a recorded root outside that authorized set supplies no
 candidate. Return values and exceptions from wrapped
