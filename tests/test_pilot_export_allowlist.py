@@ -3165,23 +3165,58 @@ class ConsentFixture:
         before the discard entry point renders its
         diagnostic, but the discard handler replaced the
         staging report with the canonical-root message and
-        dropped every staging location. This fixture-built
-        signal carries those locations — fixture-generated
-        strings naming paths the staging helper itself
-        established — so the discard handoff can record
-        them in the bounded recovery record. The pending
-        removal error is chained, never formatted.
+        dropped every staging location. Round 66 (Sol r55
+        defect 1): the locations travel through the
+        fixture-owned recovery record the staging helper
+        writes at establishment time — never through this
+        signal's payload, which any caller can forge. The
+        signal's message names the established locations
+        for direct callers of the staging helper; the
+        pending removal error is chained, never formatted.
         """
 
         staging_locations = ()
+
+    # Round 66 (Sol r55 defect 1): stranded locations are
+    # recorded here, keyed by signal identity, at the moment
+    # the fixture's own factory establishes them. Recovery
+    # routes read locations only from this fixture-owned
+    # registry — never from attributes of a caught exception,
+    # whose payload a caller can forge or weaponize with
+    # hostile __getattribute__/__str__ callbacks. A signal
+    # that did not come from the factory has no entry and
+    # establishes no locations.
+    _placeholder_signal_locations = {}
+
+    @staticmethod
+    def _location_text(candidate):
+        """Exact-str text for a fixture-established location.
+
+        Round 66 (Sol r55 defect 1): rendering a location
+        must never run a caller callback. ``os.fspath``
+        unwraps path-like values, and ``str.__str__``
+        exact-ifies a str subclass without dispatching to
+        its ``__str__``.
+        """
+        normalized = os.fspath(candidate)
+        if type(normalized) is bytes:
+            return os.fsdecode(normalized)
+        if type(normalized) is not str:
+            return str.__str__(normalized)
+        return normalized
 
     @classmethod
     def _placeholder_remains(cls, location, error,
                              extra_locations=()):
         """Build the placeholder-remains signal for locations."""
         locations = []
+        seen = set()
         for candidate in (location, *extra_locations):
-            if candidate is not None and candidate not in locations:
+            if candidate is None:
+                continue
+            text = cls._location_text(candidate)
+            if text not in seen:
+                seen.add(text)
                 locations.append(candidate)
         # Round 65 (Sol r54 defect 1): the signal message
         # names only fixture-established locations. The
@@ -3190,19 +3225,30 @@ class ConsentFixture:
         # raise sites chain it with ``from`` instead.
         signal = cls._RenamePlaceholderRemains(
             "no-replace rename claim placeholder remains at "
-            f"{', '.join(str(item) for item in locations)}")
+            f"{', '.join(cls._location_text(item) for item in locations)}")
         signal.placeholder_location = location
         signal.stranded_locations = tuple(locations)
+        cls._placeholder_signal_locations[id(signal)] = (
+            signal, tuple(locations))
         return signal
 
     @classmethod
     def _signal_locations(cls, error):
-        """Every stranded location a placeholder signal names."""
-        locations = getattr(error, "stranded_locations", ())
-        if locations:
-            return tuple(locations)
-        location = getattr(error, "placeholder_location", None)
-        return (location,) if location is not None else ()
+        """Every stranded location a placeholder signal names.
+
+        Round 66 (Sol r55 defect 1): locations come only
+        from the fixture-owned registry populated by
+        ``_placeholder_remains``. Attributes of the caught
+        exception are never read — a caller-forged signal
+        (including a subclass whose ``__getattribute__``
+        raises or whose locations render through a hostile
+        ``__str__``) establishes no locations and runs no
+        callbacks here.
+        """
+        entry = cls._placeholder_signal_locations.get(id(error))
+        if entry is not None and entry[0] is error:
+            return entry[1]
+        return ()
 
     @staticmethod
     def _remove_claim_at(dir_fd, name, identity):
@@ -3246,7 +3292,13 @@ class ConsentFixture:
             current = os.lstat(path)
         except FileNotFoundError:
             return True
-        except BaseException:
+        except BaseException as cleanup_error:
+            # Round 66 (Sol r55 defect 4): an interrupt
+            # during claim removal propagates instead of
+            # being reported as an ordinary removal
+            # failure.
+            if not isinstance(cleanup_error, Exception):
+                raise
             return False
         if identity is None or not stat.S_ISDIR(current.st_mode) \
                 or (current.st_dev, current.st_ino) != identity:
@@ -3255,7 +3307,9 @@ class ConsentFixture:
             os.rmdir(path)
         except FileNotFoundError:
             return True
-        except BaseException:
+        except BaseException as cleanup_error:
+            if not isinstance(cleanup_error, Exception):
+                raise
             return False
         return True
 
@@ -3350,19 +3404,51 @@ class ConsentFixture:
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             claim_stat = os.fstat(claim_fd)
             claim_identity = (claim_stat.st_dev, claim_stat.st_ino)
-        except BaseException:
+        except BaseException as sample_error:
             claim_identity = None
+            if not isinstance(sample_error, Exception):
+                # Round 66 (Sol r55 defect 4): an interrupt
+                # during claim sampling is not an ordinary
+                # sampling failure. Attempt the safe claim
+                # cleanup, which cannot mask it, then
+                # propagate the same interrupt instance.
+                try:
+                    cls._discard_rename_claim(
+                        destination, claim_fd, None, sample_error)
+                except BaseException:
+                    pass
+                if claim_fd is not None:
+                    try:
+                        os.close(claim_fd)
+                    except BaseException:
+                        pass
+                raise sample_error
         try:
             os.rename(source, destination)
         except BaseException as error:
-            cls._discard_rename_claim(
-                destination, claim_fd, claim_identity, error)
+            try:
+                cls._discard_rename_claim(
+                    destination, claim_fd, claim_identity, error)
+            except BaseException:
+                # Round 66 (Sol r55 defect 4): cleanup
+                # diagnostics cannot replace a process
+                # interrupt that caused the rename to stop.
+                # The same interrupt instance propagates;
+                # an interrupt raised by cleanup itself
+                # likewise propagates over an ordinary
+                # rename failure.
+                if not isinstance(error, Exception):
+                    raise error
+                raise
             raise error
         finally:
             if claim_fd is not None:
                 try:
                     os.close(claim_fd)
-                except OSError:
+                except BaseException:
+                    # A close failure in the finally must
+                    # never mask the rename outcome or an
+                    # interrupt already propagating.
                     pass
 
     @classmethod
@@ -3387,13 +3473,21 @@ class ConsentFixture:
                 claim_stat = os.fstat(claim_fd)
                 claim_identity = (
                     claim_stat.st_dev, claim_stat.st_ino)
-            except BaseException:
+            except BaseException as cleanup_error:
+                if not isinstance(cleanup_error, Exception):
+                    raise
                 claim_identity = None
         try:
             current = os.lstat(destination)
         except FileNotFoundError:
             return
-        except BaseException:
+        except BaseException as cleanup_error:
+            # Round 66 (Sol r55 defect 4): cleanup never
+            # converts a BaseException interrupt into the
+            # placeholder signal; the interrupt itself
+            # propagates.
+            if not isinstance(cleanup_error, Exception):
+                raise
             raise cls._placeholder_remains(
                 destination, error) from error
         if claim_identity is None \
@@ -3426,7 +3520,9 @@ class ConsentFixture:
         # other cleanup failure.
         try:
             cleanup_token = os.urandom(6).hex()
-        except BaseException:
+        except BaseException as cleanup_error:
+            if not isinstance(cleanup_error, Exception):
+                raise
             raise cls._placeholder_remains(
                 destination, error) from error
         for suffix in ("", *(f"-{n}" for n in range(1, 33))):
@@ -3437,7 +3533,9 @@ class ConsentFixture:
                 os.mkdir(candidate, 0o700)
             except FileExistsError:
                 continue
-            except BaseException:
+            except BaseException as cleanup_error:
+                if not isinstance(cleanup_error, Exception):
+                    raise
                 raise cls._placeholder_remains(
                     destination, error) from error
             cleanup = candidate
@@ -3453,13 +3551,15 @@ class ConsentFixture:
             cleanup_stat = os.fstat(cleanup_fd)
             cleanup_identity = (
                 cleanup_stat.st_dev, cleanup_stat.st_ino)
-        except BaseException:
+        except BaseException as cleanup_error:
+            if not isinstance(cleanup_error, Exception):
+                raise
             cleanup_identity = None
         finally:
             if cleanup_fd is not None:
                 try:
                     os.close(cleanup_fd)
-                except OSError:
+                except BaseException:
                     pass
         try:
             os.rename(destination, cleanup)
@@ -3468,7 +3568,9 @@ class ConsentFixture:
                 return
             raise cls._placeholder_remains(
                 cleanup, error) from error
-        except BaseException:
+        except BaseException as cleanup_error:
+            if not isinstance(cleanup_error, Exception):
+                raise
             if cls._remove_claim_dir(cleanup, cleanup_identity):
                 raise cls._placeholder_remains(
                     destination, error) from error
@@ -3489,13 +3591,17 @@ class ConsentFixture:
         # is preserved where it was found.
         try:
             os.mkdir(destination, 0o700)
-        except BaseException:
+        except BaseException as cleanup_error:
+            if not isinstance(cleanup_error, Exception):
+                raise
             raise cls._placeholder_remains(
                 cleanup, error) from error
         back_identity = cls._backup_path_identity(destination)
         try:
             os.rename(cleanup, destination)
-        except BaseException:
+        except BaseException as cleanup_error:
+            if not isinstance(cleanup_error, Exception):
+                raise
             # Round 33 (Sol r32 defect 2): the
             # rename-back failed and removing the
             # fresh claim is not guaranteed — when
@@ -3814,10 +3920,11 @@ class ConsentFixture:
         """
         try:
             cls._rename_noreplace(trash, backup)
-        except FileExistsError:
+        except FileExistsError as error:
             raise OSError(
                 f"quarantine restore blocked; canonical path "
-                f"occupied; tree remains at {trash}") from cause
+                f"occupied; tree remains at {trash}") from (
+                    cause if cause is not None else error)
         except cls._RenamePlaceholderRemains as error:
             # Round 32 (Sol r31 defect 2): the restore
             # rename's fallback claim may remain behind;
@@ -3825,23 +3932,41 @@ class ConsentFixture:
             # Round 33 (Sol r32 defect 2): one cleanup
             # can strand two entries; name every
             # stranded location the signal carries.
-            locations = ", ".join(
-                str(item) for item in cls._signal_locations(error))
+            # Round 66 (Sol r55 defect 1): locations come
+            # only from the fixture-owned registry. A
+            # signal the factory never built establishes
+            # no stranded location, so it takes the
+            # ordinary-failure route below and the caller
+            # retries the restore — no payload attribute
+            # is read and no caller callback runs.
+            locations = cls._signal_locations(error)
+            if locations:
+                raise OSError(
+                    f"quarantine restore failed; tree remains at "
+                    f"{trash}; rename claim placeholder remains "
+                    f"at {', '.join(cls._location_text(item) for item in locations)}") from (
+                        cause if cause is not None else error)
             raise OSError(
-                f"quarantine restore failed; tree remains at "
-                f"{trash}; rename claim placeholder remains "
-                f"at {locations}") from (cause or error)
-        except OSError:
+                "quarantine restore failed; tree location is "
+                "uncertain") from (
+                    cause if cause is not None else error)
+        except OSError as error:
+            # Round 66 (Sol r55 defect 2): the wrapper
+            # explicitly chains the triggering failure at
+            # this helper boundary; the outer fixed
+            # diagnostic still suppresses its text.
             raise OSError(
-                "quarantine restore failed; tree location is uncertain") from cause
-        except Exception:
+                "quarantine restore failed; tree location is uncertain") from (
+                    cause if cause is not None else error)
+        except Exception as error:
             # Round 23 (Sol r22 defect 3): a non-OSError
             # failure inside the rename (a missing
             # syscall symbol surfacing as AttributeError,
             # say) must not bypass the diagnostic that
             # names the quarantined tree's location.
             raise OSError(
-                "quarantine restore failed; tree location is uncertain") from cause
+                "quarantine restore failed; tree location is uncertain") from (
+                    cause if cause is not None else error)
 
     @staticmethod
     def _entry_signature(entry_stat):
@@ -3878,7 +4003,8 @@ class ConsentFixture:
         return digest.hexdigest()
 
     @classmethod
-    def _remove_attempt_entries(cls, trash, created_entries):
+    def _remove_attempt_entries(cls, trash, created_entries,
+                                recovery_record=None):
         """Remove only attempt-created entries; return foreign ones.
 
         Round 21 (Sol r20B defect 1): deleting the whole
@@ -4539,6 +4665,11 @@ class ConsentFixture:
                             if not placeholder_ats:
                                 placeholder_ats = [
                                     Path(rel).as_posix()]
+                            for placeholder_at in placeholder_ats:
+                                claim_path = trash / placeholder_at
+                                if claim_path not in staging["report_paths"]:
+                                    staging["report_paths"].append(
+                                        claim_path)
                             raise OSError(
                                 "removal staging entry "
                                 f"preserved at {staged_path}; "
@@ -5452,12 +5583,17 @@ class ConsentFixture:
                 # Round 65 (Sol r54 defects 1 and 5): the
                 # pending error is never formatted (a
                 # hostile __str__ must not run before the
-                # fixed handoff), and the established
-                # staging locations travel on a fixture
-                # signal so the discard entry point can
-                # record and render them instead of
-                # dropping them behind the canonical-root
-                # message.
+                # fixed handoff). Round 66 (Sol r55 defect
+                # 1): the established staging locations are
+                # written into the fixture-owned recovery
+                # record here, at establishment time, so
+                # the discard entry point renders them
+                # instead of dropping them behind the
+                # canonical-root message — exception
+                # payloads never supply diagnostic
+                # locations.
+                if recovery_record is not None:
+                    recovery_record.extend(notes)
                 report = cls._RemovalStagingReport(
                     "; ".join(notes) + ": entry removal failed")
                 report.staging_locations = tuple(notes)
@@ -5489,9 +5625,11 @@ class ConsentFixture:
             # the single staging pathname.
             accounted = set()
             for rel, staged_path in staging["preserved"]:
-                foreign.append(
-                    f"{rel} (preserved in removal staging "
-                    f"at {staged_path})")
+                location = (f"{rel} (preserved in removal staging "
+                            f"at {staged_path})")
+                foreign.append(location)
+                if recovery_record is not None:
+                    recovery_record.append(location)
                 accounted.add((
                     str(Path(staged_path).parent),
                     Path(staged_path).name))
@@ -5560,9 +5698,18 @@ class ConsentFixture:
                             "(rename claim placeholder "
                             "preserved)")
                     else:
-                        foreign.append(
+                        # Round 66 (Sol r55 defects 1 and 3):
+                        # staging locations enter the
+                        # fixture-owned recovery record here,
+                        # where the staging operation
+                        # establishes them — never through a
+                        # filename substring match.
+                        location = (
                             "removal staging leftover preserved "
                             f"at {leftover}")
+                        foreign.append(location)
+                        if recovery_record is not None:
+                            recovery_record.append(location)
                 if root_rel is not None:
                     foreign.append(
                         f"{root_rel.as_posix()} "
@@ -5573,9 +5720,12 @@ class ConsentFixture:
                         == str(root)
                         for _rel, staged_path
                         in staging["preserved"]):
-                    foreign.append(
+                    location = (
                         "removal staging directory "
                         f"preserved at {root}")
+                    foreign.append(location)
+                    if recovery_record is not None:
+                        recovery_record.append(location)
         return foreign
 
     @classmethod
@@ -5616,24 +5766,6 @@ class ConsentFixture:
                 "raw backup discard failed; restored location "
                 f"is uncertain{staging_suffix}")
         return uncertain
-
-    @classmethod
-    def _staging_locations_of(cls, error):
-        """Staging locations a fixture staging report established.
-
-        Only the fixture-built ``_RemovalStagingReport``
-        signal carries locations, and only as a tuple of
-        fixture-built strings; any other pending error
-        contributes none. The error itself is never
-        formatted or otherwise read.
-        """
-        if type(error) is not cls._RemovalStagingReport:
-            return ()
-        locations = error.staging_locations
-        if (type(locations) is tuple
-                and all(type(item) is str for item in locations)):
-            return locations
-        return ()
 
     def _discard_attempt_backup(self, backup, proof):
         """Remove an attempt-owned backup via rename quarantine.
@@ -5703,9 +5835,17 @@ class ConsentFixture:
                 # error that names only the rename's
                 # source. The tree is still at the
                 # canonical path.
+                # Round 66 (Sol r55 defect 1): locations
+                # come only from the fixture-owned
+                # registry; a signal the factory never
+                # built establishes none, so the candidate
+                # name the fixture itself attempted is the
+                # only location named.
+                established = self._signal_locations(error)
                 locations = ", ".join(
-                    str(item)
-                    for item in self._signal_locations(error))
+                    self._location_text(item)
+                    for item in established) if established \
+                    else str(candidate)
                 raise OSError(
                     f"quarantine claim placeholder remains "
                     f"at {locations} for "
@@ -5716,11 +5856,13 @@ class ConsentFixture:
         if trash is None:
             raise OSError(
                 "no free quarantine name for raw backup discard")
+        staging_locations = []
         try:
             if not self._backup_owned_by_attempt(trash, proof):
                 self._restore_quarantine(trash, backup)
                 return
-            foreign = self._remove_attempt_entries(trash, created_entries)
+            foreign = self._remove_attempt_entries(
+                trash, created_entries, staging_locations)
             if not foreign:
                 try:
                     trash.rmdir()
@@ -5747,9 +5889,8 @@ class ConsentFixture:
             # diagnostic names them on either restore
             # outcome instead of replacing the staging
             # report with the canonical-root message.
-            staging_locations = self._staging_locations_of(error)
             try:
-                self._restore_quarantine(trash, backup)
+                self._restore_quarantine(trash, backup, cause=error)
             except (KeyboardInterrupt, SystemExit):
                 # Round 65 (Sol r54 defect 4): interrupts
                 # propagate unchanged; only ordinary
@@ -5757,13 +5898,13 @@ class ConsentFixture:
                 raise
             except Exception:
                 restored_error = self._restored_discard_error(
-                    ("uncertain", None, staging_locations))
+                    ("uncertain", None, tuple(staging_locations)))
             else:
                 # This tuple is the fixture-owned handoff: the outcome,
                 # canonical location, and established staging locations
                 # are fixed before diagnostic rendering.
                 restored_error = self._restored_discard_error(
-                    ("restored", backup, staging_locations))
+                    ("restored", backup, tuple(staging_locations)))
         else:
             restored_error = None
         if restored_error is not None:
@@ -5775,14 +5916,10 @@ class ConsentFixture:
         # any staging locations the removal established);
         # it never surfaces a formatted quarantine-location
         # error. Interrupts propagate unchanged.
-        # The removal helper's staging entries are the
-        # fixture-built foreign entries naming removal
-        # staging; in-tree entries name paths inside the
-        # tree, whose location an indeterminate restore
-        # cannot claim.
-        staging_locations = tuple(
-            entry for entry in foreign
-            if "removal staging" in entry)
+        # Locations were written to this fixture-owned record by
+        # the staging operation itself; filenames and exception
+        # payloads never supply diagnostic locations.
+        staging_locations = tuple(staging_locations)
         try:
             self._restore_quarantine(trash, backup)
         except (KeyboardInterrupt, SystemExit):
@@ -17253,8 +17390,14 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertTrue(unlink_failed and claim_stranded,
                         "staged-unlink claim path not exercised")
         diagnostic = str(raised.exception)
+        # Round 66 (Sol r55 defect 3 of R55B): the claim is
+        # recorded in report_paths at the first catch, so
+        # the post-teardown diagnostic names it by its
+        # tree-relative path with the preserved label
+        # instead of copying the intermediate error text.
         self.assertIn(
-            f"{claim_name} (within the restored tree)",
+            f"{claim_name} (rename claim placeholder "
+            "preserved)",
             diagnostic,
             "diagnostic does not name claim by restored "
             "tree-relative path")
@@ -17505,6 +17648,259 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertFalse(candidate.exists(),
                          "tree left quarantined after retry")
 
+    def test_restore_retry_never_reads_hostile_signal_payload(self):
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        real_rename = ConsentFixture._rename_noreplace
+        attempts = []
+        callbacks = []
+
+        class HostileSignal(ConsentFixture._RenamePlaceholderRemains):
+            def __getattribute__(self, name):
+                if name == "stranded_locations":
+                    callbacks.append(name)
+                    raise KeyboardInterrupt("payload read")
+                return super().__getattribute__(name)
+
+        def raise_once(cls, src, dst):
+            if dst == backup and not attempts:
+                attempts.append(True)
+                raise HostileSignal("placeholder remains")
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                self.fx, "_backup_owned_by_attempt",
+                side_effect=[True, False]), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace",
+                    classmethod(raise_once)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(attempts, "restore failure was not exercised")
+        self.assertEqual(callbacks, [])
+        self.assertIn(f"tree restored at {backup}", str(raised.exception))
+        self.assertTrue((backup / "trace.jsonl").is_file())
+        self.assertFalse(candidate.exists())
+
+    def test_restore_wrapper_keeps_explicit_cause(self):
+        backup, candidate, _proof = self._prepare_recovery_diagnostic()
+        cause = OSError(errno.EIO, "rename failed")
+        with mock.patch.object(
+                ConsentFixture, "_rename_noreplace",
+                side_effect=cause):
+            with self.assertRaises(OSError) as raised:
+                ConsentFixture._restore_quarantine(candidate, backup)
+        self.assertIs(raised.exception.__cause__, cause)
+
+    def test_forged_staging_report_cannot_supply_location(self):
+        forged = ConsentFixture._RemovalStagingReport("forged")
+        forged.staging_locations = (
+            "preserved at /quarantine/fraud",)
+        backup, diagnostic = self._run_recovery_diagnostic(forged)
+        rendered = str(diagnostic)
+        self.assertIn(f"tree restored at {backup}", rendered)
+        self.assertNotIn("/quarantine/fraud", rendered)
+
+    def test_restore_retry_never_renders_hostile_signal_location(self):
+        # Round 66 (Sol r55 defect 1): a placeholder signal
+        # whose payload locations render through a hostile
+        # __str__ must run zero callbacks on the recovery
+        # route. Locations come only from the fixture-owned
+        # registry; an unregistered signal takes the
+        # ordinary-failure route and the retry restores.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        real_rename = ConsentFixture._rename_noreplace
+        attempts = []
+        callbacks = []
+
+        class HostileLocation:
+            def __str__(self):
+                callbacks.append("location __str__")
+                raise RuntimeError("hostile location")
+
+        class HostileSignal(ConsentFixture._RenamePlaceholderRemains):
+            def __getattribute__(self, name):
+                if name == "stranded_locations":
+                    callbacks.append(name)
+                    return (HostileLocation(),)
+                if name == "placeholder_location":
+                    callbacks.append(name)
+                    return HostileLocation()
+                return super().__getattribute__(name)
+
+            def __str__(self):
+                callbacks.append("signal __str__")
+                return "forged placeholder"
+
+        def raise_once(cls, src, dst):
+            if dst == backup and not attempts:
+                attempts.append(True)
+                raise HostileSignal("placeholder remains")
+            return real_rename(src, dst)
+
+        with mock.patch.object(
+                self.fx, "_backup_owned_by_attempt",
+                side_effect=[True, False]), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace",
+                    classmethod(raise_once)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(attempts, "restore failure was not exercised")
+        self.assertEqual(callbacks, [],
+                         "hostile signal payload ran on the "
+                         "recovery route")
+        self.assertIn(f"tree restored at {backup}",
+                      str(raised.exception))
+        self.assertTrue((backup / "trace.jsonl").is_file())
+        self.assertFalse(candidate.exists())
+
+    def test_fallback_restore_interrupt_propagates_same_instance(self):
+        # Round 66 (Sol r55 defect 4): on the path-based
+        # no-replace fallback, the rename-back raises a
+        # specific interrupt instance and the claim
+        # cleanup's first lstat then fails with EIO. The
+        # cleanup converted the interrupt into the
+        # placeholder signal and the outer caller emitted
+        # the uncertainty OSError. The same interrupt
+        # instance must propagate; cleanup cannot mask it.
+        for interrupt in (KeyboardInterrupt("stop"),
+                          SystemExit("stop")):
+            with self.subTest(interrupt=type(interrupt).__name__):
+                # An entry-free tree keeps the route on the
+                # quarantine-root rmdir failure: no staging
+                # work runs, so forcing the path-based
+                # fallback cannot divert the discard onto
+                # the foreign-entries route.
+                backup = self.root / (
+                    f"fallback-interrupt-backup-"
+                    f"{time.monotonic_ns()}")
+                backup.mkdir()
+                token = "fallback-token-0123456789abcdef"
+                candidate = backup.with_name(
+                    ".opg-discard-" + token[:16])
+                proof = (
+                    ConsentFixture._backup_path_identity(backup),
+                    token, True, {})
+                real_rmdir = Path.rmdir
+                real_rename = os.rename
+                real_lstat = os.lstat
+                rmdir_failed = []
+                rename_interrupted = []
+
+                def rmdir_root_fails(path_self, *args, **kwargs):
+                    if path_self == candidate and not rmdir_failed:
+                        rmdir_failed.append(True)
+                        raise OSError(errno.EIO,
+                                      "Input/output error")
+                    return real_rmdir(path_self, *args, **kwargs)
+
+                def rename_interrupt(src, dst, *args, **kwargs):
+                    if (os.fspath(src) == str(candidate)
+                            and os.fspath(dst) == str(backup)):
+                        rename_interrupted.append(True)
+                        raise interrupt
+                    return real_rename(src, dst, *args, **kwargs)
+
+                def lstat_cleanup_eio(path, *args, **kwargs):
+                    if rename_interrupted and (
+                            os.fspath(path) == str(backup)):
+                        raise OSError(errno.EIO,
+                                      "Input/output error")
+                    return real_lstat(path, *args, **kwargs)
+
+                with mock.patch.object(
+                        ConsentFixture, "_RENAMEAT2_SYSCALL", {}), \
+                        mock.patch.object(
+                            self.fx, "_backup_owned_by_attempt",
+                            side_effect=[True, True]), \
+                        mock.patch.object(Path, "rmdir",
+                                          rmdir_root_fails), \
+                        mock.patch("os.rename", rename_interrupt), \
+                        mock.patch("os.lstat", lstat_cleanup_eio):
+                    with self.assertRaises(
+                            type(interrupt)) as raised:
+                        self.fx._discard_attempt_backup(backup, proof)
+                self.assertIs(raised.exception, interrupt,
+                              "interrupt instance was replaced")
+                self.assertTrue(rmdir_failed and rename_interrupted,
+                                "fallback interrupt route not "
+                                "exercised")
+                self.assertTrue(candidate.is_dir(),
+                                "tree not preserved quarantined")
+                shutil.rmtree(candidate)
+                if backup.exists():
+                    # The fallback claim directory the
+                    # interrupted cleanup could not remove.
+                    shutil.rmtree(backup)
+
+    def test_staging_rename_back_claim_named_after_retry_failure(self):
+        # Round 66 (Sol r55 defect 3 of R55B): the staged
+        # entry's unlink fails; its first rename-back
+        # strands a claim placeholder in the tree and
+        # signals it; the recovery retry then fails with
+        # plain EIO and the root restore succeeds. The
+        # first catch put the claim only in an
+        # intermediate message, so the final diagnostic
+        # named the staged entry but dropped the claim.
+        # Both must be named, the claim relative to the
+        # restored tree.
+        backup, candidate, proof = self._prepare_recovery_diagnostic()
+        staging = candidate.with_name(candidate.name + ".stage")
+        claim_name = "trace.jsonl.opg-claim-cleanup-testtoken"
+        real_unlink = os.unlink
+        real_rename_at = ConsentFixture._rename_noreplace_at
+        unlink_failed = []
+        rename_back_attempts = []
+
+        def unlink_staged_fails(path, *args, **kwargs):
+            if (kwargs.get("dir_fd") is not None
+                    and str(path).startswith("e")
+                    and not unlink_failed):
+                unlink_failed.append(True)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        def rename_back_claim_then_eio(cls, src_fd, src_name,
+                                       dst_fd, dst_name):
+            if src_name.startswith("e") and dst_name == "trace.jsonl":
+                rename_back_attempts.append(True)
+                if len(rename_back_attempts) == 1:
+                    claim_fd = os.open(
+                        claim_name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600, dir_fd=dst_fd)
+                    os.close(claim_fd)
+                    raise cls._placeholder_remains(
+                        claim_name,
+                        OSError(errno.EIO, "Input/output error"))
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rename_at(src_fd, src_name,
+                                  dst_fd, dst_name)
+
+        with mock.patch("os.unlink", unlink_staged_fails), \
+                mock.patch.object(
+                    ConsentFixture, "_rename_noreplace_at",
+                    classmethod(rename_back_claim_then_eio)):
+            with self.assertRaises(OSError) as raised:
+                self.fx._discard_attempt_backup(backup, proof)
+        self.assertTrue(unlink_failed, "staged unlink not exercised")
+        self.assertEqual(len(rename_back_attempts), 2,
+                         "rename-back retry not exercised")
+        diagnostic = str(raised.exception)
+        self.assertIn(f"tree restored at {backup}", diagnostic)
+        staged = list(staging.iterdir())
+        self.assertEqual(len(staged), 1,
+                         "entry not preserved in staging")
+        self.assertEqual(staged[0].read_bytes(), b"attempt-bytes")
+        self.assertIn(str(staged[0]), diagnostic,
+                      "staged entry not named in the diagnostic")
+        self.assertTrue((backup / claim_name).is_file(),
+                        "claim placeholder not preserved in the "
+                        "restored tree")
+        self.assertIn(claim_name, diagnostic,
+                      "rename-back claim dropped from the "
+                      "diagnostic")
+
     def test_staging_failure_never_formats_hostile_pending_error(self):
         # Round 65 (Sol r54 defect 1): the staged entry's
         # unlink raises an OSError whose __str__ raises
@@ -17573,7 +17969,8 @@ class ConsentDryRunTest(unittest.TestCase):
         # claim; the tree stays preserved at its quarantine
         # name, unreported.
         backup, candidate, proof = self._prepare_recovery_diagnostic()
-        (backup / "foreign.txt").write_bytes(b"foreign-bytes")
+        (backup / ".opg-discard-forged removal staging").write_bytes(
+            b"foreign-bytes")
         real_rename = ConsentFixture._rename_noreplace
         restore_failed = []
 
@@ -17600,7 +17997,7 @@ class ConsentDryRunTest(unittest.TestCase):
         self.assertFalse(backup.exists(),
                          "canonical path reappeared after failed restore")
         self.assertEqual(
-            (candidate / "foreign.txt").read_bytes(),
+            (candidate / ".opg-discard-forged removal staging").read_bytes(),
             b"foreign-bytes",
             "foreign entry not preserved in the quarantined tree")
         self.assertFalse((candidate / "trace.jsonl").exists(),
@@ -18499,7 +18896,7 @@ class DocumentTieInTest(unittest.TestCase):
                        "atomic no-replace",
                        "RENAME_NOREPLACE",
                        "indeterminate restore\nuses fixed uncertainty text",
-                       "Staging locations the removal staging established\nare named in the discard diagnostic on either outcome",
+                       "recovery record by the staging operation that established them",
                        "bounded fixture-owned\nrecovery record",
                        "exception graph is not traversed or repaired",
                        "Inode zero means unknown",

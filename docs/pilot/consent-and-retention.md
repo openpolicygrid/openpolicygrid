@@ -459,9 +459,12 @@ than overwriting another writer's tree. The outcome
 and any established location are recorded in a bounded fixture-owned
 recovery record. Diagnostics render from that record directly: a successful
 restore names the canonical backup path, while an indeterminate recovery
-uses a fixed diagnostic. Staging locations the removal staging established
-are named in the discard diagnostic on either outcome. The pending
-exception graph is not traversed or repaired;
+uses a fixed diagnostic. Staging locations are copied into the bounded
+recovery record by the staging operation that established them, then named
+in the discard diagnostic on either outcome. Exception payloads and foreign
+filenames cannot supply staging locations. A failed restore wrapper
+explicitly chains the triggering error while the outer diagnostic omits its
+text. The pending exception graph is not traversed or repaired;
 callbacks cannot alter which location the renderer reports
 and caller-owned exception state is preserved. T15 retains the enforcement
 role.
