@@ -528,9 +528,18 @@ matches the identity bound before the effect; a post-effect pathname
 sample never supplies its own expected identity, and a create whose
 identity cannot be tied to the create stays uncertain. A path-based
 mkdir claim is exactly such a create — a substitute swapped in during the
-create itself satisfies every later sample — so it is left in place,
-recorded uncertain, and named by the failure signal, never promoted,
-moved, or removed as a cleanup target. Claim cleanup
+create itself satisfies every later sample — so its occupant is never
+promoted, replaced, or removed as a cleanup target: the occupant is
+moved aside to a recorded check name by a verified move (source and
+destination identities verified immediately before the rename, the
+landing verified before any record is pruned), preserved there recorded
+uncertain, and named on every diagnostic exit, while the tree is
+renamed only onto the destination verified absent and its landing is
+verified against the source identity bound before the move. A failed
+source sample attempts no rename at all, and a create that fails after
+landing — an ordinary error or a file-exists result with no occupant
+present before the create — retains the occupant uncertain and signals
+instead of pruning the intent and retrying past it. Claim cleanup
 likewise binds the claim identity before the cleanup move lands, never
 from a sample taken after it. An entry that exists without a verified
 identity, or whose verification fails for any reason other than a
@@ -558,7 +567,13 @@ interrupt — as immutable fixture values, and rendering consumes only
 that frozen outcome without further filesystem observation. A second
 handler settling the same exit reuses the frozen outcome rather than
 re-probing the filesystem; only a fixture-side state change between exit
-phases — a restore that moves the tree — settles a fresh outcome. The exit
+phases — a restore that moves the tree — settles a fresh outcome, and a
+reused outcome still respects the current handler's authorized
+candidates: a frozen root outside that set is excluded without probing,
+its tree-relative entries downgraded to uncertain. Root-intent
+promotion after the freeze performs no further observation and mutates
+nothing, so a failed promotion cannot leave a re-probable pending
+intent behind a freeze that already located the tree. The exit
 root is the first candidate whose observed identity matches the tree
 identity the fixture recorded; tree-relative entries resolve against
 the root established for that exit, never a stale base from an earlier
